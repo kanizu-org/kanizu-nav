@@ -111,14 +111,16 @@ fn stairs_escalators_and_exits() {
     let pkg = demo();
     let labels = Labels::default();
 
-    // Stairs up, doubling back at the top.
+    // Stairs up: 20 m east, 90° left into the 5 m stair vestibule (preserved below MIN_LEG_M = 7 m),
+    // stairs up, doubling back at the top.
     let up = guide(&pkg, &request(&pkg, 100, 201, Profile::Shortest), &labels);
-    assert_eq!(maneuvers(&up), [Maneuver::Start, Maneuver::Continue, Maneuver::TakeStairs, Maneuver::UTurn, Maneuver::Arrive]);
-    assert_eq!(text(&up)[1], ("階段まで25m進む", "Head toward the stairs (25 m)"));
-    assert_eq!(text(&up)[2], ("階段で2Fへ上がる", "Take the stairs up to 2F"));
-    assert_eq!(text(&up)[3], ("Uターンして、目的地まで15m進む", "Make a U-turn and walk 15 m to your destination"));
-    assert_eq!(text(&up)[4], ("目的地に到着", "Arrive at your destination"));
-    let stairs = &up.steps[2];
+    assert_eq!(maneuvers(&up), [Maneuver::Start, Maneuver::Continue, Maneuver::TurnLeft, Maneuver::TakeStairs, Maneuver::UTurn, Maneuver::Arrive]);
+    assert_eq!(text(&up)[1], ("階段方面へ20m進む", "Walk 20 m toward the stairs"));
+    assert_eq!(text(&up)[2], ("左に曲がり、階段まで5m進む", "Turn left toward the stairs (5 m)"));
+    assert_eq!(text(&up)[3], ("階段で2Fへ上がる", "Take the stairs up to 2F"));
+    assert_eq!(text(&up)[4], ("Uターンして、目的地まで15m進む", "Make a U-turn and walk 15 m to your destination"));
+    assert_eq!(text(&up)[5], ("目的地に到着", "Arrive at your destination"));
+    let stairs = &up.steps[3];
     assert!(!stairs.step_free && !up.summary.step_free);
     assert_eq!(stairs.asset_id.as_deref(), Some("stairs-north"));
     assert_eq!(stairs.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("約30段", "~30 steps")));
@@ -190,10 +192,13 @@ fn winding_corridor() -> std::sync::Arc<LoadedPackage> {
         (7, diagonal - 10.0, diagonal + 2.8, LEVEL_1F),
         (8, diagonal - 20.0, diagonal + 2.8, LEVEL_2F),
         (9, diagonal - 30.0, diagonal + 2.8, LEVEL_1F),
+        // Side branches at nodes 2 & 3 so the slight turns are genuine degree-3 junctions.
+        (10, 45.0, 0.0, LEVEL_1F),
+        (11, 30.0 + diagonal + 10.0, diagonal + 10.0, LEVEL_1F),
     ] {
         g.node(id, x, y, level, "walk");
     }
-    for (a, b) in [(1, 2), (2, 3), (3, 4), (4, 5)] {
+    for (a, b) in [(1, 2), (2, 3), (3, 4), (4, 5), (2, 10), (3, 11)] {
         g.edge(a, b, json!({}));
     }
     g.edge(5, 6, json!({ "connector": "ramp", "asset_id": "ramp-flat" }));
@@ -768,4 +773,129 @@ fn step_free_tight_clearance_warning_on_walk_gate_connector_and_multi_leg_isolat
             }
         }
     }
+}
+
+// ------------------------------------ PR-NAV1: zigzag collapse, degree-2 bend suppression & vestibule turns
+
+#[test]
+fn opposite_sign_zigzag_micro_turns_collapse_without_spurious_steps() {
+    // 1. Sharp 90° left then 90° right 3.0 m sideways jog around a pillar/gate apron
+    //    (span = 3.0 m < 3.5 m, net = 0° < 25°): collapses completely into one Continue step!
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 20.0, 3.0, LEVEL_1F, "walk");
+    g.node(4, 45.0, 3.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(3, 4, json!({}));
+    let pkg = graph_pkg(&g);
+    let guided = guide(&pkg, &request(&pkg, 1, 4, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&guided), [Maneuver::Start, Maneuver::Continue, Maneuver::Arrive]);
+
+    // 2. Diagonal +45° / -45° micro-jog at degree-3 junctions (span = 2.83 m < 3.5 m, net = 0°):
+    //    also collapses completely so no spurious "Bear left" is stranded!
+    let mut g2 = GraphAuthor::new();
+    g2.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g2.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g2.node(3, 22.0, 2.0, LEVEL_1F, "walk");
+    g2.node(4, 45.0, 2.0, LEVEL_1F, "walk");
+    g2.node(10, 20.0, -10.0, LEVEL_1F, "walk");
+    g2.node(11, 22.0, 12.0, LEVEL_1F, "walk");
+    for (a, b) in [(1, 2), (2, 3), (3, 4), (2, 10), (3, 11)] {
+        g2.edge(a, b, json!({}));
+    }
+    let pkg2 = graph_pkg(&g2);
+    let guided2 = guide(&pkg2, &request(&pkg2, 1, 4, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&guided2), [Maneuver::Start, Maneuver::Continue, Maneuver::Arrive]);
+}
+
+#[test]
+fn degree_two_slight_bend_suppressed_while_junction_slight_and_degree_two_elbow_preserved() {
+    let diag = 25.0 * std::f64::consts::FRAC_1_SQRT_2;
+
+    // 1. Unbranched curved corridor: 45° bend at degree-2 node -> NO "Bear left"!
+    let mut deg2 = GraphAuthor::new();
+    deg2.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    deg2.node(2, 25.0, 0.0, LEVEL_1F, "walk");
+    deg2.node(3, 25.0 + diag, diag, LEVEL_1F, "walk");
+    deg2.edge(1, 2, json!({}));
+    deg2.edge(2, 3, json!({}));
+    let pkg_deg2 = graph_pkg(&deg2);
+    let g_deg2 = guide(&pkg_deg2, &request(&pkg_deg2, 1, 3, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&g_deg2), [Maneuver::Start, Maneuver::Continue, Maneuver::Arrive]);
+
+    // 2. Curved single edge with a 45° intermediate `via` waypoint -> inherently degree 2 -> suppressed!
+    let mut via_bend = GraphAuthor::new();
+    via_bend.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    via_bend.node(2, 25.0 + diag, diag, LEVEL_1F, "walk");
+    let (v_lon, v_lat) = via_bend.geo.lon_lat(25.0, 0.0);
+    via_bend.edge(1, 2, json!({ "via": [[v_lon, v_lat, LEVEL_1F.1]] }));
+    let pkg_via = graph_pkg(&via_bend);
+    let g_via = guide(&pkg_via, &request(&pkg_via, 1, 2, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&g_via), [Maneuver::Start, Maneuver::Continue, Maneuver::Arrive]);
+
+    // 3. Degree-3 junction with a 45° fork -> KEPT as SlightLeft!
+    deg2.node(4, 40.0, 0.0, LEVEL_1F, "walk");
+    deg2.edge(2, 4, json!({}));
+    let pkg_deg3 = graph_pkg(&deg2);
+    let g_deg3 = guide(&pkg_deg3, &request(&pkg_deg3, 1, 3, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&g_deg3), [Maneuver::Start, Maneuver::Continue, Maneuver::SlightLeft, Maneuver::Arrive]);
+
+    // 4. Unbranched 90° L-shaped corridor (degree == 2, |turn| >= 60°) -> KEPT as TurnLeft!
+    let mut elbow = GraphAuthor::new();
+    elbow.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    elbow.node(2, 25.0, 0.0, LEVEL_1F, "walk");
+    elbow.node(3, 25.0, 25.0, LEVEL_1F, "walk");
+    elbow.edge(1, 2, json!({}));
+    elbow.edge(2, 3, json!({}));
+    let pkg_elbow = graph_pkg(&elbow);
+    let g_elbow = guide(&pkg_elbow, &request(&pkg_elbow, 1, 3, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&g_elbow), [Maneuver::Start, Maneuver::Continue, Maneuver::TurnLeft, Maneuver::Arrive]);
+}
+
+#[test]
+fn sharp_vestibule_turn_preserved_below_seven_metres() {
+    // 1. Walk east 20 m, turn 90° left into a 4 m elevator alcove, then ride elevator to 2F.
+    //    `remaining = 4.0 m` is `< MIN_LEG_M (7.0)` but `>= VESTIBULE_MIN_LEG_M (2.5)`:
+    //    the 90° TurnLeft into the alcove MUST be preserved!
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 20.0, 4.0, LEVEL_1F, "elevator");
+    g.node(4, 20.0, 4.0, LEVEL_2F, "elevator");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(3, 4, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-alcove" }));
+    let pkg = graph_pkg(&g);
+    let guided = guide(&pkg, &request(&pkg, 1, 4, Profile::StepFree), &Labels::default());
+    assert_eq!(maneuvers(&guided), [Maneuver::Start, Maneuver::Continue, Maneuver::TurnLeft, Maneuver::TakeElevator, Maneuver::Arrive]);
+
+    // 2. Two 90° turns separated by a 4.0 m vestibule (east 20 m -> north 4 m -> east 20 m):
+    //    span = 4.0 m >= ZIGZAG_MAX_SPAN_M (3.5) and >= VESTIBULE_MIN_LEG_M (2.5) -> both turns preserved!
+    let mut g2 = GraphAuthor::new();
+    g2.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g2.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g2.node(3, 20.0, 4.0, LEVEL_1F, "walk");
+    g2.node(4, 40.0, 4.0, LEVEL_1F, "walk");
+    g2.edge(1, 2, json!({}));
+    g2.edge(2, 3, json!({}));
+    g2.edge(3, 4, json!({}));
+    let pkg2 = graph_pkg(&g2);
+    let guided2 = guide(&pkg2, &request(&pkg2, 1, 4, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&guided2), [Maneuver::Start, Maneuver::Continue, Maneuver::TurnLeft, Maneuver::TurnRight, Maneuver::Arrive]);
+
+    // 3. Gentle 45° junction turn with a 4 m remaining leg still respects `MIN_LEG_M = 7.0` (suppressed).
+    let d4 = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut g3 = GraphAuthor::new();
+    g3.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g3.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g3.node(3, 20.0 + d4, d4, LEVEL_1F, "walk");
+    g3.node(4, 35.0, 0.0, LEVEL_1F, "walk");
+    for (a, b) in [(1, 2), (2, 3), (2, 4)] {
+        g3.edge(a, b, json!({}));
+    }
+    let pkg3 = graph_pkg(&g3);
+    let guided3 = guide(&pkg3, &request(&pkg3, 1, 3, Profile::Fastest), &Labels::default());
+    assert_eq!(maneuvers(&guided3), [Maneuver::Start, Maneuver::Continue, Maneuver::Arrive]);
 }

@@ -16,13 +16,16 @@
 //! Distances are measured to [`Poi::anchor_xy`]: the frontage a traveller
 //! sees when the package has one, the POI's position otherwise.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition};
 use knz_core::package::l10n::{is_kanji_signage_ja, CompactL10n, Lang};
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::manifest::Locale;
 use knz_core::package::poi::{Poi, PoiIdx};
 use knz_core::package::LoadedPackage;
-use knz_core::routing::graph::ConnectorKind;
+use knz_core::routing::graph::{ConnectorKind, EdgeIdx, NodeIdx, ZoneIdx};
 use knz_core::search::category::PoiCategory;
 use serde::Serialize;
 
@@ -54,6 +57,16 @@ const STRIP_M: f32 = 16.0;
 const BANK_RADIUS_M: f32 = 5.0;
 /// `cos 30°`: escalators in a bank run (anti)parallel.
 const BANK_PARALLEL_COS: f32 = 0.87;
+/// Minimum `|frontage_xy - xyz|` (metres) for a POI's outward frontage normal to be defined.
+const FRONTAGE_MIN_OFFSET_M: f32 = 0.5;
+/// Dot-product cutoff below which a POI's `frontage_xy` opens away from the viewer.
+const FRONTAGE_BACKFACE_DOT: f32 = -0.35;
+/// Same-floor walking detour multiplier over straight-line Euclidean distance.
+const VISIBILITY_DETOUR_RATIO: f32 = 2.2;
+/// Additive slack (metres) on the same-floor walking detour budget.
+const VISIBILITY_DETOUR_SLACK_M: f32 = 6.0;
+/// Hard cap (metres) on the bounded same-floor Dijkstra wall-occlusion radius.
+const VISIBILITY_MAX_WALK_M: f32 = 32.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relation {
@@ -231,16 +244,205 @@ fn landmark(pkg: &LoadedPackage, poi: PoiIdx, relation: Relation, left: bool) ->
     Landmark { poi, id: p.id.clone(), name, category_name: p.kind.clone(), code: p.signage_code.clone(), relation, left }
 }
 
+/// Reusable epoch-stamped scratch buffer for bounded same-floor visibility checks
+/// during route-start [`select`] (never touched per frame).
+#[derive(Default)]
+struct VisibilityScratch {
+    stamp: Vec<u32>,
+    best: Vec<f32>,
+    epoch: u32,
+    heap: BinaryHeap<Reverse<(u32, NodeIdx)>>,
+}
+
+impl VisibilityScratch {
+    fn begin(&mut self, node_count: usize) -> u32 {
+        if self.stamp.len() != node_count {
+            self.stamp = vec![0; node_count];
+            self.best = vec![0.0; node_count];
+            self.epoch = 0;
+        }
+        if self.epoch == u32::MAX {
+            self.stamp.fill(0);
+            self.epoch = 0;
+        }
+        self.epoch += 1;
+        self.heap.clear();
+        self.epoch
+    }
+}
+
+#[inline]
+fn dist_key(d: f32) -> u32 {
+    if d <= 0.0 {
+        0
+    } else {
+        d.to_bits()
+    }
+}
+
+/// Nearest same-floor route node to `xy` among `fallback` and the endpoints of `hop_edge`.
+fn nearest_route_node(pkg: &LoadedPackage, level: LevelIdx, hop_edge: Option<EdgeIdx>, fallback: NodeIdx, xy: [f32; 2]) -> NodeIdx {
+    let (graph, levels) = (pkg.graph(), pkg.levels());
+    let mut best = fallback;
+    let mut best_d2 = {
+        let p = graph.node_xyz(fallback);
+        let (dx, dy) = (p[0] - xy[0], p[1] - xy[1]);
+        dx * dx + dy * dy
+    };
+    if let Some(edge_idx) = hop_edge {
+        let e = graph.edge(edge_idx);
+        for cand in [e.from, e.to] {
+            if !levels.same_floor(level, graph.node_level(cand)) {
+                continue;
+            }
+            let p = graph.node_xyz(cand);
+            let (dx, dy) = (p[0] - xy[0], p[1] - xy[1]);
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = cand;
+            }
+        }
+    }
+    best
+}
+
+/// Zero-schema line-of-sight / wall-occlusion filter for turn and mid-leg landmarks:
+/// 1. Rejects POIs across a fare-zone barrier (`poi.zone != v_zone`, except gates).
+/// 2. Rejects POIs whose authored `frontage_xy` opens away from the viewer.
+/// 3. Runs a bounded same-floor walking Dijkstra (`<= min(euclid * 2.2 + 6, 32) m`)
+///    to reject POIs behind solid walls or disconnected parallel corridors.
+#[allow(clippy::too_many_arguments)]
+fn is_landmark_visible(
+    pkg: &LoadedPackage,
+    scratch: &mut VisibilityScratch,
+    v_level: LevelIdx,
+    hop_edge: Option<EdgeIdx>,
+    viewer_xy: [f32; 2],
+    v_node: NodeIdx,
+    v_zone: ZoneIdx,
+    poi: &Poi,
+) -> bool {
+    // 1. Fare-zone barrier rejection.
+    if poi.zone != v_zone && poi.category != PoiCategory::Gate {
+        return false;
+    }
+
+    // 2. Back-facing frontage rejection.
+    if let Some(frontage) = poi.frontage_xy {
+        let (fdx, fdy) = (frontage[0] - poi.xyz[0], frontage[1] - poi.xyz[1]);
+        let flen = fdx.hypot(fdy);
+        if flen >= FRONTAGE_MIN_OFFSET_M {
+            let (vdx, vdy) = (viewer_xy[0] - frontage[0], viewer_xy[1] - frontage[1]);
+            let vlen = vdx.hypot(vdy);
+            if vlen >= 0.25 && (fdx * vdx + fdy * vdy) / (flen * vlen) < FRONTAGE_BACKFACE_DOT {
+                return false;
+            }
+        }
+    }
+
+    // 3. Bounded same-floor graph-detour wall-occlusion test.
+    let graph = pkg.graph();
+    let on_hop_edge = hop_edge.is_some_and(|edge_idx| {
+        if poi.edge == Some(edge_idx) {
+            return true;
+        }
+        let e = graph.edge(edge_idx);
+        !e.fare_gate && (poi.node == e.from || poi.node == e.to || poi.entrances.contains(&e.from) || poi.entrances.contains(&e.to))
+    });
+    if poi.node == v_node
+        || poi.entrances.contains(&v_node)
+        || on_hop_edge
+        || poi.unit_id.as_deref().is_some_and(|u| graph.node_unit_id(v_node) == Some(u))
+    {
+        return true;
+    }
+
+    let anchor = poi.anchor_xy();
+    let euclid_d = (anchor[0] - viewer_xy[0]).hypot(anchor[1] - viewer_xy[1]);
+
+    let levels = pkg.levels();
+    let max_walk = (euclid_d * VISIBILITY_DETOUR_RATIO + VISIBILITY_DETOUR_SLACK_M).min(VISIBILITY_MAX_WALK_M);
+    let epoch = scratch.begin(graph.node_count());
+
+    let dist_to_node = |node: NodeIdx| {
+        let p = graph.node_xyz(node);
+        (p[0] - viewer_xy[0]).hypot(p[1] - viewer_xy[1])
+    };
+    let seed = |scratch: &mut VisibilityScratch, node: NodeIdx, dist: f32| {
+        if dist <= max_walk && levels.same_floor(v_level, graph.node_level(node)) {
+            let i = node as usize;
+            if scratch.stamp[i] != epoch || dist < scratch.best[i] {
+                scratch.stamp[i] = epoch;
+                scratch.best[i] = dist;
+                scratch.heap.push(Reverse((dist_key(dist), node)));
+            }
+        }
+    };
+
+    let d_v = dist_to_node(v_node);
+    if d_v <= 0.25 {
+        seed(scratch, v_node, 0.0);
+    } else {
+        seed(scratch, v_node, d_v);
+        if let Some(edge_idx) = hop_edge {
+            let e = graph.edge(edge_idx);
+            seed(scratch, e.from, dist_to_node(e.from));
+            seed(scratch, e.to, dist_to_node(e.to));
+        }
+    }
+
+    while let Some(Reverse((bits, cur))) = scratch.heap.pop() {
+        let d = f32::from_bits(bits);
+        if d > scratch.best[cur as usize] || d > max_walk {
+            continue;
+        }
+        if cur == poi.node || poi.entrances.contains(&cur) {
+            return true;
+        }
+        for (edge_idx, next) in graph.node_edges(cur) {
+            let edge = graph.edge(edge_idx);
+            let is_vertical = matches!(
+                edge.connector,
+                Some(ConnectorKind::Stairs | ConnectorKind::Escalator | ConnectorKind::Elevator | ConnectorKind::Ramp)
+            );
+            if is_vertical || !levels.same_floor(v_level, graph.node_level(next)) {
+                continue;
+            }
+            let nd = d + edge.cost_m.max(0.0);
+            if nd > max_walk {
+                continue;
+            }
+            if edge.fare_gate {
+                if poi.category == PoiCategory::Gate && (next == poi.node || poi.entrances.contains(&next)) {
+                    return true;
+                }
+                continue;
+            }
+            let ni = next as usize;
+            if scratch.stamp[ni] != epoch || nd < scratch.best[ni] {
+                scratch.stamp[ni] = epoch;
+                scratch.best[ni] = nd;
+                scratch.heap.push(Reverse((dist_key(nd), next)));
+            }
+        }
+    }
+    false
+}
+
 /// One landmark (or none) per step of `route`.
 pub fn select(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute) -> Vec<Option<Landmark>> {
+    let mut scratch = VisibilityScratch::default();
     (0..route.steps.len())
         .map(|i| {
             let step = &route.steps[i];
             let (a, z) = (step.point_range.0 as usize, step.point_range.1 as usize);
             let object = |category: Option<PoiCategory>, at: usize, radius: f32| object_anchor(pkg, index, route, category, at, radius);
             match step.maneuver {
-                Maneuver::TurnLeft | Maneuver::TurnRight | Maneuver::SlightLeft | Maneuver::SlightRight | Maneuver::UTurn => turn_anchor(pkg, index, route, i),
-                Maneuver::Continue if step.distance_m >= MID_LEG_MIN_M => mid_leg_anchor(pkg, index, route, i),
+                Maneuver::TurnLeft | Maneuver::TurnRight | Maneuver::SlightLeft | Maneuver::SlightRight | Maneuver::UTurn => {
+                    turn_anchor(pkg, index, route, i, &mut scratch)
+                }
+                Maneuver::Continue if step.distance_m >= MID_LEG_MIN_M => mid_leg_anchor(pkg, index, route, i, &mut scratch),
                 Maneuver::PassTicketGate => object(Some(PoiCategory::Gate), (a + z) / 2, OBJECT_RADIUS_M),
                 Maneuver::TakeElevator => object(Some(PoiCategory::Elevator), a, OBJECT_RADIUS_M),
                 Maneuver::TakeEscalator => object(Some(PoiCategory::Escalator), a, OBJECT_RADIUS_M),
@@ -332,7 +534,7 @@ pub fn relation(along: f32, lateral: f32, back: f32) -> Option<Relation> {
 
 /// Picks a mid-leg confirmation landmark (`20%..80%` along the leg, within [`LATERAL_M`])
 /// for a long straight `Maneuver::Continue` step (`>= MID_LEG_MIN_M`).
-fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, i: usize) -> Option<Landmark> {
+fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, i: usize, scratch: &mut VisibilityScratch) -> Option<Landmark> {
     let step = route.steps.get(i)?;
     let (a, z) = (step.point_range.0 as usize, step.point_range.1 as usize);
     if z <= a || z >= route.points.len() || z >= route.cumulative_m.len() {
@@ -365,6 +567,12 @@ fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRout
         if seg_len < 0.5 {
             continue;
         }
+        let hop_idx = route.points[seg + 1].hop as usize;
+        let hop_edge = route.hop_edges.get(hop_idx).copied();
+        let v_zone = hop_edge
+            .map(|e| pkg.graph().edge(e))
+            .filter(|e| !e.fare_gate)
+            .map_or_else(|| pkg.graph().node_zone(step.from_node), |e| e.zone);
         let mid = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
         let radius = seg_len * 0.5 + LATERAL_M;
         let u = [dx / seg_len, dy / seg_len];
@@ -380,9 +588,14 @@ fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRout
             if seen.contains(&e.poi) {
                 continue;
             }
-            seen.push(e.poi);
             let poi = pkg.pois().get(e.poi);
             let Some(q) = quality(poi) else { continue };
+            let viewer_xy = [p0[0] + u[0] * along, p0[1] + u[1] * along];
+            let v_node = nearest_route_node(pkg, level, hop_edge, step.from_node, viewer_xy);
+            if !is_landmark_visible(pkg, scratch, level, hop_edge, viewer_xy, v_node, v_zone, poi) {
+                continue;
+            }
+            seen.push(e.poi);
             let frac = ((proj_m - start_m) / leg_len) as f32;
             let center_bonus = 1.0 - 0.3 * ((frac - 0.5).abs() / 0.3).min(1.0);
             let score = q * (1.0 - lateral.abs() / (2.0 * LATERAL_M)) * center_bonus;
@@ -394,8 +607,17 @@ fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRout
     best.map(|(_, poi, left)| landmark(pkg, poi, Relation::At, left))
 }
 
-fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, i: usize) -> Option<Landmark> {
+fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, i: usize, scratch: &mut VisibilityScratch) -> Option<Landmark> {
     let (level, v, u, back) = turn_frame(pkg, route, i)?;
+    let step = &route.steps[i];
+    let v_idx = step.point_range.0 as usize;
+    let hop_idx = route.points.get(v_idx + 1).map(|p| p.hop as usize).unwrap_or_else(|| route.points[v_idx].hop as usize);
+    let hop_edge = route.hop_edges.get(hop_idx).copied();
+    let v_zone = hop_edge
+        .map(|e| pkg.graph().edge(e))
+        .filter(|e| !e.fare_gate)
+        .map_or_else(|| pkg.graph().node_zone(step.from_node), |e| e.zone);
+    let v_node = nearest_route_node(pkg, level, hop_edge, step.from_node, v);
     let reach = AFTER_M.max(BEFORE_M).hypot(LATERAL_M);
     let mut candidates: Vec<(PoiIdx, Relation, f32, bool, PoiCategory)> = Vec::new();
     for e in index.near(level, v, reach) {
@@ -403,6 +625,9 @@ fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, 
         let Some(rel) = relation(along, lateral, back) else { continue };
         let poi = pkg.pois().get(e.poi);
         let Some(q) = quality(poi) else { continue };
+        if !is_landmark_visible(pkg, scratch, level, hop_edge, v, v_node, v_zone, poi) {
+            continue;
+        }
         let dist = along.hypot(lateral);
         // ILNM weighting: pre-turn landmarks (`along <= 0`, visible as the traveller approaches)
         // are preferred (1.15x) over landmarks past the turn vertex (`along > 0`, 0.85x).

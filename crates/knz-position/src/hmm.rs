@@ -59,6 +59,37 @@ const REACH_SOURCE_LOG: f32 = 6.0;
 /// Von-Mises concentration (`1 / σ²`, `σ ≈ 40°`) weighting escalator travel
 /// bearing against the traveller's current heading during vertical branching.
 const ESCALATOR_BEARING_KAPPA: f32 = 2.0;
+/// Edge clear width (metres) above which a corridor transitions into an open plaza
+/// with progressively relaxed diagonal heading discipline.
+const OPEN_PLAZA_MIN_WIDTH_M: f32 = 6.0;
+/// Edge clear width (metres) where open-plaza lateral relaxation reaches its plateau.
+const OPEN_PLAZA_MAX_WIDTH_M: f32 = 20.0;
+/// Maximum angular penalty reduction at full open-plaza width (retains `0.30`
+/// directional preference so forward diagonal travel still outranks backward reversals).
+const OPEN_PLAZA_ANG_RELAX: f32 = 0.70;
+/// Lateral sigma cap (metres) in open plazas (`x = sigma_lat * 0.25 <= 1.0`,
+/// keeping the `atan(x) ≈ x / (1 + 0.28 x²)` approximation monotonic with error < 0.005 rad).
+const OPEN_PLAZA_SIGMA_CAP_M: f32 = 4.0;
+
+/// Returns `(sigma_lat, plaza_scale)` for an edge's `width_m`.
+///
+/// Corridors with `width_m < 6.0` (or `None` / non-finite) preserve exact legacy
+/// tight heading discipline (`sigma_lat <= 2.0`, `plaza_scale = 1.0`). Open plazas
+/// (`width_m >= 6.0`) smoothly widen `sigma_lat` up to [`OPEN_PLAZA_SIGMA_CAP_M`]
+/// and apply a C1 smoothstep angular relaxation down to `0.30` across `[6.0, 20.0]` m.
+#[inline(always)]
+fn plaza_lateral_slack(width_m: Option<f32>, floor_m: f32) -> (f32, f32) {
+    match width_m.filter(|w| w.is_finite()) {
+        Some(w) if w >= OPEN_PLAZA_MIN_WIDTH_M => {
+            let sigma_lat = (w * 0.25).clamp(floor_m, OPEN_PLAZA_SIGMA_CAP_M);
+            let t = ((w - OPEN_PLAZA_MIN_WIDTH_M) / (OPEN_PLAZA_MAX_WIDTH_M - OPEN_PLAZA_MIN_WIDTH_M)).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            (sigma_lat, 1.0 - OPEN_PLAZA_ANG_RELAX * smooth)
+        }
+        Some(w) => ((w * 0.25).clamp(floor_m, 2.0), 1.0),
+        None => (floor_m, 1.0),
+    }
+}
 
 fn hyp_order(a: &Hyp, b: &Hyp) -> Ordering {
     b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t)).then_with(|| a.in_cab.cmp(&b.in_cab))
@@ -642,18 +673,13 @@ impl Hmm {
                 let ang_pen = if r > 1e-4 && heading_weight > 0.0 {
                     // cos(bearing(dx, dy) - theta) = (dx * sin_t + dy * cos_t) / r.
                     let cos_dphi = ((dx * sin_t + dy * cos_t) / r).clamp(-1.0, 1.0);
-                    let sigma_lat = ctx
-                        .graph
-                        .edge(edge)
-                        .width_m
-                        .filter(|w| w.is_finite())
-                        .map_or(cfg.step_sigma_floor_m, |w| (w * 0.25).clamp(cfg.step_sigma_floor_m, 2.0));
-                    // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.1, 0.5] (error < 0.002 rad); avoids linking libm::atanf.
+                    let (sigma_lat, plaza_scale) = plaza_lateral_slack(ctx.graph.edge(edge).width_m, cfg.step_sigma_floor_m);
+                    // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.1, 1.0] (error < 0.005 rad); avoids linking libm::atanf.
                     let x = sigma_lat * 0.25;
                     let sigma_width = x / (1.0 + 0.28 * x * x);
                     let var_phi = heading_var + sigma_width * sigma_width;
                     let w_r = (r / (0.3 * length)).min(1.0);
-                    heading_weight * w_r * (1.0 - cos_dphi) / var_phi
+                    heading_weight * plaza_scale * w_r * (1.0 - cos_dphi) / var_phi
                 } else {
                     0.0
                 };
@@ -1733,5 +1759,114 @@ mod tests {
         let w_esc2_side = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_west).map(|h| h.logw).expect("flight 2 kept on side approach");
         let w_ev2_side = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept on side approach");
         assert!((w_esc2_side - w_ev2_side).abs() < 1e-4, "single escalator approached sideways ({w_esc2_side}) must not lose to elevator ({w_ev2_side})");
+    }
+
+    #[test]
+    fn open_plaza_relaxes_diagonal_heading_penalty_while_narrow_corridor_keeps_strict_discipline() {
+        use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, LEVEL_1F, NOW_MS};
+        use serde_json::json;
+
+        let floor = HmmConfig::default().step_sigma_floor_m;
+
+        // 1. Narrow / standard corridors (`width_m < 6.0` or `None` / non-finite) preserve exact legacy values.
+        assert_eq!(plaza_lateral_slack(None, floor), (floor, 1.0));
+        assert_eq!(plaza_lateral_slack(Some(f32::NAN), floor), (floor, 1.0));
+        assert_eq!(plaza_lateral_slack(Some(2.5), floor), ((2.5 * 0.25_f32).clamp(floor, 2.0), 1.0));
+        assert_eq!(plaza_lateral_slack(Some(5.99), floor), ((5.99 * 0.25_f32).clamp(floor, 2.0), 1.0));
+        // Continuity at the 6.0 m boundary.
+        let (s6, p6) = plaza_lateral_slack(Some(6.0), floor);
+        assert!((s6 - 1.5).abs() < 1e-6 && (p6 - 1.0).abs() < 1e-6);
+
+        // Monotonic relaxation across 6 m -> 12 m -> 20 m -> 25 m (plateau at 0.30).
+        let (s12, p12) = plaza_lateral_slack(Some(12.0), floor);
+        let (s25, p25) = plaza_lateral_slack(Some(25.0), floor);
+        assert!(s12 > s6 && s25 > s12 && (s25 - OPEN_PLAZA_SIGMA_CAP_M).abs() < 1e-6);
+        assert!(p12 < 1.0 && p12 > 0.30 && (p25 - 0.30).abs() < 1e-6);
+
+        // 2. End-to-end HMM step comparison: walk diagonally (NE = 45°) along an east-west medial-axis spoke
+        //    on a narrow corridor (2.5 m), medium plaza (12.0 m), and wide plaza (25.0 m).
+        let run_diagonal_step = |width_m: Option<f64>| -> (f32, f32, f32) {
+            let mut g = GraphAuthor::new();
+            g.node(1, -20.0, 0.0, LEVEL_1F, "walk");
+            g.node(2, 0.0, 0.0, LEVEL_1F, "walk");
+            g.node(3, 20.0, 0.0, LEVEL_1F, "walk");
+            let props = match width_m {
+                Some(w) => json!({ "width_m": w }),
+                None => json!({}),
+            };
+            g.edge(1, 2, props.clone());
+            g.edge(2, 3, props);
+
+            let fixture = Fixture {
+                manifest: json!({
+                    "schema_version": "1.1",
+                    "station_id": "sim-plaza-slack",
+                    "name": { "ja": "模擬広場", "en": "Simulated Plaza" },
+                    "generated_at": rfc3339(NOW_MS),
+                    "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+                    "frame": "station-local-tp",
+                    "floors": [
+                        { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/0.glb" }
+                    ],
+                    "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+                    "credits": ["Synthetic plaza fixture"],
+                }),
+                graph: g.graph("1.1"),
+                pois: json!({ "schema_version": "1.1", "pois": [] }),
+                blobs: vec![("3d/0.glb".into(), fake_glb(64, 0))],
+                texts: Vec::new(),
+                align_store: true,
+                write_checksums: true,
+                write_content_hash: true,
+            };
+            let pkg = sim::load(&fixture);
+            let graph = pkg.graph();
+            let topo = Topology::build(graph, pkg.levels());
+            let mask = GraphOverlayMask::new(graph);
+            let mut gate = EdgeGate::default();
+            gate.sync(graph, &mask);
+            let ctx = Ctx { graph, topo: &topo, gate: &gate };
+
+            let mid = graph.node_index(2).unwrap();
+            let east_edge = (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).to == graph.node_index(3).unwrap()).unwrap();
+            let west_edge = (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).from == graph.node_index(1).unwrap()).unwrap();
+
+            let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+            hmm.reset_exact_at_node(ctx, mid);
+            // Step 0.75 m heading NE (45°, i.e., 45° off the East spoke and 135° off the West spoke).
+            hmm.step(ctx, 0.75, 45.0, 15.0);
+
+            let best_on = |edge: EdgeIdx, moving: bool| -> f32 {
+                hmm.hypotheses()
+                    .iter()
+                    .filter(|h| h.edge == edge && ((ctx.pos(h.edge, h.t)[0].abs() > 0.2) == moving))
+                    .map(|h| h.logw)
+                    .fold(f32::NEG_INFINITY, f32::max)
+            };
+            let w_fwd = best_on(east_edge, true);
+            let w_back = best_on(west_edge, true);
+            let w_still = hmm
+                .hypotheses()
+                .iter()
+                .filter(|h| ctx.pos(h.edge, h.t)[0].abs() <= 0.2)
+                .map(|h| h.logw)
+                .fold(f32::NEG_INFINITY, f32::max);
+            (w_fwd - w_still, w_fwd - w_back, w_fwd)
+        };
+
+        let (adv_none, _, _) = run_diagonal_step(None);
+        let (adv_narrow, gap_narrow, _) = run_diagonal_step(Some(2.5));
+        let (adv_mid_plaza, gap_mid_plaza, _) = run_diagonal_step(Some(12.0));
+        let (adv_wide_plaza, gap_wide_plaza, _) = run_diagonal_step(Some(25.0));
+
+        // Narrow (2.5 m) and unknown width keep strict heading discipline; wide plazas smoothly relax it.
+        assert!(adv_mid_plaza > adv_narrow + 1.0, "12 m plaza ({adv_mid_plaza}) must relax diagonal penalty vs 2.5 m corridor ({adv_narrow})");
+        assert!(adv_wide_plaza > adv_mid_plaza + 0.15, "25 m plaza ({adv_wide_plaza}) must relax further vs 12 m plaza ({adv_mid_plaza})");
+        assert!(adv_none <= adv_narrow + 0.5, "unknown width ({adv_none}) must stay at least as strict as 2.5 m ({adv_narrow})");
+
+        // Even at 25 m open plaza, forward diagonal travel still clearly outranks standing still AND backward reversal!
+        assert!(adv_wide_plaza > 0.5, "wide plaza diagonal step must advance smoothly over stand-still: {adv_wide_plaza}");
+        assert!(gap_wide_plaza > 0.3, "wide plaza keeps directional preference over backward step: {gap_wide_plaza}");
+        assert!(gap_narrow > gap_mid_plaza && gap_mid_plaza > gap_wide_plaza, "angular gap shrinks smoothly: {gap_narrow} > {gap_mid_plaza} > {gap_wide_plaza}");
     }
 }
