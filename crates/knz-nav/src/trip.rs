@@ -590,7 +590,7 @@ impl Trip {
                 if !self.wrong_floor_cue_emitted {
                     self.wrong_floor_cue_emitted = true;
                     let spoken = self.phrase2(Phrase::WrongFloor, &observed.short_name, &expected.short_name);
-                    self.emit_cue(CueKind::WrongFloor, None, Some(Haptic::Warning), Some(spoken), VoiceLevel::Alerts, None, now_ms);
+                    self.emit_cue(CueKind::WrongFloor, None, Some(Haptic::WrongFloor), Some(spoken), VoiceLevel::Alerts, None, now_ms);
                 }
                 self.state.seq += 1;
                 self.rebuild_snapshot(pkg, now_ms, progress.matched_xyz, estimate.xyz, estimate.accuracy_m, estimate.level, estimate.floor_locked);
@@ -847,7 +847,7 @@ impl Trip {
                     self.emit_cue(
                         CueKind::Arrived,
                         Some(self.route.steps.len().saturating_sub(1) as u32),
-                        Some(Haptic::Success),
+                        Some(Haptic::Arrival),
                         Some(spoken),
                         VoiceLevel::Alerts,
                         None,
@@ -935,7 +935,7 @@ impl Trip {
             self.pending_offer = Some(offer.clone());
             self.state.phase = TripPhase::OffRoute { offer: Some(offer.clone()) };
             let spoken = self.phrase0(Phrase::OffRouteSpoken);
-            self.emit_cue(CueKind::OffRoute, None, Some(Haptic::Warning), Some(spoken), VoiceLevel::Alerts, None, now_ms);
+            self.emit_cue(CueKind::OffRoute, None, Some(Haptic::OffRoute), Some(spoken), VoiceLevel::Alerts, None, now_ms);
             self.refresh_snapshot(pkg, now_ms);
             RerouteDecision::Offered(offer)
         }
@@ -1591,7 +1591,7 @@ impl Trip {
                     self.emit_cue(
                         CueKind::Arrived,
                         Some(self.route.steps.len().saturating_sub(1) as u32),
-                        Some(Haptic::Success),
+                        Some(Haptic::Arrival),
                         Some(spoken),
                         VoiceLevel::Alerts,
                         None,
@@ -1731,7 +1731,7 @@ impl Trip {
             if !self.arrived_emitted {
                 self.arrived_emitted = true;
                 let spoken = self.arrived_spoken();
-                self.emit_cue(CueKind::Arrived, Some(step_idx as u32), Some(Haptic::Success), Some(spoken), VoiceLevel::Alerts, None, now_ms);
+                self.emit_cue(CueKind::Arrived, Some(step_idx as u32), Some(Haptic::Arrival), Some(spoken), VoiceLevel::Alerts, None, now_ms);
             }
         } else {
             self.arrived_emitted = false;
@@ -1767,7 +1767,8 @@ impl Trip {
         }
         self.imminent_steps[step_idx] = true;
         let spoken = self.step_spoken(step_idx);
-        self.emit_cue(CueKind::Imminent, Some(step_idx as u32), Some(Haptic::Tick), Some(spoken), VoiceLevel::Full, Some(at_m + 2.0), now_ms);
+        let haptic = self.route.steps.get(step_idx).map_or(Haptic::Tick, |s| directional_haptic(s.maneuver, Haptic::Tick));
+        self.emit_cue(CueKind::Imminent, Some(step_idx as u32), Some(haptic), Some(spoken), VoiceLevel::Full, Some(at_m + 2.0), now_ms);
     }
 
     fn emit_transition_board(&mut self, ti: usize, step_idx: usize, at_m: f64, now_ms: i64) {
@@ -1776,7 +1777,8 @@ impl Trip {
         }
         self.boarded_transitions[ti] = true;
         let spoken = self.step_spoken(step_idx);
-        self.emit_cue(CueKind::Act, Some(step_idx as u32), Some(Haptic::Double), Some(spoken), VoiceLevel::Full, Some(at_m + 3.0), now_ms);
+        let haptic = self.route.steps.get(step_idx).map_or(Haptic::Double, |s| directional_haptic(s.maneuver, Haptic::Double));
+        self.emit_cue(CueKind::Act, Some(step_idx as u32), Some(haptic), Some(spoken), VoiceLevel::Full, Some(at_m + 3.0), now_ms);
     }
 
     #[inline(never)]
@@ -2639,6 +2641,14 @@ fn build_strip(pkg: &LoadedPackage, route: &GuidedRoute) -> Vec<StripSegment> {
         }
     }
     out
+}
+
+fn directional_haptic(maneuver: Maneuver, fallback: Haptic) -> Haptic {
+    match maneuver {
+        Maneuver::TurnLeft | Maneuver::SlightLeft => Haptic::TurnLeft,
+        Maneuver::TurnRight | Maneuver::SlightRight => Haptic::TurnRight,
+        _ => fallback,
+    }
 }
 
 fn step_glyph(step: &Step) -> Glyph {

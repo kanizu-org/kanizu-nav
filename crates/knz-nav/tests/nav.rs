@@ -944,5 +944,145 @@ fn final_approach_enters_arriving_then_transitions_to_arrived_on_destination_edg
     let st = trip.on_estimate(&pkg, &make_fix(3, 20_000, [48.5, 0.0, 0.0], f1, 2.0, 2, Some(e_dest)));
     assert!(matches!(st.phase, TripPhase::Arrived), "expected Arrived at destination: {:?}", st.phase);
     assert_eq!(st.arrival.as_ref().map(|a| a.arrived), Some(true));
-    assert!(st.cues.iter().any(|c| c.kind == CueKind::Arrived));
+    assert!(st.cues.iter().any(|c| c.kind == CueKind::Arrived && c.haptic == Some(Haptic::Arrival)));
+}
+
+#[test]
+fn haptic_enum_serializes_exact_snake_case_wire_strings_and_warning_flags() {
+    let cases = [
+        (Haptic::Tick, "\"tick\"", false),
+        (Haptic::Double, "\"double\"", false),
+        (Haptic::Warning, "\"warning\"", true),
+        (Haptic::Success, "\"success\"", false),
+        (Haptic::StepFreeBlocked, "\"step_free_blocked\"", true),
+        (Haptic::TurnLeft, "\"turn_left\"", false),
+        (Haptic::TurnRight, "\"turn_right\"", false),
+        (Haptic::OffRoute, "\"off_route\"", true),
+        (Haptic::WrongFloor, "\"wrong_floor\"", true),
+        (Haptic::Arrival, "\"arrival\"", false),
+    ];
+    for (variant, expected_json, expected_warning) in cases {
+        assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json, "wire string for {variant:?}");
+        assert_eq!(variant.is_warning(), expected_warning, "is_warning for {variant:?}");
+    }
+}
+
+#[test]
+fn directional_haptics_emit_turn_left_turn_right_off_route_wrong_floor_and_arrival() {
+    // Route with a left turn, a right turn, an escalator, and arrival on 2F:
+    // (0,0) -> (20,0) --TurnLeft--> (20,20) --TurnRight--> (40,20) -> escalator -> (40,30,5) -> (40,55,5)
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 20.0, 20.0, LEVEL_1F, "walk");
+    g.node(4, 40.0, 20.0, LEVEL_1F, "landing");
+    g.node(5, 40.0, 30.0, LEVEL_2F, "landing");
+    g.node(6, 40.0, 55.0, LEVEL_2F, "walk");
+    g.node(7, 40.0, 20.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(3, 4, json!({}));
+    g.edge(4, 5, json!({ "connector": "escalator", "step_free": false, "asset_id": "esc-dir" }));
+    let e_dest = g.edge(5, 6, json!({})) as u32;
+    g.edge(5, 7, json!({}));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let f1 = pkg.levels().index_of(LEVEL_1F.0).unwrap();
+    let f2 = pkg.levels().index_of(LEVEL_2F.0).unwrap();
+
+    let guided = guide(&pkg, 1, 6, Profile::Fastest);
+    let left_step = guided.steps.iter().position(|s| s.maneuver == knz_core::guidance::Maneuver::TurnLeft).expect("TurnLeft step") as u32;
+    let right_step = guided.steps.iter().position(|s| s.maneuver == knz_core::guidance::Maneuver::TurnRight).expect("TurnRight step") as u32;
+    let esc_step = guided.steps.iter().position(|s| s.maneuver == knz_core::guidance::Maneuver::TakeEscalator).expect("TakeEscalator step") as u32;
+
+    let mut trip = Trip::start(&pkg, guided.clone(), TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+
+    // 1. Imminent before TurnLeft -> Haptic::TurnLeft ("turn_left")
+    let st_left = trip.on_estimate(&pkg, &make_fix(1, 10_000, [15.0, 0.0, 0.0], f1, 1.5, 1, None)).clone();
+    let left_cue = st_left.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(left_step)).expect("left imminent cue");
+    assert_eq!(left_cue.haptic, Some(Haptic::TurnLeft));
+    assert_eq!(serde_json::to_value(left_cue).unwrap()["haptic"], json!("turn_left"));
+
+    // 2. Imminent before TurnRight (spaced > 3 s after TurnLeft) -> Haptic::TurnRight ("turn_right")
+    let st_right = trip.on_estimate(&pkg, &make_fix(2, 20_000, [20.0, 15.0, 0.0], f1, 1.5, 2, None)).clone();
+    let right_cue = st_right.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(right_step)).expect("right imminent cue");
+    assert_eq!(right_cue.haptic, Some(Haptic::TurnRight));
+    assert_eq!(serde_json::to_value(right_cue).unwrap()["haptic"], json!("turn_right"));
+
+    // 3. Approaching and boarding the escalator keeps non-directional Tick (Imminent) and Double (Act)
+    let st_esc_imm = trip.on_estimate(&pkg, &make_fix(3, 30_000, [34.0, 20.0, 0.0], f1, 1.5, 3, None)).clone();
+    let esc_imm = st_esc_imm.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(esc_step)).expect("escalator imminent cue");
+    assert_eq!(esc_imm.haptic, Some(Haptic::Tick));
+
+    let st_esc_act = trip.on_estimate(&pkg, &make_fix(4, 35_000, [39.0, 20.0, 0.0], f1, 1.5, 4, None)).clone();
+    let esc_act = st_esc_act.cues.iter().find(|c| c.kind == CueKind::Act && c.step_index == Some(esc_step)).expect("escalator board Act cue");
+    assert_eq!(esc_act.haptic, Some(Haptic::Double));
+
+    // 4. Ride escalator to 2F (Alight -> Orient -> Guiding) and reach destination -> Haptic::Arrival ("arrival")
+    let _ = trip.on_estimate(&pkg, &make_fix(5, 42_000, [40.0, 30.0, 5.0], f2, 1.5, 5, None));
+    let _ = trip.on_estimate(&pkg, &make_fix(6, 46_000, [40.0, 42.0, 5.0], f2, 1.5, 5, Some(e_dest)));
+    let _ = trip.on_estimate(&pkg, &make_fix(7, 50_000, [40.0, 48.0, 5.0], f2, 1.5, 6, Some(e_dest)));
+    let st_arr = trip.on_estimate(&pkg, &make_fix(8, 55_000, [40.0, 53.5, 5.0], f2, 1.5, 6, Some(e_dest))).clone();
+    let arr_cue = st_arr.cues.iter().find(|c| c.kind == CueKind::Arrived).expect("arrived cue");
+    assert_eq!(arr_cue.haptic, Some(Haptic::Arrival));
+    assert_eq!(serde_json::to_value(arr_cue).unwrap()["haptic"], json!("arrival"));
+
+    // 4b. ConfirmArrival command also emits Haptic::Arrival ("arrival").
+    let mut confirm_trip = Trip::start(&pkg, guided.clone(), TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+    let confirmed = confirm_trip.command(&pkg, TripCommand::ConfirmArrival, 5_000).unwrap();
+    let conf_cue = confirmed.cues.iter().find(|c| c.kind == CueKind::Arrived).expect("confirmed arrived cue");
+    assert_eq!(conf_cue.haptic, Some(Haptic::Arrival));
+    assert_eq!(serde_json::to_value(conf_cue).unwrap()["haptic"], json!("arrival"));
+
+    // 5. WrongFloor emits Haptic::WrongFloor ("wrong_floor") even right after a non-warning cue.
+    let b1 = pkg.levels().index_of("level-b1f").unwrap();
+    let mut wf_trip = Trip::start(&pkg, guided.clone(), TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+    let _ = wf_trip.on_estimate(&pkg, &make_fix(1, 1_000, [15.0, 0.0, 0.0], f1, 1.5, 1, None));
+    let _ = wf_trip.on_estimate(&pkg, &make_fix(2, 2_000, [15.0, 0.0, -5.0], b1, 1.5, 0, None));
+    let st_wf = wf_trip.on_estimate(&pkg, &make_fix(3, 7_500, [15.0, 0.0, -5.0], b1, 1.5, 0, None)).clone();
+    let wf_cue = st_wf.cues.iter().find(|c| c.kind == CueKind::WrongFloor).expect("wrong floor cue");
+    assert_eq!(wf_cue.haptic, Some(Haptic::WrongFloor));
+    assert_eq!(serde_json::to_value(wf_cue).unwrap()["haptic"], json!("wrong_floor"));
+
+    // 6. OffRoute reroute offer emits Haptic::OffRoute ("off_route").
+    let mut or_trip = Trip::start(&pkg, guided.clone(), TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+    let _ = or_trip.on_estimate(&pkg, &make_fix(1, 1_000, [5.0, 0.0, 0.0], f1, 1.5, 1, None));
+    let mut long_candidate = guided;
+    long_candidate.summary.duration_s += 120.0;
+    long_candidate.summary.distance_m += 160.0;
+    let dec = or_trip.evaluate_reroute(&pkg, long_candidate, 5_000);
+    assert!(matches!(dec, RerouteDecision::Offered(_)));
+    let or_cue = or_trip.state().cues.iter().find(|c| c.kind == CueKind::OffRoute).expect("off route cue");
+    assert_eq!(or_cue.haptic, Some(Haptic::OffRoute));
+    assert_eq!(serde_json::to_value(or_cue).unwrap()["haptic"], json!("off_route"));
+
+    // 7. SlightLeft and SlightRight also map to Haptic::TurnLeft and Haptic::TurnRight.
+    let mut sg = GraphAuthor::new();
+    sg.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    sg.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    sg.node(3, 34.14, 14.14, LEVEL_1F, "walk"); // +45 deg left -> SlightLeft
+    sg.node(4, 54.14, 14.14, LEVEL_1F, "walk"); // -45 deg right -> SlightRight
+    sg.edge(1, 2, json!({}));
+    sg.edge(2, 3, json!({}));
+    sg.edge(3, 4, json!({}));
+    let mut slight_fixture = demo_station(&DemoOptions::v1_1());
+    slight_fixture.graph = sg.graph("1.1");
+    slight_fixture.pois = json!({ "pois": [] });
+    slight_fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let slight_pkg = open(&slight_fixture);
+    let sf1 = slight_pkg.levels().index_of(LEVEL_1F.0).unwrap();
+    let slight_guided = guide(&slight_pkg, 1, 4, Profile::Fastest);
+    let sl_step = slight_guided.steps.iter().position(|s| s.maneuver == knz_core::guidance::Maneuver::SlightLeft).expect("SlightLeft step") as u32;
+    let sr_step = slight_guided.steps.iter().position(|s| s.maneuver == knz_core::guidance::Maneuver::SlightRight).expect("SlightRight step") as u32;
+    let mut slight_trip = Trip::start(&slight_pkg, slight_guided, TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+    let st_sl = slight_trip.on_estimate(&slight_pkg, &make_fix(1, 10_000, [15.0, 0.0, 0.0], sf1, 1.5, 1, None)).clone();
+    let sl_cue = st_sl.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(sl_step)).expect("slight left cue");
+    assert_eq!(sl_cue.haptic, Some(Haptic::TurnLeft));
+    let st_sr = slight_trip.on_estimate(&slight_pkg, &make_fix(2, 20_000, [30.6, 10.6, 0.0], sf1, 1.5, 2, None)).clone();
+    let sr_cue = st_sr.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(sr_step)).expect("slight right cue");
+    assert_eq!(sr_cue.haptic, Some(Haptic::TurnRight));
 }

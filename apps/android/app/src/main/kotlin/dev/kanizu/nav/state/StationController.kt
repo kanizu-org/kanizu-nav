@@ -620,6 +620,12 @@ class StationController(
         _state.update { it.copy(prepareHaptics = enabled) }
     }
 
+    /** Plays a sample directional haptic pattern from Settings so riders can learn left vs right. */
+    fun previewHaptic(kind: String) {
+        if (!state.value.hapticsEnabled) return
+        onHaptic(kind)
+    }
+
     fun setLiveSensorsEnabled(enabled: Boolean) {
         prefs.setLiveSensorsEnabled(enabled)
         if (enabled) {

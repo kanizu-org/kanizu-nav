@@ -1,4 +1,13 @@
-import { CueDispatcher, cueAnnouncePriority, resolveEffectiveHaptic, resolveVoiceMode, voiceLocale } from '../src/state/cueDispatcher.ts';
+import {
+  CueDispatcher,
+  cueAnnouncePriority,
+  hapticVibrationPattern,
+  resolveEffectiveHaptic,
+  resolveVoiceMode,
+  vibrateCue,
+  voiceLocale,
+  type HapticKind,
+} from '../src/state/cueDispatcher.ts';
 import type { RustNavCue } from '../src/wasm/types.ts';
 import { strict as assert } from 'node:assert';
 
@@ -214,5 +223,38 @@ assert.equal(cueAnnouncePriority('wrong_stop'), 'assertive');
 assert.equal(cueAnnouncePriority('arrived'), 'assertive');
 assert.equal(cueAnnouncePriority('prepare'), 'polite');
 assert.equal(cueAnnouncePriority('imminent'), 'polite');
+
+// --- Directional haptic vocabulary passes through CueDispatcher with distinct vibration patterns ---
+{
+  const d = new CueDispatcher();
+  const kinds: HapticKind[] = [
+    'tick',
+    'double',
+    'warning',
+    'success',
+    'step_free_blocked',
+    'turn_left',
+    'turn_right',
+    'off_route',
+    'wrong_floor',
+    'arrival',
+  ];
+  const cues = kinds.map((haptic, idx) =>
+    makeCue(300 + idx, {
+      kind: haptic === 'off_route' || haptic === 'wrong_floor' ? haptic : haptic === 'arrival' ? 'arrived' : 'act',
+      haptic,
+    }),
+  );
+  const actions = d.dispatch(cues, 0, 'off');
+  assert.equal(actions.length, kinds.length);
+  for (let i = 0; i < kinds.length; i++) {
+    assert.equal(actions[i].haptic, kinds[i]);
+    const pat = hapticVibrationPattern(kinds[i]);
+    assert.ok(pat && pat.length > 0 && pat.every((ms) => ms > 0), `expected positive vibration pattern for ${kinds[i]}`);
+  }
+  assert.notDeepEqual(hapticVibrationPattern('turn_left'), hapticVibrationPattern('turn_right'));
+  assert.deepEqual(hapticVibrationPattern('off_route'), [350]);
+  assert.equal(vibrateCue(null), false);
+}
 
 console.log('OK: all cue dispatcher tests passed');

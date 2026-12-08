@@ -26,6 +26,7 @@ class Ux1WalkingErgonomicsTest {
     private var storedLiveSensors = false
     private val spoken = mutableListOf<Pair<String, String>>()
     private val announced = mutableListOf<Triple<String, String, AnnouncePriority>>()
+    private val haptics = mutableListOf<String>()
     private var screenReaderOn = false
 
     private val prefs = object : GuidancePrefsStore {
@@ -43,11 +44,13 @@ class Ux1WalkingErgonomicsTest {
         storedLiveSensors = false
         spoken.clear()
         announced.clear()
+        haptics.clear()
         screenReaderOn = false
         controller = StationController(
             session = session,
             prefs = prefs,
             onSpeak = { text, lang -> spoken.add(text to lang) },
+            onHaptic = { kind -> haptics.add(kind) },
             isScreenReaderActive = { screenReaderOn },
             onAnnounce = { text, lang, priority -> announced.add(Triple(text, lang, priority)) },
         )
@@ -297,5 +300,17 @@ class Ux1WalkingErgonomicsTest {
         assertTrue("consecutive identical cues must get distinct monotonic ids (${firstCue.id} -> ${secondCue.id})", secondCue.id > firstCue.id)
         assertEquals("zero TTS calls when screen reader active", 0, spoken.size)
         assertEquals("both identical cues must invoke onAnnounce", 2, announced.size)
+    }
+
+    @Test
+    fun preview_haptic_fires_directional_samples_only_when_haptics_enabled() {
+        controller.setHapticsEnabled(true)
+        controller.previewHaptic("turn_left")
+        controller.previewHaptic("turn_right")
+        assertEquals(listOf("turn_left", "turn_right"), haptics)
+
+        controller.setHapticsEnabled(false)
+        controller.previewHaptic("turn_left")
+        assertEquals(listOf("turn_left", "turn_right"), haptics)
     }
 }
