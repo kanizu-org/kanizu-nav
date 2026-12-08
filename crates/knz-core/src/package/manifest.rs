@@ -473,6 +473,31 @@ impl SchemaVersion {
     }
 }
 
+/// How a floor's `z_m` elevation was determined (optional manifest metadata).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElevationSource {
+    #[default]
+    Unknown,
+    Estimated,
+    Surveyed,
+}
+
+impl ElevationSource {
+    #[inline(never)]
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("estimated") => Self::Estimated,
+            Some("surveyed" | "measured" | "blueprint") => Self::Surveyed,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Floor {
     pub level_id: String,
@@ -482,6 +507,8 @@ pub struct Floor {
     /// Schema 1.4: the [`Building`] this level belongs to.
     pub building_id: Option<String>,
     pub z_m: f64,
+    #[serde(skip_serializing_if = "ElevationSource::is_unknown")]
+    pub elevation_source: ElevationSource,
     pub display_order: Option<i32>,
     /// Operator namespace → that operator's wire/display codes for this level.
     pub external_codes: BTreeMap<String, Vec<String>>,
@@ -711,6 +738,7 @@ struct RawFloor {
     name: Option<RawL10n>,
     building_id: Option<String>,
     z_m: f64,
+    elevation_source: Option<String>,
     display_order: Option<i32>,
     #[serde(default)]
     external_codes: BTreeMap<String, Vec<String>>,
@@ -825,6 +853,7 @@ impl Manifest {
                 ordinal: f.ordinal,
                 short_name: f.short_name,
                 z_m: f.z_m,
+                elevation_source: ElevationSource::parse(f.elevation_source.as_deref()),
                 display_order: f.display_order,
                 external_codes: f.external_codes,
                 glb_path: f.glb_path,
@@ -833,13 +862,26 @@ impl Manifest {
         }
         // Primary key z_m; `display_order` (v1.1) breaks ties between floors
         // sharing an ordinal (M2F vs 2F). The trailing keys only pin a total order.
-        floors.sort_by(|a, b| {
-            a.z_m
-                .total_cmp(&b.z_m)
-                .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
-                .then_with(|| a.ordinal.cmp(&b.ordinal))
-                .then_with(|| a.level_id.cmp(&b.level_id))
-        });
+        // Insertion sort keeps the package loader free of a 10 kB `slice::sort_by`
+        // monomorphization for `Floor` (manifests have ~1–20 floors).
+        for i in 1..floors.len() {
+            let mut j = i;
+            while j > 0 {
+                let (a, b) = (&floors[j], &floors[j - 1]);
+                let lt = a
+                    .z_m
+                    .total_cmp(&b.z_m)
+                    .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
+                    .then_with(|| a.ordinal.cmp(&b.ordinal))
+                    .then_with(|| a.level_id.cmp(&b.level_id))
+                    .is_lt();
+                if !lt {
+                    break;
+                }
+                floors.swap(j, j - 1);
+                j -= 1;
+            }
+        }
 
         if raw.entries.network_graph.is_empty() || raw.entries.poi_index.is_empty() {
             return fail("entries: network_graph and poi_index must not be empty");
@@ -1162,5 +1204,51 @@ mod background_map_tests {
             }
         }
         assert!(is_safe_entry_path("context/plan.geojson") && is_safe_entry_path("3d/context_ground.glb"));
+    }
+}
+
+#[cfg(test)]
+mod elevation_source_tests {
+    use super::*;
+    use crate::package::levels::Levels;
+
+    #[test]
+    fn manifest_and_levels_parse_elevation_source_cleanly() {
+        let json = r#"{
+            "schema_version": "1.1",
+            "station_id": "synth-elev",
+            "content_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "anchor": { "lon": 0.0, "lat": 0.0, "elev_m": 0.0 },
+            "floors": [
+                { "level_id": "b2f", "ordinal": -2, "short_name": "B2F", "z_m": -10.0, "elevation_source": "estimated", "glb_path": "3d/b2f.glb" },
+                { "level_id": "b1f", "ordinal": -1, "short_name": "B1F", "z_m": -5.0, "elevation_source": "surveyed", "glb_path": "3d/b1f.glb" },
+                { "level_id": "1f",  "ordinal":  0, "short_name": "1F",  "z_m": 0.0,  "glb_path": "3d/1f.glb" },
+                { "level_id": "2f",  "ordinal":  1, "short_name": "2F",  "z_m": 5.0,  "elevation_source": "measured", "glb_path": "3d/2f.glb" },
+                { "level_id": "3f",  "ordinal":  2, "short_name": "3F",  "z_m": 10.0, "elevation_source": "blueprint", "glb_path": "3d/3f.glb" },
+                { "level_id": "4f",  "ordinal":  3, "short_name": "4F",  "z_m": 15.0, "elevation_source": "other_future", "glb_path": "3d/4f.glb" }
+            ],
+            "entries": { "network_graph": "g.json", "poi_index": "p.json" }
+        }"#;
+        let m = Manifest::parse(json.as_bytes()).unwrap();
+        let levels = Levels::from_floors(&m.floors).unwrap();
+
+        let check = |id: &str, expected: ElevationSource, is_est: bool| {
+            let idx = levels.index_of(id).expect(id);
+            let lvl = levels.get(idx);
+            assert_eq!(lvl.elevation_source, expected, "{id}");
+            assert_eq!(lvl.elevation_is_estimated(), is_est, "{id}");
+        };
+        check("b2f", ElevationSource::Estimated, true);
+        check("b1f", ElevationSource::Surveyed, false);
+        check("1f", ElevationSource::Unknown, false);
+        check("2f", ElevationSource::Surveyed, false);
+        check("3f", ElevationSource::Surveyed, false);
+        check("4f", ElevationSource::Unknown, false);
+
+        // Omitted elevation_source stays omitted in serialized output (zero churn for v1.0/v1.1).
+        let f1_json = serde_json::to_value(levels.get(levels.index_of("1f").unwrap())).unwrap();
+        assert!(f1_json.get("elevation_source").is_none());
+        let b2_json = serde_json::to_value(levels.get(levels.index_of("b2f").unwrap())).unwrap();
+        assert_eq!(b2_json.get("elevation_source").and_then(|v| v.as_str()), Some("estimated"));
     }
 }

@@ -8,7 +8,7 @@
 //! the HMM. The platform owns the radios (CoreBluetooth, `WifiRttManager`,
 //! `CLLocationManager`); this module only decodes what they report.
 
-use knz_core::package::levels::LevelIdx;
+use knz_core::package::levels::{LevelIdx, Levels};
 use knz_core::package::LoadedPackage;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -511,7 +511,64 @@ pub struct AppleIndoorFix {
     pub course_deg: Option<f32>,
 }
 
-/// Maps `CLFloor.level` onto the manifest's `ordinal`.
+/// True when a level `short_name` marks a mezzanine (`M2F`, `M1F`, `MB1F`, `B1M`, `1MF`, …).
+#[inline(never)]
+fn is_mezzanine(short_name: &str) -> bool {
+    let b = short_name.trim().as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first = b[0] & !0x20;
+    let last = b[b.len() - 1] & !0x20;
+    first == b'M' || last == b'M' || (b.len() >= 2 && last == b'F' && (b[b.len() - 2] & !0x20) == b'M')
+}
+
+/// Resolves a `CLFloor.level` (`0` = ground, `±k` = k-th non-mezzanine storey
+/// above/below ground) to the package's canonical level. On stations with
+/// mezzanine manifest levels, skips mezzanines so they do not shift upper or
+/// lower storeys by `±1`.
+#[inline(never)]
+pub(crate) fn resolve_floor_level(levels: &Levels, floor_level: i32) -> Option<LevelIdx> {
+    let all = levels.all();
+    let mut has_mezz = false;
+    for l in all {
+        if l.in_manifest && is_mezzanine(&l.short_name) {
+            has_mezz = true;
+            break;
+        }
+    }
+    let target_ord = if !has_mezz || floor_level == 0 {
+        floor_level
+    } else {
+        let mut prev = 0i32;
+        let up = floor_level > 0;
+        for _ in 0..floor_level.unsigned_abs() {
+            let mut next: Option<i32> = None;
+            for l in all {
+                if !l.in_manifest || is_mezzanine(&l.short_name) {
+                    continue;
+                }
+                if up {
+                    if l.ordinal > prev && next.is_none_or(|n| l.ordinal < n) {
+                        next = Some(l.ordinal);
+                    }
+                } else if l.ordinal < prev && next.is_none_or(|n| l.ordinal > n) {
+                    next = Some(l.ordinal);
+                }
+            }
+            prev = next?;
+        }
+        prev
+    };
+    for (i, l) in all.iter().enumerate() {
+        if l.in_manifest && l.ordinal == target_ord && (!has_mezz || !is_mezzanine(&l.short_name)) {
+            return Some(levels.canonical(i as LevelIdx));
+        }
+    }
+    None
+}
+
+/// Maps `CLFloor.level` onto the manifest's storeys (skipping mezzanines).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleIndoorProvider;
 
@@ -526,10 +583,7 @@ impl PositioningProvider for AppleIndoorProvider {
         if !fix.horizontal_accuracy_m.is_finite() || fix.horizontal_accuracy_m < 0.0 {
             return None;
         }
-        let level = fix.floor_level.and_then(|ordinal| {
-            let levels = pkg.levels();
-            levels.all().iter().enumerate().find(|(_, l)| l.in_manifest && l.ordinal == ordinal).map(|(i, _)| levels.canonical(i as LevelIdx))
-        });
+        let level = fix.floor_level.and_then(|fl| resolve_floor_level(pkg.levels(), fl));
         Some(RadioObservation {
             timestamp_ms: fix.timestamp_ms,
             lon: fix.lon,
