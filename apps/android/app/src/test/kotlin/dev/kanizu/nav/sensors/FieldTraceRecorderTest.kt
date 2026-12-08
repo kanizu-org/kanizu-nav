@@ -373,4 +373,224 @@ class FieldTraceRecorderTest {
         val footer = Json.parseToJsonElement(lines.last()).jsonObject
         assertEquals(0, footer["event_count"]!!.jsonPrimitive.int)
     }
+
+    @Test
+    fun `records v2 schema fields including batches, imu_chunks, user_fix, gt marks, and expanded engine_snapshot`() {
+        val dir = tempFolder.newFolder("v2-traces")
+        var wallMs = 1_700_000_000_000L
+        var monoMs = 5_000L
+        val recorder = FieldTraceRecorder(
+            tracesDir = dir,
+            unixMs = { wallMs },
+            monotonicMs = { monoMs },
+        )
+        assertEquals("knz-field-trace-v2", FieldTraceRecorder.SCHEMA)
+        assertNotNull(recorder.start("synthetic-station", 3, liveSensorsActive = true))
+
+        monoMs += 100L
+        wallMs += 100L
+        recorder.recordUserFix(
+            kind = "pin",
+            payload = buildJsonObject {
+                put("at", buildJsonObject { put("poi_id", "poi-gate") })
+                put("timestamp_ms", wallMs)
+            },
+        )
+
+        monoMs += 250L
+        wallMs += 250L
+        recorder.recordSensors(
+            RawSensorsSample(
+                yawRelDeg = 135.5,
+                gravityG = listOf(0.0, 0.0, 1.0),
+                baroBatch = JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("timestamp_ms", wallMs - 50L)
+                            put("pressure_hpa", 1012.4)
+                        },
+                    ),
+                ),
+                radioBatch = JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("timestamp_ms", wallMs - 20L)
+                            put("lon", 139.7)
+                            put("lat", 35.6)
+                            put("accuracy_m", 8.0)
+                            put("source", "gnss_outdoor")
+                        },
+                    ),
+                ),
+                imuChunks = listOf(
+                    listOf(0.0, 0.01, -0.01, 1.0, 0.0, 0.0, 0.02, 0.01),
+                    listOf(20.0, 0.02, 0.0, 1.05, 0.0, 0.0, 0.03, 0.05),
+                    listOf(20.0, Double.NaN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0), // skipped
+                ),
+            ),
+        )
+
+        monoMs += 100L
+        wallMs += 100L
+        recorder.recordEngineSnapshot(
+            EngineSnapshotSample(
+                phase = "explore",
+                floorId = "level-1f",
+                xM = 10.0,
+                yM = 5.0,
+                tier = "sensor",
+                nodeId = 42,
+                edgeId = 9,
+                floorLocked = true,
+                zoneAmbiguous = false,
+                hypotheses = 16,
+                verticalMode = "elevator",
+                baroQuarantined = true,
+                pistonSpikeRejected = true,
+                spikesRejectedTotal = 3,
+                baroAltitudeM = 4.2,
+                baroFilteredHpa = 1012.35,
+                radioVerdict = "accepted",
+            ),
+            force = true,
+        )
+
+        monoMs += 200L
+        wallMs += 200L
+        assertEquals(
+            1,
+            recorder.recordMark(
+                label = "cp_1",
+                floorId = "level-1f",
+                xM = 10.2,
+                yM = 5.1,
+                gtLabel = "Gate North",
+                gtNodeId = 42,
+                gtFloorId = "level-1f",
+                gtXM = 10.0,
+                gtYM = 5.0,
+            ),
+        )
+
+        val file = recorder.stop()!!
+        val parsed = file.readLines().map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(6, parsed.size)
+        assertEquals("knz-field-trace-v2", parsed[0]["schema"]!!.jsonPrimitive.content)
+        assertEquals("android_proper", parsed[0]["imu_accel_convention"]!!.jsonPrimitive.content)
+        assertEquals("up_positive", parsed[0]["imu_lin_az_sign"]!!.jsonPrimitive.content)
+
+        val fix = parsed[1]
+        assertEquals("user_fix", fix["type"]!!.jsonPrimitive.content)
+        assertEquals("pin", fix["kind"]!!.jsonPrimitive.content)
+        assertEquals("poi-gate", fix["payload"]!!.jsonObject["at"]!!.jsonObject["poi_id"]!!.jsonPrimitive.content)
+
+        val sensors = parsed[2]
+        assertEquals("raw_sensors", sensors["type"]!!.jsonPrimitive.content)
+        assertEquals(135.5, sensors["yaw_rel_deg"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals(3, sensors["gravity_g"]!!.jsonArray.size)
+        assertNull("stale baro_kpa must not be emitted when null", sensors["baro_kpa"])
+        assertEquals(1, sensors["baro_batch"]!!.jsonArray.size)
+        assertEquals(1, sensors["radio_batch"]!!.jsonArray.size)
+        assertEquals(2, sensors["imu_chunks"]!!.jsonArray.size)
+        assertEquals(8, sensors["imu_chunks"]!!.jsonArray[0].jsonArray.size)
+
+        val snap = parsed[3]
+        assertEquals("sensor", snap["tier"]!!.jsonPrimitive.content)
+        assertEquals(42, snap["node_id"]!!.jsonPrimitive.int)
+        assertEquals(9, snap["edge_id"]!!.jsonPrimitive.int)
+        assertEquals(true, snap["floor_locked"]!!.jsonPrimitive.boolean)
+        assertEquals(false, snap["zone_ambiguous"]!!.jsonPrimitive.boolean)
+        assertEquals(16, snap["hypotheses"]!!.jsonPrimitive.int)
+        assertEquals("elevator", snap["vertical_mode"]!!.jsonPrimitive.content)
+        assertEquals(true, snap["baro_quarantined"]!!.jsonPrimitive.boolean)
+        assertEquals(true, snap["piston_spike_rejected"]!!.jsonPrimitive.boolean)
+        assertEquals(3, snap["spikes_rejected_total"]!!.jsonPrimitive.int)
+        assertEquals(4.2, snap["baro_altitude_m"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals(1012.35, snap["baro_filtered_hpa"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals("accepted", snap["radio_verdict"]!!.jsonPrimitive.content)
+
+        val mark = parsed[4]
+        assertEquals("level-1f", mark["floor_id"]!!.jsonPrimitive.content)
+        assertEquals("level-1f", mark["est_floor_id"]!!.jsonPrimitive.content)
+        assertEquals(10.2, mark["est_x_m"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals(5.1, mark["est_y_m"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals("Gate North", mark["gt_label"]!!.jsonPrimitive.content)
+        assertEquals(42, mark["gt_node_id"]!!.jsonPrimitive.int)
+        assertEquals("level-1f", mark["gt_floor_id"]!!.jsonPrimitive.content)
+        assertEquals(10.0, mark["gt_x_m"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals(5.0, mark["gt_y_m"]!!.jsonPrimitive.double, 1e-4)
+    }
+
+    @Test
+    fun `explore mode accepts live sensor batches while field trace is recording and records user_fix events`() {
+        val dir = tempFolder.newFolder("explore-live-traces")
+        var monoMs = 1_000L
+        val recorder = FieldTraceRecorder(
+            tracesDir = dir,
+            unixMs = { 1_700_000_000_000L + monoMs },
+            monotonicMs = { monoMs },
+        )
+        val sensors = object : SensorCollecting {
+            override var isActive: Boolean = false
+            override fun start() { isActive = true }
+            override fun stop() { isActive = false }
+        }
+        val session = FakeSession()
+        val info = KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON)
+        val pois = KnzJson.decodeFromString<List<Poi>>(POIS_JSON)
+        val controller = StationController(
+            session = session,
+            sensorCollector = sensors,
+            fieldTraceRecorder = recorder,
+        ).also {
+            it.map = FakeMap()
+            it.load(info, pois, Lang.En)
+        }
+
+        controller.setLiveSensorsEnabled(true)
+        assertFalse("explore mode without recording should not accept live sensors", controller.shouldAcceptLiveSensors())
+
+        controller.setFieldTraceRecording(true)
+        assertTrue("explore mode while recording must accept live sensors", controller.shouldAcceptLiveSensors())
+        assertTrue(sensors.isActive)
+
+        // Dispatch a live sensor batch in Explore mode: must call position.sensors and update state.here.
+        monoMs += 300L
+        controller.onLiveSensorBatch(
+            buildJsonObject {
+                put(
+                    "baro",
+                    JsonArray(
+                        listOf(
+                            buildJsonObject {
+                                put("timestamp_ms", 1_700_000_001_300L)
+                                put("pressure_hpa", 1012.5)
+                            },
+                        ),
+                    ),
+                )
+            },
+        )
+        assertTrue(session.calls.any { it.first == "position.sensors" })
+
+        // Tier-0 user fixes in Explore mode must emit user_fix lines.
+        monoMs += 300L
+        controller.startFromHere(pois.first())
+        monoMs += 300L
+        controller.confirmArrivedFloor("level-1f")
+        monoMs += 300L
+        controller.confirmZone(paid = true)
+        monoMs += 300L
+        controller.clearPosition()
+
+        val file = controller.setFieldTraceRecording(false, triggerShareOnStop = false)!!
+        val parsed = file.readLines().map { Json.parseToJsonElement(it).jsonObject }
+        val fixKinds = parsed
+            .filter { it["type"]?.jsonPrimitive?.content == "user_fix" }
+            .map { it["kind"]!!.jsonPrimitive.content }
+        assertTrue("expected pin user_fix, got $fixKinds", "pin" in fixKinds)
+        assertTrue("expected confirm_floor user_fix, got $fixKinds", "confirm_floor" in fixKinds)
+        assertTrue("expected confirm_zone user_fix, got $fixKinds", "confirm_zone" in fixKinds)
+        assertTrue("expected clear user_fix, got $fixKinds", "clear" in fixKinds)
+    }
 }

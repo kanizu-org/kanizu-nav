@@ -295,4 +295,31 @@ class LiveSensorCollectorTest {
         assertEquals(48.5, step["mag_field_ut"]!!.jsonPrimitive.double, 0.001)
         assertEquals(10.0, step["heading_accuracy_deg"]!!.jsonPrimitive.double, 0.001)
     }
+
+    @Test
+    fun `vertical linear accel projects upward acceleration across phone orientations`() {
+        // Face-up flat: Android gravity points +Z; upward elevator start has +Z linear accel.
+        val flatUp = LiveSensorCollector.verticalLinearAccelG(
+            linearAccelMps2 = floatArrayOf(0f, 0f, 0.980665f),
+            accelMps2 = floatArrayOf(0f, 0f, 10.787315f),
+            gravityMps2 = floatArrayOf(0f, 0f, 9.80665f),
+        )
+        assertEquals(0.1, flatUp, 1e-4)
+
+        // Upside-down: gravity points -Z; upward acceleration points -Z in body frame -> still +0.1 g upward!
+        val invertedUp = LiveSensorCollector.verticalLinearAccelG(
+            linearAccelMps2 = floatArrayOf(0f, 0f, -0.980665f),
+            accelMps2 = floatArrayOf(0f, 0f, -10.787315f),
+            gravityMps2 = floatArrayOf(0f, 0f, -9.80665f),
+        )
+        assertEquals(0.1, invertedUp, 1e-4)
+
+        // Fallback when TYPE_LINEAR_ACCELERATION is null derives linear = accel - gravity.
+        val derivedDown = LiveSensorCollector.verticalLinearAccelG(
+            linearAccelMps2 = null,
+            accelMps2 = floatArrayOf(0f, 0f, 8.825985f),
+            gravityMps2 = floatArrayOf(0f, 0f, 9.80665f),
+        )
+        assertEquals(-0.1, derivedDown, 1e-4)
+    }
 }

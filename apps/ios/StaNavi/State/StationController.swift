@@ -835,9 +835,16 @@ final class StationController: SensorCollectorDelegate {
         return url
     }
 
-    /// Records a numbered manual checkpoint (`mark`) at the current estimated position.
+    /// Records a numbered manual checkpoint (`mark`) at the current estimated position, with optional ground truth.
     @discardableResult
-    func recordFieldTraceMark(label: String? = nil) -> Int? {
+    func recordFieldTraceMark(
+        label: String? = nil,
+        gtLabel: String? = nil,
+        gtNodeId: Int? = nil,
+        gtFloorId: String? = nil,
+        gtXM: Double? = nil,
+        gtYM: Double? = nil
+    ) -> Int? {
         guard state.fieldTraceRecording, let recorder = fieldTraceRecorder else { return nil }
         let here = liveHere ?? state.here
         let xM = (here?.xyz.count ?? 0) >= 1 ? here?.xyz[0] : nil
@@ -846,7 +853,12 @@ final class StationController: SensorCollectorDelegate {
             label: label,
             floorId: here?.levelId,
             xM: xM,
-            yM: yM
+            yM: yM,
+            gtLabel: gtLabel,
+            gtNodeId: gtNodeId,
+            gtFloorId: gtFloorId,
+            gtXM: gtXM,
+            gtYM: gtYM
         ) else {
             return nil
         }
@@ -897,6 +909,9 @@ final class StationController: SensorCollectorDelegate {
         let routeProfile = navPhase?.profile.rawValue ?? s.phase.preview?.profile.rawValue
         let xM = (here?.xyz.count ?? 0) >= 1 ? here?.xyz[0] : nil
         let yM = (here?.xyz.count ?? 0) >= 2 ? here?.xyz[1] : nil
+        let tierStr: String? = here.flatMap { $0.tier.isBlank ? nil : $0.tier }
+        let verticalModeStr: String? = here?.vertical?.mode.flatMap { $0.isBlank ? nil : $0 }
+        let radioVerdictStr: String? = here?.radio?.verdict.flatMap { $0.isBlank ? nil : $0 }
         recorder.recordEngineSnapshot(
             EngineSnapshotSample(
                 phase: phaseWire,
@@ -909,10 +924,34 @@ final class StationController: SensorCollectorDelegate {
                 stale: here == nil || PositionStatus.of(here) != .locked,
                 activeStepIdx: activeStepIdx,
                 remainingM: remainingM,
-                routeProfile: routeProfile
+                routeProfile: routeProfile,
+                tier: tierStr,
+                nodeId: here?.nodeId,
+                edgeId: here?.edgeId,
+                floorLocked: here?.floorLocked,
+                zoneAmbiguous: here?.zoneAmbiguous,
+                hypotheses: here?.hypotheses,
+                verticalMode: verticalModeStr,
+                baroQuarantined: here?.baro?.quarantined,
+                pistonSpikeRejected: here?.baro?.pistonSpikeRejected,
+                spikesRejectedTotal: here?.baro?.spikesRejectedTotal,
+                baroAltitudeM: here?.baro?.altitudeM,
+                baroFilteredHpa: here?.baro?.filteredHpa,
+                radioVerdict: radioVerdictStr
             ),
             force: force
         )
+    }
+
+    private func recordFieldTraceUserFix(kind: String, payload: [String: Any]) {
+        guard state.fieldTraceRecording else { return }
+        fieldTraceRecorder?.recordUserFix(kind: kind, payload: payload)
+    }
+
+    private func shouldAcceptLiveSensors() -> Bool {
+        let s = state
+        let demoWalkPlaying = (liveWalk ?? s.phase.navigation?.walk)?.playing == true
+        return s.liveSensorsEnabled && !demoWalkPlaying && (s.phase.navigation != nil || s.fieldTraceRecording)
     }
 
     func shutdownSensors() {
@@ -957,14 +996,14 @@ final class StationController: SensorCollectorDelegate {
     }
 
     func sensorCollector(_ collector: any SensorCollecting, didFlush payload: [String: Any]) {
-        guard state.phase.navigation != nil, state.liveSensorsEnabled else { return }
-        if state.tripRecordingEnabled {
+        guard shouldAcceptLiveSensors() else { return }
+        if state.phase.navigation != nil && state.tripRecordingEnabled {
             tripRecorder?.recordSensors(payload)
         }
         let encoded = KnzJSON.encode(payload)
         if let sessionQueue {
             sessionQueue.callAsync("position.sensors", encoded) { [weak self] outcome in
-                guard let self, self.state.phase.navigation != nil, self.state.liveSensorsEnabled else { return }
+                guard let self, self.shouldAcceptLiveSensors() else { return }
                 if case .success(let raw) = outcome,
                    let result = try? KnzJSON.decode(PositionResult.self, raw) {
                     self.requestRender()
@@ -978,8 +1017,8 @@ final class StationController: SensorCollectorDelegate {
     }
 
     func onLiveSensorBatch(_ payload: [String: Any]) {
-        guard state.phase.navigation != nil, state.liveSensorsEnabled else { return }
-        if state.tripRecordingEnabled {
+        guard shouldAcceptLiveSensors() else { return }
+        if state.phase.navigation != nil && state.tripRecordingEnabled {
             tripRecorder?.recordSensors(payload)
         }
         guard let raw = try? mirrored("position.sensors", payload),
@@ -2196,9 +2235,12 @@ final class StationController: SensorCollectorDelegate {
         if state.tripRecordingEnabled {
             tripRecorder?.recordConfirmFloor(levelId: levelId, timestamp: ts)
         }
-        if let raw = try? mirrored("position.confirm_floor", ["level_id": levelId, "timestamp_ms": ts]),
+        let payload: [String: Any] = ["level_id": levelId, "timestamp_ms": ts]
+        if let raw = try? mirrored("position.confirm_floor", payload),
            let posResult = try? KnzJSON.decode(PositionResult.self, raw) {
+            recordFieldTraceUserFix(kind: "confirm_floor", payload: payload)
             applyPositionResult(posResult, forcePublish: true)
+            maybeRecordEngineSnapshot(force: true)
         }
         if state.phase.navigation != nil {
             if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
@@ -2255,7 +2297,9 @@ final class StationController: SensorCollectorDelegate {
 
     /// Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly.
     func clearPosition() {
-        _ = try? mirrored("position.reset", [:])
+        let payload: [String: Any] = [:]
+        _ = try? mirrored("position.reset", payload)
+        recordFieldTraceUserFix(kind: "clear", payload: payload)
         liveHere = nil
         followedLevel = nil
         var s = state
@@ -2283,6 +2327,7 @@ final class StationController: SensorCollectorDelegate {
             break
         }
         state = s
+        maybeRecordEngineSnapshot(force: true)
         if let preview = state.phase.preview, preview.origin == .currentLocation {
             replanPreview(preview)
         }
@@ -2343,6 +2388,7 @@ final class StationController: SensorCollectorDelegate {
         }
         guard let raw = try? mirrored("position.quick_pick", payload),
               let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
+        recordFieldTraceUserFix(kind: "quick_pick", payload: payload)
         if state.tripRecordingEnabled {
             tripRecorder?.recordPin(levelId: result.estimate?.levelId ?? pick.levelId, timestamp: ts)
         }
@@ -2351,6 +2397,7 @@ final class StationController: SensorCollectorDelegate {
         state.noPositionDialogOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        maybeRecordEngineSnapshot(force: true)
         if let preview = state.phase.preview, preview.needsOrigin {
             replanPreview(preview)
         }
@@ -2378,6 +2425,7 @@ final class StationController: SensorCollectorDelegate {
         guard let raw = try? mirrored("position.scan_anchor", req),
               let result = try? KnzJSON.decode(PositionResult.self, raw),
               let est = result.estimate else { return false }
+        recordFieldTraceUserFix(kind: "scan_anchor", payload: req)
         if state.tripRecordingEnabled {
             tripRecorder?.recordPin(levelId: est.levelId ?? result.anchor?.levelId ?? "", timestamp: ts)
         }
@@ -2392,6 +2440,7 @@ final class StationController: SensorCollectorDelegate {
         state = s
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        maybeRecordEngineSnapshot(force: true)
         if state.phase.navigation == nil {
             if let level = est.levelId, !level.isBlank {
                 mapCall("map.set_floor", ["level_id": level])
@@ -2427,12 +2476,15 @@ final class StationController: SensorCollectorDelegate {
 
     func confirmZone(paid: Bool) {
         let ts = timestamp()
-        guard let raw = try? mirrored("position.confirm_zone", ["paid": paid, "timestamp_ms": ts]),
+        let payload: [String: Any] = ["paid": paid, "timestamp_ms": ts]
+        guard let raw = try? mirrored("position.confirm_zone", payload),
               let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
+        recordFieldTraceUserFix(kind: "confirm_zone", payload: payload)
         state.fixSheetOpen = false
         state.zoneDialogOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        maybeRecordEngineSnapshot(force: true)
         toast(Str.zoneConfirmedToast)
     }
 
@@ -3183,6 +3235,7 @@ final class StationController: SensorCollectorDelegate {
         let payload: [String: Any] = ["at": location, "timestamp_ms": ts]
         guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.pin", payload)) else { return false }
         if let estimate = result.estimate {
+            recordFieldTraceUserFix(kind: "pin", payload: payload)
             if state.tripRecordingEnabled, let levelId = estimate.levelId {
                 tripRecorder?.recordPin(levelId: levelId, timestamp: ts)
             }
@@ -3190,12 +3243,15 @@ final class StationController: SensorCollectorDelegate {
                 pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
                 followedLevel = nil
                 applyPositionResult(result, forcePublish: true)
+                maybeRecordEngineSnapshot(force: true)
                 syncSensorsForNavigation()
             } else {
+                liveHere = estimate
                 var s = state
                 s.here = estimate
                 if estimate.relocated { s.relocatedSeq += 1 }
                 state = s
+                maybeRecordEngineSnapshot(force: true)
                 if let preview = state.phase.preview, preview.needsOrigin {
                     replanPreview(preview)
                 }

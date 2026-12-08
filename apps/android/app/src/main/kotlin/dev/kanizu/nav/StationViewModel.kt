@@ -590,8 +590,35 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                     override fun recordEngineSnapshot(sample: EngineSnapshotSample, force: Boolean) {
                         if (isInstalled()) recorder.recordEngineSnapshot(sample, force)
                     }
-                    override fun recordMark(label: String?, floorId: String?, xM: Double?, yM: Double?): Int? =
-                        if (isInstalled()) recorder.recordMark(label, floorId, xM, yM) else null
+                    override fun recordUserFix(kind: String, payload: JsonObject) {
+                        if (isInstalled()) recorder.recordUserFix(kind, payload)
+                    }
+                    override fun recordMark(
+                        label: String?,
+                        floorId: String?,
+                        xM: Double?,
+                        yM: Double?,
+                        gtLabel: String?,
+                        gtNodeId: Int?,
+                        gtFloorId: String?,
+                        gtXM: Double?,
+                        gtYM: Double?,
+                    ): Int? =
+                        if (isInstalled()) {
+                            recorder.recordMark(
+                                label = label,
+                                floorId = floorId,
+                                xM = xM,
+                                yM = yM,
+                                gtLabel = gtLabel,
+                                gtNodeId = gtNodeId,
+                                gtFloorId = gtFloorId,
+                                gtXM = gtXM,
+                                gtYM = gtYM,
+                            )
+                        } else {
+                            null
+                        }
                 }
             }
             return StationController(

@@ -514,6 +514,85 @@ struct RouteProgress: Decodable, Equatable {
 
 // MARK: - Positioning
 
+struct VerticalView: Decodable, Equatable {
+    var mode: String?
+
+    enum CodingKeys: String, CodingKey { case mode }
+
+    init(mode: String? = nil) {
+        self.mode = mode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+    }
+}
+
+struct BaroTelemetry: Decodable, Equatable {
+    var rawHpa: Double?
+    var filteredHpa: Double?
+    var altitudeM: Double?
+    var quarantined: Bool
+    var pistonSpikeRejected: Bool
+    var transitionConfirmed: Bool
+    var spikesRejectedTotal: Int
+
+    enum CodingKeys: String, CodingKey {
+        case rawHpa, filteredHpa, altitudeM, quarantined, pistonSpikeRejected, transitionConfirmed, spikesRejectedTotal
+    }
+
+    init(
+        rawHpa: Double? = nil,
+        filteredHpa: Double? = nil,
+        altitudeM: Double? = nil,
+        quarantined: Bool = false,
+        pistonSpikeRejected: Bool = false,
+        transitionConfirmed: Bool = false,
+        spikesRejectedTotal: Int = 0
+    ) {
+        self.rawHpa = rawHpa
+        self.filteredHpa = filteredHpa
+        self.altitudeM = altitudeM
+        self.quarantined = quarantined
+        self.pistonSpikeRejected = pistonSpikeRejected
+        self.transitionConfirmed = transitionConfirmed
+        self.spikesRejectedTotal = spikesRejectedTotal
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rawHpa = try c.decodeIfPresent(Double.self, forKey: .rawHpa)
+        filteredHpa = try c.decodeIfPresent(Double.self, forKey: .filteredHpa)
+        altitudeM = try c.decodeIfPresent(Double.self, forKey: .altitudeM)
+        quarantined = try c.value(.quarantined, or: false)
+        pistonSpikeRejected = try c.value(.pistonSpikeRejected, or: false)
+        transitionConfirmed = try c.value(.transitionConfirmed, or: false)
+        spikesRejectedTotal = try c.value(.spikesRejectedTotal, or: 0)
+    }
+}
+
+struct RadioTelemetry: Decodable, Equatable {
+    var source: String?
+    var verdict: String?
+    var mahalanobisD2: Double?
+
+    enum CodingKeys: String, CodingKey { case source, verdict, mahalanobisD2 }
+
+    init(source: String? = nil, verdict: String? = nil, mahalanobisD2: Double? = nil) {
+        self.source = source
+        self.verdict = verdict
+        self.mahalanobisD2 = mahalanobisD2
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        verdict = try c.decodeIfPresent(String.self, forKey: .verdict)
+        mahalanobisD2 = try c.decodeIfPresent(Double.self, forKey: .mahalanobisD2)
+    }
+}
+
 struct Estimate: Decodable, Equatable {
     var xyz: [Double]
     var levelId: String?
@@ -522,14 +601,22 @@ struct Estimate: Decodable, Equatable {
     var accuracyM: Double
     var headingDeg: Double?
     var tier: String
+    var nodeId: Int?
+    var edgeId: Int?
+    var hypotheses: Int?
     var floorLocked: Bool
     var floorConfidence: Double
     var relocated: Bool
     var suggestedLevelId: String?
     var zoneAmbiguous: Bool
+    var vertical: VerticalView?
+    var baro: BaroTelemetry?
+    var radio: RadioTelemetry?
 
     enum CodingKeys: String, CodingKey {
-        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, floorLocked, floorConfidence, relocated, suggestedLevelId, zoneAmbiguous
+        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, nodeId, edgeId, hypotheses
+        case floorLocked, floorConfidence, relocated, suggestedLevelId, zoneAmbiguous
+        case vertical, baro, radio
     }
 
     init(
@@ -540,11 +627,17 @@ struct Estimate: Decodable, Equatable {
         accuracyM: Double = 0,
         headingDeg: Double? = nil,
         tier: String = "",
+        nodeId: Int? = nil,
+        edgeId: Int? = nil,
+        hypotheses: Int? = nil,
         floorLocked: Bool = true,
         floorConfidence: Double = 1.0,
         relocated: Bool = false,
         suggestedLevelId: String? = nil,
-        zoneAmbiguous: Bool = false
+        zoneAmbiguous: Bool = false,
+        vertical: VerticalView? = nil,
+        baro: BaroTelemetry? = nil,
+        radio: RadioTelemetry? = nil
     ) {
         self.xyz = xyz
         self.levelId = levelId
@@ -553,11 +646,17 @@ struct Estimate: Decodable, Equatable {
         self.accuracyM = accuracyM
         self.headingDeg = headingDeg
         self.tier = tier
+        self.nodeId = nodeId
+        self.edgeId = edgeId
+        self.hypotheses = hypotheses
         self.floorLocked = floorLocked
         self.floorConfidence = floorConfidence
         self.relocated = relocated
         self.suggestedLevelId = suggestedLevelId
         self.zoneAmbiguous = zoneAmbiguous
+        self.vertical = vertical
+        self.baro = baro
+        self.radio = radio
     }
 
     init(from decoder: Decoder) throws {
@@ -569,11 +668,17 @@ struct Estimate: Decodable, Equatable {
         accuracyM = try c.value(.accuracyM, or: 0)
         headingDeg = try c.decodeIfPresent(Double.self, forKey: .headingDeg)
         tier = try c.value(.tier, or: "")
+        nodeId = try c.decodeIfPresent(Int.self, forKey: .nodeId)
+        edgeId = try c.decodeIfPresent(Int.self, forKey: .edgeId)
+        hypotheses = try c.decodeIfPresent(Int.self, forKey: .hypotheses)
         floorLocked = try c.value(.floorLocked, or: true)
         floorConfidence = try c.value(.floorConfidence, or: 1.0)
         relocated = try c.value(.relocated, or: false)
         suggestedLevelId = try c.decodeIfPresent(String.self, forKey: .suggestedLevelId)
         zoneAmbiguous = try c.value(.zoneAmbiguous, or: false)
+        vertical = try c.decodeIfPresent(VerticalView.self, forKey: .vertical)
+        baro = try c.decodeIfPresent(BaroTelemetry.self, forKey: .baro)
+        radio = try c.decodeIfPresent(RadioTelemetry.self, forKey: .radio)
     }
 }
 

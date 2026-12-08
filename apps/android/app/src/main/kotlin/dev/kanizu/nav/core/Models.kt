@@ -258,6 +258,29 @@ data class RouteProgress(
 // ── Positioning ────────────────────────────────────────────────────────────
 
 @Serializable
+data class VerticalView(
+    val mode: String? = null,
+)
+
+@Serializable
+data class BaroTelemetry(
+    @SerialName("raw_hpa") val rawHpa: Double? = null,
+    @SerialName("filtered_hpa") val filteredHpa: Double? = null,
+    @SerialName("altitude_m") val altitudeM: Double? = null,
+    val quarantined: Boolean = false,
+    @SerialName("piston_spike_rejected") val pistonSpikeRejected: Boolean = false,
+    @SerialName("transition_confirmed") val transitionConfirmed: Boolean = false,
+    @SerialName("spikes_rejected_total") val spikesRejectedTotal: Int = 0,
+)
+
+@Serializable
+data class RadioTelemetry(
+    val source: String? = null,
+    val verdict: String? = null,
+    @SerialName("mahalanobis_d2") val mahalanobisD2: Double? = null,
+)
+
+@Serializable
 data class Estimate(
     val xyz: List<Double> = emptyList(),
     @SerialName("level_id") val levelId: String? = null,
@@ -266,11 +289,17 @@ data class Estimate(
     @SerialName("accuracy_m") val accuracyM: Double = 0.0,
     @SerialName("heading_deg") val headingDeg: Double? = null,
     val tier: String = "",
+    @SerialName("node_id") val nodeId: Int? = null,
+    @SerialName("edge_id") val edgeId: Int? = null,
+    val hypotheses: Int? = null,
     @SerialName("floor_locked") val floorLocked: Boolean = true,
     @SerialName("floor_confidence") val floorConfidence: Double = 1.0,
     val relocated: Boolean = false,
     @SerialName("suggested_level_id") val suggestedLevelId: String? = null,
     @SerialName("zone_ambiguous") val zoneAmbiguous: Boolean = false,
+    val vertical: VerticalView? = null,
+    val baro: BaroTelemetry? = null,
+    val radio: RadioTelemetry? = null,
 )
 
 @Serializable

@@ -423,10 +423,19 @@ class HardwareFeatureSuiteTest {
             rule.onNodeWithTag("nav.demo.controls").assertIsDisplayed()
             rule.onNodeWithTag("nav.demo.scrubber").assertIsDisplayed()
 
+            // Hide demo controls again so the peeked StationSheet action row (`nav.hud.options` /
+            // `nav.hud.end`) is not pushed below the fold on shorter displays.
+            openMenu(controller)
+            rule.onNodeWithTag("menu.showDemoControls").performScrollTo().performClick()
+            closeMenu(controller)
+            rule.waitUntil(timeoutMillis = 5_000L) {
+                rule.onAllNodesWithTag("nav.demo.controls").fetchSemanticsNodes().isEmpty()
+            }
+
             // Non-destructive Back during Active Nav: tapping `nav.hud.options` opens options AND expands
             // `StationSheet`, so Back #1 lowers the sheet, Back #2 closes `optionsOpen`, and Back #3
             // keeps Active Nav alive without finishing the Activity.
-            rule.onNodeWithTag("nav.hud.options").performClick()
+            rule.onNodeWithTag("nav.hud.options").performScrollTo().performClick()
             rule.waitUntil(timeoutMillis = 5_000L) {
                 (controller.state.value.phase as? Phase.Navigating)?.optionsOpen == true
             }
@@ -454,7 +463,7 @@ class HardwareFeatureSuiteTest {
             assertFalse("non-destructive Back during Active Nav must not finish MainActivity", currentActivity(scenario).isFinishing)
 
             // Explicit End clears keepScreenOn and shows 5 s Undo toast; tapping Undo restores Active Nav!
-            rule.onNodeWithTag("nav.hud.end").performClick()
+            rule.onNodeWithTag("nav.hud.end").performScrollTo().performClick()
             rule.waitUntil(timeoutMillis = 5_000L) {
                 controller.state.value.phase == Phase.Browse &&
                     rule.onAllNodesWithTag("toast.action").fetchSemanticsNodes().isNotEmpty()

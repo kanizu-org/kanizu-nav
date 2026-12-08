@@ -48,6 +48,7 @@ class LiveSensorCollector(
     private val pendingSteps = mutableListOf<JsonObject>()
     private val pendingBaro = mutableListOf<JsonObject>()
     private val pendingRadio = mutableListOf<JsonObject>()
+    private val pendingImuChunks = mutableListOf<List<Double>>()
 
     private var gameRotationVector: FloatArray? = null
     private var rotationVector: FloatArray? = null
@@ -65,6 +66,8 @@ class LiveSensorCollector(
     private var latestBaroKpa: Double? = null
     private var latestAccelG: List<Double>? = null
     private var latestGyroRadS: List<Double>? = null
+    private var latestLinAccelMps2: FloatArray? = null
+    private var lastImuEventNs: Long? = null
     private val rotationMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
 
@@ -94,6 +97,9 @@ class LiveSensorCollector(
         latestBaroKpa = null
         latestAccelG = null
         latestGyroRadS = null
+        latestLinAccelMps2 = null
+        lastImuEventNs = null
+        pendingImuChunks.clear()
 
         registerStepDetectorIfPermitted()
         // Magnetometer-free gyro yaw for steel-immune yaw_rel_deg; fall back to TYPE_ROTATION_VECTOR only if absent.
@@ -128,10 +134,13 @@ class LiveSensorCollector(
         val wantImu = isActive && traceSink != null
         if (wantImu && !traceImuRegistered) {
             sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
             }
             sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
+            sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
             }
             traceImuRegistered = true
         } else if (!wantImu && traceImuRegistered) {
@@ -141,9 +150,15 @@ class LiveSensorCollector(
             sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
                 sensorManager.unregisterListener(this, it)
             }
+            sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+                sensorManager.unregisterListener(this, it)
+            }
             traceImuRegistered = false
             latestAccelG = null
             latestGyroRadS = null
+            latestLinAccelMps2 = null
+            lastImuEventNs = null
+            pendingImuChunks.clear()
         }
     }
 
@@ -159,6 +174,7 @@ class LiveSensorCollector(
         pendingSteps.clear()
         pendingBaro.clear()
         pendingRadio.clear()
+        pendingImuChunks.clear()
         gameRotationVector = null
         rotationVector = null
         currentGravity = null
@@ -167,6 +183,8 @@ class LiveSensorCollector(
         latestBaroKpa = null
         latestAccelG = null
         latestGyroRadS = null
+        latestLinAccelMps2 = null
+        lastImuEventNs = null
         rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         hasRotationVectorAccuracy = false
@@ -273,11 +291,22 @@ class LiveSensorCollector(
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 if (traceSink != null && event.values.size >= 3) {
-                    latestAccelG = listOf(
-                        event.values[0].toDouble() / GRAVITY_MPS2,
-                        event.values[1].toDouble() / GRAVITY_MPS2,
-                        event.values[2].toDouble() / GRAVITY_MPS2,
-                    )
+                    val axG = event.values[0].toDouble() / GRAVITY_MPS2
+                    val ayG = event.values[1].toDouble() / GRAVITY_MPS2
+                    val azG = event.values[2].toDouble() / GRAVITY_MPS2
+                    latestAccelG = listOf(axG, ayG, azG)
+                    if (pendingImuChunks.size < MAX_IMU_CHUNKS_PER_FLUSH) {
+                        val dtMs = lastImuEventNs?.let { prev ->
+                            ((event.timestamp - prev).coerceAtLeast(0L)) / 1_000_000.0
+                        } ?: 0.0
+                        lastImuEventNs = event.timestamp
+                        val gyro = latestGyroRadS
+                        val gx = gyro?.getOrElse(0) { 0.0 } ?: 0.0
+                        val gy = gyro?.getOrElse(1) { 0.0 } ?: 0.0
+                        val gz = gyro?.getOrElse(2) { 0.0 } ?: 0.0
+                        val linAzG = verticalLinearAccelG(latestLinAccelMps2, event.values, currentGravity)
+                        pendingImuChunks.add(listOf(dtMs, axG, ayG, azG, gx, gy, gz, linAzG))
+                    }
                 }
             }
             Sensor.TYPE_GYROSCOPE -> {
@@ -287,6 +316,11 @@ class LiveSensorCollector(
                         event.values[1].toDouble(),
                         event.values[2].toDouble(),
                     )
+                }
+            }
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                if (traceSink != null && event.values.size >= 3) {
+                    latestLinAccelMps2 = floatArrayOf(event.values[0], event.values[1], event.values[2])
                 }
             }
         }
@@ -353,37 +387,51 @@ class LiveSensorCollector(
     private fun flush() {
         val sink = traceSink
         val stepsBatch = if (pendingSteps.isNotEmpty()) JsonArray(pendingSteps.toList()) else null
+        val baroBatch = if (pendingBaro.isNotEmpty()) JsonArray(pendingBaro.toList()) else null
+        val radioBatch = if (pendingRadio.isNotEmpty()) JsonArray(pendingRadio.toList()) else null
+        val imuChunks = if (pendingImuChunks.isNotEmpty()) pendingImuChunks.toList() else null
+        val freshBaroKpa = latestBaroKpa
+        latestBaroKpa = null
+        pendingImuChunks.clear()
+
         if (sink != null) {
             val rv = rotationVector
             val headingDeg = rv?.let { computeClockwiseDeg(it) }
             val headingAccDeg = rv?.let { headingAccuracyDeg(it, effectiveCompassStatus()) }
-            val accelG = latestAccelG ?: currentGravity?.let {
+            val yawRelDeg = (gameRotationVector ?: rv)?.let { computeClockwiseDeg(it) }
+            val gravityG = currentGravity?.let {
                 listOf(
                     it[0].toDouble() / GRAVITY_MPS2,
                     it[1].toDouble() / GRAVITY_MPS2,
                     it[2].toDouble() / GRAVITY_MPS2,
                 )
             }
+            val accelG = latestAccelG ?: gravityG
             sink.onRawSensors(
                 RawSensorsSample(
                     headingDeg = headingDeg,
                     headingAccuracyDeg = headingAccDeg,
                     magFieldUt = latestMagFieldUt,
                     magAccuracy = if (hasMagneticFieldAccuracy) magneticFieldAccuracy else null,
-                    baroKpa = latestBaroKpa,
+                    yawRelDeg = yawRelDeg,
+                    gravityG = gravityG,
+                    baroKpa = freshBaroKpa,
                     accelG = accelG,
                     gyroRadS = latestGyroRadS,
                     stepsBatch = stepsBatch,
+                    baroBatch = baroBatch,
+                    radioBatch = radioBatch,
+                    imuChunks = imuChunks,
                 ),
             )
         }
 
-        if (pendingSteps.isEmpty() && pendingBaro.isEmpty() && pendingRadio.isEmpty()) return
+        if (stepsBatch == null && baroBatch == null && radioBatch == null) return
 
         val payload = buildJsonObject {
             if (stepsBatch != null) put("steps", stepsBatch)
-            if (pendingBaro.isNotEmpty()) put("baro", JsonArray(pendingBaro.toList()))
-            if (pendingRadio.isNotEmpty()) put("radio", JsonArray(pendingRadio.toList()))
+            if (baroBatch != null) put("baro", baroBatch)
+            if (radioBatch != null) put("radio", radioBatch)
         }
         pendingSteps.clear()
         pendingBaro.clear()
@@ -394,7 +442,49 @@ class LiveSensorCollector(
     companion object {
         private const val FLUSH_INTERVAL_MS = 250L
         private const val GRAVITY_MPS2 = 9.80665
+        const val MAX_IMU_CHUNKS_PER_FLUSH = 64
         const val POSE_CHANGE_THRESHOLD_RAD = 0.7
+
+        /**
+         * Projects linear acceleration onto Android's upward gravity vector (which points toward +up
+         * on Android), returning vertical linear acceleration in g's (positive = upward acceleration).
+         */
+        fun verticalLinearAccelG(
+            linearAccelMps2: FloatArray?,
+            accelMps2: FloatArray,
+            gravityMps2: FloatArray?,
+        ): Double {
+            if (gravityMps2 != null && gravityMps2.size >= 3) {
+                val gx = gravityMps2[0].toDouble()
+                val gy = gravityMps2[1].toDouble()
+                val gz = gravityMps2[2].toDouble()
+                val magG = sqrt(gx * gx + gy * gy + gz * gz)
+                if (magG.isFinite() && magG > 1e-6) {
+                    val lx: Double
+                    val ly: Double
+                    val lz: Double
+                    if (linearAccelMps2 != null && linearAccelMps2.size >= 3) {
+                        lx = linearAccelMps2[0].toDouble()
+                        ly = linearAccelMps2[1].toDouble()
+                        lz = linearAccelMps2[2].toDouble()
+                    } else if (accelMps2.size >= 3) {
+                        lx = accelMps2[0].toDouble() - gx
+                        ly = accelMps2[1].toDouble() - gy
+                        lz = accelMps2[2].toDouble() - gz
+                    } else {
+                        return 0.0
+                    }
+                    val projMps2 = (lx * gx + ly * gy + lz * gz) / magG
+                    val g = projMps2 / GRAVITY_MPS2
+                    return if (g.isFinite()) g else 0.0
+                }
+            }
+            if (linearAccelMps2 != null && linearAccelMps2.size >= 3) {
+                val g = linearAccelMps2[2].toDouble() / GRAVITY_MPS2
+                return if (g.isFinite()) g else 0.0
+            }
+            return 0.0
+        }
 
         /**
          * Normalises Android `SensorManager.getOrientation` azimuth (radians clockwise from reference
