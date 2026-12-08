@@ -65,6 +65,10 @@ export interface PkgPoi {
   is_machine?: boolean;
   /** Coin-locker bays by size from `3d/instances.json`; null when none stand in the POI's unit. */
   locker_bays?: { small: number; medium: number; large: number } | null;
+  /** Optional explicit search keywords (present on `poi.get` or package payloads). */
+  keywords?: string[];
+  /** Optional explicit service/amenity badges attached to a POI. */
+  badges?: string[];
   /** Names resolved by Rust for the call's `lang` (search calls that pass one, `poi.get`). */
   display?: RustPoiDisplay;
 }

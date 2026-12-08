@@ -34,7 +34,7 @@ object Str {
     val noMatchFilters = L10n(ja = "条件に合う施設がありません", en = "No places match these filters", zhHant = "沒有符合篩選條件的設施", zhHans = "没有符合筛选条件的设施", ko = "조건에 맞는 시설이 없습니다")
     val resetFilters = L10n(ja = "条件をリセット", en = "Reset filters", zhHant = "重設篩選條件", zhHans = "重置筛选条件", ko = "필터 초기화")
     val sameSideOfGates = L10n(ja = "改札を出ずに行けます", en = "Same side of the gates", zhHant = "免出驗票閘門即可抵達", zhHans = "无需经过检票闸机", ko = "개찰구를 통과하지 않고 이동 가능")
-    val filterAccessible = L10n(ja = "多目的", en = "Accessible", zhHant = "無障礙", zhHans = "无障碍", ko = "배리어프리")
+    val filterAccessible = L10n(ja = "バリアフリー", en = "Accessible", zhHant = "無障礙", zhHans = "无障碍", ko = "배리어프리")
     val pickOnMap = L10n(ja = "地図上で選択", en = "Pick on map", zhHant = "在地圖上選擇", zhHans = "在地图上选择", ko = "지도에서 선택")
     val undo = L10n(ja = "元に戻す", en = "Undo", zhHant = "復原", zhHans = "撤销", ko = "실행 취소")
     val done = L10n(ja = "完了", en = "Done", zhHant = "完成", zhHans = "完成", ko = "완료")

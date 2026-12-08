@@ -26,7 +26,7 @@ use crate::package::poi::{Poi, PoiIdx, PoiTable};
 use crate::routing::graph::{ZoneIdx, UNPAID_ZONE};
 use crate::routing::spatial::LevelScope;
 use crate::routing::walk::{PoiWalk, WalkTier};
-use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, WHEELCHAIR_SYNONYMS};
+use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, DIAPER_SYNONYMS, OSTOMATE_SYNONYMS, WHEELCHAIR_SYNONYMS};
 use normalize::{hangul_to_choseong, hangul_to_jamo, has_kana, is_choseong_query, kana_to_romaji, normalize, romaji_fold, romaji_skeleton, tokenize};
 
 const SCORE_EXACT: f32 = 100.0;
@@ -756,7 +756,7 @@ fn parse_multi_token_facets(raw: &str, levels: &Levels) -> Option<ParsedFacets> 
                 facets.paid = Some(PaidFilter::Free);
                 continue;
             }
-            "wheelchair" | "accessible" | "barrierfree" | "車いす" | "车椅子" | "轮椅" | "无障碍" | "휠체어" | "무장애" => {
+            "wheelchair" | "accessible" | "barrierfree" | "ばりあふり" | "车いす" | "车椅子" | "轮椅" | "无障碍" | "휠체어" | "무장애" => {
                 facets.accessible = true;
                 continue;
             }
@@ -902,6 +902,18 @@ impl SearchIndex {
             }
             for keyword in &poi.keywords {
                 add(WEIGHT_KEYWORD, keyword);
+            }
+            if poi.category == PoiCategory::Restroom {
+                if poi_has_any_tag(poi, &["ostomate", "おすとめいと"]) {
+                    for synonym in OSTOMATE_SYNONYMS {
+                        add(WEIGHT_KEYWORD, synonym);
+                    }
+                }
+                if poi_has_any_tag(poi, &["diaper", "baby", "nursing", "おむつ", "べび", "授乳"]) {
+                    for synonym in DIAPER_SYNONYMS {
+                        add(WEIGHT_KEYWORD, synonym);
+                    }
+                }
             }
             push_poi_designators(poi, i, &mut designators);
         }
@@ -1347,6 +1359,17 @@ impl SearchIndex {
     }
 }
 
+fn poi_has_any_tag(poi: &Poi, needles: &[&str]) -> bool {
+    let has = |raw: &str| {
+        if raw.is_empty() {
+            return false;
+        }
+        let norm = normalize(raw);
+        needles.iter().any(|n| norm.contains(n))
+    };
+    has(&poi.category_raw) || poi.icon_id.as_deref().is_some_and(has) || poi.keywords.iter().any(|k| has(k))
+}
+
 fn term_quality(query: &str, term: &str) -> f32 {
     if query.is_empty() || term.is_empty() {
         0.0
@@ -1444,5 +1467,66 @@ mod tests {
         assert_eq!(cmp_natural("A2出口", "A10出口"), Ordering::Less);
         assert_eq!(cmp_natural("あおいかふぇ", "さくらしょてん"), Ordering::Less);
         assert_eq!(cmp_natural("アオイ", "さくら"), Ordering::Less);
+    }
+
+    #[test]
+    fn post_2021_restroom_synonyms_resolve_without_fabricating_amenities() {
+        use std::collections::BTreeSet;
+
+        use crate::geo::{Anchor, EnuProjector, Frame};
+        use crate::package::manifest::Manifest;
+        use crate::routing::graph::{Graph, TimeModel};
+
+        let manifest = Manifest::parse(
+            br#"{"schema_version":"1.0","station_id":"synth","anchor":{"lon":139.7,"lat":35.6,"elev_m":0.0},
+                "floors":[{"level_id":"1f","ordinal":0,"short_name":"1F","z_m":0.0,"glb_path":"f.glb"}],
+                "entries":{"network_graph":"g.json","poi_index":"p.json"}}"#,
+        )
+        .unwrap();
+        let projector = EnuProjector::new(Anchor { lon: 139.7, lat: 35.6, elev_m: 0.0 }, Frame::StationLocalTp);
+        let graph_json = br#"{"schema_version":"1.0","nodes":[{"id":1,"level_id":"1f","lon":139.7,"lat":35.6,"z_m":0.0}],"edges":[]}"#;
+        let mut warnings = Vec::new();
+        let mut levels = Levels::from_floors(&manifest.floors).unwrap();
+        let graph = Graph::build("g.json", graph_json, &projector, &mut levels, TimeModel::default(), &mut warnings).unwrap();
+        let pois_json = r#"{"pois":[
+            {"poi_id":"poi-wc-m","name":{"ja":"男性トイレ","en":"Men's Restroom"},"category":"restroom.male","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-wc-acc","name":{"ja":"西トイレ","en":"West Restroom"},"category":"restroom.wheelchair","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-wc-ost","name":{"ja":"東トイレ","en":"East Restroom"},"category":"restroom.wheelchair.ostomate","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-wc-diaper","name":{"ja":"南トイレ","en":"South Restroom"},"category":"restroom.female","keywords":["diaper"],"level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-nursing","name":{"ja":"授乳室","en":"Nursing Room"},"category":"mothersroom","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-ev","name":{"ja":"エレベーター","en":"Elevator"},"category":"elevator","accessible":true,"level_id":"1f","nearest_node_id":1}
+        ]}"#
+        .as_bytes();
+        let pois = PoiTable::build("p.json", pois_json, &graph, &levels, &projector, &mut warnings).unwrap();
+        let index = SearchIndex::build(&pois);
+
+        let hit_ids =
+            |q: &str| -> BTreeSet<String> { index.search(&pois, &levels, &SearchQuery::new(q)).into_iter().map(|h| pois.get(h.poi).id.clone()).collect() };
+
+        // Post-2021 accessible restroom synonyms match accessible restrooms only.
+        let accessible_wc: BTreeSet<String> = ["poi-wc-acc", "poi-wc-ost"].into_iter().map(str::to_owned).collect();
+        for q in ["バリアフリートイレ", "車いすトイレ", "車椅子トイレ", "多目的トイレ"] {
+            assert_eq!(hit_ids(q), accessible_wc, "{q:?} should resolve to accessible restrooms only");
+        }
+
+        // General barrier-free query matches accessible restrooms and accessible elevators.
+        let all_accessible: BTreeSet<String> = ["poi-wc-acc", "poi-wc-ost", "poi-ev"].into_iter().map(str::to_owned).collect();
+        assert_eq!(hit_ids("バリアフリー"), all_accessible);
+
+        // Diaper/baby-changing queries match nursing room and explicitly diaper-tagged restroom,
+        // NEVER a generic wheelchair stall.
+        let diaper_hits: BTreeSet<String> = ["poi-nursing", "poi-wc-diaper"].into_iter().map(str::to_owned).collect();
+        for q in ["おむつ替え", "ベビーシート"] {
+            let found = hit_ids(q);
+            assert_eq!(found, diaper_hits, "{q:?} should match nursing room + diaper-tagged restroom only");
+            assert!(!found.contains("poi-wc-acc"), "{q:?} must not falsely match generic wheelchair stall");
+        }
+
+        // Ostomate queries match ONLY the explicitly ostomate-tagged restroom,
+        // NEVER a generic wheelchair stall.
+        let ostomate_only: BTreeSet<String> = ["poi-wc-ost"].into_iter().map(str::to_owned).collect();
+        for q in ["オストメイト", "ostomate"] {
+            assert_eq!(hit_ids(q), ostomate_only, "{q:?} must not falsely match generic wheelchair stall");
+        }
     }
 }
