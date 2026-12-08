@@ -2,15 +2,34 @@ import CoreLocation
 import CoreMotion
 import Foundation
 
+enum SensorLocationStatus: Equatable {
+    case authorizedFull
+    case authorizedReducedAccuracy
+    case denied
+    case notDetermined
+}
+
 protocol SensorCollectorDelegate: AnyObject {
     func sensorCollector(_ collector: any SensorCollecting, didFlush payload: [String: Any])
+    func sensorCollector(_ collector: any SensorCollecting, didUpdateLocationStatus status: SensorLocationStatus)
+}
+
+extension SensorCollectorDelegate {
+    func sensorCollector(_ collector: any SensorCollecting, didUpdateLocationStatus status: SensorLocationStatus) {}
 }
 
 protocol SensorCollecting: AnyObject {
     var delegate: SensorCollectorDelegate? { get set }
     var isActive: Bool { get }
+    var locationStatus: SensorLocationStatus { get }
+    func requestPermissionsIfNeeded()
     func start()
     func stop()
+}
+
+extension SensorCollecting {
+    var locationStatus: SensorLocationStatus { .authorizedFull }
+    func requestPermissionsIfNeeded() {}
 }
 
 /// Collects live PDR steps, magnetometer-free gyro yaw, 3D gravity pose shifts,
@@ -330,6 +349,38 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         }
     }
 
+    var locationStatus: SensorLocationStatus {
+        Self.locationStatus(
+            authorization: locationManager.authorizationStatus,
+            accuracy: locationManager.accuracyAuthorization
+        )
+    }
+
+    func requestPermissionsIfNeeded() {
+        let current = locationStatus
+        if current == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        } else {
+            delegate?.sensorCollector(self, didUpdateLocationStatus: current)
+        }
+    }
+
+    static func locationStatus(
+        authorization: CLAuthorizationStatus,
+        accuracy: CLAccuracyAuthorization
+    ) -> SensorLocationStatus {
+        switch authorization {
+        case .denied, .restricted:
+            return .denied
+        case .authorizedWhenInUse, .authorizedAlways:
+            return accuracy == .reducedAccuracy ? .authorizedReducedAccuracy : .authorizedFull
+        case .notDetermined:
+            return .notDetermined
+        @unknown default:
+            return .notDetermined
+        }
+    }
+
     // MARK: - Location & Heading
 
     private func startLocationAndHeading() {
@@ -345,9 +396,15 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         default:
             break
         }
+        delegate?.sensorCollector(self, didUpdateLocationStatus: locationStatus)
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let mapped = Self.locationStatus(
+            authorization: manager.authorizationStatus,
+            accuracy: manager.accuracyAuthorization
+        )
+        delegate?.sensorCollector(self, didUpdateLocationStatus: mapped)
         guard isActive else { return }
         let status = manager.authorizationStatus
         if status == .authorizedWhenInUse || status == .authorizedAlways {

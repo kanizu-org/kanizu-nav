@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The one screen: the map, the floating chrome over it, and a persistent
 /// bottom sheet whose content follows the controller's phase.
@@ -174,7 +175,21 @@ struct StationScreen: View {
                     if let toast = state.toast {
                         HStack {
                             Spacer(minLength: 0)
-                            ToastPill(toast: toast, lang: lang) { controller?.consumeToast(toast.id) }
+                            ToastPill(
+                                toast: toast,
+                                lang: lang,
+                                onDone: { controller?.consumeToast(toast.id) },
+                                onAction: { action in
+                                    switch action {
+                                    case .undoEndNav:
+                                        controller?.undoEndNav()
+                                    case .openSettings:
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                }
+                            )
                             Spacer(minLength: 0)
                         }
                         .padding(.bottom, pickOnMap == nil ? 176 : SnSpace.s6)
@@ -232,6 +247,12 @@ struct StationScreen: View {
         }
         .onChange(of: WalkClock(controller: controller.map { ObjectIdentifier($0) }, playing: navigation?.walk.playing == true && scenePhase == .active), initial: true) { _, clock in
             runWalkClock(clock.playing)
+        }
+        .onChange(of: navigation != nil && !(navigation?.arrived ?? false) && scenePhase == .active, initial: true) { _, keepAwake in
+            UIApplication.shared.isIdleTimerDisabled = keepAwake
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.refreshPackages() }

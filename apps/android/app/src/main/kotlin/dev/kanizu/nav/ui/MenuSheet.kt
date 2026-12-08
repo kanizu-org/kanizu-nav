@@ -87,6 +87,7 @@ fun MenuSheet(
     onPackage: (PackageEntry) -> Unit,
     onLang: (Lang) -> Unit,
     onAutoWalk: (Boolean) -> Unit,
+    onShowDemoControls: (Boolean) -> Unit = {},
     onSpeed: (Float) -> Unit,
     onPlaying: (Boolean) -> Unit,
     onTeleport: () -> Unit,
@@ -272,6 +273,7 @@ fun MenuSheet(
                 ) {
                     row { SubheaderRow(Str.demoWalkSimulator.get(lang)) }
                     row { SwitchRow(Str.autoDemoWalk.get(lang), state.autoWalk, onAutoWalk) }
+                    row { SwitchRow(Str.showDemoControls.get(lang), state.showDemoControls, onShowDemoControls, tag = "menu.showDemoControls") }
                     row { SpeedRow(state.walkSpeed, lang, onSpeed) }
                     if (nav != null) {
                         val label = when {
@@ -441,13 +443,14 @@ private fun SubheaderRow(title: String) {
 }
 
 @Composable
-private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit, tag: String? = null) {
     Row(
         Modifier
             .fillMaxWidth()
             .toggleable(checked, role = Role.Switch, onValueChange = onChange)
             .minimumInteractiveComponentSize()
-            .padding(horizontal = SnSpace.s4, vertical = 6.dp),
+            .padding(horizontal = SnSpace.s4, vertical = 6.dp)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
     ) {

@@ -17,6 +17,7 @@ import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.GuidanceHaptics
 import dev.kanizu.nav.guidance.GuidanceSpeaker
 import dev.kanizu.nav.guidance.VoicePreference
@@ -34,14 +35,18 @@ import dev.kanizu.nav.state.GuidancePrefsStore
 import dev.kanizu.nav.state.InMemoryMySpotPersistence
 import dev.kanizu.nav.state.MySpotStore
 import dev.kanizu.nav.state.OnboardingCoordinator
+import dev.kanizu.nav.state.ScreenReaderCue
 import dev.kanizu.nav.state.SharedPrefsOnboardingStore
 import dev.kanizu.nav.state.Sidecars
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.HeroPhotoCache
 import dev.kanizu.nav.ui.PackageEntry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -49,6 +54,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -132,6 +138,10 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _loading = MutableStateFlow(false)
     val loading: StateFlow<Boolean> = _loading
+
+    private val announceSeq = AtomicLong(0L)
+    private val _announcements = MutableSharedFlow<ScreenReaderCue>(extraBufferCapacity = 16)
+    val announcements: SharedFlow<ScreenReaderCue> = _announcements.asSharedFlow()
 
     val abiVersion: Int by lazy { KnzPackage.abiVersion }
 
@@ -318,6 +328,12 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 onCancelSpeech = guidanceSpeaker::cancel,
                 onHaptic = guidanceHaptics::pulse,
                 isHeadphonesConnected = ::isHeadphonesConnected,
+                isScreenReaderActive = { GuidanceSpeaker.isScreenReaderActive(getApplication()) },
+                onAnnounce = { text, _, priority ->
+                    if (text.isNotBlank()) {
+                        _announcements.tryEmit(ScreenReaderCue(announceSeq.incrementAndGet(), text, priority))
+                    }
+                },
                 sensorCollector = sensorCollector,
                 tripRecorder = tripRecorder,
                 mySpotsStore = mySpotsStore,
@@ -449,12 +465,19 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             prefs.edit().putBoolean(KEY_TRIP_RECORDING_ENABLED, enabled).apply()
         }
 
+        override fun getShowDemoControls(): Boolean = prefs.getBoolean(KEY_SHOW_DEMO_CONTROLS, false)
+
+        override fun setShowDemoControls(enabled: Boolean) {
+            prefs.edit().putBoolean(KEY_SHOW_DEMO_CONTROLS, enabled).apply()
+        }
+
         private companion object {
             const val KEY_VOICE_PREF = "voice_pref"
             const val KEY_HAPTICS_ENABLED = "haptics_enabled"
             const val KEY_PREPARE_HAPTICS = "prepare_haptics"
             const val KEY_LIVE_SENSORS_ENABLED = "live_sensors_enabled"
             const val KEY_TRIP_RECORDING_ENABLED = "trip_recording_enabled"
+            const val KEY_SHOW_DEMO_CONTROLS = "show_demo_controls"
         }
     }
 
@@ -483,6 +506,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             sensorCollector: SensorCollecting,
             tripRecorder: TripRecording,
             mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
+            isScreenReaderActive: () -> Boolean = { false },
+            onAnnounce: (text: String, lang: String, priority: AnnouncePriority) -> Unit = { _, _, _ -> },
         ): StationController {
             val selfRef = AtomicReference<StationController?>(null)
             fun isInstalled(): Boolean {
@@ -531,6 +556,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 sensorCollector = gatedSensors,
                 tripRecorder = gatedRecorder,
                 mySpotsStore = mySpotsStore,
+                isScreenReaderActive = isScreenReaderActive,
+                onAnnounce = { text, lang, priority -> if (isInstalled()) onAnnounce(text, lang, priority) },
             ).also { selfRef.set(it) }
         }
     }

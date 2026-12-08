@@ -26,9 +26,10 @@ import { isDevBuild } from './data/aboutContent.ts';
 import { storeSections } from './data/placeContent.ts';
 import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
+import { useWakeLock } from './lib/useWakeLock.ts';
 import { knzRuntime } from './wasm/runtime.ts';
 import { useActiveRoute } from './state/derived.ts';
-import { DEMO_SPEED_MULTIPLIERS, navState } from './state/nav.ts';
+import { DEMO_SPEED_MULTIPLIERS, getRustNavState, navState, subscribeRustNavState } from './state/nav.ts';
 import { useApp, type SheetMode } from './state/store.ts';
 
 /** One breakpoint: below it the phone layout (bottom sheet), from it up the desktop layout (sidebar). */
@@ -122,6 +123,9 @@ export function App() {
   const setDetent = useApp((s) => s.setDetent);
   const contentKey = useApp((s) => `${s.mode}:${s.selectedPoiId ?? ''}:${s.selectedMapPoint?.savedSpotId ?? s.selectedMapPoint?.x ?? ''}:${s.category ?? ''}:${s.routeTo ?? ''}:${s.profile}`);
   const active = useActiveRoute();
+  const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
+  const arrived = rustNav?.phase.kind === 'arrived';
+  useWakeLock(mode === 'nav' && Boolean(active) && !arrived);
   const wide = useWide();
   const collapsed = useApp((s) => s.sidebarCollapsed);
   const selectedPoiId = useApp((s) => s.selectedPoiId);

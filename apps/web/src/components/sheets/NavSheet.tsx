@@ -13,7 +13,7 @@ import {
   Star,
   TriangleAlert,
 } from 'lucide-react';
-import { useMemo, useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore, type CSSProperties } from 'react';
 import { toast } from 'sonner';
 import { BADGE_LABEL, storeSections } from '../../data/placeContent.ts';
 import { matchStoreProfile } from '../../data/storePages.ts';
@@ -29,7 +29,12 @@ import {
   cancelPendingOffRoute,
   emitNavProgress,
   getRustNavState,
+  levelAtProgress,
   navState,
+  pointAt,
+  setRustNavState,
+  stepIndexAtProgress,
+  subscribeNavProgress,
   subscribeRustNavState,
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
@@ -70,20 +75,31 @@ function connectorGlyph(kind?: RustConnectorKind): string {
   }
 }
 
+function useLiveNavProgress(): number {
+  return useSyncExternalStore(
+    subscribeNavProgress,
+    () => navState.progress,
+    () => 0,
+  );
+}
+
 function TripStrip({
   segments,
   stripAt,
   toneCss,
+  showProgress,
   onPeekFloor,
 }: {
   segments: RustStripSegment[];
   stripAt: number;
   toneCss: string;
+  showProgress: boolean;
   onPeekFloor: (index: number, levelId: string) => void;
 }) {
   const { t } = useT();
   const pct = Math.min(100, Math.max(0, stripAt * 100));
   if (segments.length === 0) {
+    if (!showProgress) return null;
     return (
       <div
         className="sn-nav-progress mt-2"
@@ -92,10 +108,14 @@ function TripStrip({
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(pct)}
+        data-testid="nav-progress-bar"
       >
         <div className="sn-nav-progress__fill" style={{ width: `${pct.toFixed(1)}%`, background: toneCss }} />
       </div>
     );
+  }
+  if (!showProgress && segments.length <= 1) {
+    return null;
   }
   return (
     <div
@@ -104,10 +124,12 @@ function TripStrip({
       aria-label={t('routeProgress')}
       data-sheet-ignore
     >
-      <div className="sn-strip__track">
-        <div className="sn-strip__fill" style={{ width: `${pct.toFixed(1)}%`, background: toneCss }} />
-        <span className="sn-strip__dot" style={{ left: `${pct.toFixed(1)}%`, background: toneCss }} aria-hidden="true" />
-      </div>
+      {showProgress && (
+        <div className="sn-strip__track" data-testid="nav-progress-bar">
+          <div className="sn-strip__fill" style={{ width: `${pct.toFixed(1)}%`, background: toneCss }} />
+          <span className="sn-strip__dot" style={{ left: `${pct.toFixed(1)}%`, background: toneCss }} aria-hidden="true" />
+        </div>
+      )}
       <div className="sn-strip__legs">
         {segments.map((seg, idx) => (
           <div key={`${seg.level_id}-${idx}`} className="sn-strip__leg" style={{ flexGrow: Math.max(0.15, seg.share) }}>
@@ -441,6 +463,7 @@ export function NavHeader() {
   const navOverview = useApp((s) => s.navOverview);
   const navOptionsOpen = useApp((s) => s.navOptionsOpen);
   const playing = useApp((s) => s.playing);
+  const showDemoControls = useApp((s) => s.showDemoControls);
   const profile = useApp((s) => s.profile);
   const voicePref = useApp((s) => s.voicePref);
   const suggestedLevelId = useApp((s) => s.suggestedLevelId);
@@ -470,14 +493,43 @@ export function NavHeader() {
     floorConfidence,
   });
   const rustNav = useRustNav();
+  const liveProgress = useLiveNavProgress();
 
   if (!active) return null;
 
   const arrived = rustNav ? rustNav.phase.kind === 'arrived' : false;
+  const totalM = Math.max(0.1, active.route.cumulative[active.route.cumulative.length - 1] ?? 1);
+  const progressM = Math.min(totalM, Math.max(0, rustNav?.progress_m ?? liveProgress));
   const remainingM = rustNav ? rustNav.hud.remaining_m : active.route.path.lengthM;
   const remainingS = rustNav ? rustNav.hud.remaining_s : active.route.path.seconds;
   const strip = rustNav?.hud.strip ?? [];
   const stripAt = arrived ? 1 : (rustNav?.hud.strip_at ?? rustNav?.hud.progress ?? 0);
+  const scrubPct = Math.min(100, Math.max(0, (progressM / totalM) * 100));
+
+  const onDemoScrub = (metres: number) => {
+    cancelPendingOffRoute();
+    const d = Math.min(totalM, Math.max(0, metres));
+    navState.easeTarget = null;
+    navState.progress = d;
+    pointAt(active.route, d, navState);
+    navState.placed = true;
+    const scrubbed = knzRuntime.scrubPosition({ progress_m: d });
+    if (scrubbed?.nav) setRustNavState(scrubbed.nav);
+    const s = useApp.getState();
+    const zOf = (id: string) => station.floors.find((f) => f.levelId === id)?.zM ?? 0;
+    const nextStep = scrubbed?.nav?.step_index ?? stepIndexAtProgress(active.route, d);
+    const estLevel = scrubbed?.estimate?.level_id;
+    const nextLevel =
+      (estLevel ? station.levelAlias[estLevel] ?? estLevel : null) ??
+      levelAtProgress(active.route, d, s.viewMode, zOf);
+    const doneAtEnd = scrubbed?.nav?.phase.kind === 'arrived' || d >= totalM - 0.05;
+    useApp.setState({
+      stepIndex: nextStep,
+      ...(s.navOverview ? {} : { activeLevel: nextLevel || s.activeLevel }),
+      playing: doneAtEnd ? false : s.playing,
+    });
+    emitNavProgress();
+  };
 
   const minutes = remainingS < 60 ? 0 : Math.max(1, Math.round(remainingS / 60));
   const eta = new Date(Date.now() + remainingS * 1000);
@@ -546,7 +598,51 @@ export function NavHeader() {
         )}
       </div>
 
-      <TripStrip segments={strip} stripAt={stripAt} toneCss={toneCss} onPeekFloor={onPeekFloor} />
+      <TripStrip segments={strip} stripAt={stripAt} toneCss={toneCss} showProgress={showDemoControls} onPeekFloor={onPeekFloor} />
+
+      {showDemoControls && (
+        <div className="sn-nav-demo-bar mt-2" data-testid="nav-demo-controls" data-sheet-ignore>
+          <div
+            className="sn-scrubber"
+            style={
+              {
+                '--sn-scrub-pct': `${scrubPct.toFixed(2)}%`,
+                '--sn-scrub-color': toneCss,
+              } as CSSProperties
+            }
+          >
+            <div className="sn-scrubber__track" aria-hidden="true">
+              <div className="sn-scrubber__fill" />
+            </div>
+            <input
+              type="range"
+              className="sn-scrubber__input"
+              min={0}
+              max={totalM}
+              step={0.1}
+              value={progressM}
+              aria-label={t('routeProgress')}
+              aria-valuetext={`${Math.round(progressM)}m / ${Math.round(totalM)}m`}
+              data-testid="nav-demo-scrubber"
+              onChange={(e) => onDemoScrub(Number(e.target.value))}
+            />
+          </div>
+          <div className="sn-nav-options__step">
+            <Button size="sm" variant="soft" onClick={() => stepNav(-1)} aria-label={t('prev')}>
+              <ChevronLeft size={15} strokeWidth={2.4} aria-hidden />
+              {t('prev')}
+            </Button>
+            <Button size="sm" variant={playing ? 'tinted' : 'soft'} className="flex-1" onClick={() => setPlaying(!playing)}>
+              {playing ? <Pause size={14} strokeWidth={2.4} aria-hidden /> : <Play size={14} strokeWidth={2.4} aria-hidden />}
+              {playing ? t('pause') : t('resume')}
+            </Button>
+            <Button size="sm" variant="soft" onClick={() => stepNav(1)} aria-label={t('next')}>
+              {t('next')}
+              <ChevronRight size={15} strokeWidth={2.4} aria-hidden />
+            </Button>
+          </div>
+        </div>
+      )}
 
       {zoneAmbiguous && (
         <div className="mt-2" data-sheet-ignore>
@@ -602,20 +698,22 @@ export function NavHeader() {
               ))}
             </div>
           </div>
-          <div className="sn-nav-options__step">
-            <Button size="sm" variant="soft" onClick={() => stepNav(-1)} aria-label={t('prev')}>
-              <ChevronLeft size={15} strokeWidth={2.4} aria-hidden />
-              {t('prev')}
-            </Button>
-            <Button size="sm" variant={playing ? 'tinted' : 'soft'} className="flex-1" onClick={() => setPlaying(!playing)}>
-              {playing ? <Pause size={14} strokeWidth={2.4} aria-hidden /> : <Play size={14} strokeWidth={2.4} aria-hidden />}
-              {playing ? t('pause') : t('resume')}
-            </Button>
-            <Button size="sm" variant="soft" onClick={() => stepNav(1)} aria-label={t('next')}>
-              {t('next')}
-              <ChevronRight size={15} strokeWidth={2.4} aria-hidden />
-            </Button>
-          </div>
+          {showDemoControls && (
+            <div className="sn-nav-options__step">
+              <Button size="sm" variant="soft" onClick={() => stepNav(-1)} aria-label={t('prev')}>
+                <ChevronLeft size={15} strokeWidth={2.4} aria-hidden />
+                {t('prev')}
+              </Button>
+              <Button size="sm" variant={playing ? 'tinted' : 'soft'} className="flex-1" onClick={() => setPlaying(!playing)}>
+                {playing ? <Pause size={14} strokeWidth={2.4} aria-hidden /> : <Play size={14} strokeWidth={2.4} aria-hidden />}
+                {playing ? t('pause') : t('resume')}
+              </Button>
+              <Button size="sm" variant="soft" onClick={() => stepNav(1)} aria-label={t('next')}>
+                {t('next')}
+                <ChevronRight size={15} strokeWidth={2.4} aria-hidden />
+              </Button>
+            </div>
+          )}
           <Button size="sm" variant="soft" block onClick={openFixModal}>
             <Crosshair size={14} strokeWidth={2.2} aria-hidden />
             {t('fixMyLocation')}
@@ -652,6 +750,7 @@ export function NavHeader() {
           <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
           <span>{t('navOptions')}</span>
         </Button>
+        <span className="sn-nav-controls-3__sep" aria-hidden="true" />
         <Button size="sm" variant="danger" className="min-w-[74px] whitespace-nowrap" onClick={endNav}>
           <span>{t('end')}</span>
         </Button>
@@ -664,6 +763,7 @@ export function NavBody() {
   const { t, lang } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
+  const showDemoControls = useApp((s) => s.showDemoControls);
   const { rerouteAround, setAllowStairsPreview } = useApp.getState();
 
   if (!active) return null;
@@ -704,12 +804,14 @@ export function NavBody() {
         />
       </section>
 
-      <div className="px-4 pt-1 pb-2">
-        <Button variant="soft" size="sm" block onClick={() => useApp.getState().setMenuOpen(true)}>
-          <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
-          {t('demoControls')}
-        </Button>
-      </div>
+      {showDemoControls && (
+        <div className="px-4 pt-1 pb-2">
+          <Button variant="soft" size="sm" block onClick={() => useApp.getState().setMenuOpen(true)}>
+            <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
+            {t('demoControls')}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

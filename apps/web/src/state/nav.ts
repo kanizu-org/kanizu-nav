@@ -2,7 +2,7 @@ import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
 import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import type { RustNavState, ViewMode } from '../wasm/types.ts';
-import { CueDispatcher, cancelSpeech, speakCue, type VoicePreference } from './cueDispatcher.ts';
+import { CueDispatcher, cancelSpeech, speakCue, type AnnouncePriority, type VoicePreference } from './cueDispatcher.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
 
@@ -20,8 +20,19 @@ export const DEMO_SPEED_MPS = WALK_BASE_MPS;
 
 const progressListeners = new Set<() => void>();
 const rustNavListeners = new Set<() => void>();
+const cueAnnounceListeners = new Set<() => void>();
 let currentRustNav: RustNavState | null = null;
 let monotonicNavClockMs = 0;
+
+export interface CueAnnouncement {
+  seq: number;
+  text: string;
+  lang: string;
+  priority: AnnouncePriority;
+}
+
+let currentCueAnnouncement: CueAnnouncement | null = null;
+let cueAnnouncementSeq = 0;
 
 const cueDispatcher = new CueDispatcher();
 let voicePrefGetter: (() => VoicePreference) | null = null;
@@ -30,9 +41,32 @@ export function initVoicePref(getter: () => VoicePreference): void {
   voicePrefGetter = getter;
 }
 
+export function getCueAnnouncement(): CueAnnouncement | null {
+  return currentCueAnnouncement;
+}
+
+export function subscribeCueAnnouncement(fn: () => void): () => void {
+  cueAnnounceListeners.add(fn);
+  return () => {
+    cueAnnounceListeners.delete(fn);
+  };
+}
+
+export function publishCueAnnouncement(text: string, lang: string, priority: AnnouncePriority): void {
+  currentCueAnnouncement = { seq: ++cueAnnouncementSeq, text, lang, priority };
+  cueAnnounceListeners.forEach((fn) => fn());
+}
+
+export function clearCueAnnouncement(): void {
+  if (currentCueAnnouncement === null) return;
+  currentCueAnnouncement = null;
+  cueAnnounceListeners.forEach((fn) => fn());
+}
+
 export function resetCueDispatcher(): void {
   cueDispatcher.reset();
   cancelSpeech();
+  clearCueAnnouncement();
 }
 
 /** Monotonic millisecond timestamp for `nav.*` and `position.*` calls. */
@@ -57,7 +91,11 @@ export function setRustNavState(next: RustNavState | null): void {
     const pref = voicePrefGetter();
     const actions = cueDispatcher.dispatch(next.cues, next.progress_m, pref);
     for (const action of actions) {
-      if (action.speak) speakCue(action.text, action.lang);
+      if (action.speak) {
+        speakCue(action.text, action.lang);
+      } else if (action.announce) {
+        publishCueAnnouncement(action.text, action.lang, action.announce);
+      }
     }
   }
 }
@@ -98,6 +136,10 @@ export const navState = {
   /** Temporary visual offset applied when simulating an off-route nudge before rerouting. */
   nudgeX: 0,
   nudgeY: 0,
+  /** One-shot progress distance restored by `undoEndNav()` and consumed by `StationCanvas`. */
+  restoreProgressM: null as number | null,
+  /** `navSessionId` already started + scrubbed in Rust by `undoEndNav()` so `StationCanvas` skips duplicate `navStart`/`scrubPosition`. */
+  restoredNavSessionId: null as number | null,
 };
 
 /** Subscribe to live guidance progress updates (~4 Hz during walking, immediate on scrub/jump). */

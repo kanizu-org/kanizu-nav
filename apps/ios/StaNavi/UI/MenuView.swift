@@ -237,6 +237,9 @@ struct MenuView: View {
                 Toggle(Str.autoDemoWalk.get(lang), isOn: Binding(get: { state.autoWalk }, set: { controller?.setAutoWalk($0) }))
                     .tint(SnColor.brand)
                     .accessibilityIdentifier("menu.autowalk")
+                Toggle(Str.showDemoControls.get(lang), isOn: Binding(get: { state.showDemoControls }, set: { controller?.setShowDemoControls($0) }))
+                    .tint(SnColor.brand)
+                    .accessibilityIdentifier("menu.showDemoControls")
                 VStack(alignment: .leading) {
                     Text("\(Str.walkSpeed.get(lang))  ×\(String(format: "%.1f", state.walkSpeed))")
                         .font(SnText.callout)

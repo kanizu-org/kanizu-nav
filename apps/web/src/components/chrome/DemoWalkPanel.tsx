@@ -86,11 +86,12 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
   const stepIndex = useApp((s) => s.stepIndex);
   const playing = useApp((s) => s.playing);
   const autoDemoWalk = useApp((s) => s.autoDemoWalk);
+  const showDemoControls = useApp((s) => s.showDemoControls);
   const demoSpeed = useApp((s) => s.demoSpeed);
   const profile = useApp((s) => s.profile);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
-  const { setPlaying, setAutoDemoWalk, setDemoSpeed, rerouteAround, rerouteFromNode, startMapPick, resetHere } = useApp.getState();
+  const { setPlaying, setAutoDemoWalk, setShowDemoControls, setDemoSpeed, rerouteAround, rerouteFromNode, startMapPick, resetHere } = useApp.getState();
   const active = useActiveRoute();
   const routeSet = useRouteSet();
   const liveProgress = useLiveNavProgress();
@@ -207,6 +208,15 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
           <span className="sn-sub">{t('autoDemoWalkHint')}</span>
         </span>
         <Switch tone="ok" checked={autoDemoWalk} onChange={setAutoDemoWalk} label={t('autoDemoWalk')} />
+      </div>
+
+      <div className="sn-opsrow" data-testid="toggle-show-demo-controls">
+        <span className="sn-status-dot" data-tone={showDemoControls ? 'ok' : undefined} aria-hidden="true" />
+        <span className="flex-1 min-w-0">
+          <span className="sn-row__title block">{t('showDemoControls')}</span>
+          <span className="sn-sub">{t('showDemoControlsHint')}</span>
+        </span>
+        <Switch tone="ok" checked={showDemoControls} onChange={setShowDemoControls} label={t('showDemoControls')} />
       </div>
 
       <div className="sn-demo-sim__speed">

@@ -17,6 +17,10 @@ class GuidanceSpeaker(context: Context) {
     @Volatile private var ready = false
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val focusLock = Any()
+    private val navAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
     private var focusRequest: AudioFocusRequest? = null
     private var utteranceSeq = 0L
     private var activeUtteranceId: String? = null
@@ -24,7 +28,11 @@ class GuidanceSpeaker(context: Context) {
     init {
         tts = TextToSpeech(appContext) { status ->
             ready = status == TextToSpeech.SUCCESS
+            if (ready) {
+                tts?.setAudioAttributes(navAudioAttributes)
+            }
         }
+        tts?.setAudioAttributes(navAudioAttributes)
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
@@ -82,12 +90,8 @@ class GuidanceSpeaker(context: Context) {
     }
 
     private fun requestAudioFocusLocked() {
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(attrs)
+            .setAudioAttributes(navAudioAttributes)
             .build()
         focusRequest = request
         audioManager.requestAudioFocus(request)

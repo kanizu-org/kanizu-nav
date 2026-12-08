@@ -148,17 +148,19 @@ final class MainFlowUITests: XCTestCase {
         shot("07-preview-step-free")
         XCTAssertFalse(element("preview.refused").exists, "the synthetic station has a step-free way to the cafe")
 
-        // 6. Turn-by-turn with the demo walk.
+        // 6. Turn-by-turn with the demo walk (clean production UI: scrubber hidden by default).
         tap("preview.start")
         waitFor("nav.end")
         waitFor("nav.banner")
+        XCTAssertFalse(element("nav.demo.controls").exists, "demo scrubber is hidden by default")
+        XCTAssertFalse(element("nav.progress").exists, "simulation progress bar is hidden by default")
         sleep(1)
         shot("08-nav-start")
-        let before = element("nav.progress").value as? String ?? ""
+        let before = element("nav.distance").label
         sleep(5)
-        let after = element("nav.progress").value as? String ?? ""
-        note("walk-progress", "progress \(before) -> \(after)")
-        XCTAssertNotEqual(before, after, "the demo walk moves the traveller")
+        let after = element("nav.distance").label
+        note("walk-progress", "distance \(before) -> \(after)")
+        XCTAssertNotEqual(before, after, "the demo walk moves the traveller smoothly even with scrubber hidden")
         shot("09-nav-walking")
         let walking = diagnostics()
         note("diagnostics-2-walking", walking)

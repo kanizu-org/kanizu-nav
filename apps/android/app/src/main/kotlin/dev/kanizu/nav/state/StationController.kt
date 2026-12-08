@@ -25,6 +25,7 @@ import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.RouteProgress
 import dev.kanizu.nav.core.SearchRecovery
 import dev.kanizu.nav.core.SearchResult
+import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.CueDispatcher
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
@@ -242,6 +243,10 @@ sealed interface Phase {
         val manualPeek: Boolean = false,
         /** The followed camera turns with the walking direction; the Compass keeps following but holds north up. */
         val headingUp: Boolean = true,
+        /** Route origin captured at start so 5 s Undo can rebuild the trip cleanly. */
+        val origin: RouteEndpoint = RouteEndpoint.CurrentLocation,
+        /** Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`. */
+        val resolvedOrigin: RouteEndpoint = origin,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -264,6 +269,8 @@ data class UiState(
     val homePoiId: String? = null,
     val preferIndoor: Boolean = false,
     val autoWalk: Boolean = true,
+    /** Opt-in developer toggle: show demo playback scrubber & step controls in the nav HUD (OFF by default). */
+    val showDemoControls: Boolean = false,
     val walkSpeed: Float = 1f,
     /** The next map tap moves the traveller instead of selecting. */
     val teleportArmed: Boolean = false,
@@ -302,12 +309,31 @@ data class UiState(
     val mySpots: List<ResolvedMySpot> = emptyList(),
     /** Rich place content from the station's sidecar, joined by `poi_id`; empty without one. */
     val placeContent: PlaceContent = PlaceContent(),
+    /** Latest turn cue routed to TalkBack via Compose liveRegion when a screen reader is active. */
+    val screenReaderCue: ScreenReaderCue? = null,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null
     val positionStatus: PositionStatus get() = PositionStatus.of(here)
 }
 
-data class Toast(val id: Int, val text: L10n)
+enum class ToastAction {
+    UndoEndNav,
+    OpenSettings,
+}
+
+data class Toast(
+    val id: Int,
+    val text: L10n,
+    val actionLabel: L10n? = null,
+    val action: ToastAction? = null,
+    val durationMs: Long = 2200L,
+)
+
+data class ScreenReaderCue(
+    val id: Long,
+    val text: String,
+    val priority: AnnouncePriority,
+)
 
 /** Persistence hook for Arena 0 guidance preferences (backed by SharedPreferences in [StationViewModel]). */
 interface GuidancePrefsStore {
@@ -321,6 +347,8 @@ interface GuidancePrefsStore {
     fun setLiveSensorsEnabled(enabled: Boolean) {}
     fun getTripRecordingEnabled(): Boolean = false
     fun setTripRecordingEnabled(enabled: Boolean) {}
+    fun getShowDemoControls(): Boolean = false
+    fun setShowDemoControls(enabled: Boolean) {}
 }
 
 /**
@@ -341,6 +369,8 @@ class StationController(
     private val onCancelSpeech: () -> Unit = {},
     private val onHaptic: (kind: String) -> Unit = {},
     private val isHeadphonesConnected: () -> Boolean = { false },
+    private val isScreenReaderActive: () -> Boolean = { false },
+    private val onAnnounce: (text: String, lang: String, priority: AnnouncePriority) -> Unit = { _, _, _ -> },
     private val sensorCollector: SensorCollecting? = null,
     private val tripRecorder: TripRecording? = null,
     private val mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
@@ -353,6 +383,7 @@ class StationController(
             prepareHaptics = prefs.getPrepareHaptics(),
             liveSensorsEnabled = prefs.getLiveSensorsEnabled(),
             tripRecordingEnabled = prefs.getTripRecordingEnabled(),
+            showDemoControls = prefs.getShowDemoControls(),
         ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -365,6 +396,15 @@ class StationController(
 
     private var clock = 0L
     private var toastId = 0
+    private var announceSeq = 0L
+    private data class EndedNavSnapshot(
+        val phase: Phase.Navigating,
+        val walk: DemoWalk,
+        val here: Estimate?,
+        val progress: RouteProgress?,
+        val nav: NavState?,
+    )
+    private var endedNavSnapshot: EndedNavSnapshot? = null
     private var followedLevel: String? = null
     /** The user moved the map by hand since the previewed route was last framed: a new viewport leaves their view alone. */
     private var previewMoved = false
@@ -474,6 +514,7 @@ class StationController(
             homePoiId = home?.poiId,
             preferIndoor = state.value.preferIndoor,
             autoWalk = state.value.autoWalk,
+            showDemoControls = state.value.showDemoControls,
             walkSpeed = state.value.walkSpeed,
             cutawayMode = state.value.cutawayMode,
             explode = state.value.explode,
@@ -492,6 +533,7 @@ class StationController(
         sentResultSet = emptyList()
         returnToResults = null
         returnToMySpots = false
+        endedNavSnapshot = null
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
         syncMarkers()
         pendingAnchorUrl?.let { pending ->
@@ -570,6 +612,26 @@ class StationController(
             _state.update { it.copy(liveSensorsEnabled = false) }
         }
         syncSensorsForNavigation()
+    }
+
+    /** Handles runtime location/activity permission grant or denial when turning Live Sensors ON. */
+    fun onSensorPermissionResult(granted: Boolean) {
+        if (granted) {
+            setLiveSensorsEnabled(true)
+        } else {
+            setLiveSensorsEnabled(false)
+            toast(
+                text = Str.sensorPermissionDenied,
+                actionLabel = Str.openSettings,
+                action = ToastAction.OpenSettings,
+                durationMs = UNDO_TOAST_DURATION_MS,
+            )
+        }
+    }
+
+    fun setShowDemoControls(enabled: Boolean) {
+        prefs.setShowDemoControls(enabled)
+        _state.update { it.copy(showDemoControls = enabled) }
     }
 
     fun setTripRecordingEnabled(enabled: Boolean) {
@@ -1080,7 +1142,11 @@ class StationController(
                     _state.update { it.copy(phase = Phase.Browse) }
                 }
             }
-            is Phase.Navigating -> endNav()
+            is Phase.Navigating -> when {
+                phase.optionsOpen -> setNavOptionsOpen(false)
+                !phase.following -> setFollowing(true)
+                else -> return false
+            }
         }
         syncMarkers()
         syncResultSet()
@@ -1129,6 +1195,7 @@ class StationController(
     private fun replanPreview(preview: Phase.Preview) {
         returnToResults = null
         returnToMySpots = false
+        endedNavSnapshot = null
         val s = state.value
         val needsOrigin = preview.origin is RouteEndpoint.CurrentLocation && !s.canUseCurrentLocation
         if (needsOrigin) {
@@ -1589,6 +1656,7 @@ class StationController(
         val phase = s.phase as? Phase.Preview ?: return
         if (phase.sameEndpoints) return
         val plan = phase.selected?.takeIf { it.isRoute && it.guidance != null } ?: return
+        endedNavSnapshot = null
         resetGuidance()
         val demoPlaying = s.autoWalk && !s.liveSensorsEnabled
         val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = demoPlaying, speed = s.walkSpeed)
@@ -1610,6 +1678,7 @@ class StationController(
         })
         liveNav = started?.nav
 
+        val resolvedOrigin = resolveNavOrigin(phase.origin, s.here)
         _state.update {
             it.copy(
                 phase = Phase.Navigating(
@@ -1619,6 +1688,8 @@ class StationController(
                     walk = walk,
                     nav = liveNav,
                     preferIndoor = phase.preferIndoor,
+                    origin = phase.origin,
+                    resolvedOrigin = resolvedOrigin,
                 ),
             )
         }
@@ -1753,6 +1824,17 @@ class StationController(
     }
 
     fun setAutoWalk(auto: Boolean) = _state.update { it.copy(autoWalk = auto) }
+
+    /** Scrubs the Demo Walk to [progressM] metres when opt-in developer demo controls are shown. */
+    fun scrubDemoProgress(progressM: Double) {
+        val phase = state.value.phase as? Phase.Navigating ?: return
+        val curWalk = liveWalk ?: phase.walk
+        val clamped = progressM.coerceIn(0.0, curWalk.totalM)
+        val nextWalk = curWalk.copy(progressM = clamped, playing = if (clamped >= curWalk.totalM) false else curWalk.playing)
+        liveWalk = nextWalk
+        hudPublishAccumS = 0.0
+        scrub(clamped, forcePublish = true)
+    }
 
     fun setNavOptionsOpen(open: Boolean) {
         _state.update { s ->
@@ -2284,6 +2366,11 @@ class StationController(
             priorWalk
         }
         if (newGuidance != null) liveWalk = updatedWalk
+        val replanOrigin = if (newGuidance != null) {
+            resolveNavOrigin(RouteEndpoint.CurrentLocation, liveHere ?: state.value.here)
+        } else {
+            null
+        }
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
             val basePlan = newPlan ?: cur.plan
@@ -2296,6 +2383,7 @@ class StationController(
                     plan = updatedPlan,
                     walk = updatedWalk,
                     nav = nextNav ?: cur.nav,
+                    resolvedOrigin = replanOrigin ?: cur.resolvedOrigin,
                 ),
             )
         }
@@ -2340,14 +2428,145 @@ class StationController(
         val wasArrived = navPhase.arrived || liveNav?.phase?.isArrived == true
         val finalHere = liveHere ?: state.value.here
         val arrivedTarget = if (wasArrived) arrivalTargetOf(navPhase, finalHere) else null
+        val snapshot = if (!wasArrived) {
+            EndedNavSnapshot(
+                phase = navPhase,
+                walk = liveWalk ?: navPhase.walk,
+                here = finalHere,
+                progress = liveProgress ?: navPhase.progress,
+                nav = liveNav ?: navPhase.nav,
+            )
+        } else {
+            null
+        }
         teardownNavigation(finalHere)
+        endedNavSnapshot = snapshot
         if (arrivedTarget != null) {
             exitToBrowseAtArrival(arrivedTarget.first, arrivedTarget.second, arrivedTarget.third)
         } else {
             showStationPlan()
+            if (snapshot != null) {
+                toast(
+                    text = Str.routeEnded,
+                    actionLabel = Str.undo,
+                    action = ToastAction.UndoEndNav,
+                    durationMs = UNDO_TOAST_DURATION_MS,
+                )
+            }
         }
         syncMarkers()
         syncResultSet()
+    }
+
+    private fun resolveNavOrigin(origin: RouteEndpoint, here: Estimate?): RouteEndpoint {
+        if (origin !is RouteEndpoint.CurrentLocation) return origin
+        val levelId = here?.levelId
+        val xyz = here?.xyz
+        return if (levelId != null && xyz != null && xyz.size >= 2) {
+            RouteEndpoint.Picked(
+                PickedPoint(
+                    x = xyz[0],
+                    y = xyz[1],
+                    levelId = levelId,
+                    floorShortName = here.floorShortName,
+                ),
+            )
+        } else {
+            origin
+        }
+    }
+
+    /** Restores the navigation session captured by the most recent mid-trip [endNav] (5 s Undo window). */
+    fun undoEndNav() {
+        val snap = endedNavSnapshot ?: return
+        endedNavSnapshot = null
+        resetGuidance()
+        val s = state.value
+        val replanOrigin = if (s.liveSensorsEnabled) {
+            RouteEndpoint.CurrentLocation
+        } else {
+            snap.phase.resolvedOrigin
+        }
+        val replanned = plan(
+            origin = replanOrigin,
+            destination = snap.phase.destination,
+            profile = snap.phase.profile,
+            preferIndoor = snap.phase.preferIndoor,
+            guidance = true,
+        )
+        val restoredGuidance = replanned?.takeIf { it.isRoute }?.guidance
+        if (replanned == null || restoredGuidance == null) {
+            // Re-plan failed (e.g. an asset outage now blocks the route): abort Undo cleanly
+            // instead of entering Phase.Navigating without an active Rust route.
+            toast(if (replanned?.outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
+            return
+        }
+
+        clearSelection()
+        val restoredTotalM = restoredGuidance.totalM
+        val mustRebase = s.liveSensorsEnabled || restoredTotalM < snap.walk.totalM - 0.5
+        val restoredWalk = if (mustRebase) {
+            DemoWalk(
+                progressM = 0.0,
+                totalM = restoredTotalM,
+                playing = if (s.liveSensorsEnabled) false else snap.walk.playing,
+                speed = s.walkSpeed,
+            )
+        } else {
+            DemoWalk(
+                progressM = snap.walk.progressM.coerceIn(0.0, restoredTotalM),
+                totalM = restoredTotalM,
+                playing = snap.walk.playing,
+                speed = s.walkSpeed,
+            )
+        }
+        val restoredProgress = if (mustRebase) null else snap.progress
+
+        followedLevel = null
+        hudPublishAccumS = 0.0
+        navTickAccumS = 0.0
+        liveWalk = restoredWalk
+        liveHere = snap.here ?: s.here
+        liveProgress = restoredProgress
+
+        val started = navCall("nav.start", buildJsonObject {
+            put("mode", "live")
+            put("locale", s.lang.code)
+            put("voice", effectiveVoiceMode())
+            put("profile", snap.phase.profile.wire)
+            put("prefer_indoor", snap.phase.preferIndoor)
+            put("demo_speed", s.walkSpeed.toDouble())
+            put("now_ms", timestamp())
+        })
+        liveNav = started?.nav ?: if (mustRebase) null else snap.nav
+
+        val restoredPhase = snap.phase.copy(
+            plan = replanned,
+            walk = restoredWalk,
+            progress = restoredProgress,
+            nav = liveNav,
+            resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
+        )
+        _state.update { it.copy(phase = restoredPhase, toast = null) }
+        setMode(threeD = true)
+        syncMarkers()
+        syncResultSet()
+        scrub(restoredWalk.progressM, forcePublish = true)
+        if (!restoredWalk.playing && !s.liveSensorsEnabled && liveNav?.phase?.isArrived != true) {
+            navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })?.nav?.let { paused ->
+                liveNav = paused
+                _state.update { st ->
+                    val cur = st.phase as? Phase.Navigating ?: return@update st
+                    st.copy(phase = cur.copy(nav = paused))
+                }
+            }
+        }
+        syncSensorsForNavigation()
+        if (restoredPhase.following) {
+            follow()
+        } else {
+            mapCall("map.frame_route", null)
+        }
     }
 
     /** Finishes an arrived trip and opens the destination POI's detail sheet without resetting camera mode/heading. */
@@ -2355,6 +2574,7 @@ class StationController(
         val navPhase = state.value.phase as? Phase.Navigating ?: return
         val poi = (navPhase.destination as? RouteEndpoint.Place)?.poi ?: return
         val finalHere = liveHere ?: state.value.here
+        endedNavSnapshot = null
         teardownNavigation(finalHere)
         selectPoi(poi.poiId)
         syncMarkers()
@@ -2504,6 +2724,7 @@ class StationController(
     private fun resetGuidance() {
         cueDispatcher.reset()
         onCancelSpeech()
+        _state.update { if (it.screenReaderCue != null) it.copy(screenReaderCue = null) else it }
     }
 
     private fun pulseStepFreeBlocked() {
@@ -2521,12 +2742,17 @@ class StationController(
             voicePref = s.voicePref,
             isHeadphones = isHeadphonesConnected(),
             prepareTick = s.prepareHaptics,
+            screenReaderActive = isScreenReaderActive(),
         )
         for (action in actions) {
             if (action.haptic != null && s.hapticsEnabled) {
                 onHaptic(action.haptic)
             }
-            if (action.speak) {
+            if (action.announce != null) {
+                val cue = ScreenReaderCue(++announceSeq, action.text, action.announce)
+                _state.update { it.copy(screenReaderCue = cue) }
+                onAnnounce(action.text, action.lang, action.announce)
+            } else if (action.speak) {
                 onSpeak(action.text, action.lang)
             }
         }
@@ -2723,9 +2949,22 @@ class StationController(
         if (pinAt(buildJsonObject { put("poi_id", poi.poiId) })) toast(Str.teleportedToast)
     }
 
-    fun consumeToast(id: Int) = _state.update { if (it.toast?.id == id) it.copy(toast = null) else it }
+    fun consumeToast(id: Int) {
+        val current = state.value.toast
+        if (current?.id == id) {
+            if (current.action == ToastAction.UndoEndNav) {
+                endedNavSnapshot = null
+            }
+            _state.update { if (it.toast?.id == id) it.copy(toast = null) else it }
+        }
+    }
 
-    private fun toast(text: L10n) = _state.update { it.copy(toast = Toast(++toastId, text)) }
+    private fun toast(
+        text: L10n,
+        actionLabel: L10n? = null,
+        action: ToastAction? = null,
+        durationMs: Long = DEFAULT_TOAST_DURATION_MS,
+    ) = _state.update { it.copy(toast = Toast(++toastId, text, actionLabel, action, durationMs)) }
 
     private fun clearSelection() {
         mapCall("map.clear_selection", null)
@@ -2769,6 +3008,10 @@ class StationController(
         const val REST_AZIMUTH_3D = -0.42
         /** Minimum bearing offset (rad) before the Compass reset button appears. */
         const val COMPASS_THRESHOLD_RAD = 0.05
+        /** Default status toast display duration (ms). */
+        const val DEFAULT_TOAST_DURATION_MS = 2_200L
+        /** Extended toast display duration (ms) for actionable Undo / Settings toasts. */
+        const val UNDO_TOAST_DURATION_MS = 5_000L
 
         /** The ids of the shell's markers. */
         const val MARKER_DESIGNATED = 1
