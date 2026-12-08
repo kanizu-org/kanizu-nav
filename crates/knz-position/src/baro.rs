@@ -633,22 +633,7 @@ pub(crate) fn median_i64(buf: &mut [i64]) -> i64 {
 /// instead of `slice::sort_unstable_by` to avoid pulling an 8 KB quicksort into Wasm.
 #[inline(never)]
 fn weighted_median(samples: &mut [(f32, f32)]) -> Option<f32> {
-    const GAPS: [usize; 5] = [57, 23, 10, 4, 1];
-    let n = samples.len();
-    for gap in GAPS {
-        if gap >= n {
-            continue;
-        }
-        for i in gap..n {
-            let v = samples[i];
-            let mut j = i;
-            while j >= gap && v.0.total_cmp(&samples[j - gap].0).is_lt() {
-                samples[j] = samples[j - gap];
-                j -= gap;
-            }
-            samples[j] = v;
-        }
-    }
+    knz_core::sort::shell_sort_lt(samples, &mut |a, b| a.0.total_cmp(&b.0).is_lt());
     let half = 0.5 * samples.iter().map(|&(_, w)| f64::from(w)).sum::<f64>();
     let mut below = 0.0;
     for (i, &(value, weight)) in samples.iter().enumerate() {

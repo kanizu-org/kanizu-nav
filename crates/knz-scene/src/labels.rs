@@ -498,7 +498,7 @@ impl ResultSet {
                 }
             })
             .collect();
-        label_ids.sort_unstable();
+        knz_core::sort::shell_sort(&mut label_ids);
         Self { pins, label_ids }
     }
 
@@ -1413,7 +1413,7 @@ fn claim_markers<'a>(
     out.clear();
     order.clear();
     order.extend(0..markers.len().min(MAX_MARKERS));
-    order.sort_by(|&a, &b| markers[b].priority.total_cmp(&markers[a].priority).then(markers[a].id.cmp(&markers[b].id)).then(a.cmp(&b)));
+    knz_core::sort::shell_sort_by(order, |&a, &b| markers[b].priority.total_cmp(&markers[a].priority).then(markers[a].id.cmp(&markers[b].id)).then(a.cmp(&b)));
     let [w, _] = camera.viewport;
     let [_, top, _, bottom] = camera.free_area();
     let [bw, bh] = options.marker_box_pt;
@@ -1573,7 +1573,7 @@ fn stack_floor_tags(
     tags.clear();
     tags.extend((0..candidates.len()).filter(|&j| matches!(sources[candidates[j].0].kind, LabelKind::Floor(_))));
     // Ties keep source order, so the stack is the same from frame to frame.
-    tags.sort_by_key(|&j| (sources[candidates[j].0].floor, candidates[j].0));
+    knz_core::sort::insertion_sort_by(tags, |&a, &b| (sources[candidates[a].0].floor, candidates[a].0).cmp(&(sources[candidates[b].0].floor, candidates[b].0)));
     sides.next.clear();
     let fade = h.max(1.0);
     let (wide, narrow) = (h * 0.5, SWAP_HALF_BAND_PT.min(h * 0.5));
@@ -1724,7 +1724,7 @@ pub(crate) fn project_labels_where(
         anchors[i].y = y;
     }
     drop_floor_tags(sources, &mut candidates, &held, options.box_pt[1], camera);
-    candidates.sort_by(|a, b| claim_order(sources, options, a.0, b.0));
+    knz_core::sort::shell_sort_by(&mut candidates, |a, b| claim_order(sources, options, a.0, b.0));
     let mut grid = Grid::default();
     grid.reset(camera.viewport, options.box_pt);
     let zoom_degrade = zoom_target_degrade(mpp, None, options);
@@ -1962,7 +1962,7 @@ pub(crate) fn project_visible_labels_with_hulls<'a>(
         held.fill(false);
     }
     drop_floor_tags(sources, candidates, held, options.box_pt[1], camera);
-    candidates.sort_unstable_by(|a, b| claim_order(sources, options, a.0, b.0));
+    knz_core::sort::shell_sort_by(candidates, |a, b| claim_order(sources, options, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
     claim_markers(markers, camera, &floor_state, occluders, &slab_mask, options, grid, marker_order, visible_markers);
     *result_pins_start = visible_markers.len();
@@ -2095,7 +2095,7 @@ pub(crate) fn project_visible_labels_with_hulls<'a>(
             }
         }
     }
-    under_controls.sort_unstable();
+    knz_core::sort::shell_sort(under_controls);
 
     // Update leaving fade-out state for previously active POI labels that dropped out this frame.
     let [vw, vh] = camera.viewport;

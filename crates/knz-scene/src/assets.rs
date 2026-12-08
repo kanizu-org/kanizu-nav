@@ -267,7 +267,7 @@ const MAX_DECODE_WORKERS: usize = 8;
 fn stream_jobs<T: Send>(weights: &[usize], parallel: bool, job: impl Fn(usize) -> T + Sync, mut take: impl FnMut(usize, T) -> ControlFlow<()>) {
     // Heaviest first: the longest job starts at once.
     let mut order: Vec<usize> = (0..weights.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
+    knz_core::sort::shell_sort_by(&mut order, |&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
     #[cfg(not(target_arch = "wasm32"))]
     if parallel && weights.len() > 1 {
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(weights.len()).min(MAX_DECODE_WORKERS);
@@ -432,7 +432,7 @@ fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
             slab_hull: SlabHull::EMPTY,
         })
         .collect();
-    floors.sort_by(|a, b| a.y.total_cmp(&b.y));
+    knz_core::sort::insertion_sort_by(&mut floors, |a, b| a.y.total_cmp(&b.y));
 
     let mut floor_refs: Vec<FloorRef> = Vec::new();
     for f in &floors {
@@ -1674,7 +1674,7 @@ mod tests {
         let outcome = returns(|| {
             let weights = [300, 1, 200, 50];
             let mut order: Vec<usize> = (0..weights.len()).collect();
-            order.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
+            knz_core::sort::shell_sort_by(&mut order, |&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
             let mut taken = Vec::new();
             stream_parallel(
                 &order,

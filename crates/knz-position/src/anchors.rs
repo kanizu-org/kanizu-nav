@@ -201,11 +201,24 @@ fn node_by_sign_code(pkg: &LoadedPackage, code: &str, current_level: Option<Leve
             return Ok(Some(matches[0]));
         }
         if let Some(cur) = current_level {
-            let mut on_cur: Vec<NodeIdx> = matches.iter().copied().filter(|&n| graph.node_level(n) == cur).collect();
-            on_cur.sort_unstable();
-            on_cur.dedup();
-            if on_cur.len() == 1 {
-                return Ok(Some(on_cur[0]));
+            let mut unique: Option<NodeIdx> = None;
+            let mut ambiguous = false;
+            for &n in &matches {
+                if graph.node_level(n) == cur {
+                    match unique {
+                        None => unique = Some(n),
+                        Some(first) if first == n => {}
+                        Some(_) => {
+                            ambiguous = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ambiguous {
+                if let Some(n) = unique {
+                    return Ok(Some(n));
+                }
             }
         }
         Err(PositionError::AmbiguousAnchor(needle.to_owned()))

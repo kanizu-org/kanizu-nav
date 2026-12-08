@@ -867,9 +867,9 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
             None => direct_node(&reader, &reader.gltf.meshes[mesh_index].primitives, &drawn),
             Some(_) => None,
         };
-        if let Some((frame, mut direct)) = direct {
+        if let Some((frame, direct)) = direct {
             // Opaque first so each chunk has at most one opaque and one glass run.
-            direct.sort_by_key(|(class, _)| class.layer());
+            let direct = partition_opaque_first(direct);
             let model = world * frame.matrix();
             let mut chunker = Chunker::new(model);
             let mut pick = PickSoup { model, ..PickSoup::default() };
@@ -922,7 +922,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
         // Copied out: the inflated views are not read again.
         reader.release(views);
         // Opaque first so each chunk has at most one opaque and one glass run.
-        prims.sort_by_key(|(class, _)| class.layer());
+        let mut prims = partition_opaque_first(prims);
 
         // All primitives of a node share one model matrix, so they must share
         // one quantisation frame too.
@@ -1400,7 +1400,7 @@ fn band_primitive(chunker: &mut Chunker, prim: &mut DecodedPrimitive, layer: Lay
         let normal = quantize_normal(up_local);
         let color = palette.shaft_cap_base.vertex();
         let mut cap_keys: Vec<_> = caps.keys().copied().collect();
-        cap_keys.sort_unstable();
+        knz_core::sort::shell_sort(&mut cap_keys);
         for key in cap_keys {
             let points = &caps[&key];
             let world: Vec<[f32; 2]> = points
@@ -1431,7 +1431,7 @@ fn band_primitive(chunker: &mut Chunker, prim: &mut DecodedPrimitive, layer: Lay
         }
     }
 
-    groups.sort_by(|a, b| a.0.hi_y.total_cmp(&b.0.hi_y).then(a.0.lo_y.total_cmp(&b.0.lo_y)));
+    knz_core::sort::shell_sort_by(&mut groups, |a, b| a.0.hi_y.total_cmp(&b.0.hi_y).then(a.0.lo_y.total_cmp(&b.0.lo_y)));
     chunker.begin_source(prim.vertices.len());
     for (band, tris) in &groups {
         chunker.begin_group(layer, Some(*band));
@@ -1439,6 +1439,21 @@ fn band_primitive(chunker: &mut Chunker, prim: &mut DecodedPrimitive, layer: Lay
             chunker.triangle(&prim.vertices, *tri);
         }
     }
+}
+
+/// Stable O(N) partition placing `Layer::Opaque` primitives before `Layer::Glass`.
+fn partition_opaque_first<T>(items: Vec<(MaterialClass, T)>) -> Vec<(MaterialClass, T)> {
+    let mut opaque = Vec::with_capacity(items.len());
+    let mut glass = Vec::new();
+    for item in items {
+        if item.0.layer() == Layer::Opaque {
+            opaque.push(item);
+        } else {
+            glass.push(item);
+        }
+    }
+    opaque.extend(glass);
+    opaque
 }
 
 /// Clips a triangle to `floor <= y <= ceiling`. New vertices are appended to
@@ -1479,7 +1494,7 @@ fn clip_slab(vertices: &mut Vec<Vertex>, tri: [u32; 3], world_y: &impl Fn(&Verte
 /// Andrew's monotone chain; returns indices into `points`, counter-clockwise.
 fn convex_hull(points: &[[f32; 2]]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_by(|&a, &b| points[a][0].total_cmp(&points[b][0]).then(points[a][1].total_cmp(&points[b][1])));
+    knz_core::sort::shell_sort_by(&mut order, |&a, &b| points[a][0].total_cmp(&points[b][0]).then(points[a][1].total_cmp(&points[b][1])).then(a.cmp(&b)));
     order.dedup_by(|a, b| (points[*a][0] - points[*b][0]).abs() < 1e-3 && (points[*a][1] - points[*b][1]).abs() < 1e-3);
     if order.len() < 3 {
         return order;

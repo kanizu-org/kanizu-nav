@@ -10,7 +10,6 @@
 //! builds deterministic fallback views directly from the package's routing
 //! graph and level elevations.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use knz_core::package::levels::LevelIdx;
@@ -151,17 +150,7 @@ pub struct ConnectorViews {
     authored: bool,
 }
 
-/// Small-list stable insertion sort (typically 2–10 stops/rings/floors) to avoid
-/// monomorphizing `slice::sort_by`'s driftsort into Wasm/native binaries.
-pub(crate) fn insertion_sort_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
-    for i in 1..slice.len() {
-        let mut j = i;
-        while j > 0 && cmp(&slice[j], &slice[j - 1]).is_lt() {
-            slice.swap(j - 1, j);
-            j -= 1;
-        }
-    }
-}
+pub(crate) use knz_core::sort::insertion_sort_by;
 
 fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     obj.get(key).and_then(Value::as_str).ok_or_else(|| format!("{key}: expected string"))

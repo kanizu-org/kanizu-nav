@@ -556,7 +556,7 @@ impl TriSoup {
                 feature: [v.feature, v.class as u16],
             }
         };
-        self.groups.sort_by(|a, b| {
+        knz_core::sort::shell_sort_by(&mut self.groups, |a, b| {
             let key = |g: &(Layer, Option<Band>, Vec<[u32; 3]>)| (g.0, g.1.map_or((f32::NEG_INFINITY, f32::NEG_INFINITY), |b| (b.hi_y, b.lo_y)));
             let (ka, kb) = (key(a), key(b));
             ka.0.cmp(&kb.0).then(ka.1 .0.total_cmp(&kb.1 .0)).then(ka.1 .1.total_cmp(&kb.1 .1))

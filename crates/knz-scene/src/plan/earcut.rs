@@ -385,7 +385,7 @@ impl Earcut<'_> {
                 queue.push(self.leftmost(list));
             }
         }
-        queue.sort_by(|&a, &b| self.n(a).x.total_cmp(&self.n(b).x).then(self.n(a).y.total_cmp(&self.n(b).y)));
+        knz_core::sort::shell_sort_by(&mut queue, |&a, &b| self.n(a).x.total_cmp(&self.n(b).x).then(self.n(a).y.total_cmp(&self.n(b).y)).then(a.cmp(&b)));
         let mut outer = outer;
         for hole in queue {
             outer = self.eliminate_hole(hole, outer);

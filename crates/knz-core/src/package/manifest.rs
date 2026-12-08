@@ -865,32 +865,13 @@ impl Manifest {
         }
         // Primary key z_m; `display_order` (v1.1) breaks ties between floors
         // sharing an ordinal (M2F vs 2F). The trailing keys only pin a total order.
-        // Compact Ciura Shell sort avoids a ~10 kB `slice::sort_by` monomorphization
-        // for `Floor` while staying sub-quadratic even on large floor lists.
-        const GAPS: [usize; 8] = [701, 301, 132, 57, 23, 10, 4, 1];
-        for gap in GAPS {
-            if gap >= floors.len() {
-                continue;
-            }
-            for i in gap..floors.len() {
-                let mut j = i;
-                while j >= gap {
-                    let (a, b) = (&floors[j], &floors[j - gap]);
-                    let lt = a
-                        .z_m
-                        .total_cmp(&b.z_m)
-                        .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
-                        .then_with(|| a.ordinal.cmp(&b.ordinal))
-                        .then_with(|| a.level_id.cmp(&b.level_id))
-                        .is_lt();
-                    if !lt {
-                        break;
-                    }
-                    floors.swap(j, j - gap);
-                    j -= gap;
-                }
-            }
-        }
+        crate::sort::shell_sort_by(&mut floors, |a, b| {
+            a.z_m
+                .total_cmp(&b.z_m)
+                .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
+                .then_with(|| a.ordinal.cmp(&b.ordinal))
+                .then_with(|| a.level_id.cmp(&b.level_id))
+        });
 
         if raw.entries.network_graph.is_empty() || raw.entries.poi_index.is_empty() {
             return fail("entries: network_graph and poi_index must not be empty");

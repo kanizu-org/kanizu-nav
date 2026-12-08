@@ -155,7 +155,7 @@ impl VocabIndex {
             Src::Poi(poi, _) => (0u8, poi, 0u8),
             Src::Cat(cat, acc) => (1u8, u32::from(acc), cat.map_or(u8::MAX, |c| c as u8)),
         };
-        items.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| src_key(&a.2).cmp(&src_key(&b.2))));
+        crate::sort::shell_sort_by(&mut items, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| src_key(&a.2).cmp(&src_key(&b.2))));
 
         let mut entries: Vec<VocabEntry> = Vec::new();
         let mut postings: Vec<(PoiIdx, f32)> = Vec::new();
@@ -966,7 +966,7 @@ impl SearchIndex {
             index.add_category_term(&mut raw_vocab_cat, Some(PoiCategory::Restroom), true, synonym);
         }
 
-        designators.sort_unstable();
+        crate::sort::shell_sort(&mut designators);
         designators.dedup();
         index.designators = designators;
         index.vocab = VocabIndex::build(raw_vocab_poi, raw_vocab_cat);
@@ -1246,7 +1246,7 @@ impl SearchIndex {
         if query.limit == 0 {
             hits.clear();
         } else {
-            hits.sort_unstable_by(cmp_hit);
+            crate::sort::shell_sort_by(&mut hits, cmp_hit);
             hits.truncate(query.limit);
         }
         hits

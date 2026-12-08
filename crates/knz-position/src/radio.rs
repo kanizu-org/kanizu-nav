@@ -310,31 +310,14 @@ pub struct BleBeaconProvider {
     beacons: Vec<(Placed, f32, f32)>,
 }
 
-/// Compact deterministic Shell sort (Ciura gaps) for small/moderate slices,
-/// avoiding three 4 KB `slice::sort` monomorphizations in Wasm.
-fn shell_sort_by<T>(s: &mut [T], mut lt: impl FnMut(&T, &T) -> bool) {
-    const GAPS: [usize; 8] = [701, 301, 132, 57, 23, 10, 4, 1];
-    let n = s.len();
-    for gap in GAPS {
-        if gap >= n {
-            continue;
-        }
-        for i in gap..n {
-            let mut j = i;
-            while j >= gap && lt(&s[j], &s[j - gap]) {
-                s.swap(j, j - gap);
-                j -= gap;
-            }
-        }
-    }
-}
+use knz_core::sort::shell_sort_lt;
 
 impl BleBeaconProvider {
     /// Beacons on levels the package does not have are dropped.
     pub fn new(pkg: &LoadedPackage, specs: &[BeaconSpec]) -> Self {
         let mut beacons: Vec<(Placed, f32, f32)> =
             specs.iter().filter_map(|s| Some((place(pkg, &s.id, s.lon, s.lat, &s.level_id)?, s.tx_power_dbm, s.path_loss_exponent))).collect();
-        shell_sort_by(&mut beacons, |a, b| a.0.id < b.0.id);
+        shell_sort_lt(&mut beacons, &mut |a, b| a.0.id < b.0.id);
         Self { beacons }
     }
 
@@ -382,7 +365,7 @@ impl BleBeaconProvider {
         if floor.is_some() && heard.len() < 2 {
             return None;
         }
-        shell_sort_by(&mut heard, |a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)).is_lt());
+        shell_sort_lt(&mut heard, &mut |a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)).is_lt());
         heard.truncate(6);
         let level = match floor {
             Some(f) => f,
@@ -447,7 +430,7 @@ pub struct WifiRttProvider {
 impl WifiRttProvider {
     pub fn new(pkg: &LoadedPackage, aps: &[RttAccessPoint]) -> Self {
         let mut aps: Vec<Placed> = aps.iter().filter_map(|a| place(pkg, &a.id, a.lon, a.lat, &a.level_id)).collect();
-        shell_sort_by(&mut aps, |a, b| a.id < b.id);
+        shell_sort_lt(&mut aps, &mut |a, b| a.id < b.id);
         Self { aps }
     }
 }

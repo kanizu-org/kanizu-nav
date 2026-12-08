@@ -46,6 +46,7 @@ pub mod package;
 pub mod routing;
 pub mod search;
 pub mod session;
+pub mod sort;
 pub mod time;
 
 #[cfg(feature = "testkit")]

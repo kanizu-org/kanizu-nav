@@ -64,31 +64,9 @@ fn hyp_order(a: &Hyp, b: &Hyp) -> Ordering {
     b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t)).then_with(|| a.in_cab.cmp(&b.in_cab))
 }
 
-/// Compact deterministic Shell sort (Ciura gaps) for small hypothesis slices
-/// (`N <= ~500`). Avoids monomorphizing two `core::slice::sort` quicksorts in Wasm.
-#[inline(never)]
-fn shell_sort<T: Copy>(s: &mut [T], lt: impl Fn(&T, &T) -> bool) {
-    const GAPS: [usize; 7] = [301, 132, 57, 23, 10, 4, 1];
-    let n = s.len();
-    for gap in GAPS {
-        if gap >= n {
-            continue;
-        }
-        for i in gap..n {
-            let v = s[i];
-            let mut j = i;
-            while j >= gap && lt(&v, &s[j - gap]) {
-                s[j] = s[j - gap];
-                j -= gap;
-            }
-            s[j] = v;
-        }
-    }
-}
-
 #[inline(never)]
 fn sort_hyps_by_weight(s: &mut [Hyp]) {
-    shell_sort(s, |a, b| hyp_order(a, b) == Ordering::Less);
+    knz_core::sort::shell_sort_lt(s, &mut |a, b| hyp_order(a, b) == Ordering::Less);
 }
 
 #[inline]
@@ -1220,7 +1198,7 @@ impl Hmm {
             let len = ctx.topo.hlen[h.edge as usize].max(dz);
             (h.t * len / cfg.merge_m).round() as i32
         };
-        shell_sort(&mut self.hyps, |a, b| {
+        knz_core::sort::shell_sort_lt(&mut self.hyps, &mut |a, b| {
             a.edge
                 .cmp(&b.edge)
                 .then_with(|| bucket(a).cmp(&bucket(b)))
@@ -1466,7 +1444,11 @@ fn chain(
     if heading.is_some() {
         for &(edge, other) in ctx.topo.incident(node) {
             let e = ctx.graph.edge(edge);
-            if Some(edge) == came || !ctx.topo.motion(edge).vertical() || e.connector != Some(ConnectorKind::Escalator) || !ctx.gate.can_enter(ctx.graph, edge, node) {
+            if Some(edge) == came
+                || !ctx.topo.motion(edge).vertical()
+                || e.connector != Some(ConnectorKind::Escalator)
+                || !ctx.gate.can_enter(ctx.graph, edge, node)
+            {
                 continue;
             }
             if (ctx.graph.node_xyz(other)[2] - zn) * want <= 0.0 {
@@ -1678,7 +1660,11 @@ mod tests {
         g.node(11, 0.0, 0.0, lvl_m2, "elevator");
         g.node(21, 0.0, 0.0, lvl_2f, "elevator");
         g.edge(1, 2, json!({ "width_m": 4.0 }));
-        g.edge(1, 10, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f1", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
+        g.edge(
+            1,
+            10,
+            json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f1", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }),
+        );
         g.edge(10, 20, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2-west", "start_bearing_deg": 90.0, "end_bearing_deg": 270.0 }));
         g.edge(10, 22, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2-east", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
         g.edge(1, 11, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s1" }));
@@ -1746,9 +1732,6 @@ mod tests {
         hmm.altitude(ctx, 6.5, 1.2, true);
         let w_esc2_side = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_west).map(|h| h.logw).expect("flight 2 kept on side approach");
         let w_ev2_side = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept on side approach");
-        assert!(
-            (w_esc2_side - w_ev2_side).abs() < 1e-4,
-            "single escalator approached sideways ({w_esc2_side}) must not lose to elevator ({w_ev2_side})"
-        );
+        assert!((w_esc2_side - w_ev2_side).abs() < 1e-4, "single escalator approached sideways ({w_esc2_side}) must not lose to elevator ({w_ev2_side})");
     }
 }

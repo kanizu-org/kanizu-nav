@@ -537,7 +537,7 @@ impl Graph {
         }
 
         let mut node_lookup: Vec<(u32, NodeIdx)> = node_ids.iter().enumerate().map(|(i, &id)| (id, i as NodeIdx)).collect();
-        node_lookup.sort_unstable();
+        crate::sort::shell_sort(&mut node_lookup);
         if let Some(dup) = node_lookup.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(PackageError::schema(entry, format!("nodes: duplicate id {}", dup[0].0)));
         }
@@ -705,7 +705,7 @@ impl Graph {
         }
 
         let mut edge_lookup: Vec<(u32, EdgeIdx)> = edges.iter().enumerate().map(|(i, e)| (e.id, i as EdgeIdx)).collect();
-        edge_lookup.sort_unstable();
+        crate::sort::shell_sort(&mut edge_lookup);
         if let Some(dup) = edge_lookup.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(PackageError::schema(entry, format!("edges: duplicate id {}", dup[0].0)));
         }
