@@ -1668,15 +1668,15 @@ impl Scene {
                 let span = camera.rig.span;
                 let target_xz = [camera.rig.x, -camera.rig.n];
                 if !shown_box.is_empty() {
-                    let (mut min_x, mut max_x) = (shown_box.min.x, shown_box.max.x);
-                    let (mut min_z, mut max_z) = (shown_box.min.z, shown_box.max.z);
-                    if span < 130.0 {
-                        let win = (span * 1.45).max(95.0);
-                        min_x = min_x.max(target_xz[0] - win);
-                        max_x = max_x.min(target_xz[0] + win);
-                        min_z = min_z.max(target_xz[1] - win);
-                        max_z = max_z.min(target_xz[1] + win);
-                    }
+                    let win = (span * 1.45).max(95.0);
+                    let c_min_x = shown_box.min.x.max(target_xz[0] - win);
+                    let c_max_x = shown_box.max.x.min(target_xz[0] + win);
+                    let c_min_z = shown_box.min.z.max(target_xz[1] - win);
+                    let c_max_z = shown_box.max.z.min(target_xz[1] + win);
+                    let wide_t = crate::blend::smoothstep(110.0, 150.0, span);
+                    let lerp = |a: f32, b: f32| a + (b - a) * wide_t;
+                    let (min_x, max_x) = (lerp(c_min_x, shown_box.min.x), lerp(c_max_x, shown_box.max.x));
+                    let (min_z, max_z) = (lerp(c_min_z, shown_box.min.z), lerp(c_max_z, shown_box.max.z));
                     if max_x > min_x && max_z > min_z {
                         out.bldg_protect_box = [0.5 * (min_x + max_x), 0.5 * (min_z + max_z), 0.5 * (max_x - min_x), 0.5 * (max_z - min_z)];
                     }

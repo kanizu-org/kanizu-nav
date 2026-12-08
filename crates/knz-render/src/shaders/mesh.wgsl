@@ -227,11 +227,11 @@ fn duck_against_corridor(
     if (w_lat <= 0.001) {
         return full_h;
     }
-    let ta = (-r_eff - q0) * idq;
-    let tb = ( r_eff - q0) * idq;
-    let hit = lat <= r_eff;
-    let t_lo = select(0.0, select(t_lat, clamp(min(ta, tb), 0.0, 1.0), hit), ok);
-    let t_hi = select(1.0, select(t_lat, clamp(max(ta, tb), 0.0, 1.0), hit), ok);
+    let r_slab = max(r_eff, lat + 2.0);
+    let ta = (-r_slab - q0) * idq;
+    let tb = ( r_slab - q0) * idq;
+    let t_lo = select(0.0, clamp(min(ta, tb), 0.0, 1.0), ok);
+    let t_hi = select(1.0, clamp(max(ta, tb), 0.0, 1.0), ok);
     let ds = s1 - s0;
     let sa = s0 + t_lo * ds;
     let sb = s0 + t_hi * ds;
@@ -257,7 +257,7 @@ fn vs_building(in: VertexIn) -> Varyings {
         let eye_xz = globals.eye.xz;
         let to_b = bldg_c.xz - eye_xz;
         let d_b = length(to_b);
-        let u = select(vec2<f32>(0.0, 1.0), to_b / d_b, d_b > 1.0e-3);
+        let u = select(vec2<f32>(0.0, 1.0), to_b / max(d_b, 1.0e-3), d_b > 1.0e-3);
         let v = vec2<f32>(-u.y, u.x);
         let yt = globals.bldg_protect_params.x;
         let fm = max(globals.bldg_protect_params.y, 1.0);
@@ -446,7 +446,7 @@ fn shade(n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
 
 fn shade_fragment(in: Varyings) -> vec4<f32> {
     let len = length(in.normal);
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / len, len > 1e-5);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(len, 1e-5), len > 1e-5);
     let material = in.feature.y;
     let selected = abs(f32(in.feature.x) - draw.params.z) < 0.5;
     var albedo = in.color.rgb;
@@ -574,7 +574,7 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let du = fwidth(in.color.g);
 
     let len = length(in.normal);
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / len, len > 1e-5);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(len, 1e-5), len > 1e-5);
     let scheme = globals.pin_destination.w;
     let is_host = draw.params.y > 0.5 || in.feature.y != BLDG_FLAG_NEIGHBOR;
     let is_roof = smoothstep(0.65, 0.95, n.y);
@@ -587,7 +587,7 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let jitter = in.color.a * 2.0 - 1.0;
 
     let sun_len = length(globals.sun_dir.xyz);
-    let kd = select(vec3<f32>(-0.35, 0.82, 0.45), globals.sun_dir.xyz / sun_len, sun_len > 1e-5);
+    let kd = select(vec3<f32>(-0.35, 0.82, 0.45), globals.sun_dir.xyz / max(sun_len, 1e-5), sun_len > 1e-5);
     let hk = normalize(vec2<f32>(kd.x, kd.z) + vec2<f32>(1e-4, 0.0));
     let ho = vec2<f32>(-hk.y, hk.x);
     let facet = clamp((dot(n.xz, hk) * 0.5 + 0.5) * 0.84 + dot(n.xz, ho) * 0.09 + 0.08, 0.0, 1.0);
@@ -604,11 +604,12 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let ao_t = select(smoothstep(0.0, clamp(eff_h_m * 0.45, 2.0, 12.0), y_base), 1.0, is_host);
     let sky = smoothstep(20.0, 150.0, y_base) * mix(0.06, 0.10, scheme);
 
-    let pw = clamp(max(0.75, dy_px * 1.35), 0.75, min(2.2, eff_h_m * 0.18));
+    let pw_hi = max(0.05, min(2.2, eff_h_m * 0.18));
+    let pw = min(max(0.75, dy_px * 1.35), pw_hi);
     let w_rim = (1.0 - smoothstep(0.0, pw, d_top)) * wall_mask;
     let crease = smoothstep(pw * 0.8, pw * 1.4, d_top) * (1.0 - smoothstep(pw * 1.4, pw * 2.6, d_top)) * wall_mask * 0.035;
     let c_px = min(in.color.g, 1.0 - in.color.g) / max(du, 1.0e-4);
-    let c_bev = (1.0 - smoothstep(0.35, 1.45, c_px)) * wall_mask * smoothstep(0.30, 0.12, du);
+    let c_bev = (1.0 - smoothstep(0.35, 1.45, c_px)) * wall_mask * (1.0 - smoothstep(0.12, 0.30, du));
 
     let wall = mix(w_ao, w_base, ao_t) * (1.0 - crease);
     let surf = mix(mix(mix(wall, roof, sky), roof, is_roof), sof, is_soffit);
@@ -627,7 +628,7 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
         let rel = in.world_pos.xz - globals.eye.xz;
         let along = dot(rel, fwd);
         let perp = length(rel - fwd * clamp(along, 0.0, sl));
-        let keep = mix(1.0, mix(0.22, 1.0, smoothstep(8.0, 26.0, perp)), smoothstep(sl + 6.0, sl - 8.0, along));
+        let keep = mix(1.0, mix(0.22, 1.0, smoothstep(8.0, 26.0, perp)), 1.0 - smoothstep(sl - 8.0, sl + 6.0, along));
         color = mix(color, globals.backdrop.rgb, haze * 0.80);
         return vec4<f32>(display(color), mix(0.15, 0.19, scheme) * in.opacity * rise_fade * keep * (1.0 - haze));
     }
