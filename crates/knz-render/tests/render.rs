@@ -1449,13 +1449,13 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
     );
 
     // ── Regression 2 (B2 — 60 m active-nav corridor height lower bound + far-end check):
-    // Camera at `span = 160 m` (`eye ≈ (0, 210, 312)`) with a 60 m active-nav corridor
-    // `f0 = (0, +192)` (`l0 = 120 m`) -> `f1 = (0, +132)` (`l1 = 180 m`) and `bldg_protect_box` disabled.
-    // A low 14 m building right in front of `f0` (`world z = +202..+232`, `db = 95 m`) has `rl_old(180) ≈ 74 m > 72 m`
-    // yet `rl_new(s_min_corr=120) ≈ 7 m`, so it must route to Slot B and ghost cleanly, while a matching building
-    // strictly behind `f1` (`world z = +55..+85`) stays 100% solid in Slot A.
-    let low_front = rect_feature(14.0, -16.0, -232.0, 16.0, -202.0);
-    let low_behind = rect_feature(14.0, -16.0, -85.0, 16.0, -55.0);
+    // Steep oblique camera (`span = 110 m, tilt = 0.65 rad`, `eye ≈ (0, 205, 156)`) looking at `(0, 0, 0)`
+    // with a 60 m active-nav corridor `f0 = (0, +35)` -> `f1 = (0, -25)` and `bldg_protect_box` disabled.
+    // A low 12 m building right in front of `f0` (`world z = +45..+65`) is explicitly verified to fail the old
+    // `sm = max(l0, l1)` bound (`rl_old > threshold`) while passing the exact `s_min_corr` bound (`rl_new <= threshold`),
+    // routing cleanly to Slot B and ghosting, while a matching building behind `f1` (`world z = -70..-50`) stays 100% solid.
+    let low_front = rect_feature(12.0, -12.0, -65.0, 12.0, -45.0);
+    let low_behind = rect_feature(12.0, -12.0, 50.0, 12.0, 70.0);
     let (b2_assets, mut b2_renderer) = build_scene_gpu(&[low_front, low_behind]);
     let make_b2_frame = |assets: &Arc<SceneAssets>| {
         let mut s = Scene::new(assets.clone(), W, H);
@@ -1463,23 +1463,34 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
         s.set_cutaway_mode(CutawayMode::SingleFloor);
         s.set_mode(ViewMode::Oblique3d);
         s.set_active_floor(assets.floor_at(0.0).unwrap());
-        s.camera_mut().fly_to(Some(0.0), Some(-160.0), Some(0.0), Some(160.0), Some(0.0), Some(TILT_3D));
+        s.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(110.0), Some(0.0), Some(0.65));
         s.settle();
         let mut f = s.snapshot();
         f.haze_outer_half = [0.0, 0.0];
-        let ez = f.camera.eye.z;
-        // Place the 60 m corridor strictly at `l0 = 120 m` .. `l1 = 180 m` in front of `eye.z`
-        // (matching `low_front` at `world z = +202..+232` when `eye.z ≈ 472`, or anchor corridor to `low_front`).
+        // Isolate 60 m corridor protector (`f0 = (0, +35)`, `f1 = (0, -25)`).
         f.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
-        f.bldg_protect_params = [0.0, 20.0, 4.0, 22.0];
-        // `f0` sits 10 m behind `low_front`'s north edge (`z = 202` -> `f0.z = 192`), `f1` 60 m further north (`z = 132`).
-        let _ = ez;
-        f.bldg_corridor = [0.0, 192.0, 0.0, 132.0];
+        f.bldg_protect_params = [0.0, 16.0, 4.0, 20.0];
+        f.bldg_corridor = [0.0, 35.0, 0.0, -25.0];
         f
     };
     let f_b2_base = make_b2_frame(&base_assets);
     let f_b2 = make_b2_frame(&b2_assets);
     assert_eq!(f_b2.buildings.len(), 2, "B2 front and behind buildings must both be in frustum (eye={:?})", f_b2.camera.eye);
+    // Non-vacuous check: prove the old `max(l0, l1)` formula would have misrouted `low_front` to Slot A.
+    let ez_b2 = f_b2.camera.eye.z;
+    let ey_b2 = f_b2.camera.eye.y;
+    let db_front = (ez_b2 - 55.0).abs();
+    let rb_front = 12.0_f32.hypot(10.0);
+    let l0 = (ez_b2 - 35.0).abs();
+    let l1 = (ez_b2 - (-25.0)).abs();
+    let rl_old = ey_b2 * (1.0 - ((db_front + rb_front) / l0.max(l1)).clamp(0.0, 1.0));
+    let rl_new = ey_b2 * (1.0 - ((db_front + rb_front) / l0.min(l1)).clamp(0.0, 1.0));
+    let b2_threshold = 12.0 + (20.0 + 16.0) + 4.0 + 12.0;
+    assert!(
+        rl_old > b2_threshold && rl_new <= b2_threshold,
+        "B2 test must be non-vacuous (eye={:?}): rl_old={rl_old:.2} must exceed threshold={b2_threshold:.2} while rl_new={rl_new:.2} <= threshold",
+        f_b2.camera.eye
+    );
     let mut f_b2_solid = f_b2.clone();
     f_b2_solid.bldg_protect_params[3] = 0.0;
 
@@ -1487,7 +1498,7 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
     let px_b2 = render(&mut b2_renderer, &f_b2);
     let px_b2_solid = render(&mut b2_renderer, &f_b2_solid);
 
-    let b2_front_pt = f_b2.camera.project(knz_scene::math::vec3(0.0, 14.0, 212.0));
+    let b2_front_pt = f_b2.camera.project(knz_scene::math::vec3(0.0, 12.0, 52.0));
     let b2_front_rect = [
         (b2_front_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
         (b2_front_pt.y.floor() as i32 - 10).clamp(0, H as i32) as u32,
@@ -1503,7 +1514,7 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
         "B2 regression: low building in front of 60 m corridor near end must route to Slot B and ghost (ghost={b2_front_ghost:.2}, solid={b2_front_solid:.2})"
     );
 
-    let b2_back_pt = f_b2.camera.project(knz_scene::math::vec3(0.0, 14.0, 70.0));
+    let b2_back_pt = f_b2.camera.project(knz_scene::math::vec3(0.0, 12.0, -60.0));
     let b2_back_rect = [
         (b2_back_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
         (b2_back_pt.y.floor() as i32 - 10).clamp(0, H as i32) as u32,
@@ -1519,5 +1530,53 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
         differing_in(&px_b2, &px_b2_solid, b2_back_rect, 1),
         0,
         "B2 regression: building strictly behind 60 m corridor far end must stay 100% solid in Slot A"
+    );
+
+    // ── Regression 3 (B3 — wedge straddling a station AABB corner while box center lies outside):
+    // Isolate station box (`corr_r = 0.0`) positioned east of center (`x ∈ [50, 210], z ∈ [-140, +80]`,
+    // center `(130, -30)` outside the building's wedge, SW near corner `(50, +80)` strictly inside `[ur, ul]`).
+    // A tall foreground building straddling the corner sightline (`x ∈ [18, 52], z ∈ [+135, +169]`, height = 180 m)
+    // must be routed cleanly to Slot B via the 4-corner loop and fade smoothly with no grazing-ray seam.
+    let corner_straddler = rect_feature(180.0, 18.0, -169.0, 52.0, -135.0);
+    let (b3_assets, mut b3_renderer) = build_scene_gpu(&[corner_straddler]);
+    let make_b3_frame = |assets: &Arc<SceneAssets>| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(Theme::STA_NAVI_DARK);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        s.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(170.0), Some(0.0), Some(TILT_3D));
+        s.settle();
+        let mut f = s.snapshot();
+        f.haze_outer_half = [0.0, 0.0];
+        f.bldg_protect_box = [130.0, -30.0, 80.0, 110.0];
+        f.bldg_protect_params = [0.0, 18.0, 4.0, 0.0];
+        f.bldg_corridor = [0.0; 4];
+        f
+    };
+    let f_b3_base = make_b3_frame(&base_assets);
+    let f_b3 = make_b3_frame(&b3_assets);
+    assert_eq!(f_b3.buildings.len(), 1, "B3 corner-straddling tower must be in frustum (eye={:?})", f_b3.camera.eye);
+    let mut f_b3_solid = f_b3.clone();
+    f_b3_solid.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+
+    let px_b3_base = render(&mut base_renderer, &f_b3_base);
+    let px_b3 = render(&mut b3_renderer, &f_b3);
+    let px_b3_solid = render(&mut b3_renderer, &f_b3_solid);
+
+    let b3_pt = f_b3.camera.project(knz_scene::math::vec3(46.0, 130.0, 152.0));
+    let b3_rect = [
+        (b3_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
+        (b3_pt.y.floor() as i32 - 14).clamp(0, H as i32) as u32,
+        (b3_pt.x.ceil() as i32 + 14).clamp(0, W as i32) as u32,
+        (b3_pt.y.ceil() as i32 + 14).clamp(0, H as i32) as u32,
+    ];
+    assert!(b3_rect[2] > b3_rect[0] + 8 && b3_rect[3] > b3_rect[1] + 8, "B3 rect must lie inside viewport: {b3_rect:?}");
+    let b3_solid_delta = mean_rgb_delta(&px_b3_solid, &px_b3_base, b3_rect);
+    let b3_ghost_delta = mean_rgb_delta(&px_b3, &px_b3_base, b3_rect);
+    assert!(b3_solid_delta > 8.0, "B3 positive control: corner-straddling tower must render when solid (delta={b3_solid_delta:.2})");
+    assert!(
+        b3_ghost_delta < b3_solid_delta * 0.55,
+        "B3 regression: tower whose wedge straddles a station AABB corner must route to Slot B and ghost cleanly (ghost={b3_ghost_delta:.2}, solid={b3_solid_delta:.2})"
     );
 }

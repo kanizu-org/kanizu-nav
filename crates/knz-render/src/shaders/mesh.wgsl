@@ -175,7 +175,7 @@ fn box_ray_span(e: vec2<f32>, u: vec2<f32>, v: vec2<f32>, c: vec2<f32>, h: vec2<
     let sa = dot(wt, sc) / ws;
     let ds = sc - vec4<f32>(sa);
     let sp = sqrt(max(dot(wt, ds * ds) / ws, 0.0));
-    let ti = select(0.0, 1.0 - smoothstep(0.0, 2.0, lg), rsn <= rsf);
+    let ti = smoothstep(0.0, 2.0, rsf - rsn) * (1.0 - smoothstep(0.0, 2.0, lg));
     return vec3<f32>(lg, mix(clamp(sa - sp, lo, hi), sn0, ti), mix(clamp(sa + sp, lo, hi), sf0, ti));
 }
 
@@ -236,16 +236,20 @@ fn building_in_sightline(bc: vec3<f32>, fh: f32, rb: f32) -> bool {
         var snx = max(sp.y, max(spl.y, spr.y));
         var sf = max(sp.z, max(spl.z, spr.z));
         var dmin = min(sp.z - sp.y, min(spl.z - spl.y, spr.z - spr.y));
-        let tc = bcx - e;
-        let lc = length(tc);
-        if (lc > 1e-3 && (ur.x * tc.y - ur.y * tc.x) >= 0.0 && (tc.x * ul.y - tc.y * ul.x) >= 0.0) {
-            let ub = tc / lc;
-            let spc = box_ray_span(e, ub, vec2<f32>(-ub.y, ub.x), bcx, bh);
-            lg = 0.0;
-            sn = min(sn, spc.y);
-            snx = max(snx, spc.y);
-            sf = max(sf, spc.z);
-            dmin = min(dmin, spc.z - spc.y);
+        for (var ci: u32 = 0u; ci < 4u; ci = ci + 1u) {
+            let sx = select(-1.0, 1.0, (ci & 1u) != 0u);
+            let sy = select(-1.0, 1.0, (ci & 2u) != 0u);
+            let tc = bcx + vec2<f32>(sx * bh.x, sy * bh.y) - e;
+            let lc = length(tc);
+            if (lc > 1e-3 && (ur.x * tc.y - ur.y * tc.x) >= 0.0 && (tc.x * ul.y - tc.y * ul.x) >= 0.0) {
+                let ub = tc / lc;
+                let spc = box_ray_span(e, ub, vec2<f32>(-ub.y, ub.x), bcx, bh);
+                lg = 0.0;
+                sn = min(sn, spc.y);
+                snx = max(snx, spc.y);
+                sf = max(sf, spc.z);
+                dmin = min(dmin, spc.z - spc.y);
+            }
         }
         if (lg <= fm + 4.0 && db - rb <= sf + 8.0 && sf > -rb) {
             let dm = db + rb;
