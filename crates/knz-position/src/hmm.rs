@@ -1452,6 +1452,29 @@ fn chain(
     if want.abs() <= gate_m || depth > 3 {
         return;
     }
+    let esc_pen_raw = |edge: EdgeIdx, forward: bool| -> Option<f32> {
+        let (h_deg, w) = heading?;
+        let b = ctx.travel_bearing_deg(edge, forward)?;
+        Some(w * ESCALATOR_BEARING_KAPPA * (1.0 - (h_deg - b).to_radians().cos()))
+    };
+    // Make escalator heading penalties relative to the best-aligned passable
+    // escalator departing `node` so heading strictly separates competing
+    // escalator banks without penalizing escalators against stairs/elevators.
+    let mut min_esc_pen = f32::INFINITY;
+    if heading.is_some() {
+        for &(edge, other) in ctx.topo.incident(node) {
+            let e = ctx.graph.edge(edge);
+            if Some(edge) == came || e.connector != Some(ConnectorKind::Escalator) || !ctx.gate.can_enter(ctx.graph, edge, node) {
+                continue;
+            }
+            if (ctx.graph.node_xyz(other)[2] - zn) * want <= 0.0 {
+                continue;
+            }
+            if let Some(p) = esc_pen_raw(edge, e.from == node) {
+                min_esc_pen = min_esc_pen.min(p);
+            }
+        }
+    }
     for &(edge, other) in ctx.topo.incident(node) {
         let motion = ctx.topo.motion(edge);
         if Some(edge) == came || !motion.vertical() || (!allow_climb && motion == Motion::Climb) || !ctx.gate.can_enter(ctx.graph, edge, node) {
@@ -1465,17 +1488,17 @@ fn chain(
         let e = ctx.graph.edge(edge);
         let forward = e.from == node;
         let in_cab = e.connector == Some(ConnectorKind::Elevator);
-        let esc_pen = if e.connector == Some(ConnectorKind::Escalator) {
-            heading
-                .and_then(|(h_deg, w)| ctx.travel_bearing_deg(edge, forward).map(|b| (h_deg, w, b)))
-                .map_or(0.0, |(h_deg, w, b)| w * ESCALATOR_BEARING_KAPPA * (1.0 - (h_deg - b).to_radians().cos()))
+        let esc_pen = if e.connector == Some(ConnectorKind::Escalator) && min_esc_pen.is_finite() {
+            esc_pen_raw(edge, forward).map_or(0.0, |p| (p - min_esc_pen).max(0.0))
         } else {
             0.0
         };
         let hyp_logw = logw - esc_pen;
         out.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw: hyp_logw, in_cab });
         if frac >= 1.0 {
-            chain(ctx, other, Some(edge), z_obs, hyp_logw - 0.5, gate_m, allow_climb, heading, depth + 1, out);
+            // Apply heading disambiguation only on the first flight so
+            // switchback multi-flight escalators are never penalized on flight 2+.
+            chain(ctx, other, Some(edge), z_obs, hyp_logw - 0.5, gate_m, allow_climb, None, depth + 1, out);
         }
     }
 }
@@ -1629,5 +1652,91 @@ mod tests {
         // Reversed traversal (to -> from) reads start_bearing_deg (270° on esc_e).
         assert_eq!(ctx.travel_bearing_deg(esc_e, true), Some(90.0));
         assert_eq!(ctx.travel_bearing_deg(esc_e, false), Some(270.0));
+    }
+
+    #[test]
+    fn switchback_multi_flight_escalator_does_not_penalize_second_flight_or_side_approach() {
+        use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
+        use serde_json::json;
+
+        let lvl_1f = ("level-1f", 0.0);
+        let lvl_m2 = ("level-m2f", 4.0);
+        let lvl_2f = ("level-2f", 8.0);
+
+        let mut g = GraphAuthor::new();
+        g.node(1, 0.0, 0.0, lvl_1f, "landing");
+        g.node(2, 10.0, 0.0, lvl_1f, "walk");
+        // 2-flight switchback escalator: 1 -> 10 (East 90°) then 10 -> 20 (West 270°).
+        g.node(10, 0.0, 0.0, lvl_m2, "landing");
+        g.node(20, 0.0, 0.0, lvl_2f, "landing");
+        // Co-located 2-segment elevator shaft: 1 -> 11 -> 21.
+        g.node(11, 0.0, 0.0, lvl_m2, "elevator");
+        g.node(21, 0.0, 0.0, lvl_2f, "elevator");
+        g.edge(1, 2, json!({ "width_m": 4.0 }));
+        g.edge(1, 10, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f1", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
+        g.edge(10, 20, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2", "start_bearing_deg": 90.0, "end_bearing_deg": 270.0 }));
+        g.edge(1, 11, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s1" }));
+        g.edge(11, 21, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s2" }));
+
+        let fixture = Fixture {
+            manifest: json!({
+                "schema_version": "1.1",
+                "station_id": "sim-switchback-esc",
+                "name": { "ja": "模擬折返エスカレータ", "en": "Simulated Switchback Escalator" },
+                "generated_at": rfc3339(NOW_MS),
+                "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+                "frame": "station-local-tp",
+                "floors": [
+                    { "level_id": lvl_1f.0, "ordinal": 0, "short_name": "1F",  "name": { "ja": "1F",  "en": "1F"  }, "z_m": lvl_1f.1, "glb_path": "3d/0.glb" },
+                    { "level_id": lvl_m2.0, "ordinal": 1, "short_name": "M2F", "name": { "ja": "M2F", "en": "M2F" }, "z_m": lvl_m2.1, "glb_path": "3d/1.glb" },
+                    { "level_id": lvl_2f.0, "ordinal": 2, "short_name": "2F",  "name": { "ja": "2F",  "en": "2F"  }, "z_m": lvl_2f.1, "glb_path": "3d/2.glb" }
+                ],
+                "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+                "credits": ["Synthetic switchback escalator fixture"],
+            }),
+            graph: g.graph("1.1"),
+            pois: json!({ "schema_version": "1.1", "pois": [] }),
+            blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1)), ("3d/2.glb".into(), fake_glb(64, 2))],
+            texts: Vec::new(),
+            align_store: true,
+            write_checksums: true,
+            write_content_hash: true,
+        };
+        let pkg = sim::load(&fixture);
+        let graph = pkg.graph();
+        let topo = Topology::build(graph, pkg.levels());
+        let mask = GraphOverlayMask::new(graph);
+        let mut gate = EdgeGate::default();
+        gate.sync(graph, &mask);
+        let ctx = Ctx { graph, topo: &topo, gate: &gate };
+
+        let edge_to = |to_id: u32| -> EdgeIdx {
+            let to = graph.node_index(to_id).unwrap();
+            (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).to == to).unwrap()
+        };
+        let (esc_f2, ev_s2) = (edge_to(20), edge_to(21));
+        let start = graph.node_index(1).unwrap();
+        let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+
+        // Case 1: Boarding East (90°) onto flight 1; flight 2 reverses West (270°).
+        // Flight 2 must NOT receive a recursive heading penalty vs the 2-segment elevator.
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(Some(90.0));
+        hmm.altitude(ctx, 6.5, 1.2, true);
+        let w_esc2 = hmm.hypotheses().iter().find(|h| h.edge == esc_f2).map(|h| h.logw).expect("flight 2 kept");
+        let w_ev2 = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept");
+        assert!((w_esc2 - w_ev2).abs() < 1e-4, "reversed flight 2 ({w_esc2}) must match elevator ({w_ev2}), not be recursively penalized");
+
+        // Case 2: Approaching from the side (North 0°) with a single escalator at node 1.
+        // Relative penalty (esc_pen - min_esc_pen == 0) must not penalize the escalator against the elevator.
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(Some(0.0));
+        hmm.altitude(ctx, 6.5, 1.2, true);
+        let w_esc2_side = hmm.hypotheses().iter().find(|h| h.edge == esc_f2).map(|h| h.logw).expect("flight 2 kept on side approach");
+        let w_ev2_side = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept on side approach");
+        assert!(
+            (w_esc2_side - w_ev2_side).abs() < 1e-4,
+            "single escalator approached sideways ({w_esc2_side}) must not lose to elevator ({w_ev2_side})"
+        );
     }
 }

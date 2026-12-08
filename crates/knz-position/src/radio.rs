@@ -511,57 +511,82 @@ pub struct AppleIndoorFix {
     pub course_deg: Option<f32>,
 }
 
-/// True when a level `short_name` marks a mezzanine (`M2F`, `M1F`, `MB1F`, `B1M`, `1MF`, …).
+/// True when a level `short_name` marks a mezzanine (`M`, `MZ`, `MEZ`, `M1F`,
+/// `M2F`, `MB1F`, `B1M`, `1MF`, `2M`, fractional `1.5F`, Japanese `中2F`, …)
+/// without false positives on ordinary labels like `Main`, `Mall`, `Metro`, `GM`.
 #[inline(never)]
 fn is_mezzanine(short_name: &str) -> bool {
-    let b = short_name.trim().as_bytes();
-    if b.is_empty() {
+    let s = short_name.trim();
+    if s.is_empty() {
         return false;
     }
-    let first = b[0] & !0x20;
-    let last = b[b.len() - 1] & !0x20;
-    first == b'M' || last == b'M' || (b.len() >= 2 && last == b'F' && (b[b.len() - 2] & !0x20) == b'M')
+    if s.starts_with('中') {
+        return true;
+    }
+    let b = s.as_bytes();
+    for i in 1..b.len().saturating_sub(1) {
+        if b[i] == b'.' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit() {
+            return true;
+        }
+    }
+    let up = |c: u8| c.to_ascii_uppercase();
+    if up(b[0]) == b'M'
+        && (b.len() == 1
+            || b[1].is_ascii_digit()
+            || (b.len() >= 3 && up(b[1]) == b'B' && b[2].is_ascii_digit())
+            || (b.len() == 2 && up(b[1]) == b'Z')
+            || (b.len() >= 3 && up(b[1]) == b'E' && up(b[2]) == b'Z'))
+    {
+        return true;
+    }
+    let body = if b.len() >= 2 && up(b[b.len() - 1]) == b'F' { &b[..b.len() - 1] } else { b };
+    body.len() >= 2 && up(body[body.len() - 1]) == b'M' && body[body.len() - 2].is_ascii_digit()
 }
 
-/// Resolves a `CLFloor.level` (`0` = ground, `±k` = k-th non-mezzanine storey
-/// above/below ground) to the package's canonical level. On stations with
-/// mezzanine manifest levels, skips mezzanines so they do not shift upper or
-/// lower storeys by `±1`.
+/// Resolves a `CLFloor.level` (`0` = ground, `±k` = standard non-mezzanine
+/// storey above/below ground) to the package's canonical level. Counts only
+/// distinct mezzanine-only ordinals strictly between `0` and each candidate so
+/// mezzanines never shift upper/lower storeys by `±1` while genuine missing-
+/// storey ordinal gaps still return `None`.
 #[inline(never)]
 pub(crate) fn resolve_floor_level(levels: &Levels, floor_level: i32) -> Option<LevelIdx> {
     let all = levels.all();
-    let mut has_mezz = false;
-    for l in all {
-        if l.in_manifest && is_mezzanine(&l.short_name) {
-            has_mezz = true;
-            break;
+    for (i, l) in all.iter().enumerate() {
+        if !l.in_manifest || is_mezzanine(&l.short_name) {
+            continue;
         }
-    }
-    let target_ord = if !has_mezz || floor_level == 0 {
-        floor_level
-    } else {
-        let mut prev = 0i32;
-        let up = floor_level > 0;
-        for _ in 0..floor_level.unsigned_abs() {
-            let mut next: Option<i32> = None;
-            for l in all {
-                if !l.in_manifest || is_mezzanine(&l.short_name) {
+        let ord = l.ordinal;
+        let mut mezz_shift = 0i32;
+        if ord != 0 {
+            for (j, m) in all.iter().enumerate() {
+                if !m.in_manifest || !is_mezzanine(&m.short_name) {
                     continue;
                 }
-                if up {
-                    if l.ordinal > prev && next.is_none_or(|n| l.ordinal < n) {
-                        next = Some(l.ordinal);
+                let mo = m.ordinal;
+                let between = if ord > 0 { mo > 0 && mo < ord } else { mo < 0 && mo > ord };
+                if !between {
+                    continue;
+                }
+                let mut skip = false;
+                for (k, other) in all.iter().enumerate() {
+                    if other.in_manifest && other.ordinal == mo && (!is_mezzanine(&other.short_name) || k < j) {
+                        skip = true;
+                        break;
                     }
-                } else if l.ordinal < prev && next.is_none_or(|n| l.ordinal > n) {
-                    next = Some(l.ordinal);
+                }
+                if !skip {
+                    mezz_shift += 1;
                 }
             }
-            prev = next?;
         }
-        prev
-    };
-    for (i, l) in all.iter().enumerate() {
-        if l.in_manifest && l.ordinal == target_ord && (!has_mezz || !is_mezzanine(&l.short_name)) {
+        let effective = if ord > 0 {
+            ord - mezz_shift
+        } else if ord < 0 {
+            ord + mezz_shift
+        } else {
+            0
+        };
+        if effective == floor_level {
             return Some(levels.canonical(i as LevelIdx));
         }
     }

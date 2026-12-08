@@ -487,8 +487,8 @@ impl ElevationSource {
     #[inline(never)]
     pub(crate) fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
-            Some("estimated") => Self::Estimated,
-            Some("surveyed" | "measured" | "blueprint") => Self::Surveyed,
+            Some(s) if s.eq_ignore_ascii_case("estimated") => Self::Estimated,
+            Some(s) if s.eq_ignore_ascii_case("surveyed") || s.eq_ignore_ascii_case("measured") || s.eq_ignore_ascii_case("blueprint") => Self::Surveyed,
             _ => Self::Unknown,
         }
     }
@@ -838,6 +838,9 @@ impl Manifest {
         if raw.floors.is_empty() {
             return fail("floors: at least one floor is required");
         }
+        if raw.floors.len() > crate::package::levels::MAX_LEVELS {
+            return Err(PackageError::TooManyLevels { limit: crate::package::levels::MAX_LEVELS });
+        }
         let mut floors = Vec::with_capacity(raw.floors.len());
         for (i, f) in raw.floors.into_iter().enumerate() {
             if f.level_id.is_empty() || f.short_name.is_empty() || f.glb_path.is_empty() {
@@ -862,24 +865,30 @@ impl Manifest {
         }
         // Primary key z_m; `display_order` (v1.1) breaks ties between floors
         // sharing an ordinal (M2F vs 2F). The trailing keys only pin a total order.
-        // Insertion sort keeps the package loader free of a 10 kB `slice::sort_by`
-        // monomorphization for `Floor` (manifests have ~1–20 floors).
-        for i in 1..floors.len() {
-            let mut j = i;
-            while j > 0 {
-                let (a, b) = (&floors[j], &floors[j - 1]);
-                let lt = a
-                    .z_m
-                    .total_cmp(&b.z_m)
-                    .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
-                    .then_with(|| a.ordinal.cmp(&b.ordinal))
-                    .then_with(|| a.level_id.cmp(&b.level_id))
-                    .is_lt();
-                if !lt {
-                    break;
+        // Compact Ciura Shell sort avoids a ~10 kB `slice::sort_by` monomorphization
+        // for `Floor` while staying sub-quadratic even on large floor lists.
+        const GAPS: [usize; 8] = [701, 301, 132, 57, 23, 10, 4, 1];
+        for gap in GAPS {
+            if gap >= floors.len() {
+                continue;
+            }
+            for i in gap..floors.len() {
+                let mut j = i;
+                while j >= gap {
+                    let (a, b) = (&floors[j], &floors[j - gap]);
+                    let lt = a
+                        .z_m
+                        .total_cmp(&b.z_m)
+                        .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
+                        .then_with(|| a.ordinal.cmp(&b.ordinal))
+                        .then_with(|| a.level_id.cmp(&b.level_id))
+                        .is_lt();
+                    if !lt {
+                        break;
+                    }
+                    floors.swap(j, j - gap);
+                    j -= gap;
                 }
-                floors.swap(j, j - 1);
-                j -= 1;
             }
         }
 
@@ -1220,8 +1229,8 @@ mod elevation_source_tests {
             "content_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             "anchor": { "lon": 0.0, "lat": 0.0, "elev_m": 0.0 },
             "floors": [
-                { "level_id": "b2f", "ordinal": -2, "short_name": "B2F", "z_m": -10.0, "elevation_source": "estimated", "glb_path": "3d/b2f.glb" },
-                { "level_id": "b1f", "ordinal": -1, "short_name": "B1F", "z_m": -5.0, "elevation_source": "surveyed", "glb_path": "3d/b1f.glb" },
+                { "level_id": "b2f", "ordinal": -2, "short_name": "B2F", "z_m": -10.0, "elevation_source": "Estimated", "glb_path": "3d/b2f.glb" },
+                { "level_id": "b1f", "ordinal": -1, "short_name": "B1F", "z_m": -5.0, "elevation_source": "SURVEYED", "glb_path": "3d/b1f.glb" },
                 { "level_id": "1f",  "ordinal":  0, "short_name": "1F",  "z_m": 0.0,  "glb_path": "3d/1f.glb" },
                 { "level_id": "2f",  "ordinal":  1, "short_name": "2F",  "z_m": 5.0,  "elevation_source": "measured", "glb_path": "3d/2f.glb" },
                 { "level_id": "3f",  "ordinal":  2, "short_name": "3F",  "z_m": 10.0, "elevation_source": "blueprint", "glb_path": "3d/3f.glb" },

@@ -272,3 +272,81 @@ fn apple_indoor_floor_level_skips_mezzanine_levels() {
     let fix_b2 = AppleIndoorFix { timestamp_ms: 1_000, lon, lat, horizontal_accuracy_m: 3.0, floor_level: Some(-2), course_deg: None };
     assert_eq!(AppleIndoorProvider.decode(&pkg2, &fix_b2).unwrap().level_id.as_deref(), Some("level-b2f"));
 }
+
+#[test]
+fn apple_indoor_mezzanine_filter_avoids_false_positives_and_preserves_ordinal_gaps() {
+    use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
+    use serde_json::json;
+
+    // Station with:
+    // - Missing B2F (ordinal -2 absent) so B3F sits at ordinal -3 (genuine gap!)
+    // - Non-mezzanine labels containing 'M': "Main", "Mall", "Metro", "GM"
+    // - Genuine mezzanines: "中2F" (Japanese mezzanine) and "2.5F" (fractional)
+    let floors_spec: [(&str, i32, &str, f64); 8] = [
+        ("level-b3f", -3, "B3F", -15.0),
+        ("level-b1f", -1, "GM", -5.0),
+        ("level-1f", 0, "Main", 0.0),
+        ("level-m2f", 1, "中2F", 3.0),
+        ("level-2f", 2, "Mall", 6.0),
+        ("level-25f", 3, "2.5F", 8.5),
+        ("level-3f", 4, "Metro", 11.0),
+        ("level-4f", 5, "4F", 16.0),
+    ];
+
+    let mut g = GraphAuthor::new();
+    let mut manifest_floors = Vec::new();
+    let mut blobs = Vec::new();
+    for (i, &(id, ord, short, z)) in floors_spec.iter().enumerate() {
+        let base = (i as u64 + 1) * 10;
+        g.node(base, 0.0, 0.0, (id, z), "walk");
+        g.node(base + 1, 20.0, 0.0, (id, z), "walk");
+        g.edge(base, base + 1, json!({}));
+        let glb = format!("3d/{i}.glb");
+        manifest_floors.push(json!({
+            "level_id": id,
+            "ordinal": ord,
+            "short_name": short,
+            "name": { "ja": short, "en": short },
+            "z_m": z,
+            "glb_path": glb,
+        }));
+        blobs.push((glb, fake_glb(64, i as u8)));
+    }
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-mezz-gap",
+            "name": { "ja": "模擬欠番中階", "en": "Simulated Gap Mezzanine" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": manifest_floors,
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic gap and label hygiene fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs,
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let [lon, lat] = to_lon_lat(&pkg, 10.0, 0.0);
+
+    for (cl_floor, expected) in [
+        (-3, Some("level-b3f")),
+        (-2, None), // Missing B2F must NOT silently collapse onto B3F!
+        (-1, Some("level-b1f")), // "GM" is NOT a mezzanine.
+        (0, Some("level-1f")),   // "Main" is NOT a mezzanine.
+        (1, Some("level-2f")),   // Skips "中2F"; "Mall" is NOT a mezzanine.
+        (2, Some("level-3f")),   // Skips "中2F" and "2.5F"; "Metro" is NOT a mezzanine.
+        (3, Some("level-4f")),
+        (4, None),
+    ] {
+        let fix = AppleIndoorFix { timestamp_ms: 1_000, lon, lat, horizontal_accuracy_m: 3.0, floor_level: Some(cl_floor), course_deg: None };
+        let obs = AppleIndoorProvider.decode(&pkg, &fix).unwrap();
+        assert_eq!(obs.level_id.as_deref(), expected, "CLFloor.level={cl_floor} mapped to {:?}", obs.level_id);
+    }
+}

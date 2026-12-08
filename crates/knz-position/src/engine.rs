@@ -378,6 +378,9 @@ pub struct PositionEngine {
     heading_filter: HeadingFilter,
     corridor_run: CorridorRun,
     exit_axis_steps_left: u8,
+    /// True once the authored connector exit bearing has been applied for the
+    /// current floor transition (prevents commit-time fallback double-application).
+    exit_bearing_applied: bool,
     /// Last vertical connector edge traversed by the leading hypothesis.
     last_connector_edge: Option<EdgeIdx>,
     /// Authored connector exit bearing armed on floor arrival for the first exit step.
@@ -453,6 +456,7 @@ impl PositionEngine {
             heading_filter: HeadingFilter::new(config.declination_deg),
             corridor_run: CorridorRun::default(),
             exit_axis_steps_left: 0,
+            exit_bearing_applied: false,
             last_connector_edge: None,
             pending_exit_bearing_deg: None,
             walked_since_fix_m: 0.0,
@@ -615,8 +619,7 @@ impl PositionEngine {
         self.heading_filter.reset();
         self.corridor_run = CorridorRun::default();
         self.exit_axis_steps_left = 0;
-        self.last_connector_edge = None;
-        self.pending_exit_bearing_deg = None;
+        self.clear_connector_state();
         self.baro.reset();
         self.baro_ref = None;
         self.baro_ref_provisional = false;
@@ -794,8 +797,7 @@ impl PositionEngine {
         self.zone_ambiguous = false;
         self.corridor_run = CorridorRun::default();
         self.exit_axis_steps_left = 0;
-        self.last_connector_edge = None;
-        self.pending_exit_bearing_deg = None;
+        self.clear_connector_state();
         self.baro_ref_provisional = false;
         self.baro_drift_suppressed = false;
         self.baro_ref_confirm_count = 0;
@@ -882,21 +884,20 @@ impl PositionEngine {
             // Fall back per kind to one representative graph node per storey so
             // packages exporting only Gate POIs still offer platform picks
             // without flooding the picker with every unnamed platform node.
-            let mut seen = [0u64; 2];
+            let n_groups = levels.groups().len();
+            let mut seen = vec![0u8; n_groups * 2];
             for node in 0..graph.node_count() as NodeIdx {
-                let (kind, slot) = match graph.node_kind(node) {
+                let (kind, offset) = match graph.node_kind(node) {
                     NodeKind::Platform if !has_platform_poi => (QuickPickKind::Platform, 0),
-                    NodeKind::Gate if !has_gate_poi => (QuickPickKind::Gate, 1),
+                    NodeKind::Gate if !has_gate_poi => (QuickPickKind::Gate, n_groups),
                     _ => continue,
                 };
                 let level = levels.get(graph.node_level(node));
-                if level.group < 64 {
-                    let bit = 1u64 << level.group;
-                    if seen[slot] & bit != 0 {
-                        continue;
-                    }
-                    seen[slot] |= bit;
+                let slot = offset + level.group as usize;
+                if seen[slot] != 0 {
+                    continue;
                 }
+                seen[slot] = 1;
                 picks.push(QuickPick {
                     kind,
                     node_id: graph.node_id(node),
@@ -1094,6 +1095,7 @@ impl PositionEngine {
             }
             let node = best_node.ok_or(PositionError::NoNodeNearby)?;
             self.hmm.reset_spread(c, node, self.config.manual_sigma_m);
+            self.clear_connector_state();
             self.force_relocated = true;
             self.reported_mode = None;
             self.challenger_ticks = 0;
@@ -1512,7 +1514,7 @@ impl PositionEngine {
                 }
                 self.last_baro_hmm_ms = Some(sample.timestamp_ms);
                 self.last_fast_baro_hmm_ms = Some(sample.timestamp_ms);
-                self.update_floor_lock(sample.timestamp_ms, out.transition_confirmed, false, false);
+                self.update_floor_lock(sample.timestamp_ms, out.transition_confirmed, false);
                 self.adapt_drift(sample.timestamp_ms, z, out.raw_hpa, out.filtered_hpa);
             } else if !self.baro_drift_suppressed {
                 self.last_baro_hmm_ms = Some(sample.timestamp_ms);
@@ -1546,7 +1548,7 @@ impl PositionEngine {
                 let c = ctx(&self.pkg, &self.topo, &self.gate);
                 if self.hmm.release_cab_at_intermediate(c) {
                     self.hmm_version = self.hmm_version.wrapping_add(1);
-                    self.update_floor_lock(sample.timestamp_ms, true, false, false);
+                    self.update_floor_lock(sample.timestamp_ms, true, false);
                     hmm_updated = true;
                 }
             }
@@ -1603,14 +1605,18 @@ impl PositionEngine {
                 if exited_connector {
                     self.walked_since_fix_m = 0.0;
                 }
-                let authored = self
-                    .pending_exit_bearing_deg
-                    .take()
-                    .or_else(|| exited_connector.then(|| prev_locked.and_then(|prev| self.connector_exit_bearing(prev, now_group))).flatten());
+                let authored = self.pending_exit_bearing_deg.take().or_else(|| {
+                    (exited_connector && !self.exit_bearing_applied)
+                        .then(|| prev_locked.and_then(|prev| self.connector_exit_bearing(prev, now_group)))
+                        .flatten()
+                });
                 if let Some(bearing) = authored {
                     self.heading_filter.observe_exit_axis(bearing);
                     self.exit_axis_steps_left = self.exit_axis_steps_left.saturating_sub(1);
                     self.last_connector_edge = None;
+                    if exited_connector {
+                        self.exit_bearing_applied = true;
+                    }
                     applied_authored_exit = true;
                 }
             }
@@ -1628,7 +1634,7 @@ impl PositionEngine {
 
         self.maybe_expire_provisional_baro(step.timestamp_ms);
         self.update_corridor_alignment(applied_authored_exit);
-        self.update_floor_lock(step.timestamp_ms, false, false, applied_authored_exit);
+        self.update_floor_lock(step.timestamp_ms, false, false);
         let vz_hint = self.vertical.estimate_vz(step.timestamp_ms);
         let vinfo = self.beam_vertical_info(self.baro_height(step.timestamp_ms), vz_hint);
         self.vertical.update(step.timestamp_ms, None, false, false, &vinfo);
@@ -1637,10 +1643,28 @@ impl PositionEngine {
     }
 
     #[inline]
+    fn clear_connector_state(&mut self) {
+        self.last_connector_edge = None;
+        self.pending_exit_bearing_deg = None;
+        self.exit_bearing_applied = false;
+    }
+
+    #[inline]
     fn track_connector_edge(&mut self) {
         if let Some(top) = self.hmm.hypotheses().first() {
             if self.pkg.graph().edge(top.edge).connector.is_some() && (top.in_cab || self.topo.motion(top.edge).vertical()) {
+                if self.last_connector_edge != Some(top.edge) {
+                    self.exit_bearing_applied = false;
+                    self.pending_exit_bearing_deg = None;
+                }
                 self.last_connector_edge = Some(top.edge);
+            } else if !top.in_cab
+                && self.topo.motion(top.edge) == Motion::Flat
+                && self.locked.is_some_and(|g| g == ctx(&self.pkg, &self.topo, &self.gate).group(top.edge, top.t))
+            {
+                // Abandoned climb: leading hypothesis returned to flat floor on the locked storey.
+                self.last_connector_edge = None;
+                self.exit_bearing_applied = false;
             }
         }
     }
@@ -1735,7 +1759,7 @@ impl PositionEngine {
         }
     }
 
-    fn update_floor_lock(&mut self, now_ms: i64, baro_confirmed: bool, from_radio: bool, authored_exit_applied: bool) {
+    fn update_floor_lock(&mut self, now_ms: i64, baro_confirmed: bool, from_radio: bool) {
         // Settled-mass floor lock (`F-1`): mid-connector and intermediate-stop
         // cab hypotheses never commit a storey.
         let Some((cand_group, cand_mass, cand_z)) = self.summary(None).and_then(|s| s.best_settled) else {
@@ -1791,12 +1815,13 @@ impl PositionEngine {
                 _ => 1,
             };
             if count >= needed {
-                let exit_bearing = if !from_radio && !authored_exit_applied { self.connector_exit_bearing(locked, cand_group) } else { None };
+                let exit_bearing = if !from_radio && !self.exit_bearing_applied { self.connector_exit_bearing(locked, cand_group) } else { None };
                 self.commit_floor(cand_group, now_ms);
                 self.stats.floor_switches += 1;
                 self.exit_axis_steps_left = 3;
                 self.last_connector_edge = None;
                 self.pending_exit_bearing_deg = exit_bearing;
+                self.exit_bearing_applied = false;
                 self.suggested_group = None;
                 self.climb_bearing_deg = None;
                 self.post_climb_turned = false;
@@ -2129,6 +2154,7 @@ impl PositionEngine {
                     self.reported_mode = None;
                     self.challenger_ticks = 0;
                     self.corridor_run = CorridorRun::default();
+                    self.clear_connector_state();
                     self.hmm_version = self.hmm_version.wrapping_add(1);
                     if self.baro_ref.is_none() || self.baro_ref_provisional {
                         if let Some(new_group) = obs_group {
@@ -2158,7 +2184,7 @@ impl PositionEngine {
             let telemetry = RadioTelemetry { source: obs.source, verdict, mahalanobis_d2: d2 };
             return Some(self.emit(mask, obs.timestamp_ms, Tier::Sensor, Some(telemetry)));
         }
-        self.update_floor_lock(obs.timestamp_ms, false, true, false);
+        self.update_floor_lock(obs.timestamp_ms, false, true);
         self.update_suggested_group(obs.timestamp_ms);
         let telemetry = RadioTelemetry { source: obs.source, verdict, mahalanobis_d2: d2 };
         Some(self.emit(mask, obs.timestamp_ms, Tier::Radio, Some(telemetry)))

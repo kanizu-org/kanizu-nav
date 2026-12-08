@@ -605,4 +605,78 @@ fn connector_exit_bearing_relocks_gyro_yaw_on_first_step() {
         offset_after_down.abs() < 12.0,
         "1st exit step on reversed ride with start_bearing_deg=180° must pull -30° offset close to 0°, got {offset_after_down}"
     );
+
+    // S1 regression: when the exit step runs BEFORE barometer floor-lock commits,
+    // the later barometer commit must not re-arm `pending_exit_bearing_deg` and
+    // apply the exit bearing a second time on a subsequent step in a turned direction.
+    let mut engine_early = PositionEngine::new(pkg.clone(), EngineConfig { floor_switch_ticks: 3, ..EngineConfig::default() });
+    for k in 0..10 {
+        engine_early.on_barometer(&mask, BaroSample { timestamp_ms: k * 200, pressure_hpa: p_1f });
+    }
+    engine_early.pin_node(&mask, sim::node(&pkg, 2), 2_000);
+    engine_early.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 2_200,
+            step_length_m: 0.5,
+            heading_deg: 35.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(0.0),
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    // Slowly ascend to 2F (avoiding fast-wave quarantine so `baro_confirmed` stays false
+    // and `floor_switch_ticks = 3` holds `locked == 1F` until 3 settled baro updates).
+    let mut te = 2_400;
+    for k in 1..=90 {
+        let p = p_1f + (p_2f - p_1f) * (k as f32 / 90.0);
+        engine_early.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p });
+        te += 200;
+    }
+    assert_eq!(engine_early.estimate().unwrap().level_id, LEVEL_1F.0, "floor lock must still be 1F before 3 settled ticks");
+    // Step out of the elevator facing East (90°): applies exit bearing once before floor lock commits.
+    engine_early.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: te + 200,
+            step_length_m: 0.7,
+            heading_deg: 125.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(90.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_once = engine_early.heading_filter().offset_deg();
+    assert!(offset_once.abs() < 12.0, "early exit step must apply exit bearing: {offset_once}");
+    // Now feed barometer plateau ticks so floor lock commits 2F later.
+    te += 400;
+    for _ in 0..25 {
+        engine_early.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p_2f });
+        te += 200;
+    }
+    assert_eq!(engine_early.estimate().unwrap().level_id, LEVEL_2F.0);
+    // User turns North (0°) and takes a step: if exit bearing (90°) had been re-armed
+    // on commit, it would pull offset toward +90° (or shift it sharply away from `offset_once`).
+    engine_early.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: te + 200,
+            step_length_m: 0.7,
+            heading_deg: 0.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(0.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_after_turn = engine_early.heading_filter().offset_deg();
+    assert!(
+        (offset_after_turn - offset_once).abs() < 10.0,
+        "barometer commit after early exit step must not re-apply exit bearing: before={offset_once}, after={offset_after_turn}"
+    );
 }
