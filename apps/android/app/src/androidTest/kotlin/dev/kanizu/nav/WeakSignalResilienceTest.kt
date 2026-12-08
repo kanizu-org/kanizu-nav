@@ -38,7 +38,9 @@ import kotlin.math.hypot
  *    blackout -> zero erratic wall-jumping or reroute thrashing, smooth PDR continuity, and
  *    clean transition to `stale == true` (`KNZ_POSITION_STALE`).
  * 2. Severe magnetic interference (`120–200 µT` spikes + `SENSOR_STATUS_UNRELIABLE`) ->
- *    `MAG-VETO` holds heading stable without wild spin and recovers smoothly after 3+ clean
+ *    `MAG-VETO` holds heading stable without wild spin, indoor gyro mode (`yaw_rel_deg` present)
+ *    stays immune to magnetometer pull even after clean `~45 µT` return, and magnetometer-only
+ *    fallback mode (`yaw_rel_deg` omitted) latches during spikes and recovers after 3+ clean
  *    `~45 µT` readings.
  * 3. 100% offline / zero-network survival across station open, 2D/3D render, search, routing,
  *    active nav, and anchor resolution.
@@ -252,14 +254,14 @@ class WeakSignalResilienceTest {
                         prevHeading = h
                     }
 
+                    // Part A (Indoor Gyro Mode — `yaw_rel_deg` present):
                     // Return to normal earth magnetic field (~45 uT) while holding gyro `yaw_rel_deg`
-                    // FIXED at 4.0° and introducing a +35° magnetometer discrepancy (`targetMag`).
-                    // Steps 1..2 remain vetoed; once 3+ clean samples clear MAG-VETO (and >= 5 s
-                    // LOCKED_MAG_INTERVAL_MS elapses), the magnetometer Kalman update MUST pull heading
-                    // toward `targetMag` despite zero gyro rotation — proving genuine un-latch!
+                    // FIXED at 4.0° indoors and introducing a +35° magnetometer discrepancy (`targetMag`).
+                    // Per PR-P4b, periodic magnetometer fusion is disabled indoors in gyro mode to
+                    // eliminate 1500 V DC traction deflections, so heading MUST stay locked rock-solid
+                    // at `heldHeading` instead of getting dragged toward indoor `targetMag`.
                     val heldHeading = prevHeading
                     val targetMag = (heldHeading + 35.0) % 360.0
-                    val initialGap = angularDiffDeg(heldHeading, targetMag)
                     var recoveredHeading = heldHeading
                     for (k in 1..6) {
                         tMs += 2_000L
@@ -270,18 +272,99 @@ class WeakSignalResilienceTest {
                             ),
                         )
                         val h = requireNotNull(res.estimate?.headingDeg)
-                        assertTrue("heading recovery step $k must stay finite", h.isFinite())
-                        if (k <= 2) {
-                            assertTrue(
-                                "step $k (< 3 clean samples) must stay vetoed without jumping toward targetMag (h=$h, held=$heldHeading)",
-                                angularDiffDeg(h, heldHeading) < 3.0,
-                            )
-                        }
+                        assertTrue("indoor gyro step $k must stay finite", h.isFinite())
+                        assertTrue(
+                            "indoor gyro mode must remain immune to indoor magnetometer pull on step $k (h=$h, held=$heldHeading, targetMag=$targetMag)",
+                            angularDiffDeg(h, heldHeading) < 3.0,
+                        )
                         recoveredHeading = h
                     }
-                    val finalGap = angularDiffDeg(recoveredHeading, targetMag)
                     assertTrue(
-                        "after 3+ clean 45 uT readings, MAG-VETO must un-latch and magnetometer must pull heading toward $targetMag (held=$heldHeading, recovered=$recoveredHeading, initialGap=$initialGap, finalGap=$finalGap)",
+                        "indoor gyro mode must stay locked rock-solid at heldHeading after clean 45 uT return (held=$heldHeading, recovered=$recoveredHeading, targetMag=$targetMag)",
+                        angularDiffDeg(recoveredHeading, heldHeading) < 3.0,
+                    )
+                }
+
+                // Part B (Magnetometer-Only Fallback Mode — omit `yaw_rel_deg`):
+                // On a clean session without gyro yaw, verify MAG-VETO latches during severe
+                // 120–190 uT interference (holding heading steady instead of snapping to 260°),
+                // stays vetoed for clean steps 1..2, and un-latches after 3+ clean 45 uT readings
+                // so magnetometer genuinely pulls heading toward `targetMag`.
+                KnzSession(pkg).use { magOnlySession ->
+                    var tMs = 1_800_000_000_000L
+                    magOnlySession.call("position.pin", """{"at":{"poi_id":"poi-entrance-sw"},"timestamp_ms":$tMs}""")
+
+                    // Seed baseline heading at 45 uT (heading_deg = 90.0, no yaw_rel_deg).
+                    var magBaselineHeading = 90.0
+                    for (k in 0 until 3) {
+                        tMs += 600L
+                        val res = KnzJson.decodeFromString<PositionResult>(
+                            magOnlySession.call(
+                                "position.sensors",
+                                """{"steps":[{"timestamp_ms":$tMs,"step_length_m":0.7,"heading_deg":90.0,"heading_accuracy_deg":15.0,"mag_field_ut":45.0}]}""",
+                            ),
+                        )
+                        magBaselineHeading = requireNotNull(res.estimate?.headingDeg) { "mag-only baseline heading must be present" }
+                    }
+                    assertTrue(
+                        "mag-only baseline heading ($magBaselineHeading) should lock near 90 deg",
+                        angularDiffDeg(magBaselineHeading, 90.0) < 25.0,
+                    )
+
+                    // Inject severe 120 / 160 / 190 uT spikes pointing 260° (no yaw_rel_deg):
+                    // MAG-VETO must latch and hold heading steady without snapping toward 260°.
+                    val magOnlySpikesUt = listOf(120.0, 160.0, 190.0)
+                    var magOnlyPrevHeading = magBaselineHeading
+                    for (magUt in magOnlySpikesUt) {
+                        tMs += 600L
+                        val res = KnzJson.decodeFromString<PositionResult>(
+                            magOnlySession.call(
+                                "position.sensors",
+                                """{"steps":[{"timestamp_ms":$tMs,"step_length_m":0.7,"heading_deg":260.0,"heading_accuracy_deg":$unreliableAcc,"mag_field_ut":$magUt}]}""",
+                            ),
+                        )
+                        val h = requireNotNull(res.estimate?.headingDeg)
+                        val tickDelta = angularDiffDeg(h, magOnlyPrevHeading)
+                        val driftFromBaseline = angularDiffDeg(h, magBaselineHeading)
+                        assertTrue(
+                            "mag-only MAG-VETO must hold heading steady on ${magUt}uT spike (tickDelta=$tickDelta, h=$h)",
+                            tickDelta < 3.0,
+                        )
+                        assertTrue(
+                            "mag-only MAG-VETO must not snap toward garbage 260 deg mag (drift=$driftFromBaseline, h=$h)",
+                            driftFromBaseline < 3.0,
+                        )
+                        magOnlyPrevHeading = h
+                    }
+
+                    // Send 6 clean 45 uT readings at targetMag = (held + 35.0) % 360.0:
+                    // Steps 1..2 stay vetoed (< 3 deg change); after 3+ clean readings MAG-VETO
+                    // un-latches and heading genuinely pulls toward targetMag.
+                    val magOnlyHeld = magOnlyPrevHeading
+                    val magOnlyTarget = (magOnlyHeld + 35.0) % 360.0
+                    val initialGap = angularDiffDeg(magOnlyHeld, magOnlyTarget)
+                    var magOnlyRecovered = magOnlyHeld
+                    for (k in 1..6) {
+                        tMs += 2_000L
+                        val res = KnzJson.decodeFromString<PositionResult>(
+                            magOnlySession.call(
+                                "position.sensors",
+                                """{"steps":[{"timestamp_ms":$tMs,"step_length_m":0.7,"heading_deg":$magOnlyTarget,"heading_accuracy_deg":10.0,"mag_field_ut":45.0}]}""",
+                            ),
+                        )
+                        val h = requireNotNull(res.estimate?.headingDeg)
+                        assertTrue("mag-only recovery step $k must stay finite", h.isFinite())
+                        if (k <= 2) {
+                            assertTrue(
+                                "mag-only step $k (< 3 clean samples) must stay vetoed without jumping toward targetMag (h=$h, held=$magOnlyHeld)",
+                                angularDiffDeg(h, magOnlyHeld) < 3.0,
+                            )
+                        }
+                        magOnlyRecovered = h
+                    }
+                    val finalGap = angularDiffDeg(magOnlyRecovered, magOnlyTarget)
+                    assertTrue(
+                        "after 3+ clean 45 uT readings in mag-only mode, MAG-VETO must un-latch and pull heading toward $magOnlyTarget (held=$magOnlyHeld, recovered=$magOnlyRecovered, initialGap=$initialGap, finalGap=$finalGap)",
                         finalGap < initialGap - 3.0,
                     )
                 }
