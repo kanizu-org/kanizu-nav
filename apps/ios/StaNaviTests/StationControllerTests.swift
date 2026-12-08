@@ -1354,7 +1354,7 @@ final class StationControllerTests: XCTestCase {
         controller.directions(to: cafe)
         controller.startNav()
         controller.setPlaying(false)
-        XCTAssertEqual(navigation?.walk.progressM, 0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), 0, accuracy: 1e-9)
 
         let liveHeading = 123.0
         session.estimateHeadingDeg = liveHeading
