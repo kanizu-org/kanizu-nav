@@ -31,6 +31,7 @@ class SideloadStore(private val root: File) {
         val active: String,
         val previous: String? = null,
         val sourceStamp: String? = null,
+        val rejectedStamp: String? = null,
         val updatedAtMs: Long = 0L,
     )
 
@@ -79,7 +80,9 @@ class SideloadStore(private val root: File) {
     ): InstallResult {
         val dir = stationDir(stationKey).apply { mkdirs() }
         val existing = readPointer(stationKey)
-        if (existing != null && sourceStamp != null && existing.sourceStamp == sourceStamp) {
+        if (existing != null && sourceStamp != null &&
+            (existing.sourceStamp == sourceStamp || existing.rejectedStamp == sourceStamp)
+        ) {
             val activeFile = bundleFile(stationKey, existing.active)
             if (activeFile.isFile) {
                 return InstallResult(existing.active, activeFile, existing, reused = true)
@@ -107,6 +110,7 @@ class SideloadStore(private val root: File) {
                 active = hash,
                 previous = nextPrevious,
                 sourceStamp = sourceStamp,
+                rejectedStamp = null,
                 updatedAtMs = nowMs,
             )
             writePointerAtomically(dir, pointer)
@@ -141,6 +145,7 @@ class SideloadStore(private val root: File) {
                     active = prevHash,
                     previous = null,
                     sourceStamp = null,
+                    rejectedStamp = pointer.sourceStamp,
                     updatedAtMs = System.currentTimeMillis(),
                 )
                 writePointerAtomically(stationDir(stationKey), rolledPointer)

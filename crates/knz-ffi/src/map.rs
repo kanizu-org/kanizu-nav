@@ -1067,6 +1067,7 @@ impl Map {
     /// consumed).
     fn upload_stage0_plans(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Result<(), ApiError> {
         let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+        let has_shell_source = has_imdf || self.package.context_plan_path().is_some();
         let active = self.scene.active_floor();
         let mut need_rebuild_active = false;
         let mut need_rebuild_shell = false;
@@ -1075,7 +1076,7 @@ impl Map {
             gpu.validated(|| {
                 renderer.install_plan_shell(gpu, shell);
             })?;
-        } else if has_imdf && !renderer.has_plan_shell() {
+        } else if has_shell_source && !renderer.has_plan_shell() {
             need_rebuild_shell = true;
         }
 
@@ -1333,8 +1334,9 @@ impl Map {
     fn install_wasm_stepper(&mut self, renderer: Renderer) {
         let floor_count = self.scene.assets().floors.len();
         let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+        let has_shell_source = has_imdf || self.package.context_plan_path().is_some();
         let manifest = self.package.manifest();
-        let shell_pending = has_imdf && !renderer.has_plan_shell();
+        let shell_pending = has_shell_source && !renderer.has_plan_shell();
         let stage1_plans: Vec<usize> = if has_imdf { (0..floor_count).filter(|&f| !renderer.has_plan(f)).collect() } else { Vec::new() };
         let stage2_floors: Vec<usize> = (0..floor_count).collect();
         let circulation_pending =
@@ -2286,7 +2288,10 @@ impl Map {
     #[inline(never)]
     fn set_backend_call(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         if let Some(gles) = Self::parse_backend_pref(payload, false)? {
-            self.prefer_gles = gles;
+            if gles != self.prefer_gles {
+                self.prefer_gles = gles;
+                self.drop_gpu();
+            }
         }
         Ok(json!({
             "prefer_gles": self.prefer_gles,
@@ -2893,7 +2898,8 @@ fn run_native_progressive_worker(
     }
 
     // ── Stage 1: Remaining 2D plans (strictly before any Stage 2 GLB decode) ──
-    if has_imdf && !floors.is_empty() {
+    let has_shell_source = has_imdf || package.context_plan_path().is_some();
+    if has_shell_source && !floors.is_empty() {
         // If shell was still not uploaded (e.g., suspended attach after device loss), build it now.
         if !shell_uploaded {
             let active = priority.active_floor.load(Ordering::Relaxed).min(floors.len() - 1);
@@ -2940,7 +2946,7 @@ fn run_native_progressive_worker(
         }
 
         let uploaded_count = (0..floors.len()).filter(|&f| is_plan_uploaded(uploaded_plans_mask, f)).count();
-        if uploaded_count < floors.len() {
+        if has_imdf && uploaded_count < floors.len() {
             let skip_floor = (0..floors.len()).find(|&f| is_plan_uploaded(uploaded_plans_mask, f));
             if let Ok(remaining) = build_remaining_plans(package, &floors, skip_floor) {
                 for (f, plan) in remaining {

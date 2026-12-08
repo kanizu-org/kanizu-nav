@@ -169,10 +169,29 @@ final class SideloadStoreTests: XCTestCase {
         let ptrAfter = store.readPointer(for: "demo.knznav")
         XCTAssertEqual(ptrAfter?.active, r1.hash)
         XCTAssertNil(ptrAfter?.previous)
+        XCTAssertEqual(ptrAfter?.rejectedStamp, "s2")
+
+        // Re-opening the same bad source stamp short-circuits cleanly to healthy v1 with zero re-install.
+        var validateCalls = 0
+        let skippedBad = try store.install(stationKey: "demo.knznav", source: v2, sourceStamp: "s2") { url in
+            validateCalls += 1
+            try SideloadStore.validateZipManifest(at: url)
+        }
+        XCTAssertTrue(skippedBad.reused)
+        XCTAssertEqual(skippedBad.hash, r1.hash)
+        XCTAssertEqual(validateCalls, 0)
 
         let reopened = try store.openWithRollback(stationKey: "demo.knznav") { $0.deletingPathExtension().lastPathComponent }
         XCTAssertFalse(reopened.rolledBack)
         XCTAssertEqual(reopened.hash, r1.hash)
+
+        // A new fixed bundle with a new source stamp installs normally and clears rejectedStamp.
+        let v3 = try makeBundle(name: "rb3.knznav", manifest: #"{"v":3}"#, payload: "fixed-3")
+        let r3 = try store.install(stationKey: "demo.knznav", source: v3, sourceStamp: "s3")
+        XCTAssertFalse(r3.reused)
+        XCTAssertEqual(r3.pointer.active, r3.hash)
+        XCTAssertEqual(r3.pointer.previous, r1.hash)
+        XCTAssertNil(r3.pointer.rejectedStamp)
     }
 
     func testDeferredGcPreservesActivePreviousAndInUseHashes() throws {
@@ -231,10 +250,20 @@ final class SideloadStoreTests: XCTestCase {
         XCTAssertEqual(ThermalTier.critical.cappedScale(for: 3.0), 1.25, accuracy: 0.001)
         XCTAssertEqual(ThermalTier.nominal.cappedScale(for: 2.0), 2.0, accuracy: 0.001)
 
-        // CADisplayLink pacing: SLOW -> 30 Hz, FULL -> 60 Hz, Critical -> 20-30 Hz.
-        let full = ThermalTier.nominal.frameRateRange(for: .full)
-        XCTAssertEqual(full.maximum, 60)
-        XCTAssertEqual(full.preferred, 60)
+        // CADisplayLink pacing: Nominal FULL preserves 120 Hz ProMotion, Fair/Serious FULL caps at 60 Hz,
+        // Critical FULL caps at 30 Hz, SLOW -> 30 Hz, Critical SLOW -> 20-30 Hz.
+        let fullNominal = ThermalTier.nominal.frameRateRange(for: .full)
+        XCTAssertEqual(fullNominal.maximum, 120)
+        XCTAssertEqual(fullNominal.preferred, 120)
+        let fullFair = ThermalTier.fair.frameRateRange(for: .full)
+        XCTAssertEqual(fullFair.maximum, 60)
+        XCTAssertEqual(fullFair.preferred, 60)
+        let fullSerious = ThermalTier.serious.frameRateRange(for: .full)
+        XCTAssertEqual(fullSerious.maximum, 60)
+        XCTAssertEqual(fullSerious.preferred, 60)
+        let fullCritical = ThermalTier.critical.frameRateRange(for: .full)
+        XCTAssertEqual(fullCritical.maximum, 30)
+        XCTAssertEqual(fullCritical.preferred, 30)
         let slow = ThermalTier.nominal.frameRateRange(for: .slow)
         XCTAssertEqual(slow.maximum, 30)
         XCTAssertEqual(slow.preferred, 30)

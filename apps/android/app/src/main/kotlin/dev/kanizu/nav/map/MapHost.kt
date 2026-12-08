@@ -47,9 +47,9 @@ class MapHost : SurfaceHolder.Callback {
     @Volatile private var thermalTier = ThermalLadder.TIER_NOMINAL
     @Volatile private var appliedFrameRate = -1f
 
-    // UI thread
+    // UI thread (surface is also read from the render thread for Surface.setFrameRate)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var surface: Surface? = null
+    @Volatile private var surface: Surface? = null
     private var widthPx = 0
     private var heightPx = 0
     private var viewWidthPx = 0
@@ -137,12 +137,8 @@ class MapHost : SurfaceHolder.Callback {
     /** Updates the native view size in physical display pixels so scaled backing stores keep exact dp coordinates. UI thread. */
     fun setViewSizePx(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
-        val changed = viewWidthPx != width || viewHeightPx != height
         viewWidthPx = width
         viewHeightPx = height
-        if (changed && attached && widthPx > 0 && heightPx > 0) {
-            updateViewport()
-        }
     }
 
     /**
@@ -364,7 +360,7 @@ class MapHost : SurfaceHolder.Callback {
         if (viewWidthPx > 0 && widthPx > 0) {
             return ((widthPx.toFloat() / viewWidthPx.toFloat()) * native).coerceIn(0.5f, native)
         }
-        return native.coerceAtMost(renderScaleCap)
+        return native
     }
 
     private fun viewport() = Viewport(widthPx, heightPx, effectiveScale(), padding[0], padding[1], padding[2], padding[3])
@@ -373,7 +369,11 @@ class MapHost : SurfaceHolder.Callback {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         val targetHz = when (pacing) {
             MapFrame.PACING_SLOW -> 30f
-            MapFrame.PACING_FULL -> 60f
+            MapFrame.PACING_FULL -> when (thermalTier) {
+                ThermalLadder.TIER_NOMINAL -> 0f
+                ThermalLadder.TIER_CRITICAL -> 30f
+                else -> 60f
+            }
             else -> 0f
         }
         if (targetHz == appliedFrameRate) return

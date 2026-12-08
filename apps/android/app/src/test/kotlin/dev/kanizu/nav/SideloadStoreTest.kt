@@ -102,14 +102,33 @@ class SideloadStoreTest {
         assertEquals(r1.hash, opened.hash)
         assertEquals(r1.hash, opened.value)
 
-        // Rollback pointer is persisted so subsequent opens go directly to v1.
+        // Rollback pointer is persisted with rejectedStamp so subsequent opens go directly to v1.
         val ptrAfter = store.readPointer("demo.knznav")
         assertEquals(r1.hash, ptrAfter?.active)
         assertNull(ptrAfter?.previous)
+        assertEquals("s2", ptrAfter?.rejectedStamp)
+
+        // Re-opening the same bad source stamp short-circuits cleanly to healthy v1 with zero re-install.
+        var validateCalls = 0
+        val skippedBad = store.install("demo.knznav", v2, sourceStamp = "s2") {
+            validateCalls++
+            SideloadStore.validateZipManifest(it)
+        }
+        assertTrue(skippedBad.reused)
+        assertEquals(r1.hash, skippedBad.hash)
+        assertEquals(0, validateCalls)
 
         val reopen = store.openWithRollback("demo.knznav") { it.nameWithoutExtension }
         assertFalse(reopen.rolledBack)
         assertEquals(r1.hash, reopen.hash)
+
+        // A new fixed bundle with a new source stamp installs normally and clears rejectedStamp.
+        val v3 = makeBundle("rb_v3.knznav", """{"station_id":"demo-central","v":3}""", "fixed-v3")
+        val r3 = store.install("demo.knznav", v3, sourceStamp = "s3")
+        assertFalse(r3.reused)
+        assertEquals(r3.hash, r3.pointer.active)
+        assertEquals(r1.hash, r3.pointer.previous)
+        assertNull(r3.pointer.rejectedStamp)
     }
 
     @Test

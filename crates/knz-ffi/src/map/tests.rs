@@ -672,8 +672,52 @@ fn device_lost_and_recover_preserve_camera_floor_route_and_theme() {
     assert!(map.scene().route().is_some());
     assert!((map.camera_azimuth_rad() - 0.75).abs() < 1e-4);
 
-    // `map.set_backend` toggles cleanly back to auto.
-    let back: serde_json::Value = serde_json::from_str(&map.call("map.set_backend", br#"{"backend":"auto"}"#).unwrap()).unwrap();
-    assert_eq!(back["prefer_gles"], false);
-    assert!(!map.prefer_gles());
+    // `map.set_backend` drops any live GPU when flipping backend, and leaves it intact when unchanged.
+    if let Some(gpu3) = gpu(&GpuOptions::default()) {
+        map.install_gpu(gpu3, None);
+        assert!(map.gpu().is_some());
+        let same: serde_json::Value = serde_json::from_str(&map.call("map.set_backend", br#"{"backend":"gles"}"#).unwrap()).unwrap();
+        assert_eq!(same["prefer_gles"], true);
+        assert!(map.gpu().is_some(), "unchanged backend must keep live GPU");
+
+        let flipped: serde_json::Value = serde_json::from_str(&map.call("map.set_backend", br#"{"backend":"auto"}"#).unwrap()).unwrap();
+        assert_eq!(flipped["prefer_gles"], false);
+        assert!(!map.prefer_gles());
+        assert!(map.gpu().is_none(), "flipping backend must drop live GPU so next attach uses the new instance");
+    } else {
+        let back: serde_json::Value = serde_json::from_str(&map.call("map.set_backend", br#"{"backend":"auto"}"#).unwrap()).unwrap();
+        assert_eq!(back["prefer_gles"], false);
+        assert!(!map.prefer_gles());
+    }
+}
+
+#[test]
+fn recover_reuploads_context_ground_and_underlay() {
+    let _guard = serial();
+    let Some(gpu1) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions { ground: true, ..StationOptions::v1_2() });
+    let mut map = map_of(&package);
+    map.install_gpu(gpu1, None);
+    map.build_renderer(RGBA).expect("initial build");
+    finish_and_settle(&mut map);
+
+    let initial_ground = map.scene().assets().ground_meshes.clone();
+    assert!(!initial_ground.is_empty(), "PR-BG1 context_ground meshes must load initially");
+    assert!(map.renderer.as_ref().is_some_and(Renderer::has_plan_shell), "2D shell + context underlay must load initially");
+    let before = shoot(&mut map, RGBA);
+
+    // Simulate GPU device loss recovery (`map.recover`) and fresh GPU attach.
+    map.call("map.recover", b"").unwrap();
+    assert!(map.gpu().is_none());
+    assert!(map.scene().assets().ground_meshes.is_empty(), "drop_gpu resets ground_meshes cleanly");
+
+    let gpu2 = gpu(&GpuOptions::default()).expect("fresh GPU after recovery");
+    map.install_gpu(gpu2, None);
+    map.build_renderer(RGBA).expect("rebuilt renderer after recover");
+    finish_and_settle(&mut map);
+
+    assert_eq!(map.scene().assets().ground_meshes.len(), initial_ground.len(), "PR-BG1 context_ground meshes must re-upload completely after map.recover");
+    assert!(map.renderer.as_ref().is_some_and(Renderer::has_plan_shell), "2D shell + context underlay must re-upload after map.recover");
+    let after = shoot(&mut map, RGBA);
+    assert_eq!(before, after, "context_ground and 2D underlay pixels must match after map.recover");
 }

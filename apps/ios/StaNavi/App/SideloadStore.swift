@@ -19,7 +19,16 @@ final class SideloadStore: @unchecked Sendable {
         let active: String
         let previous: String?
         let sourceStamp: String?
+        let rejectedStamp: String?
         let updatedAtMs: Int64
+
+        init(active: String, previous: String?, sourceStamp: String?, rejectedStamp: String? = nil, updatedAtMs: Int64) {
+            self.active = active
+            self.previous = previous
+            self.sourceStamp = sourceStamp
+            self.rejectedStamp = rejectedStamp
+            self.updatedAtMs = updatedAtMs
+        }
     }
 
     struct InstallResult: Equatable {
@@ -105,7 +114,7 @@ final class SideloadStore: @unchecked Sendable {
 
         let stamp = sourceStamp ?? Self.fileStamp(of: source, fileManager: fileManager)
         let existing = readPointer(for: stationKey)
-        if let existing, let stamp, existing.sourceStamp == stamp {
+        if let existing, let stamp, existing.sourceStamp == stamp || existing.rejectedStamp == stamp {
             let activeURL = bundleURL(stationKey: stationKey, hash: existing.active)
             if fileManager.fileExists(atPath: activeURL.path) {
                 return InstallResult(hash: existing.active, url: activeURL, pointer: existing, reused: true)
@@ -130,7 +139,7 @@ final class SideloadStore: @unchecked Sendable {
         } else {
             nextPrevious = nil
         }
-        let pointer = Pointer(active: hash, previous: nextPrevious, sourceStamp: stamp, updatedAtMs: nowMs)
+        let pointer = Pointer(active: hash, previous: nextPrevious, sourceStamp: stamp, rejectedStamp: nil, updatedAtMs: nowMs)
         try writePointerAtomically(pointer, in: dir)
         return InstallResult(hash: hash, url: target, pointer: pointer, reused: false)
     }
@@ -159,6 +168,7 @@ final class SideloadStore: @unchecked Sendable {
                     active: prevHash,
                     previous: nil,
                     sourceStamp: nil,
+                    rejectedStamp: pointer.sourceStamp,
                     updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
                 )
                 try writePointerAtomically(rolled, in: stationDir(for: stationKey))

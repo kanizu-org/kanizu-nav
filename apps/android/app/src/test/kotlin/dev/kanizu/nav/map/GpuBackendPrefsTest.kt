@@ -38,6 +38,33 @@ class GpuBackendPrefsTest {
     }
 
     @Test
+    fun transientAttachFailureRequiresTwoFailuresAndResetsOnPresented() {
+        val store = MemoryStore()
+        val prefs = GpuBackendPrefs(store, fingerprint = "v1:fp-transient")
+
+        // A single transient window/validation/unavailable error stays on Vulkan.
+        assertFalse(prefs.recordAttachFailure("surface_unusable"))
+        assertFalse(prefs.preferGles)
+
+        // A healthy presented frame resets the persisted failure counter.
+        val afterRestartBeforePresent = GpuBackendPrefs(store, fingerprint = "v1:fp-transient")
+        afterRestartBeforePresent.recordPresented()
+
+        // After reset, another single transient failure still stays on Vulkan.
+        assertFalse(afterRestartBeforePresent.recordAttachFailure("gpu_validation"))
+        assertFalse(afterRestartBeforePresent.preferGles)
+
+        // A second transient failure (even across restart) trips sticky GLES fallback.
+        val nextLaunch = GpuBackendPrefs(store, fingerprint = "v1:fp-transient")
+        assertTrue(nextLaunch.recordAttachFailure("gpu_unavailable"))
+        assertTrue(nextLaunch.preferGles)
+        assertTrue(GpuBackendPrefs(store, fingerprint = "v1:fp-transient").preferGles)
+
+        // Already on GLES: further failures return false (no redundant retry).
+        assertFalse(nextLaunch.recordAttachFailure("gpu_device_failed"))
+    }
+
+    @Test
     fun repeatedSurfaceLossWithinWindowTripsStickyGles() {
         val store = MemoryStore()
         val prefs = GpuBackendPrefs(store, fingerprint = "v1:fp-b", surfaceLostThreshold = 2, surfaceLostWindowMs = 5_000L)

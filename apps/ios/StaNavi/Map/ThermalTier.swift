@@ -38,12 +38,21 @@ enum ThermalTier: Int, Equatable, CaseIterable {
         min(max(displayScale, 1.0), scaleCap)
     }
 
-    /// Tight `CADisplayLink.preferredFrameRateRange`: `SLOW -> 30 Hz`, `FULL -> 60 Hz`,
-    /// `Critical -> 20-30 Hz`.
+    /// Tight `CADisplayLink.preferredFrameRateRange`:
+    /// - `FULL`: uncapped up to `120 Hz` on ProMotion at `Nominal`; capped at `60 Hz` at `Fair`/`Serious`
+    ///   and `30 Hz` at `Critical`.
+    /// - `SLOW` / Cruise: `30 Hz` (`20-30 Hz` at `Critical`).
     func frameRateRange(for pacing: MapFrame.Pacing) -> CAFrameRateRange {
         switch pacing {
         case .full:
-            return CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            switch self {
+            case .nominal:
+                return CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+            case .fair, .serious:
+                return CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            case .critical:
+                return CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
+            }
         case .slow, .idle:
             if self == .critical {
                 return CAFrameRateRange(minimum: 20, maximum: 30, preferred: 20)

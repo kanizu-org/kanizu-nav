@@ -70,9 +70,19 @@ class MapSurfaceView(
 
     init {
         host.density = density
-        host.onRenderScaleCapChanged = scaleCapObserver
         holder.addCallback(host)
         contentDescription = "駅構内マップ / Station map"
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        density = resources.displayMetrics.density
+        host.density = density
+        renderScaleCap = host.renderScaleCap
+        host.onRenderScaleCapChanged = scaleCapObserver
+        if (width > 0 && height > 0) {
+            applyBackingStoreScale(width, height)
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

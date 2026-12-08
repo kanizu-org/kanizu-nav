@@ -13,6 +13,7 @@ class GpuBackendPrefs(
     private val fingerprint: String,
     private val surfaceLostThreshold: Int = DEFAULT_SURFACE_LOST_THRESHOLD,
     private val surfaceLostWindowMs: Long = DEFAULT_SURFACE_LOST_WINDOW_MS,
+    private val attachFailureThreshold: Int = DEFAULT_ATTACH_FAILURE_THRESHOLD,
 ) {
     interface Store {
         fun getString(key: String): String?
@@ -20,32 +21,60 @@ class GpuBackendPrefs(
         fun remove(key: String)
     }
 
+    private val lock = Any()
     private var recentLosses = 0
     private var windowStartMs = 0L
+    private var hasAttachFailures = false
+
+    init {
+        synchronized(lock) {
+            hasAttachFailures = readAttachFailCountLocked() > 0
+        }
+    }
 
     /** True when sticky OpenGL ES fallback is active for the current app/driver fingerprint. */
     val preferGles: Boolean
-        get() = store.getString(KEY_FALLBACK_FP) == fingerprint
+        get() = synchronized(lock) { store.getString(KEY_FALLBACK_FP) == fingerprint }
 
     /**
-     * Records a surface attach failure. If not already on GLES and [errorCode] indicates a
-     * GPU/driver/surface creation failure, persists sticky GLES fallback and returns `true`
-     * so the host retries immediately on OpenGL ES.
+     * Records a surface attach failure while on Vulkan.
+     *
+     * - `gpu_device_failed` trips sticky OpenGL ES immediately and returns `true` so the host
+     *   retries on GLES without looping.
+     * - Transient/ambiguous attach errors (`surface_unusable`, `gpu_validation`, `gpu_unavailable`)
+     *   increment a persisted failure counter and only trip sticky GLES once the counter reaches
+     *   [attachFailureThreshold] (`>= 2`), preventing a single transient window error from trapping
+     *   users on GLES until the next app or OS update.
      */
-    fun recordAttachFailure(errorCode: String): Boolean {
-        if (preferGles) return false
-        if (errorCode !in RECOVERABLE_ATTACH_ERRORS) return false
-        store.putString(KEY_FALLBACK_FP, fingerprint)
-        recentLosses = 0
-        return true
+    fun recordAttachFailure(errorCode: String): Boolean = synchronized(lock) {
+        if (store.getString(KEY_FALLBACK_FP) == fingerprint) return false
+        when (errorCode) {
+            IMMEDIATE_ATTACH_ERROR -> {
+                persistStickyGlesLocked()
+                true
+            }
+            in TRANSIENT_ATTACH_ERRORS -> {
+                val nextCount = readAttachFailCountLocked() + 1
+                if (nextCount >= attachFailureThreshold) {
+                    persistStickyGlesLocked()
+                    true
+                } else {
+                    store.putString(KEY_ATTACH_FAIL_FP, fingerprint)
+                    store.putString(KEY_ATTACH_FAIL_COUNT, nextCount.toString())
+                    hasAttachFailures = true
+                    false
+                }
+            }
+            else -> false
+        }
     }
 
     /**
      * Records a `KNZ_SURFACE_LOST` frame. Repeated losses within [surfaceLostWindowMs]
      * while on Vulkan trip the sticky GLES fallback and return `true`.
      */
-    fun recordSurfaceLost(nowMs: Long): Boolean {
-        if (preferGles) return false
+    fun recordSurfaceLost(nowMs: Long): Boolean = synchronized(lock) {
+        if (store.getString(KEY_FALLBACK_FP) == fingerprint) return false
         if (recentLosses == 0 || nowMs - windowStartMs > surfaceLostWindowMs) {
             windowStartMs = nowMs
             recentLosses = 1
@@ -53,34 +82,57 @@ class GpuBackendPrefs(
             recentLosses++
         }
         if (recentLosses >= surfaceLostThreshold) {
-            store.putString(KEY_FALLBACK_FP, fingerprint)
-            recentLosses = 0
+            persistStickyGlesLocked()
             return true
         }
         return false
     }
 
-    /** Resets the consecutive surface-loss counter after a healthy presented frame. */
-    fun recordPresented() {
+    /** Resets transient surface-loss and attach-failure counters after a healthy presented frame. */
+    fun recordPresented() = synchronized(lock) {
         recentLosses = 0
+        if (hasAttachFailures) {
+            clearAttachFailCountLocked()
+        }
     }
 
     /** Debug reset: clears sticky GLES fallback so the next attach/restart tries Vulkan again. */
-    fun resetFallback() {
+    fun resetFallback() = synchronized(lock) {
         recentLosses = 0
         windowStartMs = 0L
         store.remove(KEY_FALLBACK_FP)
+        clearAttachFailCountLocked()
+    }
+
+    private fun readAttachFailCountLocked(): Int {
+        if (store.getString(KEY_ATTACH_FAIL_FP) != fingerprint) return 0
+        return store.getString(KEY_ATTACH_FAIL_COUNT)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    }
+
+    private fun clearAttachFailCountLocked() {
+        store.remove(KEY_ATTACH_FAIL_FP)
+        store.remove(KEY_ATTACH_FAIL_COUNT)
+        hasAttachFailures = false
+    }
+
+    private fun persistStickyGlesLocked() {
+        store.putString(KEY_FALLBACK_FP, fingerprint)
+        recentLosses = 0
+        clearAttachFailCountLocked()
     }
 
     companion object {
         private const val PREFS_NAME = "knz_gpu_backend_prefs"
         private const val KEY_FALLBACK_FP = "sticky_gles_fingerprint"
+        private const val KEY_ATTACH_FAIL_FP = "vulkan_attach_fail_fingerprint"
+        private const val KEY_ATTACH_FAIL_COUNT = "vulkan_attach_fail_count"
         const val DEFAULT_SURFACE_LOST_THRESHOLD = 2
         const val DEFAULT_SURFACE_LOST_WINDOW_MS = 10_000L
+        const val DEFAULT_ATTACH_FAILURE_THRESHOLD = 2
 
-        private val RECOVERABLE_ATTACH_ERRORS = setOf(
+        private const val IMMEDIATE_ATTACH_ERROR = "gpu_device_failed"
+        private val TRANSIENT_ATTACH_ERRORS = setOf(
             "gpu_unavailable",
-            "gpu_device_failed",
             "surface_unusable",
             "gpu_validation",
         )
