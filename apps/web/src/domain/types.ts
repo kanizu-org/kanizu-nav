@@ -107,7 +107,7 @@ export interface Poi {
   category: CategoryId;
   /** Canonical Sta.Navi icon ID from the Rust core (e.g. `poi_default_toilet`). */
   stanaviIcon?: string;
-  /** Finer label shown under the name ("Cafe", "Bento", "Multipurpose restroom"). */
+  /** Finer label shown under the name ("Cafe", "Bento", "Accessible restroom"). */
   kind: L10n;
   name: L10n;
   levelId: LevelId;

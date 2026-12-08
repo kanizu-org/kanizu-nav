@@ -142,6 +142,11 @@ fn category_vocabulary_finds_pois_whose_names_do_not_say_it() {
         assert_eq!(set(&pkg, query), accessible, "{query:?}");
     }
     assert_eq!(top(&pkg, "多目的トイレ"), "poi-restroom-acc");
+    assert_eq!(top(&pkg, "バリアフリートイレ"), "poi-restroom-acc");
+    assert_eq!(top(&pkg, "車いすトイレ"), "poi-restroom-acc");
+    assert_eq!(find(&pkg, "おむつ替え"), ["poi-nursing"]);
+    assert_eq!(find(&pkg, "ベビーシート"), ["poi-nursing"]);
+    assert!(find(&pkg, "オストメイト").is_empty(), "generic wheelchair restroom must not falsely match オストメイト");
 
     // Raw category strings normalise to the closed set.
     let category = |id: &str| pkg.pois().get(pkg.pois().index_of(id).unwrap()).category;

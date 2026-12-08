@@ -69,6 +69,10 @@ class StringsParityTest {
         assertEquals("無階梯", Str.stepFree.get(Lang.ZhHant))
         assertEquals("无台阶", Str.stepFree.get(Lang.ZhHans))
         assertEquals("계단 없음", Str.stepFree.get(Lang.Ko))
+
+        // Post-2021 MLIT barrier-free label (never deprecated "多目的").
+        assertEquals("バリアフリー", Str.filterAccessible.get(Lang.Ja))
+        assertEquals("Accessible", Str.filterAccessible.get(Lang.En))
     }
 
     @Test

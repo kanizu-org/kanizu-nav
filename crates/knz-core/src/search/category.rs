@@ -221,9 +221,21 @@ impl PoiCategory {
             Self::Taxi => &["タクシー", "タクシーのりば", "taxi", "cab", "出租车", "计程车", "的士", "택시", "택시승강장"],
             Self::FirstAid => &["救護室", "救護", "first aid", "medical", "医务室", "急救", "诊所", "의무실", "구호실"],
             Self::Aed => &["AED", "除細動器", "defibrillator", "除颤器", "제세동기"],
-            Self::NursingRoom => {
-                &["授乳室", "ベビールーム", "おむつ替え", "nursing room", "baby room", "mothers room", "哺乳室", "育婴室", "母婴室", "수유실", "유아휴게실"]
-            }
+            Self::NursingRoom => &[
+                "授乳室",
+                "ベビールーム",
+                "おむつ替え",
+                "ベビーシート",
+                "nursing room",
+                "baby room",
+                "mothers room",
+                "diaper",
+                "哺乳室",
+                "育婴室",
+                "母婴室",
+                "수유실",
+                "유아휴게실",
+            ],
             Self::WaitingRoom => &["待合室", "waiting room", "lounge", "候车室", "休息室", "대합실"],
             Self::Food => &["飲食", "レストラン", "カフェ", "食事", "restaurant", "cafe", "food", "餐厅", "餐饮", "咖啡厅", "음식점", "식당", "카페"],
             Self::Shop => &["ショップ", "売店", "shop", "store", "商店", "便利店", "상점", "매점", "편의점"],
@@ -253,8 +265,27 @@ pub const WHEELCHAIR_SYNONYMS: &[&str] =
     &["バリアフリー", "車いす", "車椅子", "accessible", "wheelchair", "barrier free", "无障碍", "轮椅", "무장애", "휠체어"];
 
 /// Extra vocabulary for wheelchair-accessible restrooms specifically.
-pub const ACCESSIBLE_RESTROOM_SYNONYMS: &[&str] =
-    &["多目的トイレ", "多機能トイレ", "だれでもトイレ", "accessible restroom", "accessible toilet", "无障碍厕所", "多功能厕所", "장애인화장실"];
+pub const ACCESSIBLE_RESTROOM_SYNONYMS: &[&str] = &[
+    "バリアフリートイレ",
+    "車いすトイレ",
+    "車椅子トイレ",
+    "多目的トイレ",
+    "多機能トイレ",
+    "だれでもトイレ",
+    "accessible restroom",
+    "accessible toilet",
+    "无障碍厕所",
+    "多功能厕所",
+    "장애인화장실",
+];
+
+/// Extra vocabulary indexed only on restrooms explicitly tagged as ostomate-equipped
+/// (never inferred from generic wheelchair stalls).
+pub const OSTOMATE_SYNONYMS: &[&str] = &["オストメイト", "ostomate"];
+
+/// Extra vocabulary indexed only on restrooms explicitly tagged with diaper/baby changing
+/// (never inferred from generic wheelchair stalls).
+pub const DIAPER_SYNONYMS: &[&str] = &["おむつ替え", "ベビーシート", "diaper"];
 
 /// The 9 station quick-chips shown at the top of the station browse sheet, in
 /// canonical display order. Shells show only chips with `count > 0` in the

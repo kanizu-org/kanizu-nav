@@ -56,6 +56,8 @@ export function mapRustCategory(
   iconId?: string | null,
   name?: L10n,
   accessible = false,
+  keywords?: readonly string[] | null,
+  badges?: readonly string[] | null,
 ): MappedCategory {
   const c = (canonical || '').trim().toLowerCase();
   const r = (raw || '').trim().toLowerCase();
@@ -63,24 +65,27 @@ export function mapRustCategory(
   const sub = `${r}.${ic}`;
 
   const restroomInfo = (): MappedCategory => {
+    const tagBag = [c, r, ic, ...(keywords ?? []), ...(badges ?? [])].filter(Boolean).join(' ').toLowerCase();
     const isWheelchair =
       accessible || /wheelchair|accessible|multipurpose|barrierfree/.test(sub);
     const isMale = /\bmale\b|\.men\b/.test(sub) && !/female/.test(sub);
     const isFemale = /female|women/.test(sub);
-    const isMothers = /mothers|nursing|baby/.test(sub);
+    const isMothers = c === 'nursing_room' || /mothers|nursing|baby/.test(sub);
+    const hasOstomate = /ostomate|オストメイト|おすとめいと/.test(tagBag);
+    const hasDiaper = isMothers || /diaper|baby|nursing|おむつ|オムツ|ベビー|べびー|授乳/.test(tagBag);
     return {
       category: 'restroom',
       kind: isMothers
         ? { ja: '授乳室・ベビーケア', en: 'Nursing room' }
         : isWheelchair
-          ? { ja: '多目的トイレ', en: 'Accessible restroom' }
+          ? { ja: 'バリアフリートイレ', en: 'Accessible restroom' }
           : KIND_LABELS.restroom,
       restroom: {
         men: isMale || (!isFemale && !isMothers),
         women: isFemale || (!isMale && !isMothers),
         accessible: isWheelchair,
-        diaper: isMothers || isWheelchair,
-        ostomate: isWheelchair,
+        diaper: hasDiaper,
+        ostomate: hasOstomate,
       },
       accessibleHint: isWheelchair,
       priority: isWheelchair ? 84 : 76,
@@ -248,7 +253,15 @@ export function buildStationFromPackage(
 
   for (const p of rawPois) {
     if (p.hidden) continue;
-    const mapped = mapRustCategory(p.category, p.category_raw, p.icon_id, p.name, p.accessible);
+    const mapped = mapRustCategory(
+      p.category,
+      p.category_raw,
+      p.icon_id,
+      p.name,
+      p.accessible,
+      p.keywords,
+      p.badges,
+    );
     const levelId = canonLevel(p.level_id);
     const [x, y, z] = p.xyz;
 

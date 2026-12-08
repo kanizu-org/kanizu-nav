@@ -26,7 +26,7 @@ use crate::package::poi::{Poi, PoiIdx, PoiTable};
 use crate::routing::graph::{ZoneIdx, UNPAID_ZONE};
 use crate::routing::spatial::LevelScope;
 use crate::routing::walk::{PoiWalk, WalkTier};
-use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, WHEELCHAIR_SYNONYMS};
+use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, DIAPER_SYNONYMS, OSTOMATE_SYNONYMS, WHEELCHAIR_SYNONYMS};
 use normalize::{hangul_to_choseong, hangul_to_jamo, has_kana, is_choseong_query, kana_to_romaji, normalize, romaji_fold, romaji_skeleton, tokenize};
 
 const SCORE_EXACT: f32 = 100.0;
@@ -152,10 +152,10 @@ impl VocabIndex {
             }
         }
         let src_key = |src: &Src| match *src {
-            Src::Poi(poi, _) => (0u8, poi),
-            Src::Cat(_, _) => (1u8, 0),
+            Src::Poi(poi, _) => (0u8, poi, 0u8),
+            Src::Cat(cat, acc) => (1u8, u32::from(acc), cat.map_or(u8::MAX, |c| c as u8)),
         };
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| src_key(&a.2).cmp(&src_key(&b.2))));
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| src_key(&a.2).cmp(&src_key(&b.2))));
 
         let mut entries: Vec<VocabEntry> = Vec::new();
         let mut postings: Vec<(PoiIdx, f32)> = Vec::new();
@@ -756,7 +756,7 @@ fn parse_multi_token_facets(raw: &str, levels: &Levels) -> Option<ParsedFacets> 
                 facets.paid = Some(PaidFilter::Free);
                 continue;
             }
-            "wheelchair" | "accessible" | "barrierfree" | "車いす" | "车椅子" | "轮椅" | "无障碍" | "휠체어" | "무장애" => {
+            "wheelchair" | "accessible" | "barrierfree" | "ばりあふり" | "车いす" | "车椅子" | "轮椅" | "无障碍" | "휠체어" | "무장애" => {
                 facets.accessible = true;
                 continue;
             }
@@ -831,7 +831,88 @@ fn prefold_sort_key(text: &str) -> Box<str> {
 // ---- SearchIndex -----------------------------------------------------------
 
 impl SearchIndex {
+    #[inline(never)]
+    fn add_poi_text(&mut self, raw_vocab_poi: &mut Vec<(String, PoiIdx, f32)>, i: PoiIdx, weight: f32, raw: &str) {
+        let plain = normalize(raw);
+        if plain.is_empty() {
+            return;
+        }
+        // Dual romaji streams:
+        // - Primary `romaji` preserves consonant gemination (`kitte` != `kite`, `"access"` stays `"access"`).
+        // - Secondary `romaji_skeleton` degeminates kana-derived romaji (`koinrokka` -> `koinroka`).
+        if let Some(romaji) = kana_to_romaji(&plain) {
+            let folded = romaji_fold(&romaji);
+            let skel = romaji_skeleton(&folded);
+            self.romaji.push(i, weight * WEIGHT_ROMAJI, &folded);
+            raw_vocab_poi.push((folded.clone(), i, weight * WEIGHT_ROMAJI));
+            if skel != folded {
+                self.romaji_skeleton.push(i, weight * WEIGHT_SKELETON, &skel);
+                raw_vocab_poi.push((skel, i, weight * WEIGHT_SKELETON));
+            }
+        } else if plain.is_ascii() {
+            let folded = romaji_fold(&plain);
+            self.romaji.push(i, weight * WEIGHT_ROMAJI, &folded);
+        }
+        // Korean Hangul Jamo (full compound vowel/coda) + Choseong streams.
+        if let Some(jamo) = hangul_to_jamo(&plain) {
+            self.jamo.push(i, weight * WEIGHT_JAMO, &jamo);
+        }
+        if let Some(cho) = hangul_to_choseong(&plain) {
+            self.choseong.push(i, weight * WEIGHT_CHOSEONG, &cho);
+        }
+        self.plain.push(i, weight, &plain);
+        raw_vocab_poi.push((plain, i, weight));
+        for tok in tokenize(raw) {
+            if let Some(r) = kana_to_romaji(&tok) {
+                let f = romaji_fold(&r);
+                let s = romaji_skeleton(&f);
+                if s != f {
+                    raw_vocab_poi.push((s, i, weight * WEIGHT_SKELETON));
+                }
+                raw_vocab_poi.push((f, i, weight * WEIGHT_ROMAJI));
+            }
+            raw_vocab_poi.push((tok, i, weight));
+        }
+    }
+
+    #[inline(never)]
+    fn add_category_term(
+        &mut self,
+        raw_vocab_cat: &mut Vec<(String, Option<PoiCategory>, bool)>,
+        category: Option<PoiCategory>,
+        accessible_only: bool,
+        raw: &str,
+    ) {
+        let plain = normalize(raw);
+        let romaji = if let Some(r) = kana_to_romaji(&plain) {
+            Some(romaji_fold(&r))
+        } else if plain.is_ascii() {
+            Some(romaji_fold(&plain))
+        } else {
+            None
+        };
+        let romaji_skel = kana_to_romaji(&plain).map(|r| romaji_skeleton(&romaji_fold(&r))).filter(|s| Some(s.as_str()) != romaji.as_deref());
+        let jamo = hangul_to_jamo(&plain);
+        let choseong = hangul_to_choseong(&plain);
+        raw_vocab_cat.push((plain.clone(), category, accessible_only));
+        if let Some(r) = &romaji {
+            raw_vocab_cat.push((r.clone(), category, accessible_only));
+        }
+        if let Some(s) = &romaji_skel {
+            raw_vocab_cat.push((s.clone(), category, accessible_only));
+        }
+        if !accessible_only {
+            for tok in tokenize(raw) {
+                raw_vocab_cat.push((tok, category, false));
+            }
+        }
+        self.category_terms.push(CategoryTerm { category, accessible_only, plain, romaji, romaji_skeleton: romaji_skel, jamo, choseong });
+    }
+
     pub(crate) fn build(pois: &PoiTable) -> Self {
+        const RESTROOM_TAG_SYNONYMS: [(&[&str], &[&str]); 2] =
+            [(&["ostomate", "おすとめいと"], OSTOMATE_SYNONYMS), (&["diaper", "baby", "nursing", "おむつ", "べび", "授乳"], DIAPER_SYNONYMS)];
+
         let mut index = Self::default();
         let mut raw_vocab_poi: Vec<(String, PoiIdx, f32)> = Vec::new();
         let mut raw_vocab_cat: Vec<(String, Option<PoiCategory>, bool)> = Vec::new();
@@ -841,110 +922,51 @@ impl SearchIndex {
         for (i, poi) in pois.all().iter().enumerate() {
             index.ja_sort_keys.push(prefold_sort_key(poi.name.reading().unwrap_or_else(|| poi.name.ja())));
             let i = i as PoiIdx;
-            let mut add = |weight: f32, raw: &str| {
-                let plain = normalize(raw);
-                if plain.is_empty() {
-                    return;
-                }
-                // Dual romaji streams:
-                // - Primary `romaji` preserves consonant gemination (`kitte` != `kite`, `"access"` stays `"access"`).
-                // - Secondary `romaji_skeleton` degeminates kana-derived romaji (`koinrokka` -> `koinroka`).
-                if let Some(romaji) = kana_to_romaji(&plain) {
-                    let folded = romaji_fold(&romaji);
-                    let skel = romaji_skeleton(&folded);
-                    index.romaji.push(i, weight * WEIGHT_ROMAJI, &folded);
-                    raw_vocab_poi.push((folded.clone(), i, weight * WEIGHT_ROMAJI));
-                    if skel != folded {
-                        index.romaji_skeleton.push(i, weight * WEIGHT_SKELETON, &skel);
-                        raw_vocab_poi.push((skel, i, weight * WEIGHT_SKELETON));
-                    }
-                } else if plain.is_ascii() {
-                    let folded = romaji_fold(&plain);
-                    index.romaji.push(i, weight * WEIGHT_ROMAJI, &folded);
-                }
-                // Korean Hangul Jamo (full compound vowel/coda) + Choseong streams.
-                if let Some(jamo) = hangul_to_jamo(&plain) {
-                    index.jamo.push(i, weight * WEIGHT_JAMO, &jamo);
-                }
-                if let Some(cho) = hangul_to_choseong(&plain) {
-                    index.choseong.push(i, weight * WEIGHT_CHOSEONG, &cho);
-                }
-                index.plain.push(i, weight, &plain);
-                raw_vocab_poi.push((plain, i, weight));
-                for tok in tokenize(raw) {
-                    if let Some(r) = kana_to_romaji(&tok) {
-                        let f = romaji_fold(&r);
-                        let s = romaji_skeleton(&f);
-                        if s != f {
-                            raw_vocab_poi.push((s, i, weight * WEIGHT_SKELETON));
-                        }
-                        raw_vocab_poi.push((f, i, weight * WEIGHT_ROMAJI));
-                    }
-                    raw_vocab_poi.push((tok, i, weight));
-                }
-            };
             // Every language the package names the POI in, and its reading.
             for text in poi.name.texts() {
-                add(WEIGHT_NAME, text);
+                index.add_poi_text(&mut raw_vocab_poi, i, WEIGHT_NAME, text);
             }
             if let Some(short) = &poi.short_name {
                 for text in short.texts().filter(|t| !poi.name.texts().any(|n| n == *t)) {
-                    add(WEIGHT_NAME, text);
+                    index.add_poi_text(&mut raw_vocab_poi, i, WEIGHT_NAME, text);
                 }
             }
             if let Some(kind) = &poi.kind {
                 for text in kind.texts() {
-                    add(WEIGHT_CATEGORY, text);
+                    index.add_poi_text(&mut raw_vocab_poi, i, WEIGHT_CATEGORY, text);
                 }
             }
             for reading in &poi.readings {
-                add(WEIGHT_KEYWORD, reading);
+                index.add_poi_text(&mut raw_vocab_poi, i, WEIGHT_KEYWORD, reading);
             }
             for keyword in &poi.keywords {
-                add(WEIGHT_KEYWORD, keyword);
+                index.add_poi_text(&mut raw_vocab_poi, i, WEIGHT_KEYWORD, keyword);
+            }
+            if poi.category == PoiCategory::Restroom {
+                for &(needles, synonyms) in &RESTROOM_TAG_SYNONYMS {
+                    if poi_has_any_tag(poi, needles) {
+                        for synonym in synonyms {
+                            index.add_poi_text(&mut raw_vocab_poi, i, WEIGHT_KEYWORD, synonym);
+                        }
+                    }
+                }
             }
             push_poi_designators(poi, i, &mut designators);
         }
 
-        let mut term = |category: Option<PoiCategory>, accessible_only: bool, raw: &str| {
-            let plain = normalize(raw);
-            let romaji = if let Some(r) = kana_to_romaji(&plain) {
-                Some(romaji_fold(&r))
-            } else if plain.is_ascii() {
-                Some(romaji_fold(&plain))
-            } else {
-                None
-            };
-            let romaji_skel = kana_to_romaji(&plain).map(|r| romaji_skeleton(&romaji_fold(&r))).filter(|s| Some(s.as_str()) != romaji.as_deref());
-            let jamo = hangul_to_jamo(&plain);
-            let choseong = hangul_to_choseong(&plain);
-            raw_vocab_cat.push((plain.clone(), category, accessible_only));
-            if let Some(r) = &romaji {
-                raw_vocab_cat.push((r.clone(), category, accessible_only));
-            }
-            if let Some(s) = &romaji_skel {
-                raw_vocab_cat.push((s.clone(), category, accessible_only));
-            }
-            if !accessible_only {
-                for tok in tokenize(raw) {
-                    raw_vocab_cat.push((tok, category, false));
-                }
-            }
-            index.category_terms.push(CategoryTerm { category, accessible_only, plain, romaji, romaji_skeleton: romaji_skel, jamo, choseong });
-        };
         for category in PoiCategory::ALL {
             for synonym in category.synonyms() {
-                term(Some(category), false, synonym);
+                index.add_category_term(&mut raw_vocab_cat, Some(category), false, synonym);
             }
         }
         for synonym in WHEELCHAIR_SYNONYMS {
-            term(None, true, synonym);
+            index.add_category_term(&mut raw_vocab_cat, None, true, synonym);
         }
         for synonym in ACCESSIBLE_RESTROOM_SYNONYMS {
-            term(Some(PoiCategory::Restroom), true, synonym);
+            index.add_category_term(&mut raw_vocab_cat, Some(PoiCategory::Restroom), true, synonym);
         }
 
-        designators.sort();
+        designators.sort_unstable();
         designators.dedup();
         index.designators = designators;
         index.vocab = VocabIndex::build(raw_vocab_poi, raw_vocab_cat);
@@ -1223,12 +1245,9 @@ impl SearchIndex {
         };
         if query.limit == 0 {
             hits.clear();
-        } else if hits.len() > query.limit {
-            hits.select_nth_unstable_by(query.limit, cmp_hit);
-            hits.truncate(query.limit);
-            hits.sort_by(cmp_hit);
         } else {
-            hits.sort_by(cmp_hit);
+            hits.sort_unstable_by(cmp_hit);
+            hits.truncate(query.limit);
         }
         hits
     }
@@ -1347,6 +1366,18 @@ impl SearchIndex {
     }
 }
 
+#[inline(never)]
+fn poi_has_any_tag(poi: &Poi, needles: &[&str]) -> bool {
+    let has = |raw: &str| {
+        if raw.is_empty() {
+            return false;
+        }
+        let norm = normalize(raw);
+        needles.iter().any(|n| norm.contains(n))
+    };
+    has(&poi.category_raw) || poi.icon_id.as_deref().is_some_and(has) || poi.keywords.iter().any(|k| has(k))
+}
+
 fn term_quality(query: &str, term: &str) -> f32 {
     if query.is_empty() || term.is_empty() {
         0.0
@@ -1444,5 +1475,66 @@ mod tests {
         assert_eq!(cmp_natural("A2出口", "A10出口"), Ordering::Less);
         assert_eq!(cmp_natural("あおいかふぇ", "さくらしょてん"), Ordering::Less);
         assert_eq!(cmp_natural("アオイ", "さくら"), Ordering::Less);
+    }
+
+    #[test]
+    fn post_2021_restroom_synonyms_resolve_without_fabricating_amenities() {
+        use std::collections::BTreeSet;
+
+        use crate::geo::{Anchor, EnuProjector, Frame};
+        use crate::package::manifest::Manifest;
+        use crate::routing::graph::{Graph, TimeModel};
+
+        let manifest = Manifest::parse(
+            br#"{"schema_version":"1.0","station_id":"synth","anchor":{"lon":139.7,"lat":35.6,"elev_m":0.0},
+                "floors":[{"level_id":"1f","ordinal":0,"short_name":"1F","z_m":0.0,"glb_path":"f.glb"}],
+                "entries":{"network_graph":"g.json","poi_index":"p.json"}}"#,
+        )
+        .unwrap();
+        let projector = EnuProjector::new(Anchor { lon: 139.7, lat: 35.6, elev_m: 0.0 }, Frame::StationLocalTp);
+        let graph_json = br#"{"schema_version":"1.0","nodes":[{"id":1,"level_id":"1f","lon":139.7,"lat":35.6,"z_m":0.0}],"edges":[]}"#;
+        let mut warnings = Vec::new();
+        let mut levels = Levels::from_floors(&manifest.floors).unwrap();
+        let graph = Graph::build("g.json", graph_json, &projector, &mut levels, TimeModel::default(), &mut warnings).unwrap();
+        let pois_json = r#"{"pois":[
+            {"poi_id":"poi-wc-m","name":{"ja":"男性トイレ","en":"Men's Restroom"},"category":"restroom.male","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-wc-acc","name":{"ja":"西トイレ","en":"West Restroom"},"category":"restroom.wheelchair","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-wc-ost","name":{"ja":"東トイレ","en":"East Restroom"},"category":"restroom.wheelchair.ostomate","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-wc-diaper","name":{"ja":"南トイレ","en":"South Restroom"},"category":"restroom.female","keywords":["diaper"],"level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-nursing","name":{"ja":"授乳室","en":"Nursing Room"},"category":"mothersroom","level_id":"1f","nearest_node_id":1},
+            {"poi_id":"poi-ev","name":{"ja":"エレベーター","en":"Elevator"},"category":"elevator","accessible":true,"level_id":"1f","nearest_node_id":1}
+        ]}"#
+        .as_bytes();
+        let pois = PoiTable::build("p.json", pois_json, &graph, &levels, &projector, &mut warnings).unwrap();
+        let index = SearchIndex::build(&pois);
+
+        let hit_ids =
+            |q: &str| -> BTreeSet<String> { index.search(&pois, &levels, &SearchQuery::new(q)).into_iter().map(|h| pois.get(h.poi).id.clone()).collect() };
+
+        // Post-2021 accessible restroom synonyms match accessible restrooms only.
+        let accessible_wc: BTreeSet<String> = ["poi-wc-acc", "poi-wc-ost"].into_iter().map(str::to_owned).collect();
+        for q in ["バリアフリートイレ", "車いすトイレ", "車椅子トイレ", "多目的トイレ"] {
+            assert_eq!(hit_ids(q), accessible_wc, "{q:?} should resolve to accessible restrooms only");
+        }
+
+        // General barrier-free query matches accessible restrooms and accessible elevators.
+        let all_accessible: BTreeSet<String> = ["poi-wc-acc", "poi-wc-ost", "poi-ev"].into_iter().map(str::to_owned).collect();
+        assert_eq!(hit_ids("バリアフリー"), all_accessible);
+
+        // Diaper/baby-changing queries match nursing room and explicitly diaper-tagged restroom,
+        // NEVER a generic wheelchair stall.
+        let diaper_hits: BTreeSet<String> = ["poi-nursing", "poi-wc-diaper"].into_iter().map(str::to_owned).collect();
+        for q in ["おむつ替え", "ベビーシート", "diaper"] {
+            let found = hit_ids(q);
+            assert_eq!(found, diaper_hits, "{q:?} should match nursing room + diaper-tagged restroom only");
+            assert!(!found.contains("poi-wc-acc"), "{q:?} must not falsely match generic wheelchair stall");
+        }
+
+        // Ostomate queries match ONLY the explicitly ostomate-tagged restroom,
+        // NEVER a generic wheelchair stall.
+        let ostomate_only: BTreeSet<String> = ["poi-wc-ost"].into_iter().map(str::to_owned).collect();
+        for q in ["オストメイト", "ostomate"] {
+            assert_eq!(hit_ids(q), ostomate_only, "{q:?} must not falsely match generic wheelchair stall");
+        }
     }
 }
