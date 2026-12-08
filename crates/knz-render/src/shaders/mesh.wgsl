@@ -607,10 +607,27 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
             }
         }
     }
+    if (material != CLASS_GLASS) {
+        // Baked linear vertex AO packed in COLOR_0.a, applied post-dark_remap so creases
+        // darken identically in Light and Dark mode (existing alpha=1.0 bundles stay untouched).
+        color *= mix(0.42, 1.0, clamp(in.color.a, 0.0, 1.0));
+    }
     color = veil(color, r, keep);
     var alpha = in.opacity;
     if (material == CLASS_GLASS) {
         alpha = in.opacity * in.color.a;
+    } else if (in.opacity < 0.70) {
+        // Fresnel grazing-angle silhouette boost on translucent ghost storeys,
+        // C¹-blended out across [0.35, 0.70] so fade-ins and tilt cross-fades never pop.
+        let v_raw = globals.eye.xyz - in.world_pos;
+        let v_len = length(v_raw);
+        let v = select(vec3<f32>(0.0, 1.0, 0.0), v_raw / max(v_len, 1e-5), v_len > 1e-5);
+        let ndotv = abs(dot(n, v));
+        let fresnel_base = max(1.0 - ndotv, 0.0);
+        let fresnel = fresnel_base * fresnel_base;
+        let fresnel_alpha = clamp(in.opacity * (0.70 + 1.40 * fresnel), 0.0, 0.48);
+        let ghost_weight = 1.0 - smoothstep(0.35, 0.70, in.opacity);
+        alpha = mix(in.opacity, fresnel_alpha, ghost_weight);
     }
     if (selected) {
         color = mix(color, globals.highlight.rgb, 0.10);

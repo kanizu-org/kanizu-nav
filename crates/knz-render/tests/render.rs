@@ -923,7 +923,7 @@ fn rising_lod1_buildings_emerge_in_light_and_dark_with_radial_distance_haze() {
 
 #[test]
 fn static_buildings_sightline_ghost_preserves_height_and_keeps_station_and_route_clear() {
-    let Ok(gpu) = Gpu::headless(&GpuOptions::default()) else { return };
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
     let geo = knz_core::testkit::Geo::default();
     let rect_feature = |surface_kind: &str, base_z: f64, height: f64, max_ord: Option<i32>, e0: f64, n0: f64, e1: f64, n1: f64| {
         let pt = |e: f64, n: f64| {
@@ -1646,4 +1646,301 @@ fn outdoor_context_props_render_in_3d_light_and_dark_with_night_lamp_glow_and_hi
     let (plan_base, _, _) = shoot_base(&bench.gpu, &mut make_scene(&no_props_assets, ViewMode::Plan2d, 0.0, Theme::STA_NAVI), &mut no_props_renderer);
     assert!(plan_frame.outdoor_props.is_empty());
     assert_eq!(differing(&plan_with, &plan_base, 0), 0, "pure 2D plan must hide outdoor props completely");
+}
+
+/// Builds a single 20 m × 20 m quad `MeshChunk` centered at the origin with
+/// uniform vertex normal, linear RGBA `COLOR_0`, and `MaterialClass`.
+fn synthetic_quad_chunk(
+    corners: [[f32; 3]; 4],
+    normal: [f32; 3],
+    color: [u8; 4],
+    material: knz_scene::mesh::MaterialClass,
+) -> knz_scene::mesh::MeshChunk {
+    use knz_scene::math::{vec3, Aabb, Mat4};
+    use knz_scene::mesh::{quantize_normal, quantize_snorm16, IndexGroup, MeshChunk, Vertex, NO_FEATURE};
+
+    let qn = quantize_normal(vec3(normal[0], normal[1], normal[2]));
+    let vertices: Vec<Vertex> = corners
+        .iter()
+        .map(|&[x, y, z]| Vertex {
+            position: [quantize_snorm16(x), quantize_snorm16(y), quantize_snorm16(z), 0],
+            normal: qn,
+            color,
+            feature: [NO_FEATURE, material as u16],
+        })
+        .collect();
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    let scale = 10.0;
+    let mut chunk = MeshChunk::default();
+    chunk.vertices = vertices;
+    chunk.indices = indices;
+    chunk.groups = vec![IndexGroup { layer: material.layer(), band: None, start: 0, count: 6 }];
+    chunk.model = Mat4::scale(vec3(scale, scale, scale));
+    chunk.bounds = Aabb { min: vec3(-scale, -scale, -scale), max: vec3(scale, scale, scale) };
+    chunk
+}
+
+fn synthetic_quad_draw(mesh: u32, opacity: f32) -> knz_scene::scene::DrawItem {
+    use knz_scene::math::{vec3, Mat4};
+    use knz_scene::scene::{DrawItem, NO_HIGHLIGHT, NO_SLAB};
+
+    let scale = 10.0;
+    DrawItem {
+        mesh,
+        first_index: 0,
+        index_count: 6,
+        model: Mat4::scale(vec3(scale, scale, scale)),
+        normal_matrix: Mat4::IDENTITY,
+        opacity,
+        highlight_feature: NO_HIGHLIGHT,
+        recede: 0.0,
+        rail: false,
+        slab_y: NO_SLAB,
+    }
+}
+
+fn linear_luminance(rgb: [u8; 3]) -> f32 {
+    let r = knz_scene::palette::srgb_to_linear(rgb[0]);
+    let g = knz_scene::palette::srgb_to_linear(rgb[1]);
+    let b = knz_scene::palette::srgb_to_linear(rgb[2]);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+#[test]
+fn vertex_ao_darkens_monotonically_in_light_and_dark_modes() {
+    use knz_scene::camera::Camera;
+    use knz_scene::mesh::MaterialClass;
+
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    const SZ: u32 = 128;
+    let horiz = [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]];
+    let up = [0.0, 1.0, 0.0];
+
+    // Low-saturation architectural albedos so `dark_remap` actively remaps luminance in Dark mode.
+    let matte_rgb = [210u8, 205, 196];
+    let paper_rgb = [245u8, 240, 232];
+    let assets = SceneAssets {
+        meshes: vec![
+            synthetic_quad_chunk(horiz, up, [matte_rgb[0], matte_rgb[1], matte_rgb[2], 0], MaterialClass::Matte),
+            synthetic_quad_chunk(horiz, up, [matte_rgb[0], matte_rgb[1], matte_rgb[2], 128], MaterialClass::Matte),
+            synthetic_quad_chunk(horiz, up, [matte_rgb[0], matte_rgb[1], matte_rgb[2], 255], MaterialClass::Matte),
+            synthetic_quad_chunk(horiz, up, [paper_rgb[0], paper_rgb[1], paper_rgb[2], 0], MaterialClass::Paper),
+            synthetic_quad_chunk(horiz, up, [paper_rgb[0], paper_rgb[1], paper_rgb[2], 255], MaterialClass::Paper),
+        ],
+        ..SceneAssets::default()
+    };
+
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    renderer.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, SZ, SZ, FORMAT, renderer.options().sample_count);
+
+    let mut cam = Camera::new(SZ, SZ);
+    cam.set_mode(ViewMode::Oblique3d);
+    cam.fly_to(Some(0.0), Some(0.0), Some(0.0), Some(12.0), Some(0.0), Some(0.4));
+    cam.snap();
+    let cam_snap = cam.snapshot(1.0);
+
+    let mut shoot_mesh = |mesh: u32, theme: Theme| -> [u8; 3] {
+        let frame = FrameSnapshot {
+            camera: cam_snap,
+            mode: ViewMode::Oblique3d,
+            clear_color: [theme.backdrop[0], theme.backdrop[1], theme.backdrop[2], 1.0],
+            light: theme.light,
+            dark_remap: theme.dark_remap,
+            opaque: vec![synthetic_quad_draw(mesh, 1.0)],
+            ..FrameSnapshot::default()
+        };
+        let (rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &frame, &target)).expect("no validation error").expect("readback");
+        let at = (((SZ / 2) * SZ + (SZ / 2)) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    };
+
+    for (theme_name, theme) in [("light", Theme::STA_NAVI), ("dark", Theme::STA_NAVI_DARK)] {
+        // Matte: a=0 < a=128 < a=255 monotonically, with a=0 / a=255 consistent with 0.42.
+        let lum_0 = linear_luminance(shoot_mesh(0, theme));
+        let lum_128 = linear_luminance(shoot_mesh(1, theme));
+        let lum_255 = linear_luminance(shoot_mesh(2, theme));
+        assert!(
+            lum_0 < lum_128 && lum_128 < lum_255,
+            "{theme_name} matte AO must darken monotonically (no Dark-mode inversion): lum(0)={lum_0:.5}, lum(128)={lum_128:.5}, lum(255)={lum_255:.5}"
+        );
+        let ratio = lum_0 / lum_255;
+        assert!(
+            (ratio - 0.42).abs() < 0.03,
+            "{theme_name} matte AO ratio lum(0)/lum(255) = {ratio:.4}, expected ~0.42 (lum_0={lum_0:.5}, lum_255={lum_255:.5})"
+        );
+
+        // Paper wall: a=0 < a=255 monotonically, with ratio consistent with 0.42.
+        let paper_0 = linear_luminance(shoot_mesh(3, theme));
+        let paper_255 = linear_luminance(shoot_mesh(4, theme));
+        assert!(paper_0 < paper_255, "{theme_name} paper AO must darken monotonically: lum(0)={paper_0:.5}, lum(255)={paper_255:.5}");
+        let paper_ratio = paper_0 / paper_255;
+        assert!(
+            (paper_ratio - 0.42).abs() < 0.03,
+            "{theme_name} paper AO ratio lum(0)/lum(255) = {paper_ratio:.4}, expected ~0.42"
+        );
+    }
+}
+
+#[test]
+fn glass_alpha_preserved_without_vertex_ao_darkening() {
+    use knz_scene::camera::Camera;
+    use knz_scene::mesh::MaterialClass;
+
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    const SZ: u32 = 128;
+    let horiz = [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]];
+    let up = [0.0, 1.0, 0.0];
+    let glass_rgb = [200u8, 220, 240];
+
+    let assets = SceneAssets {
+        meshes: vec![
+            synthetic_quad_chunk(horiz, up, [glass_rgb[0], glass_rgb[1], glass_rgb[2], 255], MaterialClass::Glass),
+            synthetic_quad_chunk(horiz, up, [glass_rgb[0], glass_rgb[1], glass_rgb[2], 128], MaterialClass::Glass),
+            synthetic_quad_chunk(horiz, up, [glass_rgb[0], glass_rgb[1], glass_rgb[2], 0], MaterialClass::Glass),
+        ],
+        ..SceneAssets::default()
+    };
+
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    renderer.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, SZ, SZ, FORMAT, renderer.options().sample_count);
+
+    let mut cam = Camera::new(SZ, SZ);
+    cam.set_mode(ViewMode::Oblique3d);
+    cam.fly_to(Some(0.0), Some(0.0), Some(0.0), Some(12.0), Some(0.0), Some(0.4));
+    cam.snap();
+    let cam_snap = cam.snapshot(1.0);
+
+    let mut shoot_glass = |mesh: u32, clear: [f32; 4]| -> [u8; 3] {
+        let frame = FrameSnapshot {
+            camera: cam_snap,
+            mode: ViewMode::Oblique3d,
+            clear_color: clear,
+            light: Theme::STA_NAVI.light,
+            dark_remap: 0.0,
+            glass: vec![synthetic_quad_draw(mesh, 1.0)],
+            ..FrameSnapshot::default()
+        };
+        let (rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &frame, &target)).expect("no validation error").expect("readback");
+        let at = (((SZ / 2) * SZ + (SZ / 2)) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    };
+
+    // Over a black backdrop, linear output equals `lit_rgb * alpha`.
+    // Without AO double-darkening, `a=128` vs `a=255` must scale by `128/255 ≈ 0.502`
+    // (double-darkening by `mix(0.42, 1.0, 0.502) ≈ 0.711` would drop the ratio to `~0.357`).
+    let lum_full = linear_luminance(shoot_glass(0, [0.0, 0.0, 0.0, 1.0]));
+    let lum_half = linear_luminance(shoot_glass(1, [0.0, 0.0, 0.0, 1.0]));
+    let expected_alpha = 128.0 / 255.0;
+    let ratio = lum_half / lum_full;
+    assert!(
+        (ratio - expected_alpha).abs() < 0.02,
+        "CLASS_GLASS RGB must not be double-darkened by vertex AO: ratio={ratio:.4}, expected alpha={expected_alpha:.4}"
+    );
+
+    // At `color.a == 0`, glass must be completely transparent over the backdrop.
+    let backdrop = Theme::STA_NAVI.backdrop;
+    let zero_px = shoot_glass(2, [backdrop[0], backdrop[1], backdrop[2], 1.0]);
+    assert!(near(zero_px, BACKDROP, 1), "CLASS_GLASS at color.a=0 must leave backdrop untouched, got {zero_px:?}");
+}
+
+#[test]
+fn ghost_fresnel_boosts_grazing_silhouette_and_leaves_opaque_unaffected() {
+    use knz_scene::camera::Camera;
+    use knz_scene::mesh::MaterialClass;
+
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    const SZ: u32 = 128;
+    // Flat horizontal face (+Y normal) and vertical wall (+Z normal facing the south camera).
+    let horiz = [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]];
+    let vert = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
+    let white_matte = [230u8, 230, 230, 255];
+
+    let assets = SceneAssets {
+        meshes: vec![
+            synthetic_quad_chunk(horiz, [0.0, 1.0, 0.0], white_matte, MaterialClass::Matte),
+            synthetic_quad_chunk(vert, [0.0, 0.0, 1.0], white_matte, MaterialClass::Matte),
+        ],
+        ..SceneAssets::default()
+    };
+
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    renderer.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, SZ, SZ, FORMAT, renderer.options().sample_count);
+
+    // Steep look-down (tilt = 0.15 rad): view ray is nearly +Y so the horizontal face has
+    // `ndotv ≈ cos(0.15) ≈ 0.989` while the vertical wall is grazing (`ndotv ≈ sin(0.15) ≈ 0.149`).
+    let mut cam = Camera::new(SZ, SZ);
+    cam.set_mode(ViewMode::Oblique3d);
+    cam.fly_to(Some(0.0), Some(0.0), Some(0.0), Some(12.0), Some(0.0), Some(0.15));
+    cam.snap();
+    let cam_snap = cam.snapshot(1.0);
+
+    let shoot_ghost = |renderer: &mut Renderer, mesh: u32, opacity: f32, clear: [f32; 4]| -> f32 {
+        let frame = FrameSnapshot {
+            camera: cam_snap,
+            mode: ViewMode::Oblique3d,
+            clear_color: clear,
+            light: Theme::STA_NAVI.light,
+            dark_remap: 0.0,
+            ghost: vec![synthetic_quad_draw(mesh, opacity)],
+            ..FrameSnapshot::default()
+        };
+        let (rgba, _) = gpu.validated(|| render_to_rgba(&gpu, renderer, &frame, &target)).expect("no validation error").expect("readback");
+        let at = (((SZ / 2) * SZ + (SZ / 2)) * 4) as usize;
+        linear_luminance([rgba[at], rgba[at + 1], rgba[at + 2]])
+    };
+
+    // Recover exact composited alpha independent of surface shading:
+    //   C0 = alpha * S (over black), C1 = alpha * S + (1 - alpha) * B (over bright B=0.8)
+    //   => alpha = 1 - (C1 - C0) / B.
+    let measure_alpha = |renderer: &mut Renderer, mesh: u32, opacity: f32| -> f32 {
+        let c0 = shoot_ghost(renderer, mesh, opacity, [0.0, 0.0, 0.0, 1.0]);
+        let c1 = shoot_ghost(renderer, mesh, opacity, [0.8, 0.8, 0.8, 1.0]);
+        1.0 - (c1 - c0) / 0.8
+    };
+
+    // 1. At ghost opacity = 0.20, grazing vertical wall must have visibly higher effective opacity
+    //    than the face-on horizontal slab (`~0.343` vs `~0.140`).
+    let alpha_flat_20 = measure_alpha(&mut renderer, 0, 0.20);
+    let alpha_grazing_20 = measure_alpha(&mut renderer, 1, 0.20);
+    assert!(
+        alpha_grazing_20 > alpha_flat_20 + 0.15,
+        "grazing ghost wall must boost silhouette opacity vs flat face at opacity=0.20: grazing={alpha_grazing_20:.4}, flat={alpha_flat_20:.4}"
+    );
+    assert!(
+        (alpha_flat_20 - 0.14).abs() < 0.02,
+        "flat face at opacity=0.20 should attenuate to ~0.140 (0.20 * 0.70), got {alpha_flat_20:.4}"
+    );
+    assert!(
+        alpha_grazing_20 > 0.30 && alpha_grazing_20 <= 0.48,
+        "grazing wall at opacity=0.20 should boost near ~0.343 (capped at 0.48), got {alpha_grazing_20:.4}"
+    );
+
+    // Also verify directly against a dark backdrop: grazing wall produces a visibly brighter silhouette.
+    let dark_clear = [Theme::STA_NAVI_DARK.backdrop[0], Theme::STA_NAVI_DARK.backdrop[1], Theme::STA_NAVI_DARK.backdrop[2], 1.0];
+    let flat_over_dark = shoot_ghost(&mut renderer, 0, 0.20, dark_clear);
+    let grazing_over_dark = shoot_ghost(&mut renderer, 1, 0.20, dark_clear);
+    assert!(
+        grazing_over_dark > flat_over_dark * 1.4,
+        "grazing ghost wall should composite with visibly higher silhouette contrast over dark backdrop: grazing={grazing_over_dark:.4}, flat={flat_over_dark:.4}"
+    );
+
+    // 2. Smooth C¹ blend across [0.35, 0.70]: at midpoint opacity=0.525 (`ghost_weight = 0.5`),
+    //    both flat and grazing alpha lie smoothly between pure `in.opacity` and `fresnel_alpha`.
+    let alpha_flat_mid = measure_alpha(&mut renderer, 0, 0.525);
+    let alpha_grazing_mid = measure_alpha(&mut renderer, 1, 0.525);
+    assert!(
+        alpha_flat_mid > 0.40 && alpha_flat_mid < 0.52 && alpha_grazing_mid < 0.53 && alpha_grazing_mid > alpha_flat_mid,
+        "midpoint opacity=0.525 should blend smoothly without popping: flat={alpha_flat_mid:.4}, grazing={alpha_grazing_mid:.4}"
+    );
+
+    // 3. Opaque / near-opaque floors (`opacity >= 0.70`) are 100% unaffected (zero clamping or pop).
+    for op in [0.70_f32, 0.85_f32] {
+        let a_flat = measure_alpha(&mut renderer, 0, op);
+        let a_grazing = measure_alpha(&mut renderer, 1, op);
+        assert!((a_flat - op).abs() < 0.015, "flat face at opacity={op} must be unaffected: got {a_flat:.4}");
+        assert!((a_grazing - op).abs() < 0.015, "grazing wall at opacity={op} must be unaffected: got {a_grazing:.4}");
+    }
 }
