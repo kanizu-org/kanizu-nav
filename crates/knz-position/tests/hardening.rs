@@ -311,6 +311,25 @@ fn a_lagging_barometer_sample_is_dropped_like_any_late_input() {
 }
 
 #[test]
+fn batched_pedometer_steps_up_to_3500ms_behind_baro_are_admitted_while_5s_stale_is_dropped() {
+    let (pkg, mask, mut engine) = setup();
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 10_000);
+    // Barometer advances newest_ms to 13_000 while pedometer batches historical steps.
+    let baro_est = engine.on_barometer(&mask, BaroSample { timestamp_ms: 13_000, pressure_hpa: 1_000.0 }).unwrap();
+    assert_eq!(engine.stats().dropped_out_of_order, 0);
+
+    // 2.5 s backdated step (within 3 500 ms step reorder tolerance) is admitted!
+    let backdated = engine.on_step(&mask, PdrStep::simple(10_500, 0.7, 90.0, 20.0)).unwrap();
+    assert!(backdated.seq > baro_est.seq, "2.5 s backdated step after baro must be admitted");
+    assert_eq!(engine.stats().dropped_out_of_order, 0);
+
+    // 5.0 s stale step (beyond 3 500 ms tolerance) is dropped.
+    let stale = engine.on_step(&mask, PdrStep::simple(8_000, 0.7, 90.0, 20.0)).unwrap();
+    assert_eq!(stale.seq, backdated.seq, "5.0 s stale step must be dropped");
+    assert_eq!(engine.stats().dropped_out_of_order, 1);
+}
+
+#[test]
 fn a_fix_after_a_barometer_pause_calibrates_on_the_next_live_sample() {
     let (pkg, mask, mut engine) = setup();
     let ambient = 1_000.0f32;

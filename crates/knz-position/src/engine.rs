@@ -113,6 +113,9 @@ const PDR_FAIR_ACCURACY_M: f32 = 5.5;
 const STRAIGHT_CORRIDOR_MAX_ACCURACY_M: f32 = 11.5;
 /// Drift growth once at least two radio fixes calibrated the stride.
 const CALIBRATED_DRIFT_FACTOR: f32 = 0.75;
+/// Reorder tolerance specifically for batched pedometer steps (`CMPedometer` delivers
+/// 1.5–3.5 s historical batches after a newer barometer sample has advanced `newest_ms`).
+const STEP_REORDER_TOLERANCE_MS: i64 = 3_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -669,11 +672,25 @@ impl PositionEngine {
     /// the jump, so a single absurd timestamp cannot latch the input clock
     /// and leave every later sensor input "out of order".
     fn admit(&mut self, timestamp_ms: i64) -> bool {
+        self.admit_with_tolerance(timestamp_ms, self.config.reorder_tolerance_ms)
+    }
+
+    /// Step admission keeps step-vs-step ordering within `config.reorder_tolerance_ms`
+    /// while tolerating up to `STEP_REORDER_TOLERANCE_MS` lag behind `newest_ms`
+    /// (e.g. when a barometer sample arrived ahead of a batched pedometer callback).
+    fn admit_step(&mut self, timestamp_ms: i64) -> bool {
+        if self.last_step_ms.is_some_and(|prev| timestamp_ms < prev.saturating_sub(self.config.reorder_tolerance_ms)) {
+            self.stats.dropped_out_of_order += 1;
+            return false;
+        }
+        self.admit_with_tolerance(timestamp_ms, self.config.reorder_tolerance_ms.max(STEP_REORDER_TOLERANCE_MS))
+    }
+
+    fn admit_with_tolerance(&mut self, timestamp_ms: i64, tolerance: i64) -> bool {
         let Some(newest) = self.newest_ms else {
             self.newest_ms = Some(timestamp_ms);
             return true;
         };
-        let tolerance = self.config.reorder_tolerance_ms;
         if timestamp_ms < newest.saturating_sub(tolerance) {
             self.stats.dropped_out_of_order += 1;
             return false;
@@ -1566,18 +1583,17 @@ impl PositionEngine {
         self.sync(mask);
         // Validate before admitting: a malformed step must not move the input clock.
         let valid = step.step_length_m.is_finite() && step.step_length_m > 0.0 && step.heading_deg.is_finite();
-        if !valid || !self.admit(step.timestamp_ms) || self.hmm.is_empty() {
+        if !valid || !self.admit_step(step.timestamp_ms) || self.hmm.is_empty() {
             return self.cached_estimate();
         }
-        let was_vertical = self.hmm.hypotheses().first().is_some_and(|h| h.in_cab || self.topo.motion(h.edge).vertical());
+        let top = self.hmm.hypotheses().first();
+        let was_vertical = top.is_some_and(|h| h.in_cab || self.topo.motion(h.edge).vertical());
         let prev_locked = self.locked;
         let length = step.step_length_m * self.stride_scale;
-        let in_elevator = self
-            .hmm
-            .hypotheses()
-            .first()
+        let in_elevator = top
             .is_some_and(|h| h.in_cab || (self.pkg.graph().edge(h.edge).connector == Some(ConnectorKind::Elevator) && h.t > 1e-4 && h.t < 1.0 - 1e-4));
-        let (heading_deg, sigma_deg) = self.heading_filter.on_step(&step, length, in_elevator);
+        let is_outdoor = top.is_some_and(|h| self.pkg.graph().edge(h.edge).outdoor);
+        let (heading_deg, sigma_deg) = self.heading_filter.on_step(&step, length, in_elevator, is_outdoor);
         self.hmm.step(ctx(&self.pkg, &self.topo, &self.gate), length, heading_deg, sigma_deg);
         self.track_connector_edge();
         self.hmm_version = self.hmm_version.wrapping_add(1);
@@ -1591,7 +1607,7 @@ impl PositionEngine {
             self.in_cab_plateau_since_ms = None;
         }
         self.steps_since_altitude = self.steps_since_altitude.saturating_add(1);
-        self.last_step_ms = Some(step.timestamp_ms);
+        self.last_step_ms = Some(self.last_step_ms.map_or(step.timestamp_ms, |prev| prev.max(step.timestamp_ms)));
         self.heading = Some(heading_deg);
         self.vertical.on_step(step.timestamp_ms);
 

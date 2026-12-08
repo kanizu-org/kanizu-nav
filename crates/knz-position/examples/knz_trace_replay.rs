@@ -306,7 +306,7 @@ fn effective_ts(rec: &TraceRecord, last_engine_ts: Option<i64>) -> i64 {
     }
 }
 
-fn latest_estimate_at<'a>(timeline: &'a [ReplayedEstimate], elapsed_ms: i64) -> Option<&'a ReplayedEstimate> {
+fn latest_estimate_at(timeline: &[ReplayedEstimate], elapsed_ms: i64) -> Option<&ReplayedEstimate> {
     let idx = timeline.partition_point(|r| r.elapsed_ms <= elapsed_ms);
     if idx > 0 {
         Some(&timeline[idx - 1])
@@ -839,7 +839,7 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
             .iter()
             .filter(|t| t.elapsed_ms >= a.elapsed_ms && t.elapsed_ms <= b.elapsed_ms && same_floor(pkg, fa, &t.estimate.level_id))
             .map(|t| t.elapsed_ms)
-            .last()
+            .next_back()
             .unwrap_or(a.elapsed_ms);
         let first_lock = timeline.iter().find(|t| {
             t.elapsed_ms > search_after_ms

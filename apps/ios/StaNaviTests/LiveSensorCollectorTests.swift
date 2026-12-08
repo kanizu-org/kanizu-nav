@@ -1,4 +1,5 @@
 import CoreLocation
+import CoreMotion
 import Foundation
 import XCTest
 @testable import StaNavi
@@ -421,16 +422,188 @@ final class TripRecorderTests: XCTestCase {
             maxEmittedTimestampMs: maxEmittedTs
         )
 
-        XCTAssertEqual(timestamps.count, 4)
+        XCTAssertEqual(timestamps, [8_500, 9_000, 9_500, 10_000])
         for i in 1..<timestamps.count {
             XCTAssertGreaterThan(timestamps[i], timestamps[i - 1], "Timestamps must be monotonically increasing")
-            XCTAssertGreaterThan(timestamps[i] - timestamps[i - 1], 1, "Spacing must be > 1 ms")
+            XCTAssertEqual(timestamps[i] - timestamps[i - 1], 500, "2 s batch of 4 steps must preserve 500 ms cadence")
         }
         for ts in timestamps {
-            XCTAssertGreaterThanOrEqual(ts, maxEmittedTs - 900, "Timestamps must respect reorder_tolerance_ms")
+            XCTAssertGreaterThanOrEqual(ts, maxEmittedTs - 3_400, "Timestamps must respect step reorder tolerance")
             XCTAssertLessThanOrEqual(ts, endMs)
         }
         XCTAssertEqual(timestamps.last, endMs)
+    }
+
+    func testThreeSecondPedometerBatchPreservesRealisticCadenceWithinReorderWindow() {
+        // 3 s CMPedometer batch of 5 steps arriving after CMAltimeter already moved maxEmittedTimestampMs to 13_000.
+        let timestamps = LiveSensorCollector.distributeStepTimestamps(
+            deltaSteps: 5,
+            endMs: 13_000,
+            lastPedometerEndMs: 10_000,
+            maxEmittedTimestampMs: 13_000
+        )
+        XCTAssertEqual(timestamps, [10_600, 11_200, 11_800, 12_400, 13_000])
+        for ts in timestamps {
+            XCTAssertGreaterThanOrEqual(ts, 13_000 - 3_500)
+        }
+
+        // Long idle gap (10 s since last pedometer callback) clamps to <= 3 500 ms window.
+        let clamped = LiveSensorCollector.distributeStepTimestamps(
+            deltaSteps: 5,
+            endMs: 20_000,
+            lastPedometerEndMs: 10_000,
+            maxEmittedTimestampMs: 20_000
+        )
+        XCTAssertEqual(clamped.count, 5)
+        XCTAssertGreaterThanOrEqual(clamped[0], 20_000 - 3_400)
+        XCTAssertEqual(clamped.last, 20_000)
+    }
+
+    func testMotionRingBufferPerStepHistoricalYawAcross90DegTurn() {
+        var ring = LiveSensorCollector.MotionRingBuffer()
+        let portrait = (x: 0.0, y: -1.0, z: 0.0)
+        let flat = (x: 0.0, y: 0.0, z: -1.0)
+        // Populate 3 seconds at 50 Hz (151 samples): walking North (0 deg) until 11_500,
+        // then turned 90 deg East (90 deg) and lowered phone flat for 11_520..13_000.
+        for k in 0...150 {
+            let ts = Int64(10_000 + k * 20)
+            let afterTurn = ts > 11_500
+            ring.append(
+                LiveSensorCollector.MotionRingSample(
+                    timestampMs: ts,
+                    yawRelDeg: afterTurn ? 90.0 : 0.0,
+                    gravity: afterTurn ? flat : portrait
+                )
+            )
+        }
+
+        let fallback = LiveSensorCollector.MotionRingSample(
+            timestampMs: 13_000,
+            yawRelDeg: 90.0,
+            gravity: flat
+        )
+        let resolved = LiveSensorCollector.resolvePerStepMotion(
+            stepTimestamps: [10_750, 11_500, 12_250, 13_000],
+            ring: ring,
+            fallback: fallback,
+            initialGravity: portrait
+        )
+
+        XCTAssertEqual(resolved.entries.count, 4)
+        XCTAssertEqual(resolved.entries[0].yawRelDeg ?? -1.0, 0.0, accuracy: 0.01)
+        XCTAssertFalse(resolved.entries[0].poseChanged)
+        XCTAssertEqual(resolved.entries[1].yawRelDeg ?? -1.0, 0.0, accuracy: 0.01)
+        XCTAssertFalse(resolved.entries[1].poseChanged)
+        XCTAssertEqual(resolved.entries[2].yawRelDeg ?? -1.0, 90.0, accuracy: 0.01)
+        XCTAssertTrue(resolved.entries[2].poseChanged, "Pose change must land on the exact step where gravity flipped")
+        XCTAssertEqual(resolved.entries[3].yawRelDeg ?? -1.0, 90.0, accuracy: 0.01)
+        XCTAssertFalse(resolved.entries[3].poseChanged)
+
+        // Lookup outside +/-500 ms falls back cleanly to latest snapshot.
+        let miss = LiveSensorCollector.lookupMotionSample(atMs: 5_000, in: ring, fallback: fallback)
+        XCTAssertEqual(miss?.timestampMs, 13_000)
+
+        // Wrap-around past defaultCapacity (200) keeps newest 200 samples.
+        for k in 151...250 {
+            let ts = Int64(10_000 + k * 20)
+            ring.append(
+                LiveSensorCollector.MotionRingSample(
+                    timestampMs: ts,
+                    yawRelDeg: 180.0,
+                    gravity: flat
+                )
+            )
+        }
+        XCTAssertEqual(ring.count, LiveSensorCollector.MotionRingBuffer.defaultCapacity)
+        let latest = LiveSensorCollector.lookupMotionSample(atMs: 15_000, in: ring)
+        XCTAssertEqual(latest?.yawRelDeg ?? -1.0, 180.0, accuracy: 0.01)
+    }
+
+    func testZaruBiasTrackerLearnsStationaryBiasCancelsYawDriftAndIgnoresWalking() {
+        var tracker = LiveSensorCollector.ZaruBiasTracker()
+        let trueBias = 0.01 // +0.01 rad/s CCW gyro Z bias
+        var rawAttitudeYawRad = 0.0
+
+        // 1) Stationary for 6 seconds at 50 Hz: bias stays 0 before 1.5 s, then converges toward +0.01 rad/s.
+        for k in 0...300 {
+            let ts = Int64(k * 20)
+            if k > 0 {
+                rawAttitudeYawRad += trueBias * 0.02
+            }
+            tracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: trueBias)
+            if ts < 1_500 {
+                XCTAssertEqual(tracker.biasRadS, 0.0, accuracy: 1e-9, "ZARU must wait >= 1.5 s stationary")
+            }
+        }
+        XCTAssertEqual(tracker.biasRadS, trueBias, accuracy: 0.001)
+
+        // 2) Continue stationary for 10 more seconds: verify corrected clockwise yaw stays nearly constant
+        // while raw uncorrected attitude yaw drifts CCW (clockwise deg decreases).
+        let correctedBefore = LiveSensorCollector.clockwiseYawDeg(
+            fromAttitudeYawRad: rawAttitudeYawRad - tracker.cumulativeDriftRad
+        )
+        let rawBefore = LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: rawAttitudeYawRad)
+        for k in 301...800 {
+            let ts = Int64(k * 20)
+            rawAttitudeYawRad += trueBias * 0.02
+            tracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: trueBias)
+        }
+        let correctedAfter = LiveSensorCollector.clockwiseYawDeg(
+            fromAttitudeYawRad: rawAttitudeYawRad - tracker.cumulativeDriftRad
+        )
+        let rawAfter = LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: rawAttitudeYawRad)
+        let correctedDrift = abs(correctedAfter - correctedBefore)
+        let wrappedCorrectedDrift = min(correctedDrift, 360.0 - correctedDrift)
+        let rawDrift = abs(rawAfter - rawBefore)
+        let wrappedRawDrift = min(rawDrift, 360.0 - rawDrift)
+        XCTAssertGreaterThan(wrappedRawDrift, 5.0, "Uncorrected yaw must drift ~5.7 deg in 10 s")
+        XCTAssertLessThan(wrappedCorrectedDrift, 0.3, "ZARU-corrected yaw must cancel deterministic bias drift")
+
+        // 3) Walking (step every 500 ms) must NOT let ZARU alter bias even when |omega| < 0.03 rad/s.
+        let biasBeforeWalk = tracker.biasRadS
+        tracker.noteStep(atMs: Int64(800 * 20))
+        for k in 801...1000 {
+            let ts = Int64(k * 20)
+            if ts % 500 == 0 {
+                tracker.noteStep(atMs: ts)
+            }
+            tracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: -0.02)
+        }
+        XCTAssertEqual(tracker.biasRadS, biasBeforeWalk, accuracy: 1e-9, "Steps must suppress ZARU bias updates")
+
+        // 4) Bias clamps to +/-0.02 rad/s even if stationary gz is 0.025 (< 0.03 norm threshold).
+        var clampTracker = LiveSensorCollector.ZaruBiasTracker()
+        for k in 0...500 {
+            clampTracker.update(timestampMs: Int64(k * 20), gx: 0.0, gy: 0.0, gz: 0.025)
+        }
+        XCTAssertLessThanOrEqual(clampTracker.biasRadS, 0.02 + 1e-9)
+    }
+
+    func testCalibratedMagneticFieldMagnitudeOmitsUncalibrated() {
+        // Raw uncalibrated field (e.g. .xArbitraryZVertical or CLHeading hard-iron offset) returns nil.
+        XCTAssertNil(
+            LiveSensorCollector.calibratedMagneticFieldMagnitudeUt(
+                accuracy: .uncalibrated,
+                x: 60.0,
+                y: 80.0,
+                z: 0.0
+            )
+        )
+        // Calibrated CoreMotion magnetic field returns valid |B| in uT.
+        let low = LiveSensorCollector.calibratedMagneticFieldMagnitudeUt(
+            accuracy: .low,
+            x: 30.0,
+            y: 0.0,
+            z: 40.0
+        )
+        XCTAssertEqual(low ?? 0.0, 50.0, accuracy: 0.001)
+        let high = LiveSensorCollector.calibratedMagneticFieldMagnitudeUt(
+            accuracy: .high,
+            x: 0.0,
+            y: 46.0,
+            z: 0.0
+        )
+        XCTAssertEqual(high ?? 0.0, 46.0, accuracy: 0.001)
     }
 
     func testLocationStatusMapsReducedAccuracyAndDeniedAuthorization() {

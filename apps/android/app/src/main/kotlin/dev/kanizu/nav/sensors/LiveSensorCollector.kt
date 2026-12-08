@@ -13,12 +13,15 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 interface SensorCollecting {
@@ -61,13 +64,20 @@ class LiveSensorCollector(
     private var hasMagneticFieldAccuracy = false
     private var stepDetectorRegistered = false
     private var locationRegistered = false
-    private var traceImuRegistered = false
+    private var traceAccelRegistered = false
     @Volatile private var traceSink: FieldTraceRawSink? = null
     private var latestBaroKpa: Double? = null
     private var latestAccelG: List<Double>? = null
     private var latestGyroRadS: List<Double>? = null
     private var latestLinAccelMps2: FloatArray? = null
     private var lastImuEventNs: Long? = null
+    private var lastBaroTsMs: Long? = null
+    private var lastStepTsMs: Long? = null
+    private var lastLinAccelTsMs: Long? = null
+    private var lastGyroTsMs: Long? = null
+    private val eventClock = EventTimestampMapper()
+    private val stepCoordinator = StepSourceCoordinator()
+    private val zaruTracker = ZaruBiasTracker()
     private val rotationMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
 
@@ -93,12 +103,19 @@ class LiveSensorCollector(
         hasMagneticFieldAccuracy = false
         stepDetectorRegistered = false
         locationRegistered = false
-        traceImuRegistered = false
+        traceAccelRegistered = false
         latestBaroKpa = null
         latestAccelG = null
         latestGyroRadS = null
         latestLinAccelMps2 = null
         lastImuEventNs = null
+        lastBaroTsMs = null
+        lastStepTsMs = null
+        lastLinAccelTsMs = null
+        lastGyroTsMs = null
+        eventClock.anchor()
+        stepCoordinator.reset()
+        zaruTracker.reset()
         pendingImuChunks.clear()
 
         registerStepDetectorIfPermitted()
@@ -119,6 +136,16 @@ class LiveSensorCollector(
         sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
         }
+        // Live vertical peak stepper + Weinberg stride length (~50 Hz while active).
+        sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        }
+        // Live ZARU gyro bias tracker (~50 Hz while active); prefer uncalibrated gyro with fallback to calibrated.
+        val gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        gyroSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        }
         syncTraceImuRegistration()
 
         startLocationIfPermitted()
@@ -131,32 +158,18 @@ class LiveSensorCollector(
     }
 
     private fun syncTraceImuRegistration() {
-        val wantImu = isActive && traceSink != null
-        if (wantImu && !traceImuRegistered) {
+        val wantTraceAccel = isActive && traceSink != null
+        if (wantTraceAccel && !traceAccelRegistered) {
             sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                 sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
             }
-            sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
-            }
-            sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
-            }
-            traceImuRegistered = true
-        } else if (!wantImu && traceImuRegistered) {
+            traceAccelRegistered = true
+        } else if (!wantTraceAccel && traceAccelRegistered) {
             sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                 sensorManager.unregisterListener(this, it)
             }
-            sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-                sensorManager.unregisterListener(this, it)
-            }
-            sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
-                sensorManager.unregisterListener(this, it)
-            }
-            traceImuRegistered = false
+            traceAccelRegistered = false
             latestAccelG = null
-            latestGyroRadS = null
-            latestLinAccelMps2 = null
             lastImuEventNs = null
             pendingImuChunks.clear()
         }
@@ -170,7 +183,7 @@ class LiveSensorCollector(
         try { locationManager?.removeUpdates(this) } catch (_: SecurityException) {}
         stepDetectorRegistered = false
         locationRegistered = false
-        traceImuRegistered = false
+        traceAccelRegistered = false
         pendingSteps.clear()
         pendingBaro.clear()
         pendingRadio.clear()
@@ -185,6 +198,13 @@ class LiveSensorCollector(
         latestGyroRadS = null
         latestLinAccelMps2 = null
         lastImuEventNs = null
+        lastBaroTsMs = null
+        lastStepTsMs = null
+        lastLinAccelTsMs = null
+        lastGyroTsMs = null
+        eventClock.reset()
+        stepCoordinator.reset()
+        zaruTracker.reset()
         rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         hasRotationVectorAccuracy = false
@@ -230,35 +250,12 @@ class LiveSensorCollector(
 
     override fun onSensorChanged(event: SensorEvent) {
         if (!isActive) return
-        val ts = System.currentTimeMillis()
         when (event.sensor.type) {
             Sensor.TYPE_STEP_DETECTOR -> {
-                val rv = rotationVector
-                val headingDeg = if (rv != null) computeClockwiseDeg(rv) else 0.0
-                val headingAccDeg = if (rv != null) headingAccuracyDeg(rv, effectiveCompassStatus()) else 180.0
-                val yawSource = gameRotationVector ?: rv
-                val yawRelDeg = yawSource?.let { computeClockwiseDeg(it) }
-
-                val currG = currentGravity
-                val poseChanged = if (currG != null) {
-                    val changed = prevStepGravity?.let { didPoseChange(it, currG) } ?: false
-                    prevStepGravity = currG.copyOf()
-                    changed
-                } else {
-                    false
+                val ts = eventClock.eventEpochMs(event.timestamp, lastStepTsMs)
+                stepCoordinator.onHardwareStepDetector(ts)?.let { detected ->
+                    emitStep(detected.timestampMs, detected.stepLengthM)
                 }
-
-                val step = buildJsonObject {
-                    put("timestamp_ms", ts)
-                    put("step_length_m", 0.7)
-                    put("heading_deg", headingDeg)
-                    put("heading_accuracy_deg", headingAccDeg)
-                    put("heading_true", false)
-                    yawRelDeg?.let { put("yaw_rel_deg", it) }
-                    latestMagFieldUt?.let { put("mag_field_ut", it) }
-                    put("pose_changed", poseChanged)
-                }
-                pendingSteps.add(step)
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                 gameRotationVector = event.values.copyOf()
@@ -274,6 +271,8 @@ class LiveSensorCollector(
                 hasMagneticFieldAccuracy = true
             }
             Sensor.TYPE_PRESSURE -> {
+                val ts = eventClock.eventEpochMs(event.timestamp, lastBaroTsMs)
+                lastBaroTsMs = ts
                 val hpa = event.values[0].toDouble()
                 if (hpa.isFinite()) {
                     latestBaroKpa = hpa / 10.0
@@ -309,9 +308,21 @@ class LiveSensorCollector(
                     }
                 }
             }
+            Sensor.TYPE_GYROSCOPE_UNCALIBRATED -> {
+                if (event.values.size >= 3) {
+                    val bx = if (event.values.size >= 6 && event.values[3].isFinite()) event.values[3].toDouble() else 0.0
+                    val by = if (event.values.size >= 6 && event.values[4].isFinite()) event.values[4].toDouble() else 0.0
+                    val bz = if (event.values.size >= 6 && event.values[5].isFinite()) event.values[5].toDouble() else 0.0
+                    val gx = event.values[0].toDouble() - bx
+                    val gy = event.values[1].toDouble() - by
+                    val gz = event.values[2].toDouble() - bz
+                    handleGyroSample(event.timestamp, gx, gy, gz)
+                }
+            }
             Sensor.TYPE_GYROSCOPE -> {
-                if (traceSink != null && event.values.size >= 3) {
-                    latestGyroRadS = listOf(
+                if (event.values.size >= 3) {
+                    handleGyroSample(
+                        event.timestamp,
                         event.values[0].toDouble(),
                         event.values[1].toDouble(),
                         event.values[2].toDouble(),
@@ -319,11 +330,72 @@ class LiveSensorCollector(
                 }
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
-                if (traceSink != null && event.values.size >= 3) {
-                    latestLinAccelMps2 = floatArrayOf(event.values[0], event.values[1], event.values[2])
+                if (event.values.size >= 3) {
+                    val lx = event.values[0]
+                    val ly = event.values[1]
+                    val lz = event.values[2]
+                    if (lx.isFinite() && ly.isFinite() && lz.isFinite()) {
+                        val linArr = floatArrayOf(lx, ly, lz)
+                        latestLinAccelMps2 = linArr
+                        val ts = eventClock.eventEpochMs(event.timestamp, lastLinAccelTsMs)
+                        lastLinAccelTsMs = ts
+                        val vertMps2 = verticalLinearAccelG(linArr, EMPTY_FLOAT_ARRAY, currentGravity) * GRAVITY_MPS2
+                        stepCoordinator.onLinearAccelSample(ts, vertMps2)?.let { detected ->
+                            emitStep(detected.timestampMs, detected.stepLengthM)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun handleGyroSample(eventTimestampNs: Long, gx: Double, gy: Double, gz: Double) {
+        if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) return
+        val ts = eventClock.eventEpochMs(eventTimestampNs, lastGyroTsMs)
+        lastGyroTsMs = ts
+        zaruTracker.update(ts, gx, gy, gz)
+        if (traceSink != null) {
+            latestGyroRadS = listOf(gx, gy, gz)
+        }
+    }
+
+    private fun emitStep(timestampMs: Long, stepLengthM: Double) {
+        lastStepTsMs = timestampMs
+        zaruTracker.noteStep(timestampMs)
+        val rv = rotationVector
+        val headingDeg = if (rv != null) computeClockwiseDeg(rv) else 0.0
+        val headingAccDeg = if (rv != null) headingAccuracyDeg(rv, effectiveCompassStatus()) else 180.0
+        val yawRelDeg = currentYawRelDeg(rv)
+
+        val currG = currentGravity
+        val poseChanged = if (currG != null) {
+            val changed = prevStepGravity?.let { didPoseChange(it, currG) } ?: false
+            prevStepGravity = currG.copyOf()
+            changed
+        } else {
+            false
+        }
+
+        val step = buildJsonObject {
+            put("timestamp_ms", timestampMs)
+            put("step_length_m", stepLengthM)
+            put("heading_deg", headingDeg)
+            put("heading_accuracy_deg", headingAccDeg)
+            put("heading_true", false)
+            yawRelDeg?.let { put("yaw_rel_deg", it) }
+            latestMagFieldUt?.let { put("mag_field_ut", it) }
+            put("pose_changed", poseChanged)
+        }
+        pendingSteps.add(step)
+    }
+
+    private fun currentYawRelDeg(rv: FloatArray?): Double? {
+        val gameRv = gameRotationVector
+        if (gameRv != null) {
+            val azimuthRad = computeAzimuthRad(gameRv)
+            return correctGameAzimuthDeg(azimuthRad, zaruTracker.cumulativeDriftRad)
+        }
+        return rv?.let { computeClockwiseDeg(it) }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
@@ -363,24 +435,29 @@ class LiveSensorCollector(
                 provider = location.provider,
             ),
         )
-        if (location.accuracy > 30f || location.accuracy <= 0f) return
-        val entry = buildJsonObject {
-            put("timestamp_ms", location.time)
-            put("lon", location.longitude)
-            put("lat", location.latitude)
-            put("accuracy_m", location.accuracy.toDouble())
-            put("source", "gnss_outdoor")
-        }
+        val entry = radioEntry(
+            timestampMs = location.time,
+            lon = location.longitude,
+            lat = location.latitude,
+            accuracyM = location.accuracy,
+            hasBearing = location.hasBearing(),
+            bearing = location.bearing,
+            bearingAccuracyDeg = if (location.hasBearingAccuracy()) location.bearingAccuracyDegrees else null,
+            speedMps = if (location.hasSpeed()) location.speed else null,
+        ) ?: return
         pendingRadio.add(entry)
     }
 
     // MARK: - Orientation
 
-    private fun computeClockwiseDeg(rv: FloatArray): Double {
+    private fun computeAzimuthRad(rv: FloatArray): Float {
         SensorManager.getRotationMatrixFromVector(rotationMatrix, rv)
         SensorManager.getOrientation(rotationMatrix, orientation)
-        return clockwiseDegFromAzimuthRad(orientation[0])
+        return orientation[0]
     }
+
+    private fun computeClockwiseDeg(rv: FloatArray): Double =
+        clockwiseDegFromAzimuthRad(computeAzimuthRad(rv))
 
     // MARK: - Flush
 
@@ -398,7 +475,7 @@ class LiveSensorCollector(
             val rv = rotationVector
             val headingDeg = rv?.let { computeClockwiseDeg(it) }
             val headingAccDeg = rv?.let { headingAccuracyDeg(it, effectiveCompassStatus()) }
-            val yawRelDeg = (gameRotationVector ?: rv)?.let { computeClockwiseDeg(it) }
+            val yawRelDeg = currentYawRelDeg(rv)
             val gravityG = currentGravity?.let {
                 listOf(
                     it[0].toDouble() / GRAVITY_MPS2,
@@ -442,8 +519,74 @@ class LiveSensorCollector(
     companion object {
         private const val FLUSH_INTERVAL_MS = 250L
         private const val GRAVITY_MPS2 = 9.80665
+        private val EMPTY_FLOAT_ARRAY = FloatArray(0)
         const val MAX_IMU_CHUNKS_PER_FLUSH = 64
         const val POSE_CHANGE_THRESHOLD_RAD = 0.7
+
+        /**
+         * Validates Android `Location.bearing` for GNSS course fusion, returning a normalised angle
+         * in `[0, 360)` when `hasBearing` is true, `bearing` is finite in `[0, 360)`, and either
+         * `bearingAccuracyDeg` is available and `<= 45°` or walking speed `speedMps >= 0.5 m/s`.
+         */
+        fun validBearingDeg(
+            hasBearing: Boolean,
+            bearing: Float,
+            bearingAccuracyDeg: Float?,
+            speedMps: Float?,
+        ): Double? {
+            if (!hasBearing || !bearing.isFinite()) return null
+            val deg = bearing.toDouble()
+            if (deg < 0.0 || deg >= 360.0) return null
+            val hasAcc = bearingAccuracyDeg != null && bearingAccuracyDeg.isFinite() && bearingAccuracyDeg >= 0f
+            val qualityOk = if (hasAcc) {
+                bearingAccuracyDeg <= 45f
+            } else {
+                speedMps != null && speedMps.isFinite() && speedMps >= 0.5f
+            }
+            return if (qualityOk) deg else null
+        }
+
+        /**
+         * Builds a `position.sensors` GNSS radio entry when horizontal accuracy is within `(0, 30] m`,
+         * forwarding valid `bearing` as `heading_deg` for `HeadingFilter::observe_gnss_course()`.
+         */
+        fun radioEntry(
+            timestampMs: Long,
+            lon: Double,
+            lat: Double,
+            accuracyM: Float,
+            hasBearing: Boolean,
+            bearing: Float,
+            bearingAccuracyDeg: Float?,
+            speedMps: Float?,
+        ): JsonObject? {
+            if (!accuracyM.isFinite() || accuracyM <= 0f || accuracyM > 30f) return null
+            if (!lon.isFinite() || !lat.isFinite()) return null
+            val headingDeg = validBearingDeg(hasBearing, bearing, bearingAccuracyDeg, speedMps)
+            return buildJsonObject {
+                put("timestamp_ms", timestampMs)
+                put("lon", lon)
+                put("lat", lat)
+                put("accuracy_m", accuracyM.toDouble())
+                put("source", "gnss_outdoor")
+                headingDeg?.let { put("heading_deg", it) }
+            }
+        }
+
+        /**
+         * Applies ZARU drift correction to Android `TYPE_GAME_ROTATION_VECTOR` azimuth.
+         *
+         * Android `SensorManager.getOrientation` azimuth is clockwise about `-Z`, whereas Android
+         * `gyro.z` is CCW about `+Z`. A positive Z bias `+b` causes the game rotation vector to
+         * drift CCW, reducing azimuth by `cumulativeDriftRad`, so adding `+cumulativeDriftRad`
+         * cancels the drift.
+         */
+        fun correctGameAzimuthDeg(azimuthRad: Float, cumulativeDriftRad: Double): Double {
+            if (!azimuthRad.isFinite()) return 0.0
+            val drift = if (cumulativeDriftRad.isFinite()) cumulativeDriftRad else 0.0
+            val deg = Math.toDegrees(azimuthRad.toDouble() + drift) % 360.0
+            return if (deg < 0.0) deg + 360.0 else deg
+        }
 
         /**
          * Projects linear acceleration onto Android's upward gravity vector (which points toward +up
@@ -543,5 +686,269 @@ class LiveSensorCollector(
             val mag = sqrt(x * x + y * y + z * z)
             return if (mag.isFinite() && mag > 1e-6) mag else null
         }
+    }
+}
+
+/**
+ * Maps monotonic `SensorEvent.timestamp` nanoseconds (`elapsedRealtimeNanos`) into Unix epoch
+ * milliseconds, preserving true hardware FIFO spacing across batched deliveries and re-anchoring
+ * gently if the wall clock jumps by more than 5 seconds (e.g. NTP or timezone update).
+ */
+class EventTimestampMapper(
+    private val nowWallMs: () -> Long = { System.currentTimeMillis() },
+    private val nowElapsedNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() },
+) {
+    private var epochOffsetMs: Long? = null
+
+    fun anchor() {
+        epochOffsetMs = nowWallMs() - (nowElapsedNanos() / 1_000_000L)
+    }
+
+    fun reset() {
+        epochOffsetMs = null
+    }
+
+    fun eventEpochMs(eventTimestampNanos: Long, lastStreamMs: Long? = null): Long {
+        val wallMs = nowWallMs()
+        val nowElapsedMs = nowElapsedNanos() / 1_000_000L
+        val prevOffset = epochOffsetMs
+        val reanchored = prevOffset == null || abs(wallMs - (prevOffset + nowElapsedMs)) > REANCHOR_THRESHOLD_MS
+        val offset = if (reanchored) {
+            (wallMs - nowElapsedMs).also { epochOffsetMs = it }
+        } else {
+            prevOffset
+        }
+        val rawMs = if (eventTimestampNanos > 0L) {
+            offset + (eventTimestampNanos / 1_000_000L)
+        } else {
+            wallMs
+        }
+        return if (!reanchored && lastStreamMs != null && rawMs < lastStreamMs) lastStreamMs else rawMs
+    }
+
+    companion object {
+        const val REANCHOR_THRESHOLD_MS = 5_000L
+    }
+}
+
+/**
+ * Gravity-projected vertical linear-acceleration peak step detector with Weinberg stride length
+ * estimation (`K * (a_max - a_min)^0.25`, `K = 0.48`, clamped to `[0.35, 1.20] m`).
+ */
+class AccelPeakStepDetector {
+    data class DetectedStep(val timestampMs: Long, val stepLengthM: Double)
+
+    private enum class State { SEEKING_PEAK, IN_PEAK, SEEKING_VALLEY }
+
+    private var state = State.SEEKING_PEAK
+    private var adaptiveThreshold = DEFAULT_THRESHOLD_MPS2
+    private var peakVal = 0.0
+    private var peakTsMs = 0L
+    private var valleyVal = 0.0
+    private var lastStepTsMs: Long? = null
+
+    fun reset() {
+        state = State.SEEKING_PEAK
+        adaptiveThreshold = DEFAULT_THRESHOLD_MPS2
+        peakVal = 0.0
+        peakTsMs = 0L
+        valleyVal = 0.0
+        lastStepTsMs = null
+    }
+
+    fun onSample(timestampMs: Long, verticalLinAccelMps2: Double): DetectedStep? {
+        if (!verticalLinAccelMps2.isFinite()) return null
+        val a = verticalLinAccelMps2
+
+        when (state) {
+            State.SEEKING_PEAK -> {
+                if (a >= adaptiveThreshold) {
+                    state = State.IN_PEAK
+                    peakVal = a
+                    peakTsMs = timestampMs
+                }
+            }
+            State.IN_PEAK -> {
+                if (timestampMs - peakTsMs > MAX_PEAK_VALLEY_WINDOW_MS) {
+                    state = State.SEEKING_PEAK
+                    return null
+                }
+                if (a > peakVal) {
+                    peakVal = a
+                    peakTsMs = timestampMs
+                } else if (peakVal - a >= PEAK_DROP_HYSTERESIS_MPS2) {
+                    state = State.SEEKING_VALLEY
+                    valleyVal = a
+                }
+            }
+            State.SEEKING_VALLEY -> {
+                if (timestampMs - peakTsMs > MAX_PEAK_VALLEY_WINDOW_MS) {
+                    state = State.SEEKING_PEAK
+                    if (a >= adaptiveThreshold) {
+                        state = State.IN_PEAK
+                        peakVal = a
+                        peakTsMs = timestampMs
+                    }
+                    return null
+                }
+                if (a > peakVal) {
+                    // Secondary higher peak before crossing valley: keep tracking the true peak.
+                    state = State.IN_PEAK
+                    peakVal = a
+                    peakTsMs = timestampMs
+                    return null
+                }
+                if (a < valleyVal) {
+                    valleyVal = a
+                    return null
+                }
+                val span = peakVal - valleyVal
+                val valleyConfirmed = a >= valleyVal + VALLEY_RISE_HYSTERESIS_MPS2 &&
+                    span >= adaptiveThreshold &&
+                    valleyVal <= 0.0
+                if (valleyConfirmed) {
+                    state = State.SEEKING_PEAK
+                    val prevStep = lastStepTsMs
+                    if (prevStep != null && timestampMs - prevStep < MIN_STEP_INTERVAL_MS) {
+                        return null
+                    }
+                    lastStepTsMs = timestampMs
+                    val strideM = weinbergStrideM(peakVal, valleyVal)
+                    adaptiveThreshold = (0.85 * adaptiveThreshold + 0.15 * (0.45 * peakVal))
+                        .coerceIn(MIN_THRESHOLD_MPS2, MAX_THRESHOLD_MPS2)
+                    return DetectedStep(timestampMs = timestampMs, stepLengthM = strideM)
+                }
+            }
+        }
+        return null
+    }
+
+    companion object {
+        const val MIN_THRESHOLD_MPS2 = 1.0
+        const val MAX_THRESHOLD_MPS2 = 2.0
+        const val DEFAULT_THRESHOLD_MPS2 = 1.2
+        const val MIN_STEP_INTERVAL_MS = 280L
+        const val MAX_PEAK_VALLEY_WINDOW_MS = 750L
+        const val WEINBERG_K = 0.48
+        const val MIN_STRIDE_M = 0.35
+        const val MAX_STRIDE_M = 1.20
+        private const val PEAK_DROP_HYSTERESIS_MPS2 = 0.15
+        private const val VALLEY_RISE_HYSTERESIS_MPS2 = 0.15
+
+        fun weinbergStrideM(aMaxMps2: Double, aMinMps2: Double): Double {
+            val diff = (aMaxMps2 - aMinMps2).coerceAtLeast(0.0)
+            if (diff <= 0.0 || !diff.isFinite()) return MIN_STRIDE_M
+            return (WEINBERG_K * diff.pow(0.25)).coerceIn(MIN_STRIDE_M, MAX_STRIDE_M)
+        }
+    }
+}
+
+/**
+ * Coordinates `TYPE_LINEAR_ACCELERATION` peak stepping with `TYPE_STEP_DETECTOR` fallback:
+ * once any valid `TYPE_LINEAR_ACCELERATION` sample has arrived, `TYPE_STEP_DETECTOR` events
+ * are suppressed to guarantee zero double-counting while still falling back automatically on
+ * devices lacking `TYPE_LINEAR_ACCELERATION`.
+ */
+class StepSourceCoordinator(
+    private val peakDetector: AccelPeakStepDetector = AccelPeakStepDetector(),
+) {
+    var linearAccelActive: Boolean = false
+        private set
+
+    fun reset() {
+        linearAccelActive = false
+        peakDetector.reset()
+    }
+
+    fun onLinearAccelSample(
+        timestampMs: Long,
+        verticalLinAccelMps2: Double,
+    ): AccelPeakStepDetector.DetectedStep? {
+        if (!verticalLinAccelMps2.isFinite()) return null
+        linearAccelActive = true
+        return peakDetector.onSample(timestampMs, verticalLinAccelMps2)
+    }
+
+    fun onHardwareStepDetector(timestampMs: Long): AccelPeakStepDetector.DetectedStep? {
+        if (linearAccelActive) return null
+        return AccelPeakStepDetector.DetectedStep(timestampMs, DEFAULT_STEP_LENGTH_M)
+    }
+
+    companion object {
+        const val DEFAULT_STEP_LENGTH_M = 0.7
+    }
+}
+
+/**
+ * Zero-Angular-Rate Update (ZARU) tracker for stationary Z-axis gyro bias estimation.
+ *
+ * Tracks stationary windows (`|ω| < 0.03 rad/s` sustained for `>= 1.5 s` with zero steps in the
+ * last `1.5 s`), learns deterministic Z-axis bias via gentle EMA clamped to `±0.02 rad/s`, and
+ * integrates `cumulativeDriftRad` across motion updates.
+ */
+class ZaruBiasTracker {
+    var biasRadS: Double = 0.0
+        private set
+    var cumulativeDriftRad: Double = 0.0
+        private set
+
+    private var lastTimestampMs: Long? = null
+    private var stationarySinceMs: Long? = null
+    private var lastStepMs: Long? = null
+
+    fun reset() {
+        biasRadS = 0.0
+        cumulativeDriftRad = 0.0
+        lastTimestampMs = null
+        stationarySinceMs = null
+        lastStepMs = null
+    }
+
+    fun noteStep(timestampMs: Long) {
+        val prev = lastStepMs
+        lastStepMs = if (prev == null) timestampMs else maxOf(prev, timestampMs)
+        stationarySinceMs = null
+    }
+
+    fun update(timestampMs: Long, gx: Double, gy: Double, gz: Double): Double {
+        if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) {
+            stationarySinceMs = null
+            return cumulativeDriftRad
+        }
+        val prev = lastTimestampMs
+        if (prev != null) {
+            val dtMs = timestampMs - prev
+            if (dtMs > 0L) {
+                val dtS = (dtMs / 1000.0).coerceAtMost(1.0)
+                cumulativeDriftRad += biasRadS * dtS
+            }
+        }
+        lastTimestampMs = timestampMs
+
+        val omegaNorm = sqrt(gx * gx + gy * gy + gz * gz)
+        val lastStep = lastStepMs
+        val stepQuiet = lastStep == null || (timestampMs - lastStep) >= STEP_QUIET_WINDOW_MS
+        if (omegaNorm < STATIONARY_OMEGA_THRESHOLD_RAD_S && stepQuiet) {
+            val since = stationarySinceMs
+            if (since != null) {
+                if (timestampMs - since >= STATIONARY_MIN_DURATION_MS) {
+                    val nextBias = biasRadS + EMA_ALPHA * (gz - biasRadS)
+                    biasRadS = nextBias.coerceIn(-MAX_BIAS_RAD_S, MAX_BIAS_RAD_S)
+                }
+            } else {
+                stationarySinceMs = timestampMs
+            }
+        } else {
+            stationarySinceMs = null
+        }
+        return cumulativeDriftRad
+    }
+
+    companion object {
+        const val STATIONARY_OMEGA_THRESHOLD_RAD_S = 0.03
+        const val STATIONARY_MIN_DURATION_MS = 1_500L
+        const val STEP_QUIET_WINDOW_MS = 1_500L
+        const val MAX_BIAS_RAD_S = 0.02
+        const val EMA_ALPHA = 0.02
     }
 }
