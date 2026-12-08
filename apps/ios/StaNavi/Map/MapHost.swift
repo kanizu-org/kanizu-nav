@@ -140,12 +140,26 @@ final class MapHost {
 
     init() {
         let center = NotificationCenter.default
-        // Before these return the GPU is idle: iOS terminates an app that draws in the background.
-        observers.add(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setSuspended(true) }
+        // Synchronous quiescing (`queue: nil`) on the posting main thread: displayLink pauses and
+        // GPU work drains BEFORE these notifications return and iOS revokes Metal access.
+        let handleLifecycle: @Sendable (Bool) -> Void = { [weak self] suspend in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.setSuspended(suspend) }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { self?.setSuspended(suspend) }
+                }
+            }
+        }
+        observers.add(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { _ in
+            handleLifecycle(true)
         })
-        observers.add(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setSuspended(false) }
+        // Idempotent backstop alongside willResignActiveNotification.
+        observers.add(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in
+            handleLifecycle(true)
+        })
+        observers.add(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in
+            handleLifecycle(false)
         })
         // 4-tier fixed-MSAA OS thermal ladder (never toggles MSAA at runtime).
         observers.add(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -166,7 +180,7 @@ final class MapHost {
         let changed = next != thermalTier
         thermalTier = next
         sendThermalTier()
-        if changed {
+        if changed && !suspended {
             if let view, view.window != nil {
                 view.applyRenderScale(cappedRenderScale(for: view.traitCollection.displayScale))
             }
@@ -200,6 +214,7 @@ final class MapHost {
         sentPip = nil
         lastPipReply = nil
         sentThermalTier = nil
+        if suspended { next?.setSuspended(true) }
         sendThermalTier()
         frames.reset()
         labelFader.reset()
@@ -353,12 +368,24 @@ final class MapHost {
     }
 
     private func setSuspended(_ suspend: Bool) {
-        guard suspend != suspended else { return }
-        suspended = suspend
-        map?.setSuspended(suspend)
         if suspend {
+            // Pause the display link BEFORE suspending Rust/Metal so no callback races
+            // background quiescing; idempotent across willResignActive + didEnterBackground.
             displayLink?.isPaused = true
+            lastTimestamp = 0
+            pacing = nil
+            guard !suspended else { return }
+            suspended = true
+            map?.setSuspended(true)
         } else {
+            guard suspended else { return }
+            suspended = false
+            map?.setSuspended(false)
+            if attached {
+                updateViewport()
+            } else {
+                attachIfReady()
+            }
             requestRender()
         }
     }
@@ -431,7 +458,7 @@ final class MapHost {
     }
 
     private func updateViewport() {
-        guard attached, let map, let next = currentViewport(), next != viewport else { return }
+        guard !suspended, attached, let map, let next = currentViewport(), next != viewport else { return }
         offered = next
         do {
             try map.setViewport(next)
@@ -448,15 +475,17 @@ final class MapHost {
     }
 
     private func attachIfReady() {
-        guard !attached, let map, let view, view.window != nil, let viewport = currentViewport() else { return }
+        guard !suspended, !attached, let map, let view, view.window != nil, let viewport = currentViewport() else { return }
         do {
+            // Ensure Rust Map is unsuspended before attaching so Stage 0 uploads and
+            // "knz-meshes" only ever run while foregrounded.
+            map.setSuspended(false)
             try map.attach(layer: view.metalLayer, viewport: viewport)
             self.viewport = viewport
             offered = viewport
             attached = true
             viewportErrorLogged = false
             frames.attachError = nil
-            if suspended { map.setSuspended(true) }
             // Before the station is framed: framing keeps clear of the controls.
             updateObstacles()
             sendThermalTier()
@@ -485,12 +514,14 @@ final class MapHost {
     }
 
     fileprivate func tick(_ link: CADisplayLink) {
-        let elapsed = lastTimestamp == 0 ? 1.0 / 60 : max(link.timestamp - lastTimestamp, 0)
+        let now = link.targetTimestamp > 0 ? link.targetTimestamp : link.timestamp
+        let elapsed = lastTimestamp == 0 ? 1.0 / 60 : max(now - lastTimestamp, 0)
         // The map never animates more than a tenth of a second in one frame; the walk keeps real time.
         let dt = min(elapsed, 0.1)
-        lastTimestamp = link.timestamp
+        lastTimestamp = now
         guard let map, !suspended else {
             link.isPaused = true
+            lastTimestamp = 0
             return
         }
         if let frameClock {
@@ -510,7 +541,7 @@ final class MapHost {
             return
         }
         frame.labels = labelFader.update(frame.labels, dt: dt)
-        frames.publish(frame, at: link.timestamp)
+        frames.publish(frame, at: now)
         if frame.surfaceStatus == .lost {
             // The device or layer went away under the swapchain: recover and attach again,
             // preserving camera, floor, route, theme, and thermal tier.

@@ -721,3 +721,41 @@ fn recover_reuploads_context_ground_and_underlay() {
     let after = shoot(&mut map, RGBA);
     assert_eq!(before, after, "context_ground and 2D underlay pixels must match after map.recover");
 }
+
+#[test]
+fn ensure_floor_plan_ready_defers_gpu_upload_while_suspended_and_uploads_on_resume() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+    let active = map.scene().active_floor();
+    let other_floor = (0..map.scene().assets().floors.len()).find(|&f| f != active).expect("multi-floor fixture");
+
+    // Attach while suspended: Stage 0 upload is skipped and the worker parks with 0 GPU batches.
+    map.gpu = Some(device);
+    map.set_suspended(true);
+    map.build_renderer(RGBA).expect("suspended build");
+    let gate = build_gate(&map);
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), 0, "no GPU plans uploaded while suspended");
+
+    // Switching floors while suspended may scan CPU metadata, but MUST NOT allocate/upload GPU plan buffers.
+    map.call("map.set_floor", format!(r#"{{"floor":{other_floor}}}"#).as_bytes()).expect("set_floor while suspended");
+    assert!(map.scene().assets().plans.floor(other_floor).is_some(), "CPU plan metadata is ready");
+    assert!(!map.renderer.as_ref().expect("renderer").has_plan(other_floor), "no GPU upload for new floor while suspended");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), 0, "GPU plan mask remains empty while suspended");
+    assert_eq!(gate.batches(), 0, "worker submits zero batches while suspended");
+
+    // Calling set_floor on a floor whose metadata already exists while suspended also skips GPU upload.
+    map.call("map.set_floor", format!(r#"{{"floor":{active}}}"#).as_bytes()).expect("set_floor active while suspended");
+    assert!(!map.renderer.as_ref().expect("renderer").has_plan(active), "existing-meta floor skips GPU upload while suspended");
+    map.call("map.set_floor", format!(r#"{{"floor":{other_floor}}}"#).as_bytes()).expect("switch back to other_floor while suspended");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), 0);
+
+    // Resuming flushes the deferred active-floor plan immediately and completes background loading cleanly.
+    map.set_suspended(false);
+    assert!(map.renderer.as_ref().expect("renderer").has_plan(other_floor), "deferred active floor plan uploads immediately on resume");
+    finish_and_settle(&mut map);
+    let expected_mask = map.plan_meta_mask();
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), expected_mask, "all floor plans resident after resume");
+    assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell plan resident after resume");
+}
