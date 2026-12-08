@@ -135,7 +135,7 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.quick_picks` | — | `{picks: [{kind, poi_id, node_id, level_id, …}]}` |
 /// | `position.quick_pick` | `{poi_id \| node_id, timestamp_ms}` | `{estimate}` |
 /// | `position.anchors.set` | `[{anchor_id, node_id?, unit_id?, poi_id?, external_codes?, level_id?, lon?, lat?, facing_deg?}]` | `{anchors}` |
-/// | `position.scan_anchor` | `{payload, timestamp_ms, pressure_hpa?}` | `{anchor, estimate}` (position + floor lock + barometer calibration) |
+/// | `position.scan_anchor` | `{payload \| code, timestamp_ms, current_level_id?, pressure_hpa?}` | `{anchor, estimate, to?}` (position + floor lock + barometer calibration) |
 /// | `position.set_floor` | `{level_id, timestamp_ms, pressure_hpa?}` | `{estimate}` (locks floor at current horizontal position) |
 /// | `position.confirm_floor` | `{level_id, via_edge_id?, timestamp_ms, pressure_hpa?}` | `{estimate}` (1-tap arrival floor confirmation) |
 /// | `position.confirm_zone` | `{zone?: "inside"\|"outside", paid?: bool, zone_id?, timestamp_ms}` | `{estimate}` (1-tap fare-zone confirmation) |
@@ -172,11 +172,25 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             json!({ "anchors": anchors })
         }
         "position.scan_anchor" => {
-            let obj = parse_obj(payload, &["payload", "timestamp_ms", "pressure_hpa"])?;
-            let scan_payload = opt_str(&obj, "payload")?.ok_or_else(|| invalid("payload"))?;
+            let obj = parse_obj(payload, &["payload", "code", "current_level_id", "timestamp_ms", "pressure_hpa"])?;
+            let raw_payload = opt_str(&obj, "payload")?;
+            let raw_code = opt_str(&obj, "code")?;
+            let effective_payload = match (raw_payload, raw_code) {
+                (Some(p), None) => p.to_owned(),
+                (None, Some(c)) => {
+                    let trimmed = c.trim();
+                    if trimmed.contains("://") {
+                        trimmed.to_owned()
+                    } else {
+                        format!("code:{trimmed}")
+                    }
+                }
+                _ => return Err(invalid("give exactly one of payload and code")),
+            };
+            let current_level_id = opt_str(&obj, "current_level_id")?;
             let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
             let pressure_hpa = opt_f64(&obj, "pressure_hpa")?.map(|v| v as f32);
-            let (anchor, estimate) = engine.scan_anchor(mask, scan_payload, timestamp_ms, pressure_hpa)?;
+            let (anchor, estimate) = engine.scan_anchor_with_level(mask, &effective_payload, timestamp_ms, pressure_hpa, current_level_id)?;
             let mut out = estimate_json(nav, &mut guidance, Some(estimate), prev_seq);
             if let Some(to) = &anchor.to {
                 out["to"] = json!(to);

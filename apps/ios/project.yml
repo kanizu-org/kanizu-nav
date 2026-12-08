@@ -67,6 +67,12 @@ targets:
         NSMotionUsageDescription: Motion sensors are used for step counting and floor detection
         NSLocationWhenInUseUsageDescription: Outdoor GPS is used only near building entrances
         ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: dev.kanizu.nav.anchor
+            CFBundleURLSchemes:
+              - knznav
+              - stanavi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.kanizu.nav

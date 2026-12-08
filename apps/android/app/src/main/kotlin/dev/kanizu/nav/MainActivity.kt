@@ -17,7 +17,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        intent?.dataString?.let { vm.handleIncomingAnchorUrl(it) }
+        if (savedInstanceState == null) {
+            intent?.dataString?.let { vm.handleIncomingAnchorUrl(it) }
+        }
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(

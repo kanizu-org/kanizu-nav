@@ -228,6 +228,7 @@ function RouteQrHandoff() {
   const [open, setOpen] = useState(false);
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
+  const profile = useApp((s) => s.profile);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const fromMapPin = useApp((s) => s.fromMapPin);
   const activeBundleSlug = useApp((s) => s.activeBundleSlug);
@@ -249,20 +250,27 @@ function RouteQrHandoff() {
     if (routeTo && routeTo !== 'here' && routeTo !== 'map') {
       qp.set('to', routeTo);
     }
+    if (profile) {
+      qp.set('profile', profile);
+    }
     if (activeBundleSlug) {
       qp.set('bundle', activeBundleSlug);
     }
     if (!qp.has('poi') && !qp.has('node')) return null;
     const url = `${base}?${qp.toString()}`;
-    const matrix = encodeQr(url);
-    if (!matrix) return null;
-    const quiet = 2;
-    return {
-      url,
-      size: matrix.size + quiet * 2,
-      path: qrToSvgPath(matrix, quiet),
-    };
-  }, [open, routeFrom, routeTo, hereNodeId, fromMapPin, activeBundleSlug]);
+    try {
+      const matrix = encodeQr(url);
+      if (!matrix) return null;
+      const quiet = 2;
+      return {
+        url,
+        size: matrix.size + quiet * 2,
+        path: qrToSvgPath(matrix, quiet),
+      };
+    } catch {
+      return null;
+    }
+  }, [open, routeFrom, routeTo, profile, hereNodeId, fromMapPin, activeBundleSlug]);
 
   return (
     <div className="sn-qr-handoff" data-testid="route-qr-handoff">

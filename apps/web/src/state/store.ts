@@ -260,7 +260,7 @@ export interface AppState {
   applyPositionEstimate(est: RustPositionEstimate | null): void;
   confirmFloor(levelId: string): void;
   applyFixQuickPick(item: QuickPickItem): void;
-  scanAnchor(payload: string): { ok: boolean; to?: string; levelId?: string };
+  scanAnchor(payload: string, opts?: { asCode?: boolean }): { ok: boolean; to?: string; levelId?: string };
   confirmFixZone(paid: boolean): void;
   setVoicePref(v: VoicePreference): void;
   acceptTerms(): void;
@@ -619,10 +619,16 @@ export const useApp = create<AppState>((set, get) => ({
       emitNavProgress();
     }
   },
-  scanAnchor: (payload) => {
+  scanAnchor: (payload, opts) => {
     const trimmed = payload.trim();
     if (!trimmed || !knzRuntime.hasSession()) return { ok: false };
-    const res = knzRuntime.scanAnchor(trimmed, nextNavNowMs());
+    const cur = get();
+    const currentLevelId = cur.activeLevel || undefined;
+    const useCode = Boolean(opts?.asCode) && !trimmed.includes('://');
+    const res = knzRuntime.scanAnchor(
+      useCode ? { code: trimmed, currentLevelId } : { payload: trimmed, currentLevelId },
+      nextNavNowMs(),
+    );
     if (!res?.estimate) return { ok: false };
     const s = get();
     const est = res.estimate;

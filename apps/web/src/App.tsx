@@ -101,6 +101,10 @@ function buildAnchorPayloadFromParams(params: URLSearchParams): string | null {
 }
 
 function applyStartupDeepLinks(params: URLSearchParams): void {
+  const profile = params.get('profile')?.trim();
+  if (profile === 'fastest' || profile === 'stepfree' || profile === 'indoor') {
+    useApp.getState().setProfile(profile);
+  }
   const anchorPayload = buildAnchorPayloadFromParams(params);
   if (anchorPayload) {
     const res = useApp.getState().scanAnchor(anchorPayload);

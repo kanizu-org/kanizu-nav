@@ -181,17 +181,45 @@ fn node_by_poi(pkg: &LoadedPackage, id: &str) -> Option<NodeIdx> {
 }
 
 /// Case-insensitive trimmed match against `Poi::signage_code` (and `Poi::asset_id` fallback).
-fn node_by_sign_code(pkg: &LoadedPackage, code: &str) -> Option<NodeIdx> {
+///
+/// When a code matches POIs on multiple distinct floors/levels, prefers a unique match on
+/// `current_level` if provided; otherwise returns [`PositionError::AmbiguousAnchor`] instead of
+/// silently locking the first floor.
+fn node_by_sign_code(pkg: &LoadedPackage, code: &str, current_level: Option<LevelIdx>) -> Result<Option<NodeIdx>, PositionError> {
     let needle = code.trim();
     if needle.is_empty() {
-        return None;
+        return Ok(None);
     }
-    pkg.pois()
-        .all()
-        .iter()
-        .find(|p| p.signage_code.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(needle)))
-        .or_else(|| pkg.pois().all().iter().find(|p| p.asset_id.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(needle))))
-        .map(|p| p.node)
+    let graph = pkg.graph();
+    let pick_from = |matches: Vec<NodeIdx>| -> Result<Option<NodeIdx>, PositionError> {
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        let first_level = graph.node_level(matches[0]);
+        let multi_floor = matches.iter().any(|&n| graph.node_level(n) != first_level);
+        if !multi_floor {
+            return Ok(Some(matches[0]));
+        }
+        if let Some(cur) = current_level {
+            let mut on_cur: Vec<NodeIdx> = matches.iter().copied().filter(|&n| graph.node_level(n) == cur).collect();
+            on_cur.sort_unstable();
+            on_cur.dedup();
+            if on_cur.len() == 1 {
+                return Ok(Some(on_cur[0]));
+            }
+        }
+        Err(PositionError::AmbiguousAnchor(needle.to_owned()))
+    };
+
+    let by_signage: Vec<NodeIdx> =
+        pkg.pois().all().iter().filter(|p| p.signage_code.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(needle))).map(|p| p.node).collect();
+    if !by_signage.is_empty() {
+        return pick_from(by_signage);
+    }
+
+    let by_asset: Vec<NodeIdx> =
+        pkg.pois().all().iter().filter(|p| p.asset_id.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(needle))).map(|p| p.node).collect();
+    pick_from(by_asset)
 }
 
 fn floor_code(pkg: &LoadedPackage, code: &str) -> Option<LevelIdx> {
@@ -376,13 +404,24 @@ fn parse_uri(payload: &str) -> Option<Result<ParsedUri, PositionError>> {
 
 /// Resolves a scanned QR / NFC payload or typed sign code.
 pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) -> Result<ResolvedAnchor, PositionError> {
+    resolve_with_context(pkg, registry, payload, None)
+}
+
+/// Resolves a scanned QR / NFC payload or typed sign code, using `current_level` (when known)
+/// to disambiguate codes shared across multiple storeys (such as an elevator `asset_id`).
+pub fn resolve_with_context(
+    pkg: &LoadedPackage,
+    registry: &AnchorRegistry,
+    payload: &str,
+    current_level: Option<LevelIdx>,
+) -> Result<ResolvedAnchor, PositionError> {
     let payload = payload.trim();
     if payload.is_empty() {
         return Err(PositionError::UnknownAnchor(String::new()));
     }
     if let Some(uri) = parse_uri(payload) {
         let ParsedUri { canonical, facing, to } = uri?;
-        let mut resolved = resolve(pkg, registry, &canonical)?;
+        let mut resolved = resolve_with_context(pkg, registry, &canonical, current_level)?;
         resolved.facing_deg = facing.or(resolved.facing_deg);
         resolved.to = to;
         return Ok(resolved);
@@ -401,6 +440,16 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
             }
             "unit" => return node_by_unit(pkg, rest).map(|n| at_node(pkg, n, AnchorMatch::Unit)).ok_or_else(unknown),
             "poi" => return node_by_poi(pkg, rest).map(|n| at_node(pkg, n, AnchorMatch::Poi)).ok_or_else(|| PositionError::UnknownPoi(rest.to_owned())),
+            "code" => {
+                let rest = rest.trim();
+                if let Some(spec) = registry.by_id_ci(rest).or_else(|| registry.by_external_code_ci(rest)) {
+                    return resolve_spec(pkg, spec);
+                }
+                if let Some(node) = node_by_sign_code(pkg, rest, current_level)? {
+                    return Ok(at_node(pkg, node, AnchorMatch::Poi));
+                }
+                return Err(unknown());
+            }
             "ext" => {
                 if let Some(spec) = registry.by_external_code(rest).or_else(|| registry.by_external_code_ci(rest)) {
                     return resolve_spec(pkg, spec);
@@ -422,7 +471,7 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
                     if let Some(spec) = registry.by_id_ci(rest) {
                         return resolve_spec(pkg, spec);
                     }
-                    if let Some(node) = node_by_sign_code(pkg, rest) {
+                    if let Some(node) = node_by_sign_code(pkg, rest, current_level)? {
                         return Ok(at_node(pkg, node, AnchorMatch::Poi));
                     }
                 }
@@ -431,6 +480,14 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
             _ => {}
         }
     }
+    // Check sign codes and registry before raw numeric node ids so typing a numeric sign code (e.g. "5")
+    // resolves to the sign-code POI rather than an arbitrary graph node 5.
+    if let Some(spec) = registry.by_id_ci(payload).or_else(|| registry.by_external_code_ci(payload)) {
+        return resolve_spec(pkg, spec);
+    }
+    if let Some(node) = node_by_sign_code(pkg, payload, current_level)? {
+        return Ok(at_node(pkg, node, AnchorMatch::Poi));
+    }
     if let Some(node) = payload.parse::<u32>().ok().and_then(|id| graph.node_index(id)) {
         return Ok(at_node(pkg, node, AnchorMatch::Node));
     }
@@ -438,12 +495,6 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
         return Ok(at_node(pkg, node, AnchorMatch::Unit));
     }
     if let Some(node) = node_by_poi(pkg, payload) {
-        return Ok(at_node(pkg, node, AnchorMatch::Poi));
-    }
-    if let Some(spec) = registry.by_id_ci(payload).or_else(|| registry.by_external_code_ci(payload)) {
-        return resolve_spec(pkg, spec);
-    }
-    if let Some(node) = node_by_sign_code(pkg, payload) {
         return Ok(at_node(pkg, node, AnchorMatch::Poi));
     }
     Err(unknown())
@@ -573,5 +624,55 @@ mod tests {
         // Unknown sign code & empty input
         assert_eq!(resolve(&pkg, &registry, "NO-SUCH-CODE").unwrap_err().code(), "unknown_anchor");
         assert_eq!(resolve(&pkg, &registry, "   ").unwrap_err().code(), "unknown_anchor");
+    }
+
+    #[test]
+    fn numeric_sign_code_beats_node_id_and_multi_floor_asset_disambiguates_or_refuses() {
+        use knz_core::testkit::LEVEL_B1;
+
+        let mut g = GraphAuthor::new();
+        // Node 5 is an unrelated corridor node; node 50 is the actual Platform 5 POI with signage_code "5".
+        g.node(5, 0.0, 0.0, LEVEL_1F, "walk");
+        g.node(50, 20.0, 0.0, LEVEL_1F, "walk");
+        g.node(60, 10.0, 5.0, LEVEL_1F, "walk");
+        g.node(61, 10.0, 5.0, LEVEL_B1, "walk");
+        g.edge(5, 50, json!({}));
+        g.edge(5, 60, json!({}));
+        g.edge(60, 61, json!({ "connector": "elevator", "asset_id": "EV-2" }));
+
+        let mut plat5 = g.poi("poi-plat-5", json!({ "ja": "5番線", "en": "Platform 5" }), "platform", LEVEL_1F, (20.0, 0.0), 50);
+        plat5["signage_code"] = json!("5");
+        let mut ev2_1f = g.poi("poi-ev2-1f", json!({ "ja": "EV-2 (1F)", "en": "EV-2 (1F)" }), "elevator", LEVEL_1F, (10.0, 5.0), 60);
+        ev2_1f["asset_id"] = json!("EV-2");
+        let mut ev2_b1 = g.poi("poi-ev2-b1", json!({ "ja": "EV-2 (B1F)", "en": "EV-2 (B1F)" }), "elevator", LEVEL_B1, (10.0, 5.0), 61);
+        ev2_b1["asset_id"] = json!("EV-2");
+
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.graph = g.graph("1.1");
+        fixture.pois = json!({ "pois": [plat5, ev2_1f, ev2_b1] });
+        fixture.manifest.as_object_mut().unwrap().remove("portals");
+        let pkg = LoadedPackage::from_bytes(fixture.build().into(), &OpenOptions::default()).unwrap();
+        let registry = AnchorRegistry::default();
+
+        // 1. Numeric sign code "5" (both bare and `code:5`) resolves to Platform 5 (node 50), NOT node 5.
+        assert_eq!(resolve(&pkg, &registry, "5").unwrap().node_id, Some(50));
+        assert_eq!(resolve(&pkg, &registry, "code:5").unwrap().node_id, Some(50));
+        // Explicit `code:` mode never falls back to arbitrary numeric graph node ids!
+        assert_eq!(resolve(&pkg, &registry, "code:60").unwrap_err().code(), "unknown_anchor");
+        // Explicit `node:5` still resolves graph node 5 directly.
+        assert_eq!(resolve(&pkg, &registry, "node:5").unwrap().node_id, Some(5));
+
+        // 2. Multi-floor "EV-2" without current_level context MUST return AmbiguousAnchor, never snap blindly.
+        let err = resolve(&pkg, &registry, "EV-2").unwrap_err();
+        assert_eq!(err.code(), "ambiguous_anchor");
+        assert_eq!(resolve(&pkg, &registry, "code:EV-2").unwrap_err().code(), "ambiguous_anchor");
+
+        // 3. With current_level context, multi-floor "EV-2" disambiguates cleanly to the matching floor!
+        let level_1f = pkg.levels().index_of(LEVEL_1F.0).unwrap();
+        let level_b1 = pkg.levels().index_of(LEVEL_B1.0).unwrap();
+        let r_1f = resolve_with_context(&pkg, &registry, "code:EV-2", Some(level_1f)).unwrap();
+        assert_eq!((r_1f.node_id, r_1f.level_id.as_str()), (Some(60), LEVEL_1F.0));
+        let r_b1 = resolve_with_context(&pkg, &registry, "code:EV-2", Some(level_b1)).unwrap();
+        assert_eq!((r_b1.node_id, r_b1.level_id.as_str()), (Some(61), LEVEL_B1.0));
     }
 }

@@ -121,7 +121,7 @@ struct StationSheet: View {
                                 onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
                                 onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
                                 onClose: { store.controller?.closeFixSheet() },
-                                onScanAnchor: { store.controller?.scanAnchor($0) ?? false },
+                                onScanAnchor: { store.controller?.scanAnchor($0, asCode: true) ?? false },
                                 onClearPosition: state.here == nil ? nil : { () -> Void in
                                     pendingClearPosition = true
                                     store.controller?.closeFixSheet()
@@ -1698,25 +1698,28 @@ private struct StepList: View {
                     guard let poiId = thumbPoiId, StoreSections.of(placeContent[poiId]).hero else { return nil }
                     return poiId
                 }()
-                HStack(spacing: SnSpace.s2) {
-                    Text(floorName(step.levelId))
-                        .font(SnText.micro)
-                        .foregroundStyle(SnColor.ink2)
-                        .frame(minWidth: 34, alignment: .leading)
-                    Text(step.instruction.get(lang))
-                        .font(SnText.callout)
-                        .foregroundStyle(SnColor.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if let poiId = showThumbPoiId {
-                        ArrivalSidecarThumbnail(
-                            photoKey: placeContent.heroKey(poiId),
-                            side: 36,
-                            load: { await loadHero(poiId) },
-                            identifier: "step.sidecar.thumb.\(index)"
-                        )
+                WithSidecarHero(
+                    photoKey: showThumbPoiId.map { placeContent.heroKey($0) },
+                    load: {
+                        guard let poiId = showThumbPoiId else { return nil }
+                        return await loadHero(poiId)
                     }
-                    if index > 0 && step.distanceM >= 1 {
-                        Text(Format.metres(step.distanceM)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                ) { thumbImage in
+                    HStack(spacing: SnSpace.s2) {
+                        Text(floorName(step.levelId))
+                            .font(SnText.micro)
+                            .foregroundStyle(SnColor.ink2)
+                            .frame(minWidth: 34, alignment: .leading)
+                        Text(step.instruction.get(lang))
+                            .font(SnText.callout)
+                            .foregroundStyle(SnColor.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let thumbImage {
+                            SidecarThumbImage(image: thumbImage, side: 36, identifier: "step.sidecar.thumb.\(index)")
+                        }
+                        if index > 0 && step.distanceM >= 1 {
+                            Text(Format.metres(step.distanceM)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                        }
                     }
                 }
                 .padding(.horizontal, SnSpace.s4)
@@ -2027,43 +2030,48 @@ private struct ArrivalCard: View {
                 }
             }
 
-            HStack(alignment: .center, spacing: SnSpace.s3) {
-                if sections.hero, !photoKey.isBlank {
-                    ArrivalSidecarThumbnail(photoKey: photoKey, side: 56, load: loadHero)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(SnText.title)
-                        .foregroundStyle(SnColor.ink)
-                        .lineLimit(2)
-                        .accessibilityIdentifier("nav.arrival.title")
-                    if let secondaryJa {
-                        Text(secondaryJa)
-                            .font(SnText.caption)
-                            .foregroundStyle(SnColor.ink2)
-                            .lineLimit(1)
-                            .environment(\.locale, Locale(identifier: "ja"))
-                            .accessibilityIdentifier("nav.arrival.secondaryJa")
+            WithSidecarHero(
+                photoKey: (sections.hero && !photoKey.isBlank) ? photoKey : nil,
+                load: loadHero
+            ) { arrivalImage in
+                HStack(alignment: .center, spacing: SnSpace.s3) {
+                    if let arrivalImage {
+                        SidecarThumbImage(image: arrivalImage, side: 56, identifier: "nav.arrival.hero")
                     }
-                }
-                Spacer(minLength: SnSpace.s1)
-                if let onToggleSave {
-                    Button(action: onToggleSave) {
-                        HStack(spacing: 5) {
-                            Image(systemName: isSaved ? "star.fill" : "star")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
-                            Text((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
-                                .font(SnText.caption.weight(.semibold))
-                                .foregroundStyle(isSaved ? SnColor.warn : SnColor.ink)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(SnText.title)
+                            .foregroundStyle(SnColor.ink)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("nav.arrival.title")
+                        if let secondaryJa {
+                            Text(secondaryJa)
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.ink2)
                                 .lineLimit(1)
+                                .environment(\.locale, Locale(identifier: "ja"))
+                                .accessibilityIdentifier("nav.arrival.secondaryJa")
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(isSaved ? SnColor.starSoft : SnColor.fill, in: Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("nav.arrival.save")
+                    Spacer(minLength: SnSpace.s1)
+                    if let onToggleSave {
+                        Button(action: onToggleSave) {
+                            HStack(spacing: 5) {
+                                Image(systemName: isSaved ? "star.fill" : "star")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
+                                Text((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
+                                    .font(SnText.caption.weight(.semibold))
+                                    .foregroundStyle(isSaved ? SnColor.warn : SnColor.ink)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(isSaved ? SnColor.starSoft : SnColor.fill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nav.arrival.save")
+                    }
                 }
             }
 

@@ -909,7 +909,19 @@ impl PositionEngine {
         timestamp_ms: i64,
         pressure_hpa: Option<f32>,
     ) -> Result<(ResolvedAnchor, PositionEstimate), PositionError> {
-        let resolved = anchors::resolve(&self.pkg, &self.registry, payload)?;
+        self.scan_anchor_with_level(mask, payload, timestamp_ms, pressure_hpa, None)
+    }
+
+    pub fn scan_anchor_with_level(
+        &mut self,
+        mask: &GraphOverlayMask,
+        payload: &str,
+        timestamp_ms: i64,
+        pressure_hpa: Option<f32>,
+        current_level_id: Option<&str>,
+    ) -> Result<(ResolvedAnchor, PositionEstimate), PositionError> {
+        let hint_level = current_level_id.and_then(|id| self.pkg.levels().index_of(id)).or_else(|| self.estimate().and_then(|e| e.level));
+        let resolved = anchors::resolve_with_context(&self.pkg, &self.registry, payload, hint_level)?;
         let estimate = match resolved.node {
             Some(node) => {
                 let mut estimate = self.fix_at(mask, node, timestamp_ms, Tier::Anchor, pressure_hpa);

@@ -548,7 +548,7 @@ struct RerouteCall {
     request: RouteCall,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReverseRouteCall {
     from: Option<Location>,
@@ -557,7 +557,6 @@ struct ReverseRouteCall {
     prefer_indoor: Option<bool>,
     min_width_m: Option<f32>,
     fare_policy: Option<FarePolicy>,
-    #[serde(default)]
     now_unix_ms: i64,
     #[serde(default = "default_true")]
     guidance: bool,
@@ -973,7 +972,7 @@ impl Session {
     /// Profile-safe reverse route (`REV-SAFE`): swaps origin and destination and runs
     /// full A* routing under the active profile and overlay mask (never polyline reversal).
     fn reverse_route(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: ReverseRouteCall = parse_or_default(payload)?;
+        let call: ReverseRouteCall = parse(payload)?;
         let pkg = self.nav.package();
         let (from, to) = match (&call.from, &call.to) {
             (Some(orig_from), Some(orig_to)) => (orig_to.node(pkg)?, orig_from.node(pkg)?),

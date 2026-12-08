@@ -2038,11 +2038,20 @@ final class StationController: SensorCollectorDelegate {
     /// (`A3`, `EV-2`, `B1-N4`) through `position.scan_anchor`, locking floor & position and routing to
     /// `to` if the URL specifies a destination POI in the loaded station.
     @discardableResult
-    func scanAnchor(_ payload: String) -> Bool {
+    func scanAnchor(_ payload: String, asCode: Bool = false) -> Bool {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let ts = timestamp()
-        guard let raw = try? mirrored("position.scan_anchor", ["payload": trimmed, "timestamp_ms": ts]),
+        var req: [String: Any] = ["timestamp_ms": ts]
+        if asCode && !trimmed.contains("://") {
+            req["code"] = trimmed
+        } else {
+            req["payload"] = trimmed
+        }
+        if let currentLevel = (liveHere ?? state.here)?.levelId, !currentLevel.isBlank {
+            req["current_level_id"] = currentLevel
+        }
+        guard let raw = try? mirrored("position.scan_anchor", req),
               let result = try? KnzJSON.decode(PositionResult.self, raw),
               let est = result.estimate else { return false }
         if state.tripRecordingEnabled {

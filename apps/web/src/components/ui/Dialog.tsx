@@ -206,7 +206,7 @@ export function FixLocationDialog() {
     e.preventDefault();
     const trimmed = signCode.trim();
     if (!trimmed) return;
-    const res = scanAnchor(trimmed);
+    const res = scanAnchor(trimmed, { asCode: true });
     if (res.ok) {
       setSignCode('');
       setSignCodeError(false);

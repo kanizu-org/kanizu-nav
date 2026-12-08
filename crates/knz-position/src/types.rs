@@ -285,6 +285,8 @@ pub enum PositionError {
     UnknownLevel(String),
     UnknownPoi(String),
     UnknownAnchor(String),
+    /// A sign code or asset code matches POIs on multiple distinct floors without a matching current-floor disambiguation.
+    AmbiguousAnchor(String),
     /// Nothing walkable near the given point on that floor.
     NoNodeNearby,
     /// A floor-only anchor was scanned before any position was known.
@@ -300,6 +302,7 @@ impl PositionError {
             Self::UnknownLevel(_) => "unknown_level",
             Self::UnknownPoi(_) => "unknown_poi",
             Self::UnknownAnchor(_) => "unknown_anchor",
+            Self::AmbiguousAnchor(_) => "ambiguous_anchor",
             Self::NoNodeNearby => "no_node_nearby",
             Self::PositionUnknown => "position_unknown",
             Self::StepOutOfRange(_) => "step_out_of_range",
@@ -315,6 +318,7 @@ impl std::fmt::Display for PositionError {
             Self::UnknownLevel(id) => write!(f, "level {id:?} is not in this package"),
             Self::UnknownPoi(id) => write!(f, "POI {id:?} is not in this package"),
             Self::UnknownAnchor(id) => write!(f, "anchor {id:?} resolves to nothing in this package"),
+            Self::AmbiguousAnchor(id) => write!(f, "anchor {id:?} matches multiple floors; select your floor or use a more specific sign code"),
             Self::NoNodeNearby => write!(f, "no walkable node near that point on that floor"),
             Self::PositionUnknown => write!(f, "a floor-only anchor needs a prior position"),
             Self::StepOutOfRange(i) => write!(f, "step index {i} is out of range"),

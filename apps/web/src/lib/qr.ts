@@ -184,9 +184,12 @@ export function encodeQr(text: string): QrMatrix {
   }
 
   // Alignment patterns
-  for (const cy of spec.align) {
-    for (const cx of spec.align) {
-      if (fn[cy * size + cx]) continue;
+  const last = spec.align.length - 1;
+  for (let i = 0; i < spec.align.length; i++) {
+    for (let j = 0; j < spec.align.length; j++) {
+      if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) continue;
+      const cy = spec.align[i];
+      const cx = spec.align[j];
       for (let dy = -2; dy <= 2; dy++) {
         for (let dx = -2; dx <= 2; dx++) {
           setFn(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);

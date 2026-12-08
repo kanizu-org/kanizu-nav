@@ -1418,11 +1418,19 @@ class KnzWebRuntime {
     });
   }
 
-  public scanAnchor(payload: string, nowMs = Date.now()): RustPositionResponse | null {
-    return this.sessionCall<RustPositionResponse>('position.scan_anchor', {
-      payload,
-      timestamp_ms: Math.round(nowMs),
-    });
+  public scanAnchor(
+    input: string | { payload?: string; code?: string; currentLevelId?: string | null },
+    nowMs = Date.now(),
+  ): RustPositionResponse | null {
+    const body: Record<string, unknown> = { timestamp_ms: Math.round(nowMs) };
+    if (typeof input === 'string') {
+      body.payload = input;
+    } else {
+      if (input.code) body.code = input.code;
+      else if (input.payload) body.payload = input.payload;
+      if (input.currentLevelId) body.current_level_id = input.currentLevelId;
+    }
+    return this.sessionCall<RustPositionResponse>('position.scan_anchor', body);
   }
 
   public routeFloors(): RustRouteFloor[] {

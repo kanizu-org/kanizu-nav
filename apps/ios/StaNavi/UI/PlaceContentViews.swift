@@ -58,7 +58,42 @@ struct SidecarThumbnail: View {
     }
 }
 
-/// Compact square sidecar thumbnail for the arrival card; zero placeholder box until loaded.
+/// Loads a sidecar hero photo keyed by `photoKey` and supplies it to `content`, so the caller's
+/// `HStack` can render the thumbnail strictly conditionally (`if let image`) with zero phantom
+/// spacing while loading or when decoding fails, while `.task(id:)` stays attached to the live row.
+struct WithSidecarHero<Content: View>: View {
+    let photoKey: String?
+    let load: () async -> CGImage?
+    @ViewBuilder let content: (CGImage?) -> Content
+    @State private var image: CGImage?
+
+    var body: some View {
+        content(image)
+            .task(id: photoKey) {
+                image = nil
+                guard let photoKey, !photoKey.isBlank else { return }
+                image = await load()
+            }
+    }
+}
+
+/// Compact square sidecar thumbnail image rendered only once decoded.
+struct SidecarThumbImage: View {
+    let image: CGImage
+    let side: CGFloat
+    var identifier: String = "nav.arrival.hero"
+
+    var body: some View {
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .scaledToFill()
+            .frame(width: side, height: side)
+            .clipShape(RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+            .accessibilityIdentifier(identifier)
+    }
+}
+
+/// Compact square sidecar thumbnail for standalone use; renders `EmptyView()` until loaded.
 struct ArrivalSidecarThumbnail: View {
     let photoKey: String
     let side: CGFloat
@@ -69,14 +104,9 @@ struct ArrivalSidecarThumbnail: View {
     var body: some View {
         Group {
             if let image {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: side, height: side)
-                    .clipShape(RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
-                    .accessibilityIdentifier(identifier)
+                SidecarThumbImage(image: image, side: side, identifier: identifier)
             } else {
-                Color.clear.frame(width: 0, height: 0)
+                EmptyView()
             }
         }
         .task(id: photoKey) {

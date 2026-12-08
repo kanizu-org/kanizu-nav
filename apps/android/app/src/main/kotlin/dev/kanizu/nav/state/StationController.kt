@@ -1978,13 +1978,21 @@ class StationController(
      * (`A3`, `EV-2`, `B1-N4`) through `position.scan_anchor`, locking floor & position and routing to
      * `to` if the URL specifies a destination POI in the loaded station.
      */
-    fun scanAnchor(payload: String): Boolean {
+    fun scanAnchor(payload: String, asCode: Boolean = false): Boolean {
         val trimmed = payload.trim()
         if (trimmed.isEmpty()) return false
         val ts = timestamp()
+        val currentLevelId = (liveHere ?: state.value.here)?.levelId?.takeIf { it.isNotBlank() }
         val result = runCatching {
             decode<PositionResult>(mirrored("position.scan_anchor", buildJsonObject {
-                put("payload", trimmed)
+                if (asCode && !trimmed.contains("://")) {
+                    put("code", trimmed)
+                } else {
+                    put("payload", trimmed)
+                }
+                if (currentLevelId != null) {
+                    put("current_level_id", currentLevelId)
+                }
                 put("timestamp_ms", ts)
             }))
         }.getOrNull() ?: return false

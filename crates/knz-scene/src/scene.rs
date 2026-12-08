@@ -1054,8 +1054,7 @@ impl Scene {
         if self.camera.mode() == ViewMode::Oblique3d && self.single_floor_3d() {
             // The slabs of the storey on show (and its elevation-aligned sibling wings), not the station's tracks.
             let mut slab = Aabb::EMPTY;
-            for (i, f) in self.assets.floors.iter().enumerate().filter(|&(i, _)| self.is_sibling_floor(i, self.active)) {
-                let _ = i;
+            for (_, f) in self.assets.floors.iter().enumerate().filter(|&(i, _)| self.is_sibling_floor(i, self.active)) {
                 slab.union(&f.slab_bounds());
             }
             if !slab.is_empty() {

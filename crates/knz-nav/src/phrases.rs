@@ -532,6 +532,12 @@ mod tests {
         for row in ACTS.iter().chain(SIDES) {
             for tpl in row {
                 assert!(!tpl.is_empty());
+                let lower = tpl.to_lowercase();
+                assert!(!lower.contains("before") && !tpl.contains("手前"), "{tpl}");
+                assert!(
+                    !lower.contains(" m ") && !lower.ends_with(" m") && !tpl.contains("メートル") && !tpl.contains("公尺") && !tpl.contains("미터"),
+                    "{tpl}"
+                );
             }
         }
     }

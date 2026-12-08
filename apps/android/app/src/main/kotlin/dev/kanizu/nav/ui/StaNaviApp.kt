@@ -531,7 +531,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     onConfirmZone = { controller?.confirmZone(it) },
                     onTapOnMap = { controller?.startMapTeleportFromFixSheet() },
                     onClose = { controller?.closeFixSheet() },
-                    onScanAnchor = { controller?.scanAnchor(it) == true },
+                    onScanAnchor = { controller?.scanAnchor(it, asCode = true) == true },
                     onClearPosition = if (state.here != null) ({ controller?.requestClearPosition() }) else null,
                 )
             }
