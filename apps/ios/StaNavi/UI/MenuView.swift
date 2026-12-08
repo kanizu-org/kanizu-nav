@@ -10,6 +10,7 @@ struct MenuView: View {
     var onRequestTutorial: () -> Void = {}
     var isDebugBuild: Bool = AboutContent.isCurrentBuildDebug
     @State private var pickingSidecar = false
+    @State private var shareItem: ShareTraceItem?
 
     var body: some View {
         let controller = store.controller
@@ -171,6 +172,10 @@ struct MenuView: View {
                             .font(SnText.callout)
                             .foregroundStyle(SnColor.ink3)
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        controller?.onAppVersionTap()
+                    }
                     .accessibilityIdentifier("menu.about.appVersion")
 
                     HStack {
@@ -197,6 +202,10 @@ struct MenuView: View {
                     }
                 }
 
+                if isDebugBuild || state.fieldToolsUnlocked {
+                    fieldDiagnosticsSection(state: state, controller: controller, lang: lang)
+                }
+
                 #if DEBUG
                 if menuConfig.showDeveloper {
                     developerSection(state: state, controller: controller, navigation: state.phase.navigation, lang: lang)
@@ -209,12 +218,60 @@ struct MenuView: View {
             .fileImporter(isPresented: $pickingSidecar, allowedContentTypes: [.zip]) { result in
                 if case .success(let url) = result { store.importSidecar(url) }
             }
+            .sheet(item: $shareItem) { item in
+                ShareSheetView(activityItems: [item.url])
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(Str.done.get(lang), action: onClose)
                         .accessibilityIdentifier("menu.done")
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func fieldDiagnosticsSection(
+        state: UiState,
+        controller: StationController?,
+        lang: Lang
+    ) -> some View {
+        let lastTraceURL: URL? = {
+            guard let path = state.lastFieldTracePath,
+                  FileManager.default.fileExists(atPath: path) else {
+                return nil
+            }
+            return URL(fileURLWithPath: path)
+        }()
+
+        Section {
+            Toggle(
+                Str.recordFieldTrace.get(lang),
+                isOn: Binding(
+                    get: { state.fieldTraceRecording },
+                    set: { enabled in
+                        if enabled {
+                            controller?.setFieldTraceRecording(true)
+                        } else if let url = controller?.setFieldTraceRecording(false, triggerShareOnStop: false) {
+                            shareItem = ShareTraceItem(url: url)
+                        }
+                    }
+                )
+            )
+            .tint(SnColor.brand)
+            .accessibilityIdentifier("menu.fieldTrace.toggle")
+
+            if let lastTraceURL {
+                Button(Str.exportLastTrace.get(lang)) {
+                    shareItem = ShareTraceItem(url: lastTraceURL)
+                }
+                .foregroundStyle(SnColor.brand)
+                .accessibilityIdentifier("menu.fieldTrace.export")
+            }
+        } header: {
+            Text(Str.fieldDiagnosticsSection.get(lang))
+        } footer: {
+            Text(Str.fieldTraceHint.get(lang))
         }
     }
 

@@ -26,6 +26,7 @@ interface SensorCollecting {
     fun start()
     fun stop()
     fun refreshPermissions() {}
+    fun setTraceSink(sink: FieldTraceRawSink?) {}
 }
 
 interface SensorCollectorListener {
@@ -59,6 +60,11 @@ class LiveSensorCollector(
     private var hasMagneticFieldAccuracy = false
     private var stepDetectorRegistered = false
     private var locationRegistered = false
+    private var traceImuRegistered = false
+    @Volatile private var traceSink: FieldTraceRawSink? = null
+    private var latestBaroKpa: Double? = null
+    private var latestAccelG: List<Double>? = null
+    private var latestGyroRadS: List<Double>? = null
     private val rotationMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
 
@@ -84,6 +90,10 @@ class LiveSensorCollector(
         hasMagneticFieldAccuracy = false
         stepDetectorRegistered = false
         locationRegistered = false
+        traceImuRegistered = false
+        latestBaroKpa = null
+        latestAccelG = null
+        latestGyroRadS = null
 
         registerStepDetectorIfPermitted()
         // Magnetometer-free gyro yaw for steel-immune yaw_rel_deg; fall back to TYPE_ROTATION_VECTOR only if absent.
@@ -103,9 +113,38 @@ class LiveSensorCollector(
         sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
         }
+        syncTraceImuRegistration()
 
         startLocationIfPermitted()
         handler.postDelayed(flushRunnable, FLUSH_INTERVAL_MS)
+    }
+
+    override fun setTraceSink(sink: FieldTraceRawSink?) {
+        traceSink = sink
+        handler.post { syncTraceImuRegistration() }
+    }
+
+    private fun syncTraceImuRegistration() {
+        val wantImu = isActive && traceSink != null
+        if (wantImu && !traceImuRegistered) {
+            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+            }
+            sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+            }
+            traceImuRegistered = true
+        } else if (!wantImu && traceImuRegistered) {
+            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                sensorManager.unregisterListener(this, it)
+            }
+            sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+                sensorManager.unregisterListener(this, it)
+            }
+            traceImuRegistered = false
+            latestAccelG = null
+            latestGyroRadS = null
+        }
     }
 
     override fun stop() {
@@ -116,6 +155,7 @@ class LiveSensorCollector(
         try { locationManager?.removeUpdates(this) } catch (_: SecurityException) {}
         stepDetectorRegistered = false
         locationRegistered = false
+        traceImuRegistered = false
         pendingSteps.clear()
         pendingBaro.clear()
         pendingRadio.clear()
@@ -124,6 +164,9 @@ class LiveSensorCollector(
         currentGravity = null
         prevStepGravity = null
         latestMagFieldUt = null
+        latestBaroKpa = null
+        latestAccelG = null
+        latestGyroRadS = null
         rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         hasRotationVectorAccuracy = false
@@ -213,15 +256,37 @@ class LiveSensorCollector(
                 hasMagneticFieldAccuracy = true
             }
             Sensor.TYPE_PRESSURE -> {
+                val hpa = event.values[0].toDouble()
+                if (hpa.isFinite()) {
+                    latestBaroKpa = hpa / 10.0
+                }
                 val entry = buildJsonObject {
                     put("timestamp_ms", ts)
-                    put("pressure_hpa", event.values[0].toDouble())
+                    put("pressure_hpa", hpa)
                 }
                 pendingBaro.add(entry)
             }
             Sensor.TYPE_GRAVITY -> {
                 if (event.values.size >= 3) {
                     currentGravity = floatArrayOf(event.values[0], event.values[1], event.values[2])
+                }
+            }
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (traceSink != null && event.values.size >= 3) {
+                    latestAccelG = listOf(
+                        event.values[0].toDouble() / GRAVITY_MPS2,
+                        event.values[1].toDouble() / GRAVITY_MPS2,
+                        event.values[2].toDouble() / GRAVITY_MPS2,
+                    )
+                }
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                if (traceSink != null && event.values.size >= 3) {
+                    latestGyroRadS = listOf(
+                        event.values[0].toDouble(),
+                        event.values[1].toDouble(),
+                        event.values[2].toDouble(),
+                    )
                 }
             }
         }
@@ -252,6 +317,18 @@ class LiveSensorCollector(
 
     override fun onLocationChanged(location: Location) {
         if (!isActive) return
+        traceSink?.onRawLocation(
+            RawLocationSample(
+                lat = location.latitude,
+                lon = location.longitude,
+                horizontalAccuracyM = location.accuracy.toDouble(),
+                altitudeM = if (location.hasAltitude()) location.altitude else null,
+                verticalAccuracyM = if (location.hasVerticalAccuracy()) location.verticalAccuracyMeters.toDouble() else null,
+                speedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
+                courseDeg = if (location.hasBearing()) location.bearing.toDouble() else null,
+                provider = location.provider,
+            ),
+        )
         if (location.accuracy > 30f || location.accuracy <= 0f) return
         val entry = buildJsonObject {
             put("timestamp_ms", location.time)
@@ -274,10 +351,37 @@ class LiveSensorCollector(
     // MARK: - Flush
 
     private fun flush() {
+        val sink = traceSink
+        val stepsBatch = if (pendingSteps.isNotEmpty()) JsonArray(pendingSteps.toList()) else null
+        if (sink != null) {
+            val rv = rotationVector
+            val headingDeg = rv?.let { computeClockwiseDeg(it) }
+            val headingAccDeg = rv?.let { headingAccuracyDeg(it, effectiveCompassStatus()) }
+            val accelG = latestAccelG ?: currentGravity?.let {
+                listOf(
+                    it[0].toDouble() / GRAVITY_MPS2,
+                    it[1].toDouble() / GRAVITY_MPS2,
+                    it[2].toDouble() / GRAVITY_MPS2,
+                )
+            }
+            sink.onRawSensors(
+                RawSensorsSample(
+                    headingDeg = headingDeg,
+                    headingAccuracyDeg = headingAccDeg,
+                    magFieldUt = latestMagFieldUt,
+                    magAccuracy = if (hasMagneticFieldAccuracy) magneticFieldAccuracy else null,
+                    baroKpa = latestBaroKpa,
+                    accelG = accelG,
+                    gyroRadS = latestGyroRadS,
+                    stepsBatch = stepsBatch,
+                ),
+            )
+        }
+
         if (pendingSteps.isEmpty() && pendingBaro.isEmpty() && pendingRadio.isEmpty()) return
 
         val payload = buildJsonObject {
-            if (pendingSteps.isNotEmpty()) put("steps", JsonArray(pendingSteps.toList()))
+            if (stepsBatch != null) put("steps", stepsBatch)
             if (pendingBaro.isNotEmpty()) put("baro", JsonArray(pendingBaro.toList()))
             if (pendingRadio.isNotEmpty()) put("radio", JsonArray(pendingRadio.toList()))
         }
@@ -289,6 +393,7 @@ class LiveSensorCollector(
 
     companion object {
         private const val FLUSH_INTERVAL_MS = 250L
+        private const val GRAVITY_MPS2 = 9.80665
         const val POSE_CHANGE_THRESHOLD_RAD = 0.7
 
         /**

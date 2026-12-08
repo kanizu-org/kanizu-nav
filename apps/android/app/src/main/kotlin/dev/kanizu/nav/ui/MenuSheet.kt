@@ -98,6 +98,9 @@ fun MenuSheet(
     onPrepareHaptics: (Boolean) -> Unit = {},
     onLiveSensorsEnabled: (Boolean) -> Unit = {},
     onTripRecordingEnabled: (Boolean) -> Unit = {},
+    onAppVersionTap: () -> Unit = {},
+    onFieldTraceRecording: (Boolean) -> Unit = {},
+    onExportLastTrace: () -> Unit = {},
     onOpenTutorial: () -> Unit = {},
     onOpenMySpots: () -> Unit = {},
     onLoadPlaceContent: () -> Unit = {},
@@ -249,8 +252,34 @@ fun MenuSheet(
                         licencesOpen = true
                     }
                 }
-                row { InfoRow(Str.appVersion.get(lang), appVersion, tag = "about.appVersion") }
+                row { InfoRow(Str.appVersion.get(lang), appVersion, tag = "about.appVersion", onClick = onAppVersionTap) }
                 row { InfoRow(Str.contentVersion.get(lang), AboutContent.contentVersionText(state.station, lang), tag = "about.contentVersion") }
+            }
+
+            if (isDebugBuild || state.fieldToolsUnlocked) {
+                val hasLastTrace = state.lastFieldTracePath?.let { File(it).exists() } == true
+                MenuSection(
+                    Str.fieldDiagnosticsSection.get(lang),
+                    footer = { Text(Str.fieldTraceHint.get(lang)) },
+                ) {
+                    row {
+                        SwitchRow(
+                            text = Str.recordFieldTrace.get(lang),
+                            checked = state.fieldTraceRecording,
+                            onChange = onFieldTraceRecording,
+                            tag = "menu.fieldTrace.toggle",
+                        )
+                    }
+                    if (hasLastTrace) {
+                        row {
+                            ButtonRow(
+                                text = Str.exportLastTrace.get(lang),
+                                tag = "menu.fieldTrace.export",
+                                onClick = onExportLastTrace,
+                            )
+                        }
+                    }
+                }
             }
 
             if (menuConfig.showDeveloper) {
@@ -412,12 +441,13 @@ private fun DisclosureRow(title: String, detail: String? = null, tag: String? = 
     }
 }
 
-/** A read-only key/value metadata row (app version, content version). */
+/** A read-only key/value metadata row (app version, content version), with optional tap hook. */
 @Composable
-private fun InfoRow(label: String, value: String, tag: String? = null) {
+private fun InfoRow(label: String, value: String, tag: String? = null, onClick: (() -> Unit)? = null) {
     Row(
         Modifier
             .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .defaultMinSize(minHeight = SnSpace.hit)
             .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2)
             .then(if (tag != null) Modifier.testTag(tag) else Modifier),

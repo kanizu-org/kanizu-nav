@@ -36,6 +36,7 @@ struct StationSheet: View {
     @State private var pendingTutorial = false
     @State private var pendingFixSheet = false
     @State private var pendingClearPosition = false
+    @State private var shareItem: ShareTraceItem?
     /// The centred dialog on show; follows `requestedDialog` without a presentation slide.
     @State private var shownDialog: SheetDialog?
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
@@ -78,6 +79,11 @@ struct StationSheet: View {
                 if prev == nil && next != nil && detent == .height(navHeight) {
                     detent = .medium
                 }
+            }
+            .onChange(of: state.pendingFieldTraceSharePath) { _, path in
+                guard !menuOpen, let path, FileManager.default.fileExists(atPath: path) else { return }
+                store.controller?.consumeFieldTraceShare()
+                shareItem = ShareTraceItem(url: URL(fileURLWithPath: path))
             }
             .sheet(isPresented: $menuOpen, onDismiss: {
                 if pendingTutorial {
@@ -139,6 +145,10 @@ struct StationSheet: View {
                         }) { dialog in
                             dialogView(dialog, lang: state.lang)
                                 .presentationBackground(.clear)
+                        }
+                    Color.clear
+                        .sheet(item: $shareItem) { item in
+                            ShareSheetView(activityItems: [item.url])
                         }
                 }
             )

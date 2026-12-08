@@ -297,6 +297,18 @@ struct UiState: Equatable {
     var liveSensorsEnabled = false
     /// Opt-in debug `.knztrip` recording toggle persisted in `UserDefaults`.
     var tripRecordingEnabled = false
+    /// Persisted flag unlocked by 5-tapping App Version in Release builds (visible automatically in Debug).
+    var fieldToolsUnlocked = false
+    /// Opt-in Field Trace JSONL recording state (never persisted; always OFF on cold launch).
+    var fieldTraceRecording = false
+    /// Monotonic timestamp (`systemUptime * 1000`) when active field trace started, for `REC MM:SS.t`.
+    var fieldTraceStartedMonotonicMs: Int64? = nil
+    /// Count of manual checkpoints marked during the active field trace (0 when stopped).
+    var fieldTraceMarkCount = 0
+    /// Path of the most recently finished field trace `.jsonl` file for re-export from Settings.
+    var lastFieldTracePath: String? = nil
+    /// One-shot path queued to open the native Share Sheet when a field trace finishes.
+    var pendingFieldTraceSharePath: String? = nil
     /// True while the Fix Location modal sheet is open.
     var fixSheetOpen = false
     /// Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet.
@@ -359,8 +371,10 @@ final class StationController: SensorCollectorDelegate {
     private let sessionQueue: SessionQueue?
     private let sensorCollector: (any SensorCollecting)?
     private let tripRecorder: (any TripRecording)?
+    private let fieldTraceRecorder: (any FieldTraceRecording)?
     private let mySpotsStore: MySpotStore
     private let cueDispatcher = CueDispatcher()
+    @ObservationIgnored private let versionTapUnlocker = VersionTapUnlocker()
     @ObservationIgnored private var clock: Int64 = 0
     @ObservationIgnored private var toastId = 0
     @ObservationIgnored private var followedLevel: String?
@@ -430,6 +444,7 @@ final class StationController: SensorCollectorDelegate {
     private static let keyLiveSensorsEnabled = "knz.liveSensorsEnabled"
     private static let keyTripRecordingEnabled = "knz.tripRecordingEnabled"
     private static let keyShowDemoControls = "knz.showDemoControls"
+    private static let keyFieldToolsUnlocked = "knz.fieldToolsUnlocked"
 
     init(
         session: JSONCaller,
@@ -445,6 +460,7 @@ final class StationController: SensorCollectorDelegate {
         sessionQueue: SessionQueue? = nil,
         sensorCollector: (any SensorCollecting)? = nil,
         tripRecorder: (any TripRecording)? = nil,
+        fieldTraceRecorder: (any FieldTraceRecording)? = nil,
         mySpotsStore: MySpotStore = MySpotStore(persistence: InMemoryMySpotPersistence())
     ) {
         self.session = session
@@ -460,6 +476,7 @@ final class StationController: SensorCollectorDelegate {
         self.sessionQueue = sessionQueue
         self.sensorCollector = sensorCollector
         self.tripRecorder = tripRecorder
+        self.fieldTraceRecorder = fieldTraceRecorder
         self.mySpotsStore = mySpotsStore
 
         if let raw = defaults.string(forKey: Self.keyVoicePref),
@@ -481,6 +498,10 @@ final class StationController: SensorCollectorDelegate {
         if defaults.object(forKey: Self.keyShowDemoControls) != nil {
             state.showDemoControls = defaults.bool(forKey: Self.keyShowDemoControls)
         }
+        if defaults.object(forKey: Self.keyFieldToolsUnlocked) != nil {
+            state.fieldToolsUnlocked = defaults.bool(forKey: Self.keyFieldToolsUnlocked)
+        }
+        state.lastFieldTracePath = fieldTraceRecorder?.lastFinishedPath
         self.sensorCollector?.delegate = self
     }
 
@@ -553,6 +574,7 @@ final class StationController: SensorCollectorDelegate {
     // MARK: Loading
 
     func load(info: PackageInfo, pois: [Poi], lang: Lang) {
+        stopFieldTrace(triggerShare: false)
         stopLiveSensorsAndRecording()
         resetGuidance()
         let visible = pois.filter { !$0.hidden }
@@ -577,6 +599,8 @@ final class StationController: SensorCollectorDelegate {
         next.prepareHaptics = state.prepareHaptics
         next.liveSensorsEnabled = state.liveSensorsEnabled
         next.tripRecordingEnabled = state.tripRecordingEnabled
+        next.fieldToolsUnlocked = state.fieldToolsUnlocked
+        next.lastFieldTracePath = state.lastFieldTracePath ?? fieldTraceRecorder?.lastFinishedPath
         next.mySpots = mySpotsStore.resolveAll(station: info, pois: visible)
         state = next
         // A new map opens on a single floor at the default spread: carry the user's choice over.
@@ -736,7 +760,157 @@ final class StationController: SensorCollectorDelegate {
         syncSensorsForNavigation()
     }
 
+    /// Registers a tap on the App Version row; 5 taps within 3 seconds unlocks Field Diagnostics.
+    @discardableResult
+    func onAppVersionTap(nowMs: Int64? = nil) -> Bool {
+        guard !state.fieldToolsUnlocked else { return false }
+        let ts = nowMs ?? now()
+        guard versionTapUnlocker.registerTap(nowMs: ts) else { return false }
+        unlockFieldTools()
+        return true
+    }
+
+    func unlockFieldTools() {
+        state.fieldToolsUnlocked = true
+        defaults.set(true, forKey: Self.keyFieldToolsUnlocked)
+        if state.hapticsEnabled {
+            onHaptic("tick")
+        }
+        toast(Str.fieldToolsUnlockedToast)
+    }
+
+    /// Starts or stops opt-in Field Trace JSONL recording; stopping triggers share when `triggerShareOnStop` is true.
+    @discardableResult
+    func setFieldTraceRecording(_ enabled: Bool, triggerShareOnStop: Bool = true) -> URL? {
+        if !enabled {
+            return stopFieldTrace(triggerShare: triggerShareOnStop)
+        }
+        guard !state.fieldTraceRecording, let recorder = fieldTraceRecorder else { return nil }
+        let s = state
+        let demoWalkPlaying = (liveWalk ?? s.phase.navigation?.walk)?.playing == true
+        if s.liveSensorsEnabled && !demoWalkPlaying && sensorCollector?.isActive != true {
+            sensorCollector?.start()
+        }
+        let liveActive = sensorCollector?.isActive == true
+        let rawStationId = s.station?.stationId ?? ""
+        let stationId = rawStationId.isBlank ? "station" : rawStationId
+        let gen = Int(s.station?.generation ?? 0)
+        guard let startedMono = recorder.start(
+            stationId: stationId,
+            packageGeneration: gen,
+            liveSensorsActive: liveActive
+        ) else {
+            return nil
+        }
+        sensorCollector?.setTraceSink(recorder)
+        state.fieldTraceRecording = true
+        state.fieldTraceStartedMonotonicMs = startedMono
+        state.fieldTraceMarkCount = 0
+        state.pendingFieldTraceSharePath = nil
+        maybeRecordEngineSnapshot(force: true)
+        return nil
+    }
+
+    @discardableResult
+    func stopFieldTrace(triggerShare: Bool = false) -> URL? {
+        guard state.fieldTraceRecording || fieldTraceRecorder?.isRecording == true else { return nil }
+        sensorCollector?.setTraceSink(nil)
+        let url = fieldTraceRecorder?.stop()
+        state.fieldTraceRecording = false
+        state.fieldTraceStartedMonotonicMs = nil
+        state.fieldTraceMarkCount = 0
+        if let path = url?.path {
+            state.lastFieldTracePath = path
+            if triggerShare {
+                state.pendingFieldTraceSharePath = path
+            }
+        }
+        syncSensorsForNavigation()
+        return url
+    }
+
+    /// Records a numbered manual checkpoint (`mark`) at the current estimated position.
+    @discardableResult
+    func recordFieldTraceMark(label: String? = nil) -> Int? {
+        guard state.fieldTraceRecording, let recorder = fieldTraceRecorder else { return nil }
+        let here = liveHere ?? state.here
+        let xM = (here?.xyz.count ?? 0) >= 1 ? here?.xyz[0] : nil
+        let yM = (here?.xyz.count ?? 0) >= 2 ? here?.xyz[1] : nil
+        guard let seq = recorder.recordMark(
+            label: label,
+            floorId: here?.levelId,
+            xM: xM,
+            yM: yM
+        ) else {
+            return nil
+        }
+        state.fieldTraceMarkCount = seq
+        if state.hapticsEnabled {
+            onHaptic("tick")
+        }
+        maybeRecordEngineSnapshot(force: true)
+        return seq
+    }
+
+    /// Periodic (~2 Hz) engine snapshot heartbeat called while the HUD recording pill is visible.
+    func pollFieldTraceSnapshot() {
+        maybeRecordEngineSnapshot(force: false)
+    }
+
+    func consumeFieldTraceShare() {
+        if state.pendingFieldTraceSharePath != nil {
+            state.pendingFieldTraceSharePath = nil
+        }
+    }
+
+    private func maybeRecordEngineSnapshot(force: Bool) {
+        guard state.fieldTraceRecording, let recorder = fieldTraceRecorder else { return }
+        let s = state
+        let here = liveHere ?? s.here
+        let phaseWire: String
+        switch s.phase {
+        case .browse: phaseWire = "explore"
+        case .search: phaseWire = "search"
+        case .results: phaseWire = "results"
+        case .mySpots: phaseWire = "my_spots"
+        case .detail: phaseWire = "detail"
+        case .designated: phaseWire = "designated"
+        case .preview: phaseWire = "preview"
+        case .pickOnMap: phaseWire = "pick_on_map"
+        case .navigating: phaseWire = "navigating"
+        }
+        let navPhase = s.phase.navigation
+        let activeStepIdx = liveNav?.stepIndex
+            ?? navPhase?.nav?.stepIndex
+            ?? liveProgress?.stepIndex
+            ?? navPhase?.progress?.stepIndex
+        let remainingM = liveNav?.hud.remainingM
+            ?? navPhase?.nav?.hud.remainingM
+            ?? liveProgress?.remainingM
+            ?? navPhase?.progress?.remainingM
+        let routeProfile = navPhase?.profile.rawValue ?? s.phase.preview?.profile.rawValue
+        let xM = (here?.xyz.count ?? 0) >= 1 ? here?.xyz[0] : nil
+        let yM = (here?.xyz.count ?? 0) >= 2 ? here?.xyz[1] : nil
+        recorder.recordEngineSnapshot(
+            EngineSnapshotSample(
+                phase: phaseWire,
+                floorId: here?.levelId,
+                xM: xM,
+                yM: yM,
+                headingDeg: here?.headingDeg,
+                confidence: here?.floorConfidence,
+                uncertaintyM: here?.accuracyM,
+                stale: here == nil || PositionStatus.of(here) != .locked,
+                activeStepIdx: activeStepIdx,
+                remainingM: remainingM,
+                routeProfile: routeProfile
+            ),
+            force: force
+        )
+    }
+
     func shutdownSensors() {
+        stopFieldTrace(triggerShare: false)
         stopLiveSensorsAndRecording()
         if sensorCollector?.delegate === self {
             sensorCollector?.delegate = nil
@@ -746,16 +920,20 @@ final class StationController: SensorCollectorDelegate {
     private func syncSensorsForNavigation() {
         let s = state
         let demoWalkPlaying = (liveWalk ?? s.phase.navigation?.walk)?.playing == true
-        let shouldRun = s.phase.navigation != nil && s.liveSensorsEnabled && !demoWalkPlaying
-        if shouldRun {
+        let shouldRunSensors = s.liveSensorsEnabled && !demoWalkPlaying && (s.phase.navigation != nil || s.fieldTraceRecording)
+        let shouldRunTrip = s.phase.navigation != nil && s.liveSensorsEnabled && !demoWalkPlaying && s.tripRecordingEnabled
+        if shouldRunSensors {
             if sensorCollector?.isActive != true {
                 sensorCollector?.start()
             }
-            if s.tripRecordingEnabled && tripRecorder?.isRecording != true {
+            if s.fieldTraceRecording, let recorder = fieldTraceRecorder {
+                sensorCollector?.setTraceSink(recorder)
+            }
+            if shouldRunTrip && tripRecorder?.isRecording != true {
                 let stationId = s.station?.stationId ?? "unknown"
                 let gen = Int(s.station?.generation ?? 0)
                 tripRecorder?.start(stationId: stationId, packageGeneration: gen)
-            } else if !s.tripRecordingEnabled && tripRecorder?.isRecording == true {
+            } else if !shouldRunTrip && tripRecorder?.isRecording == true {
                 _ = tripRecorder?.stop()
             }
         } else {
@@ -1829,6 +2007,7 @@ final class StationController: SensorCollectorDelegate {
             }
         }
         syncSensorsForNavigation()
+        maybeRecordEngineSnapshot(force: true)
     }
 
     /// Advances the demo walk by `dt` seconds of wall time.
@@ -2530,6 +2709,7 @@ final class StationController: SensorCollectorDelegate {
         }
         syncMarkers()
         syncResultSet()
+        maybeRecordEngineSnapshot(force: true)
     }
 
     private func resolveNavOrigin(_ origin: RouteEndpoint, here: Estimate?) -> RouteEndpoint {
@@ -2792,6 +2972,7 @@ final class StationController: SensorCollectorDelegate {
         }
         dispatchCues(from: result.nav)
         follow()
+        maybeRecordEngineSnapshot(force: false)
     }
 
     private func effectiveVoiceMode() -> String {

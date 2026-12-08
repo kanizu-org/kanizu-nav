@@ -1183,3 +1183,92 @@ struct ToastPill: View {
         }
     }
 }
+
+/// Compact, opt-in HUD pill rendered ONLY while field trace recording is actively ON.
+/// Shows a pulsing red dot + tabular-figures monotonic clock (`REC MM:SS.t` at 10 Hz
+/// for screen-recording frame sync), a `Mark` checkpoint button with count badge, and a Stop action.
+struct FieldTraceHudPill: View {
+    let startedMonotonicMs: Int64
+    let markCount: Int
+    let lang: Lang
+    let onMark: () -> Void
+    let onStop: () -> Void
+    let onSnapshotPoll: () -> Void
+    let onObstacle: (String, CGRect?) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var elapsedMs: Int64 = 0
+
+    var body: some View {
+        let clockText = FieldTraceRecorder.formatRecClock(elapsedMs)
+        let markLabel = markCount > 0 ? "\(Str.fieldTraceMark.get(lang)) (\(markCount))" : Str.fieldTraceMark.get(lang)
+        let dotAlpha: Double = {
+            if reduceMotion { return 1.0 }
+            let phase = Double(elapsedMs % 1000) / 1000.0
+            return phase < 0.5 ? (1.0 - phase * 1.2) : (0.4 + (phase - 0.5) * 1.2)
+        }()
+
+        HStack(spacing: SnSpace.s1) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(SnColor.danger)
+                    .frame(width: 8, height: 8)
+                    .opacity(dotAlpha)
+                    .accessibilityHidden(true)
+                Text(clockText)
+                    .font(SnText.sign)
+                    .foregroundStyle(SnColor.ink)
+                    .lineLimit(1)
+            }
+            .padding(.leading, SnSpace.s2)
+            .padding(.trailing, SnSpace.s1)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(Str.fieldTraceRecordingLabel.get(lang)) \(clockText)")
+            .accessibilityIdentifier("fieldTrace.recPill")
+
+            Button(action: onMark) {
+                Text(markLabel)
+                    .font(SnText.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(SnColor.brandInk)
+                    .lineLimit(1)
+                    .padding(.horizontal, SnSpace.s3)
+                    .padding(.vertical, 6)
+                    .background(SnColor.brandSoft, in: Capsule())
+                    .frame(minWidth: SnSpace.hit, minHeight: SnSpace.hit)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .sensoryFeedback(.impact(weight: .light), trigger: markCount) { _, next in next > 0 }
+            .accessibilityIdentifier("fieldTrace.markButton")
+
+            Button(action: onStop) {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(SnColor.danger)
+                    .frame(width: 30, height: 30)
+                    .background(SnColor.dangerSoft, in: Circle())
+                    .frame(minWidth: SnSpace.hit, minHeight: SnSpace.hit)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Str.fieldTraceStop.get(lang))
+            .accessibilityIdentifier("fieldTrace.stopButton")
+        }
+        .padding(.horizontal, SnSpace.s2)
+        .padding(.vertical, 2)
+        .material(RoundedRectangle(cornerRadius: SnRadius.lg, style: .continuous))
+        .reportRect { onObstacle("field_trace", $0) }
+        .task(id: startedMonotonicMs) {
+            var tick = 0
+            while !Task.isCancelled {
+                let nowMono = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
+                elapsedMs = max(Int64(0), nowMono - startedMonotonicMs)
+                if tick % 5 == 0 {
+                    onSnapshotPoll()
+                }
+                tick += 1
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+}

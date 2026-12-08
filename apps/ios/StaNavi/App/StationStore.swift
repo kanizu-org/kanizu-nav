@@ -34,6 +34,7 @@ final class StationStore {
     private let guidanceSpeaker = GuidanceSpeaker()
     private let sensorCollector = LiveSensorCollector()
     private let tripRecorder = TripRecorder()
+    private let fieldTraceRecorder = FieldTraceRecorder()
     private let mySpotsStore: MySpotStore
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
@@ -226,6 +227,7 @@ final class StationStore {
             sessionQueue: sessionQueue,
             sensorCollector: sensorCollector,
             tripRecorder: tripRecorder,
+            fieldTraceRecorder: fieldTraceRecorder,
             mySpotsStore: mySpotsStore
         )
         controller.map = next.map

@@ -263,6 +263,15 @@ object SnIcons {
         }.build()
     }
 
+    /** `stop.fill`: stop field trace recording. */
+    val stop: ImageVector by lazy {
+        ImageVector.Builder("stop", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black), stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f, strokeLineJoin = StrokeJoin.Round, pathFillType = PathFillType.NonZero) {
+                moveTo(6.5f, 6.5f); horizontalLineTo(17.5f); verticalLineTo(17.5f); horizontalLineTo(6.5f); close()
+            }
+        }.build()
+    }
+
     /** `star`: unsaved place. */
     val star: ImageVector by lazy {
         stroked("star", MEDIUM) {
