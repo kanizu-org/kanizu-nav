@@ -40,8 +40,8 @@ pub fn shell_sort_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering
 /// predicate.
 #[inline(never)]
 pub fn shell_sort_lt<T>(slice: &mut [T], lt: &mut dyn FnMut(&T, &T) -> bool) {
-    // Extended Ciura gap sequence (handles up to ~100k+ elements smoothly).
-    const GAPS: [usize; 10] = [3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1];
+    // Extended Ciura gap sequence (sub-quadratic across arbitrary slice sizes).
+    const GAPS: [usize; 13] = [44845, 19931, 8858, 3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1];
     for gap in GAPS {
         if gap >= slice.len() {
             continue;
@@ -68,6 +68,22 @@ mod tests {
 
     #[test]
     fn insertion_sort_is_stable_and_exact() {
+        let mut empty: Vec<(u32, usize)> = Vec::new();
+        insertion_sort_by(&mut empty, |a, b| a.0.cmp(&b.0));
+        assert!(empty.is_empty());
+
+        let mut one = vec![(7, 0)];
+        insertion_sort_by(&mut one, |a, b| a.0.cmp(&b.0));
+        assert_eq!(one, vec![(7, 0)]);
+
+        let mut two = vec![(2, 0), (1, 1)];
+        insertion_sort_by(&mut two, |a, b| a.0.cmp(&b.0));
+        assert_eq!(two, vec![(1, 1), (2, 0)]);
+
+        let mut two_tied = vec![(2, 0), (2, 1)];
+        insertion_sort_by(&mut two_tied, |a, b| a.0.cmp(&b.0));
+        assert_eq!(two_tied, vec![(2, 0), (2, 1)]);
+
         let mut items = vec![(2, 0), (1, 1), (2, 2), (0, 3), (1, 4), (2, 5)];
         insertion_sort_by(&mut items, |a, b| a.0.cmp(&b.0));
         assert_eq!(items, vec![(0, 3), (1, 1), (1, 4), (2, 0), (2, 2), (2, 5)]);

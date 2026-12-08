@@ -527,7 +527,7 @@ impl Synth<'_> {
         // Slice boundaries: every stop, plus every floor the shaft passes without stopping.
         let mut cuts: Vec<f32> = stops.iter().map(|s| s.z_m).collect();
         cuts.extend(self.floors.iter().map(|f| f.y).filter(|&y| y > first + LEVEL_EPS && y < last - LEVEL_EPS));
-        knz_core::sort::insertion_sort_by(&mut cuts, f32::total_cmp);
+        knz_core::sort::shell_sort_by(&mut cuts, f32::total_cmp);
         cuts.dedup_by(|a, b| (*a - *b).abs() <= LEVEL_EPS);
 
         // Orient the footprint ring clockwise seen from +Y so side faces point outwards.

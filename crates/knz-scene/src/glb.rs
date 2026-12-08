@@ -867,9 +867,9 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
             None => direct_node(&reader, &reader.gltf.meshes[mesh_index].primitives, &drawn),
             Some(_) => None,
         };
-        if let Some((frame, mut direct)) = direct {
+        if let Some((frame, direct)) = direct {
             // Opaque first so each chunk has at most one opaque and one glass run.
-            knz_core::sort::insertion_sort_by(&mut direct, |a, b| a.0.layer().cmp(&b.0.layer()));
+            let direct = partition_opaque_first(direct);
             let model = world * frame.matrix();
             let mut chunker = Chunker::new(model);
             let mut pick = PickSoup { model, ..PickSoup::default() };
@@ -922,7 +922,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
         // Copied out: the inflated views are not read again.
         reader.release(views);
         // Opaque first so each chunk has at most one opaque and one glass run.
-        knz_core::sort::insertion_sort_by(&mut prims, |a, b| a.0.layer().cmp(&b.0.layer()));
+        let mut prims = partition_opaque_first(prims);
 
         // All primitives of a node share one model matrix, so they must share
         // one quantisation frame too.
@@ -1431,7 +1431,7 @@ fn band_primitive(chunker: &mut Chunker, prim: &mut DecodedPrimitive, layer: Lay
         }
     }
 
-    knz_core::sort::insertion_sort_by(&mut groups, |a, b| a.0.hi_y.total_cmp(&b.0.hi_y).then(a.0.lo_y.total_cmp(&b.0.lo_y)));
+    knz_core::sort::shell_sort_by(&mut groups, |a, b| a.0.hi_y.total_cmp(&b.0.hi_y).then(a.0.lo_y.total_cmp(&b.0.lo_y)));
     chunker.begin_source(prim.vertices.len());
     for (band, tris) in &groups {
         chunker.begin_group(layer, Some(*band));
@@ -1439,6 +1439,21 @@ fn band_primitive(chunker: &mut Chunker, prim: &mut DecodedPrimitive, layer: Lay
             chunker.triangle(&prim.vertices, *tri);
         }
     }
+}
+
+/// Stable O(N) partition placing `Layer::Opaque` primitives before `Layer::Glass`.
+fn partition_opaque_first<T>(items: Vec<(MaterialClass, T)>) -> Vec<(MaterialClass, T)> {
+    let mut opaque = Vec::with_capacity(items.len());
+    let mut glass = Vec::new();
+    for item in items {
+        if item.0.layer() == Layer::Opaque {
+            opaque.push(item);
+        } else {
+            glass.push(item);
+        }
+    }
+    opaque.extend(glass);
+    opaque
 }
 
 /// Clips a triangle to `floor <= y <= ceiling`. New vertices are appended to

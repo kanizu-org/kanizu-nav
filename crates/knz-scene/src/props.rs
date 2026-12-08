@@ -207,7 +207,10 @@ impl PropInstances {
         }
         knz_core::sort::insertion_sort_by(&mut batches, |a, b| a.catalog.cmp(&b.catalog));
         for batch in &mut batches {
-            knz_core::sort::shell_sort_by(&mut batch.instances, |a, b| a.floor_y.total_cmp(&b.floor_y));
+            let mut order: Vec<usize> = (0..batch.instances.len()).collect();
+            knz_core::sort::shell_sort_by(&mut order, |&a, &b| batch.instances[a].floor_y.total_cmp(&batch.instances[b].floor_y).then(a.cmp(&b)));
+            let mut slots: Vec<Option<PropInstance>> = batch.instances.drain(..).map(Some).collect();
+            batch.instances.extend(order.into_iter().filter_map(|i| slots[i].take()));
         }
         Ok(Self { asset_catalog_version: raw.asset_catalog_version, batches })
     }
@@ -408,6 +411,9 @@ mod tests {
         assert_eq!(props.batches.len(), 2);
         let bench = props.batches.iter().find(|b| b.catalog == CatalogId::Bench).unwrap();
         assert_eq!(bench.instances.iter().map(|i| i.floor_y).collect::<Vec<_>>(), vec![-5.0, 0.0, 0.0, 5.0]);
+        // Coplanar instances on the same floor keep authored order.
+        assert_eq!(bench.instances[1].position.x, 3.0);
+        assert_eq!(bench.instances[2].position.x, 4.0);
         // Cutaway at 1F keeps B1F and 1F: one contiguous range.
         assert_eq!(bench.range_between(f32::NEG_INFINITY, 0.0), 0..3);
         // Plan at 1F.
