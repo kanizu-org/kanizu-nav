@@ -593,4 +593,79 @@ class FieldTraceRecorderTest {
         assertTrue("expected confirm_zone user_fix, got $fixKinds", "confirm_zone" in fixKinds)
         assertTrue("expected clear user_fix, got $fixKinds", "clear" in fixKinds)
     }
+
+    @Test
+    fun `records additive thermal and memory telemetry in header and engine_snapshot`() {
+        val dir = tempFolder.newFolder("traces-thermal")
+        var wallMs = 1_700_000_010_000L
+        var monoMs = 10_000L
+        var currentTelemetry = SystemTelemetrySnapshot(
+            thermalTier = 1,
+            thermalHeadroom = 0.87f,
+            lowPowerMode = false,
+            availMemMb = 512,
+        )
+        val recorder = FieldTraceRecorder(
+            tracesDir = dir,
+            unixMs = { wallMs },
+            monotonicMs = { monoMs },
+            telemetryProvider = { currentTelemetry },
+        )
+
+        assertNotNull(recorder.start("synthetic-station", 4, liveSensorsActive = true))
+
+        // First snapshot inherits provider telemetry.
+        monoMs += 300L
+        wallMs += 300L
+        currentTelemetry = SystemTelemetrySnapshot(
+            thermalTier = 2,
+            thermalHeadroom = 0.96f,
+            lowPowerMode = true,
+            availMemMb = 384,
+        )
+        recorder.recordEngineSnapshot(EngineSnapshotSample(phase = "navigating"), force = true)
+
+        // Second snapshot overrides explicitly and omits invalid NaN headroom / negative memory.
+        monoMs += 300L
+        wallMs += 300L
+        currentTelemetry = SystemTelemetrySnapshot(
+            thermalTier = 2,
+            thermalHeadroom = Float.NaN,
+            lowPowerMode = true,
+            availMemMb = -1,
+        )
+        recorder.recordEngineSnapshot(
+            EngineSnapshotSample(
+                phase = "navigating",
+                thermalTier = 3,
+                thermalHeadroom = Float.NaN,
+                lowPowerMode = false,
+                availMemMb = -5,
+            ),
+            force = true,
+        )
+
+        val file = recorder.stop()!!
+        val parsed = file.readLines().map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(4, parsed.size)
+
+        val header = parsed[0]
+        assertEquals(FieldTraceRecorder.SCHEMA, header["schema"]!!.jsonPrimitive.content)
+        assertEquals(1, header["thermal_tier"]!!.jsonPrimitive.int)
+        assertEquals(0.87, header["thermal_headroom"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals(false, header["low_power_mode"]!!.jsonPrimitive.boolean)
+        assertEquals(512, header["avail_mem_mb"]!!.jsonPrimitive.int)
+
+        val snap1 = parsed[1]
+        assertEquals(2, snap1["thermal_tier"]!!.jsonPrimitive.int)
+        assertEquals(0.96, snap1["thermal_headroom"]!!.jsonPrimitive.double, 1e-4)
+        assertEquals(true, snap1["low_power_mode"]!!.jsonPrimitive.boolean)
+        assertEquals(384, snap1["avail_mem_mb"]!!.jsonPrimitive.int)
+
+        val snap2 = parsed[2]
+        assertEquals(3, snap2["thermal_tier"]!!.jsonPrimitive.int)
+        assertNull(snap2["thermal_headroom"])
+        assertEquals(false, snap2["low_power_mode"]!!.jsonPrimitive.boolean)
+        assertNull(snap2["avail_mem_mb"])
+    }
 }

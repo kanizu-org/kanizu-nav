@@ -532,6 +532,81 @@ final class FieldTraceRecorderTests: XCTestCase {
         XCTAssertNil(minimal.baro)
         XCTAssertNil(minimal.radio)
     }
+
+    func testRecordsAdditiveThermalAndMemoryTelemetryInHeaderAndSnapshots() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knz-field-trace-thermal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var wallMs: Int64 = 1_700_000_010_000
+        var monoMs: Int64 = 10_000
+        var currentTelemetry = SystemTelemetrySnapshot(
+            thermalTier: 1,
+            lowPowerMode: false,
+            availMemMb: 512
+        )
+        let recorder = FieldTraceRecorder(
+            tracesDir: tempDir,
+            unixMs: { wallMs },
+            monotonicMs: { monoMs },
+            telemetryProvider: { currentTelemetry }
+        )
+
+        XCTAssertNotNil(recorder.start(stationId: "synthetic-station", packageGeneration: 4, liveSensorsActive: true))
+
+        monoMs += 300
+        wallMs += 300
+        currentTelemetry = SystemTelemetrySnapshot(
+            thermalTier: 2,
+            lowPowerMode: true,
+            availMemMb: 384
+        )
+        recorder.recordEngineSnapshot(EngineSnapshotSample(phase: "navigating"), force: true)
+
+        monoMs += 300
+        wallMs += 300
+        currentTelemetry = SystemTelemetrySnapshot(
+            thermalTier: 2,
+            lowPowerMode: true,
+            availMemMb: -1
+        )
+        recorder.recordEngineSnapshot(
+            EngineSnapshotSample(
+                phase: "navigating",
+                thermalTier: 3,
+                lowPowerMode: false,
+                availMemMb: -5
+            ),
+            force: true
+        )
+
+        guard let url = recorder.stop() else {
+            XCTFail("Expected trace file URL")
+            return
+        }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+        XCTAssertEqual(lines.count, 4)
+        let parsed: [[String: Any]] = try lines.map { line in
+            (try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]) ?? [:]
+        }
+
+        let header = parsed[0]
+        XCTAssertEqual(header["schema"] as? String, FieldTraceRecorder.schema)
+        XCTAssertEqual(header["thermal_tier"] as? Int, 1)
+        XCTAssertEqual(header["low_power_mode"] as? Bool, false)
+        XCTAssertEqual(header["avail_mem_mb"] as? Int, 512)
+
+        let snap1 = parsed[1]
+        XCTAssertEqual(snap1["thermal_tier"] as? Int, 2)
+        XCTAssertEqual(snap1["low_power_mode"] as? Bool, true)
+        XCTAssertEqual(snap1["avail_mem_mb"] as? Int, 384)
+
+        let snap2 = parsed[2]
+        XCTAssertEqual(snap2["thermal_tier"] as? Int, 3)
+        XCTAssertEqual(snap2["low_power_mode"] as? Bool, false)
+        XCTAssertNil(snap2["avail_mem_mb"])
+    }
 }
 
 private final class TrackingSensorCollector: SensorCollecting {

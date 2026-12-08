@@ -34,6 +34,7 @@ import dev.kanizu.nav.sensors.RawSensorsSample
 import dev.kanizu.nav.sensors.SensorCollecting
 import dev.kanizu.nav.sensors.SensorCollectorListener
 import dev.kanizu.nav.sensors.SessionDispatcher
+import dev.kanizu.nav.sensors.SystemTelemetrySnapshot
 import dev.kanizu.nav.sensors.TripRecorder
 import dev.kanizu.nav.sensors.TripRecording
 import dev.kanizu.nav.state.FileMySpotPersistence
@@ -109,7 +110,15 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val guidanceHaptics = GuidanceHaptics(app)
     private val guidanceSpeaker = GuidanceSpeaker(app)
     private val tripRecorder = TripRecorder(app)
-    private val fieldTraceRecorder = FieldTraceRecorder(app)
+    private val fieldTraceRecorder = FieldTraceRecorder(app) {
+        val thermal = thermalMonitor.snapshot
+        SystemTelemetrySnapshot(
+            thermalTier = thermal.tier,
+            thermalHeadroom = thermal.headroom,
+            lowPowerMode = thermal.lowPowerMode,
+            availMemMb = FieldTraceRecorder.readAvailableMemoryMb(app),
+        )
+    }
     private val sensorCollector = LiveSensorCollector(
         context = app,
         listener = object : SensorCollectorListener {
@@ -172,6 +181,18 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             _packages.value = entries
             entries.firstOrNull()?.let { open(it) }
         }
+    }
+
+    /** Resumes map rendering and single-thread ADPF thermal monitoring on foreground entry. */
+    fun onHostResume() {
+        thermalMonitor.start()
+        mapHost.onResume()
+    }
+
+    /** Pauses ADPF thermal polling and drains map rendering on background transition. */
+    fun onHostPause() {
+        mapHost.onPause()
+        thermalMonitor.stop()
     }
 
     /** The user read the load failure; a station still on show carries on. */

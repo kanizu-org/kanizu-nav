@@ -29,33 +29,51 @@ internal data class FrameRateSpec(
 /**
  * Selects the Android `Surface.setFrameRate` parameters for [pacing] and [thermalTier].
  *
- * Uses `FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` for 30 fps cruise / thermal caps so LTPO panels
- * lock cleanly onto 30 Hz without hunting, and `FRAME_RATE_COMPATIBILITY_DEFAULT` otherwise.
+ * - `PACING_FULL` (gestures/animations): capped at `60 Hz` at `Nominal`/`Fair` (never uncapped
+ *   `120 Hz` for 3D map navigation) and `30 Hz` at `Serious`/`Critical`, using
+ *   `FRAME_RATE_COMPATIBILITY_DEFAULT`.
+ * - `PACING_SLOW` (walking cruise / chevrons): `30 Hz` at `Nominal`, `20 Hz` at `Fair`, and
+ *   `15 Hz` at `Serious`/`Critical`, using `FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` so LTPO panels
+ *   lock cleanly onto exact cruise rates without hunting.
  */
 @Suppress("InlinedApi")
-internal fun surfaceFrameRateSpec(pacing: Int, thermalTier: Int): FrameRateSpec = when (pacing) {
-    MapFrame.PACING_SLOW -> FrameRateSpec(
-        hz = 30f,
-        compatibility = Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-    )
-    MapFrame.PACING_FULL -> when (thermalTier) {
-        ThermalLadder.TIER_NOMINAL -> FrameRateSpec(
+internal fun surfaceFrameRateSpec(pacing: Int, thermalTier: Int): FrameRateSpec {
+    val tier = thermalTier.coerceIn(ThermalLadder.TIER_NOMINAL, ThermalLadder.TIER_CRITICAL)
+    return when (pacing) {
+        MapFrame.PACING_SLOW -> {
+            val hz = when (tier) {
+                ThermalLadder.TIER_NOMINAL -> 30f
+                ThermalLadder.TIER_FAIR -> 20f
+                else -> 15f
+            }
+            FrameRateSpec(
+                hz = hz,
+                compatibility = Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+            )
+        }
+        MapFrame.PACING_FULL -> {
+            val hz = when (tier) {
+                ThermalLadder.TIER_NOMINAL,
+                ThermalLadder.TIER_FAIR,
+                -> 60f
+                else -> 30f
+            }
+            FrameRateSpec(
+                hz = hz,
+                compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+            )
+        }
+        else -> FrameRateSpec(
             hz = 0f,
             compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
         )
-        ThermalLadder.TIER_CRITICAL -> FrameRateSpec(
-            hz = 30f,
-            compatibility = Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-        )
-        else -> FrameRateSpec(
-            hz = 60f,
-            compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-        )
     }
-    else -> FrameRateSpec(
-        hz = 0f,
-        compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-    )
+}
+
+internal fun slowFrameDelayMs(thermalTier: Int): Long = when (thermalTier.coerceIn(ThermalLadder.TIER_NOMINAL, ThermalLadder.TIER_CRITICAL)) {
+    ThermalLadder.TIER_NOMINAL -> 28L
+    ThermalLadder.TIER_FAIR -> 45L
+    else -> 62L
 }
 
 /**
@@ -667,8 +685,7 @@ class MapHost : SurfaceHolder.Callback {
                 applySurfaceFrameRate(MapFrame.PACING_SLOW)
                 val ch = choreographer
                 if (ch != null && gate.tryScheduleDelayed()) {
-                    val delayMs = if (thermalTier >= ThermalLadder.TIER_CRITICAL) CRITICAL_FRAME_DELAY_MS else SLOW_FRAME_DELAY_MS
-                    ch.postFrameCallbackDelayed(frameCallback, delayMs)
+                    ch.postFrameCallbackDelayed(frameCallback, slowFrameDelayMs(thermalTier))
                 }
             }
             // Idle: nothing moves. The next requestRender starts the clock afresh.
@@ -683,9 +700,5 @@ class MapHost : SurfaceHolder.Callback {
         private const val TAG = "KnzMapHost"
         /** Room for every label a busy view shows; the library keeps the most important first. */
         const val MAX_LABELS = 96
-        /** ~30 fps delay on 60/120 Hz panels for KNZ_PACING_SLOW (Cruise / chevrons). */
-        private const val SLOW_FRAME_DELAY_MS = 28L
-        /** ~20-25 fps survival delay at Critical thermal tier. */
-        private const val CRITICAL_FRAME_DELAY_MS = 40L
     }
 }

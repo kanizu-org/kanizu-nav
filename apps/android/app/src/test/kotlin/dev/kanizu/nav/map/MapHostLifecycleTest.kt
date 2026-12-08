@@ -97,30 +97,53 @@ class MapHostLifecycleTest {
     }
 
     @Test
-    fun surfaceFrameRateSpecUsesFixedSourceForCruiseAndCriticalThermalCap() {
+    fun surfaceFrameRateSpecCapsGesturesAt60HzAndUsesFixedSourceForCruise() {
+        // PACING_SLOW (walking cruise): 30 / 20 / 15 / 15 Hz with FIXED_SOURCE.
         assertEquals(
             FrameRateSpec(30f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE),
             surfaceFrameRateSpec(MapFrame.PACING_SLOW, ThermalLadder.TIER_NOMINAL),
         )
         assertEquals(
-            FrameRateSpec(30f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE),
-            surfaceFrameRateSpec(MapFrame.PACING_FULL, ThermalLadder.TIER_CRITICAL),
+            FrameRateSpec(20f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE),
+            surfaceFrameRateSpec(MapFrame.PACING_SLOW, ThermalLadder.TIER_FAIR),
+        )
+        assertEquals(
+            FrameRateSpec(15f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE),
+            surfaceFrameRateSpec(MapFrame.PACING_SLOW, ThermalLadder.TIER_SERIOUS),
+        )
+        assertEquals(
+            FrameRateSpec(15f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE),
+            surfaceFrameRateSpec(MapFrame.PACING_SLOW, ThermalLadder.TIER_CRITICAL),
+        )
+
+        // PACING_FULL (gestures/animations): capped at 60 Hz Nominal/Fair, 30 Hz Serious/Critical with DEFAULT.
+        assertEquals(
+            FrameRateSpec(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
+            surfaceFrameRateSpec(MapFrame.PACING_FULL, ThermalLadder.TIER_NOMINAL),
         )
         assertEquals(
             FrameRateSpec(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
             surfaceFrameRateSpec(MapFrame.PACING_FULL, ThermalLadder.TIER_FAIR),
         )
         assertEquals(
-            FrameRateSpec(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
+            FrameRateSpec(30f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
             surfaceFrameRateSpec(MapFrame.PACING_FULL, ThermalLadder.TIER_SERIOUS),
         )
         assertEquals(
-            FrameRateSpec(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
-            surfaceFrameRateSpec(MapFrame.PACING_FULL, ThermalLadder.TIER_NOMINAL),
+            FrameRateSpec(30f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
+            surfaceFrameRateSpec(MapFrame.PACING_FULL, ThermalLadder.TIER_CRITICAL),
         )
+
+        // PACING_IDLE releases frame-rate hint.
         assertEquals(
             FrameRateSpec(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT),
             surfaceFrameRateSpec(MapFrame.PACING_IDLE, ThermalLadder.TIER_NOMINAL),
         )
+
+        // Choreographer slow-pacing fallback delays match 30 / 20 / 15 Hz targets.
+        assertEquals(28L, slowFrameDelayMs(ThermalLadder.TIER_NOMINAL))
+        assertEquals(45L, slowFrameDelayMs(ThermalLadder.TIER_FAIR))
+        assertEquals(62L, slowFrameDelayMs(ThermalLadder.TIER_SERIOUS))
+        assertEquals(62L, slowFrameDelayMs(ThermalLadder.TIER_CRITICAL))
     }
 }
