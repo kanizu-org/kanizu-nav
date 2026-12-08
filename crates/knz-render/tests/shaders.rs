@@ -112,6 +112,6 @@ fn uniform_blocks_match_the_sizes_the_renderer_writes() {
     assert_eq!(size_of(knz_render::MESH_WGSL, "Draw"), 144);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 352);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Draw"), 144);
-    assert_eq!(size_of(knz_render::PLAN_WGSL, "Inks"), 512);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Inks"), (knz_scene::plan::INK_SLOTS * 16) as u32);
     assert_eq!(size_of(knz_render::PIP_WGSL, "PipQuad"), 64);
 }

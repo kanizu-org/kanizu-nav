@@ -37,6 +37,10 @@ pub struct FeatureRef<'a> {
     pub kanizu_area: Option<Cow<'a, str>>,
     /// `properties.ordinal`, which footprints and levels carry.
     pub ordinal: Option<f64>,
+    /// `properties.surface_kind` of a background-plan surface, else its alias `kind`.
+    pub kind: Option<Cow<'a, str>>,
+    /// `properties.elevation_m` of a background-plan surface.
+    pub elevation_m: Option<f64>,
     /// The `geometry` object's bytes, unparsed; `None` for `null` or none.
     pub geometry: Option<&'a [u8]>,
 }
@@ -560,6 +564,8 @@ impl FeatureStreamScanner {
 
 fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
     let mut out = FeatureRef::default();
+    // `kind` is only an alias: `surface_kind` wins wherever it sits.
+    let mut alias = None;
     if c.peek() != Some(b'{') {
         return c.fail("expected feature object");
     }
@@ -596,10 +602,27 @@ fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
                 out.ordinal = Some(c.number()?);
                 Ok(())
             }
+            b"surface_kind" => {
+                if let Some(kind) = c.optional_string()? {
+                    out.kind = Some(kind);
+                }
+                Ok(())
+            }
+            b"kind" => {
+                if let Some(kind) = c.optional_string()? {
+                    alias = Some(kind);
+                }
+                Ok(())
+            }
+            b"elevation_m" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
+                out.elevation_m = Some(c.number()?);
+                Ok(())
+            }
             _ => c.skip(),
         }),
         _ => c.skip(),
     })?;
+    out.kind = out.kind.or(alias);
     Ok(out)
 }
 
@@ -691,6 +714,17 @@ mod tests {
             Ok::<(), JsonError>(())
         })?;
         Ok(out)
+    }
+
+    #[test]
+    fn surface_kind_wins_over_its_kind_alias_in_any_order() {
+        let json = r#"{"type":"FeatureCollection","features":[
+            {"properties":{"kind":"green","surface_kind":"water"}},
+            {"properties":{"surface_kind":"water","kind":"green"}},
+            {"properties":{"kind":"green"}},
+            {"properties":{"kind":"green","surface_kind":null}}]}"#;
+        let kinds: Vec<_> = scan(json).unwrap().into_iter().map(|f| f.kind.map(|k| k.into_owned())).collect();
+        assert_eq!(kinds, [Some("water".into()), Some("water".into()), Some("green".into()), Some("green".into())]);
     }
 
     #[test]

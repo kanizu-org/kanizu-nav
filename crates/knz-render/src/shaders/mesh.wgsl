@@ -51,7 +51,8 @@ struct Draw {
     normal: mat4x4<f32>,
     // x = opacity, y = stepped stack recession r (0 on the active storey; +2 on railway context),
     // z = highlighted feature id (or a value no id reaches), w = exploded world y of the storey's
-    // walking surface (far below everything for geometry of no single storey).
+    // walking surface (far below everything for geometry of no single storey: context with
+    // no storey, +2 and far below, is the background streetscape).
     params: vec4<f32>,
 };
 
@@ -162,6 +163,21 @@ fn dark_remap(albedo: vec3<f32>, is_paper: bool) -> vec3<f32> {
     return mix(remapped, albedo, keep);
 }
 
+// The background streetscape on a dark canvas: Kanizu bakes it for daylight,
+// so its luminance is compressed gently into the twilight indigo-slate band
+// (#222936 to #364257) and its own hue kept only as a faint tint: no green or
+// water accent glares.
+const STREET_DARK_LO: vec3<f32> = vec3<f32>(0.0160, 0.0222, 0.0369); // #222936
+const STREET_DARK_HI: vec3<f32> = vec3<f32>(0.0369, 0.0545, 0.0953); // #364257
+
+fn street_dark(albedo: vec3<f32>) -> vec3<f32> {
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let y = dot(albedo, luma);
+    let base = mix(STREET_DARK_LO, STREET_DARK_HI, smoothstep(0.05, 0.9, y));
+    let hue = albedo * (dot(base, luma) / max(y, 1e-4));
+    return mix(base, hue, 0.25);
+}
+
 // Stepped stack recession, mirroring `knz_scene::recede`. A storey `s` ranks
 // below the active one recedes by r = clamp(1 - 0.62^s, 0, 0.82): its chroma
 // drains towards its own luminance and the lit colour veils towards cool
@@ -233,13 +249,16 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
     let selected = abs(f32(in.feature.x) - draw.params.z) < 0.5;
     var albedo = in.color.rgb;
     let scheme = globals.pin_destination.w;
+    let rail = draw.params.y > 1.5;
+    // Context of no storey (no slab under it) is the background streetscape.
+    let street = rail && draw.params.w < -1.0e5;
     if (scheme > 0.0) {
-        albedo = mix(albedo, dark_remap(albedo, material == CLASS_PAPER), scheme);
+        let dark = select(dark_remap(albedo, material == CLASS_PAPER), street_dark(albedo), street);
+        albedo = mix(albedo, dark, scheme);
     }
     if (selected) {
         albedo = mix(albedo, globals.highlight.rgb, globals.highlight.w);
     }
-    let rail = draw.params.y > 1.5;
     let r = clamp(draw.params.y - select(0.0, 2.0, rail), 0.0, 1.0);
     let keep = accent_keep(albedo, r, rail);
     albedo = recede_albedo(albedo, r, rail, keep);
