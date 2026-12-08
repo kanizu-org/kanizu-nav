@@ -99,10 +99,18 @@ class ExtremeNavigationMatrixTest {
         return plan to obj
     }
 
-    private fun applyOutageOverlay(session: KnzSession, stationId: String, outageAssetIds: List<String>, nowMs: Long = NOW_MS) {
+    private fun applyOutageOverlay(
+        session: KnzSession,
+        stationId: String,
+        outageAssetIds: List<String>,
+        overlaySeq: Long,
+        nowMs: Long = NOW_MS,
+    ) {
+        require(overlaySeq >= 1L) { "overlaySeq must be >= 1 (got $overlaySeq)" }
         val overlay = buildJsonObject {
             put("station_id", stationId)
-            put("generated_at", rfc3339Utc(nowMs - 30_000L))
+            put("overlay_seq", overlaySeq)
+            put("generated_at", rfc3339Utc(nowMs - 30_000L + overlaySeq * 1_000L))
             put("valid_until", rfc3339Utc(nowMs + 900_000L))
             putJsonArray("outages") {
                 for (id in outageAssetIds) {
@@ -113,7 +121,13 @@ class ExtremeNavigationMatrixTest {
                 }
             }
         }
-        session.call("overlay.apply", overlay.toString())
+        val raw = session.call("overlay.apply", overlay.toString())
+        val applied = KnzJson.parseToJsonElement(raw).jsonObject["applied"]?.jsonPrimitive?.content
+        assertEquals(
+            "overlay.apply (station=$stationId, overlay_seq=$overlaySeq, outages=$outageAssetIds) must be applied (raw=$raw)",
+            "true",
+            applied,
+        )
     }
 
     private fun findExtremeRoutablePair(
@@ -174,8 +188,9 @@ class ExtremeNavigationMatrixTest {
             assertTrue("$label: station must declare >= 1 floor", info.floors.isNotEmpty())
 
             KnzSession(pkg).use { session ->
+                var overlaySeq = 0L
                 // Clear overlay cleanly before testing baseline profiles.
-                applyOutageOverlay(session, info.stationId, emptyList())
+                applyOutageOverlay(session, info.stationId, emptyList(), overlaySeq = ++overlaySeq)
 
                 val (origin, dest) = findExtremeRoutablePair(session, info, pois)
 
@@ -267,7 +282,7 @@ class ExtremeNavigationMatrixTest {
                         var currentLifts = usedLiftAssets
                         for (attempt in 0 until 6) {
                             blockedSoFar.addAll(currentLifts)
-                            applyOutageOverlay(session, info.stationId, blockedSoFar.distinct())
+                            applyOutageOverlay(session, info.stationId, blockedSoFar.distinct(), overlaySeq = ++overlaySeq)
                             val (afterOutage, outageJson) = planRaw(session, origin.poiId, dest.poiId, "step_free")
                             if (afterOutage.outcome == "step_free_blocked_by_outage") {
                                 sawDetourOrBlocked = true
@@ -307,7 +322,7 @@ class ExtremeNavigationMatrixTest {
                         }
                         assertTrue("$label: elevator outage must trigger reroute or ADR-05 refusal", sawDetourOrBlocked)
                         // Restore healthy overlay before Demo Walk.
-                        applyOutageOverlay(session, info.stationId, emptyList())
+                        applyOutageOverlay(session, info.stationId, emptyList(), overlaySeq = ++overlaySeq)
                     }
                 }
 
