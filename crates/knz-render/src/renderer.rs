@@ -1603,10 +1603,13 @@ impl Renderer {
             self.write_pip_quad(gpu, frame);
         }
 
-        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings][host_buildings][props][plan][pip opaque][pip cutback][pip glass].
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings_bg][buildings_fg][host_buildings][props][plan][pip opaque][pip cutback][pip glass].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
         let lists: [&[DrawItem]; 6] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass, &frame.buildings, &frame.host_buildings];
+        let has_fg_buildings = !frame.buildings.is_empty()
+            && ((frame.bldg_protect_box[2] > 0.0 && frame.bldg_protect_box[3] > 0.0) || frame.bldg_protect_params[3] > 0.0);
+        let fg_buildings_slots = if has_fg_buildings { frame.buildings.len() } else { 0 };
         let pip_lists: [&[DrawItem]; 3] = if should_render_pip { [&frame.pip.opaque, &frame.pip.opaque_cutback, &frame.pip.glass] } else { [&[], &[], &[]] };
         // The plans this frame draws that are on the GPU, shell first.
         self.plan_draws.clear();
@@ -1626,7 +1629,7 @@ impl Renderer {
                 }
             }
         }
-        let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + prop_draws + self.plan_draws.len();
+        let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + self.plan_draws.len();
         let pip_slots = pip_lists.iter().map(|l| l.len()).sum::<usize>();
         let slot_count = main_slots + pip_slots;
         self.scratch.clear();
@@ -1639,9 +1642,23 @@ impl Renderer {
             write_floats(&mut scratch[at + 128..at + DRAW_BYTES as usize], &params);
             slot += 1;
         };
-        for item in lists.iter().flat_map(|l| l.iter()) {
+        for item in lists[..4].iter().flat_map(|l| l.iter()) {
             let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
             write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), highlight, item.slab_y]);
+        }
+        // Slot A buildings (`draw.params.z = -1.0`): non-foreground solid buildings.
+        for item in lists[4] {
+            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), -1.0, item.slab_y]);
+        }
+        // Slot B buildings (`draw.params.z = 1.0`): foreground sightline-fading buildings.
+        if has_fg_buildings {
+            for item in lists[4] {
+                write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), 1.0, item.slab_y]);
+            }
+        }
+        // Slot B host crowns (`draw.params.y = 1.0`, `draw.params.z = 0.0`).
+        for item in lists[5] {
+            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), 0.0, item.slab_y]);
         }
         for draw in frame.props.iter().take(prop_draws) {
             let (_, model) = &self.prop_meshes[draw.catalog as usize];
@@ -1659,6 +1676,7 @@ impl Renderer {
             let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
             write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), highlight, item.slab_y]);
         }
+        debug_assert_eq!(slot, slot_count);
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
             (self.draws, self.draws_bind) = Self::draw_buffer(&gpu.device, &self.draw_layout, self.draw_capacity);
@@ -1680,8 +1698,9 @@ impl Renderer {
         let opaque_clipped_base = opaque;
         let ghost_base = opaque_clipped_base + opaque_clipped;
         let glass_base = ghost_base + ghost;
-        let buildings_base = glass_base + glass;
-        let host_buildings_base = buildings_base + buildings;
+        let buildings_bg_base = glass_base + glass;
+        let buildings_fg_base = buildings_bg_base + buildings;
+        let host_buildings_base = buildings_fg_base + fg_buildings_slots;
         let prop_base = host_buildings_base + host_buildings;
         let plan_base = prop_base + prop_draws;
         let pip_opaque_base = plan_base + self.plan_draws.len();
@@ -1851,14 +1870,13 @@ impl Renderer {
                 count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass));
                 count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend));
             }
-            // Slot A: solid Apple Maps surrounding neighbor & lateral host-wing buildings BEFORE
-            // `halo`, `route`, `ghost`, and `glass` so background skyline shines through ghosted
-            // floors and refracts behind indoor glass while foreground towers duck cleanly.
+            // Slot A: solid Apple Maps background & flank buildings BEFORE `halo`, `route`,
+            // `ghost`, and `glass` so background skyline shines behind ghosted floors and glass.
             if buildings > 0 {
                 pass.set_pipeline(&self.pipelines.building_prepass);
-                count(self.draw_items(&mut pass, lists[4], buildings_base));
+                count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
                 pass.set_pipeline(&self.pipelines.building_color);
-                count(self.draw_items(&mut pass, lists[4], buildings_base));
+                count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
             }
 
             if self.halo {
@@ -1887,13 +1905,24 @@ impl Renderer {
                 pass.set_pipeline(&self.pipelines.glass);
                 count(self.draw_items(&mut pass, lists[3], glass_base));
             }
-            // Slot B: translucent frosted-crystal `host_building` upper tower crowns AFTER `glass`
-            // and BEFORE `pip_quad`, reusing the exact same building prepass + colour pipelines.
-            if host_buildings > 0 {
+            // Slot B: foreground sightline-fading neighbor buildings + translucent frosted-crystal
+            // `host_building` upper tower crowns AFTER `glass` and BEFORE `pip_quad`, sharing one
+            // `Less` prepass + `Equal` colour pass so overlapping towers and crowns never double-blend.
+            if has_fg_buildings || host_buildings > 0 {
                 pass.set_pipeline(&self.pipelines.building_prepass);
-                count(self.draw_items(&mut pass, lists[5], host_buildings_base));
+                if has_fg_buildings {
+                    count(self.draw_items(&mut pass, lists[4], buildings_fg_base));
+                }
+                if host_buildings > 0 {
+                    count(self.draw_items(&mut pass, lists[5], host_buildings_base));
+                }
                 pass.set_pipeline(&self.pipelines.building_color);
-                count(self.draw_items(&mut pass, lists[5], host_buildings_base));
+                if has_fg_buildings {
+                    count(self.draw_items(&mut pass, lists[4], buildings_fg_base));
+                }
+                if host_buildings > 0 {
+                    count(self.draw_items(&mut pass, lists[5], host_buildings_base));
+                }
             }
             if pip_active && self.pip_has_rendered {
                 if let Some(pip_target) = &self.pip_target {

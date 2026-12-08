@@ -922,7 +922,7 @@ fn rising_lod1_buildings_emerge_in_light_and_dark_with_radial_distance_haze() {
 }
 
 #[test]
-fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and_crisp() {
+fn static_buildings_sightline_ghost_preserves_height_and_keeps_station_and_route_clear() {
     let Ok(gpu) = Gpu::headless(&GpuOptions::default()) else { return };
     let geo = knz_core::testkit::Geo::default();
     let rect_feature = |surface_kind: &str, base_z: f64, height: f64, max_ord: Option<i32>, e0: f64, n0: f64, e1: f64, n1: f64| {
@@ -942,7 +942,7 @@ fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and
         let mut fixture = knz_scene::testkit::synthetic_station(&grounded());
         {
             let (_, bytes) = fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
-            // Disable default neighbor_buildings so we test exact foreground & background towers cleanly.
+            // Disable default neighbor_buildings so we test exact foreground, flank & background towers cleanly.
             let mut text = String::from_utf8(bytes.clone()).expect("utf8").replace("\"height_m\"", "\"ignored_height_m\"");
             if !extra_features.is_empty() {
                 let marker = "\"features\":[";
@@ -956,7 +956,21 @@ fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and
         let assets = std::sync::Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets"));
         let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
         renderer.upload(&gpu, &assets);
-        (assets, renderer)
+        (pkg, assets, renderer)
+    };
+
+    // Mean absolute RGB channel delta inside `rect`, used to verify frosted translucency vs solid occlusion.
+    let mean_rgb_delta = |a: &[u8], b: &[u8], rect: [u32; 4]| -> f64 {
+        let (mut sum, mut n) = (0u64, 0u64);
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                let pa = pixel(a, x, y);
+                let pb = pixel(b, x, y);
+                sum += u64::from(pa[0].abs_diff(pb[0])) + u64::from(pa[1].abs_diff(pb[1])) + u64::from(pa[2].abs_diff(pb[2]));
+                n += 3;
+            }
+        }
+        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
     };
 
     // Default azimuth = 0 looks North (-Z) from South (+Z):
@@ -964,23 +978,30 @@ fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and
     //   stands directly between the camera eye and the station!
     // - Background tower at north (north = +55..+95, i.e. world z = -95..-55), height 140 m:
     //   stands directly BEHIND the station!
+    // - Flanking tower east-northeast (east = +55..+80, north = +55..+85), height 90 m:
+    //   strictly in-viewport yet outside both station box and corridor sightline!
     // - Host crown over the station (north = -15..+15, base_z = 12 m, height = 80 m).
     let fg_tower = rect_feature("neighbor_building", 0.0, 140.0, None, -18.0, -75.0, 18.0, -45.0);
     let bg_tower = rect_feature("neighbor_building", 0.0, 140.0, None, -25.0, 55.0, 25.0, 95.0);
+    let flank_tower = rect_feature("neighbor_building", 0.0, 90.0, None, 55.0, 55.0, 80.0, 85.0);
     let host_crown = rect_feature("host_building", 12.0, 80.0, Some(2), -20.0, -15.0, 20.0, 15.0);
 
-    let (base_assets, mut base_renderer) = build_scene_gpu(&[]);
-    let (fg_bg_assets, mut fg_bg_renderer) = build_scene_gpu(&[fg_tower, bg_tower.clone(), host_crown]);
-    let (bg_only_assets, mut bg_only_renderer) = build_scene_gpu(&[bg_tower]);
+    let (_, base_assets, mut base_renderer) = build_scene_gpu(&[]);
+    let (fg_bg_pkg, fg_bg_assets, mut fg_bg_renderer) = build_scene_gpu(&[fg_tower, bg_tower.clone(), flank_tower.clone(), host_crown]);
+    let (_, bg_only_assets, mut bg_only_renderer) = build_scene_gpu(&[bg_tower, flank_tower]);
     let target = Offscreen::new(&gpu, W, H, FORMAT, RendererOptions::default().sample_count);
 
-    let shoot = |assets: &std::sync::Arc<SceneAssets>, renderer: &mut Renderer, theme: Theme, cutaway: CutawayMode| {
+    let shoot = |pkg: Option<&Arc<LoadedPackage>>, assets: &Arc<SceneAssets>, renderer: &mut Renderer, theme: Theme, cutaway: CutawayMode, az: f32| {
         let mut s = Scene::new(assets.clone(), W, H);
         s.set_theme(theme);
         s.set_cutaway_mode(cutaway);
         s.set_mode(ViewMode::Oblique3d);
         s.set_active_floor(assets.floor_at(0.0).unwrap());
+        if let Some(pkg) = pkg {
+            s.set_route(Some(knz_scene::testkit::plan_route(pkg, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+        }
         s.frame_station();
+        s.camera_mut().fly_to(None, None, None, None, Some(az), None);
         s.settle();
         let frame = s.snapshot();
         let (rgba, stats) = gpu.validated(|| render_to_rgba(&gpu, renderer, &frame, &target)).expect("no validation error").expect("readback");
@@ -988,37 +1009,101 @@ fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and
     };
 
     for theme in [Theme::STA_NAVI, Theme::STA_NAVI_DARK] {
-        let (px_base, _, _) = shoot(&base_assets, &mut base_renderer, theme, CutawayMode::SingleFloor);
-        let (px_fg_bg, _, frame_fg_bg) = shoot(&fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::SingleFloor);
-        let (px_bg_only, _, _) = shoot(&bg_only_assets, &mut bg_only_renderer, theme, CutawayMode::SingleFloor);
+        let (px_base, _, _) = shoot(None, &base_assets, &mut base_renderer, theme, CutawayMode::SingleFloor, 0.0);
+        let (px_fg_bg, _, frame_fg_bg) = shoot(Some(&fg_bg_pkg), &fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::SingleFloor, 0.0);
+        let (px_bg_only, _, _) = shoot(Some(&fg_bg_pkg), &bg_only_assets, &mut bg_only_renderer, theme, CutawayMode::SingleFloor, 0.0);
 
         // SingleFloor hides host_buildings completely.
         assert!(frame_fg_bg.host_buildings.is_empty(), "{theme:?}: SingleFloor must emit 0 host_buildings");
 
-        // 1. Foreground 140 m tower ducks cleanly beneath the camera->station sightline:
-        //    station core pixels in centre of viewport stay 100% unobstructed (0 differing pixels!).
-        let station_core = [W / 2 - 70, H / 2 - 35, W / 2 + 70, H / 2 + 35];
-        let obstructed = differing_in(&px_fg_bg, &px_bg_only, station_core, 2);
-        assert_eq!(obstructed, 0, "{theme:?}: foreground 140 m tower must NOT obstruct station core pixels (diff={obstructed})");
+        // Positive control: disable sightline ghosting so the foreground 140 m tower renders solid in Slot A.
+        let mut solid_fg = frame_fg_bg.clone();
+        solid_fg.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+        solid_fg.bldg_protect_params[3] = 0.0;
+        let (px_solid_fg, _) = gpu.validated(|| render_to_rgba(&gpu, &mut fg_bg_renderer, &solid_fg, &target)).expect("no validation error").expect("readback");
 
-        // Positive control: turning off sightline ducking makes the same 140 m foreground tower
-        // heavily block the station core, proving the ducking shader actively cleared it.
-        let mut unducked = frame_fg_bg.clone();
-        unducked.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
-        unducked.bldg_protect_params[3] = 0.0;
-        let (px_unducked, _) = gpu.validated(|| render_to_rgba(&gpu, &mut fg_bg_renderer, &unducked, &target)).expect("no validation error").expect("readback");
-        let blocked_without_ducking = differing_in(&px_unducked, &px_bg_only, station_core, 10);
+        // 1. Foreground 140 m tower fades cleanly to frosted glass (Slot B) over the station core + route:
+        //    mean colour shift vs no-fg-tower is dramatically lower than solid Slot A occlusion, while
+        //    the translucent glass itself remains subtly visible (not vanished or vertically crushed).
+        let station_core = [W / 2 - 70, H / 2 - 35, W / 2 + 70, H / 2 + 35];
+        let delta_ghost = mean_rgb_delta(&px_fg_bg, &px_bg_only, station_core);
+        let delta_solid = mean_rgb_delta(&px_solid_fg, &px_bg_only, station_core);
         assert!(
-            blocked_without_ducking > 500,
-            "{theme:?}: positive control failed — unducked 140 m foreground tower should block station core (diff={blocked_without_ducking})"
+            delta_solid > 12.0,
+            "{theme:?}: positive control failed — solid 140 m foreground tower should strongly occlude station core (delta_solid={delta_solid:.2})"
+        );
+        assert!(
+            delta_ghost < delta_solid * 0.45,
+            "{theme:?}: Slot B frosted foreground tower must leave station core & route clearly legible (delta_ghost={delta_ghost:.2}, delta_solid={delta_solid:.2})"
+        );
+        assert!(
+            delta_ghost > 0.8,
+            "{theme:?}: Slot B frosted foreground tower should still render subtle architectural glass at full static height (delta_ghost={delta_ghost:.2})"
         );
 
-        // 2. Background 140 m tower directly behind the station stands 100% full height and solid!
-        //    Its upper spire projects into the upper viewport (above the station): verify strong pixel
-        //    coverage and crisp Light Mode contrast vs backdrop (> 3x stronger than PR-BG1b's ~5 sRGB).
+        // 2. Static height invariance: the foreground 140 m tower's upper shaft stays at full static height
+        //    (never ducked below the sightline!), AND rotating 180° flips roles cleanly with zero height change.
+        let fg_upper_rect = [W / 2 - 30, 8, W / 2 + 30, H / 4];
+        let fg_spire_pixels = differing_in(&px_fg_bg, &px_bg_only, fg_upper_rect, 2);
+        assert!(
+            fg_spire_pixels > 100,
+            "{theme:?}: foreground 140 m tower must stay at full static height (never vertically ducked); spire pixels={fg_spire_pixels}, rect={fg_upper_rect:?}"
+        );
+
+        // 3. Background 140 m tower behind the station AND flanking 80 m tower outside the sightline
+        //    both stay 100% solid at full height in Slot A (non-vacuous + bit-identical to protection OFF).
         let upper_skyline = [W / 2 - 140, 0, W / 2 + 140, H / 2 - 40];
         let bg_pixels = differing_in(&px_bg_only, &px_base, upper_skyline, 12);
         assert!(bg_pixels > 800, "{theme:?}: background 140 m tower must stay full height and solid (bg_pixels={bg_pixels})");
+        let flank_pt = frame_fg_bg.camera.project(knz_scene::math::vec3(67.5, 12.0, -55.0));
+        let flank_rect = [
+            (flank_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
+            (flank_pt.y.floor() as i32 - 14).clamp(0, H as i32) as u32,
+            (flank_pt.x.ceil() as i32 + 14).clamp(0, W as i32) as u32,
+            (flank_pt.y.ceil() as i32 + 14).clamp(0, H as i32) as u32,
+        ];
+        assert!(
+            flank_rect[2] > flank_rect[0] + 8 && flank_rect[3] > flank_rect[1] + 8,
+            "{theme:?}: flank_rect must project non-vacuously inside viewport, got {flank_rect:?}"
+        );
+        let flank_visible = differing_in(&px_fg_bg, &px_base, flank_rect, 8);
+        assert!(flank_visible > 80, "{theme:?}: flanking tower must visibly render inside flank_rect (visible={flank_visible})");
+        assert_eq!(
+            differing_in(&px_fg_bg, &px_solid_fg, flank_rect, 1),
+            0,
+            "{theme:?}: flanking tower outside sightline must stay 100% solid in Slot A"
+        );
+
+        // Verify orbit role swap (azimuth = PI): the south tower (now BEHIND the station) renders visibly,
+        // 100% solid, and bit-identical to protection-OFF!
+        let (px_orbited_base, _, _) = shoot(None, &base_assets, &mut base_renderer, theme, CutawayMode::SingleFloor, std::f32::consts::PI);
+        let (px_orbited, _, frame_orbited) = shoot(Some(&fg_bg_pkg), &fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::SingleFloor, std::f32::consts::PI);
+        let mut orbited_solid = frame_orbited.clone();
+        orbited_solid.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+        orbited_solid.bldg_protect_params[3] = 0.0;
+        let (px_orbited_solid, _) =
+            gpu.validated(|| render_to_rgba(&gpu, &mut fg_bg_renderer, &orbited_solid, &target)).expect("no validation error").expect("readback");
+        let south_now_bg_pt = frame_orbited.camera.project(knz_scene::math::vec3(0.0, 12.0, 45.0));
+        let south_now_bg_rect = [
+            (south_now_bg_pt.x.floor() as i32 - 16).clamp(0, W as i32) as u32,
+            (south_now_bg_pt.y.floor() as i32 - 12).clamp(0, H as i32) as u32,
+            (south_now_bg_pt.x.ceil() as i32 + 16).clamp(0, W as i32) as u32,
+            (south_now_bg_pt.y.ceil() as i32 + 12).clamp(0, H as i32) as u32,
+        ];
+        assert!(
+            south_now_bg_rect[2] > south_now_bg_rect[0] + 8 && south_now_bg_rect[3] > south_now_bg_rect[1] + 8,
+            "{theme:?}: south_now_bg_rect must project non-vacuously inside viewport, got {south_now_bg_rect:?}"
+        );
+        let south_bg_visible = differing_in(&px_orbited, &px_orbited_base, south_now_bg_rect, 8);
+        assert!(
+            south_bg_visible > 80,
+            "{theme:?}: after 180° orbit, south tower must visibly render inside south_now_bg_rect (visible={south_bg_visible})"
+        );
+        assert_eq!(
+            differing_in(&px_orbited, &px_orbited_solid, south_now_bg_rect, 1),
+            0,
+            "{theme:?}: after 180° orbit, south tower is behind station and must stay 100% solid at identical height"
+        );
 
         if theme == Theme::STA_NAVI {
             // Measure peak sRGB contrast of background tower facade vs Light backdrop (#F1F0EC).
@@ -1034,17 +1119,17 @@ fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and
             assert!(max_delta >= 20, "Light Mode Apple Maps building contrast vs backdrop must exceed 3x PR-BG1b (~5 sRGB): got max_delta={max_delta}");
         }
 
-        // 3. Slot B host_building crown renders in StackGhost as a translucent vitrine.
-        let (px_ghost_with, _, frame_ghost_with) = shoot(&fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::StackGhost);
-        let (px_ghost_without, _, _) = shoot(&bg_only_assets, &mut bg_only_renderer, theme, CutawayMode::StackGhost);
+        // 4. Slot B host_building crown shares Slot B prepass cleanly with foreground buildings in StackGhost.
+        let (px_ghost_with, _, frame_ghost_with) = shoot(Some(&fg_bg_pkg), &fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::StackGhost, 0.0);
+        let (px_ghost_without, _, _) = shoot(Some(&fg_bg_pkg), &bg_only_assets, &mut bg_only_renderer, theme, CutawayMode::StackGhost, 0.0);
         assert_eq!(frame_ghost_with.host_buildings.len(), 1, "{theme:?}: StackGhost must draw host crown");
         let crown_diff = differing(&px_ghost_with, &px_ghost_without, 2);
-        assert!(crown_diff > 200, "{theme:?}: StackGhost host crown must render visibly (diff={crown_diff})");
+        assert!(crown_diff > 200, "{theme:?}: StackGhost host crown + Slot B foreground glass must render visibly (diff={crown_diff})");
     }
 }
 
 #[test]
-fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducking_tall_blockers() {
+fn mega_station_concave_notch_keeps_low_buildings_solid_while_ghosting_tall_foreground_blockers() {
     let Some(gpu) = acquire(&GpuOptions::default()) else { return };
     let geo = knz_core::testkit::Geo::default();
     let rect_feature = |height: f64, e0: f64, n0: f64, e1: f64, n1: f64| {
@@ -1086,16 +1171,30 @@ fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducki
         (assets, renderer)
     };
 
+    let mean_rgb_delta = |a: &[u8], b: &[u8], rect: [u32; 4]| -> f64 {
+        let (mut sum, mut n) = (0u64, 0u64);
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                let pa = pixel(a, x, y);
+                let pb = pixel(b, x, y);
+                sum += u64::from(pa[0].abs_diff(pb[0])) + u64::from(pa[1].abs_diff(pb[1])) + u64::from(pa[2].abs_diff(pb[2]));
+                n += 3;
+            }
+        }
+        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
+    };
+
     // High oblique 3D overview looking North (-Z) from South (+Z) across a wide 600 m concave station AABB:
     // 1. Low/mid-rise (25 m) foreground building inside the empty SW notch of the 600 m × 600 m AABB
     //    (east = -150..-110, north = -220..-180 -> world z = +180..+220, strictly inside |x|,|z| < 300):
-    //    sits far below the oblique sightline and must stay 100% full height (never flattened/clip-culled!).
+    //    sits far below the oblique sightline and must stay 100% solid at full height (Slot A).
     // 2. Tall (180 m) foreground tower directly between the eye and the station core
     //    (east = -22..+22, north = -180..-130 -> world z = +130..+180):
-    //    must duck smoothly beneath the sightline without occluding the station.
+    //    stays at static 180 m height while its upper occluding shaft fades cleanly to frosted glass in Slot B,
+    //    and its lower grounded base below the sightline stays 100% solid!
     // 3. Background tower (140 m) behind the 600 m station AABB
     //    (east = -35..+35, north = +315..+365 -> world z = -365..-315):
-    //    must stay 100% solid at full height.
+    //    must stay 100% solid at full height in Slot A.
     let notch_low = rect_feature(25.0, -150.0, -220.0, -110.0, -180.0);
     let fg_blocker = rect_feature(180.0, -22.0, -180.0, 22.0, -130.0);
     let bg_tower = rect_feature(140.0, -35.0, 315.0, 35.0, 365.0);
@@ -1134,13 +1233,13 @@ fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducki
     );
     assert_eq!(frame_all.buildings.len(), 3, "all three test building chunks should be in frustum");
 
-    let mut frame_unducked = frame_all.clone();
-    frame_unducked.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
-    frame_unducked.bldg_protect_params[3] = 0.0;
+    let mut frame_solid = frame_all.clone();
+    frame_solid.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+    frame_solid.bldg_protect_params[3] = 0.0;
 
     let px_base = render(&mut base_renderer, &frame_base);
     let px_all = render(&mut all_renderer, &frame_all);
-    let px_unducked = render(&mut all_renderer, &frame_unducked);
+    let px_solid = render(&mut all_renderer, &frame_solid);
     let px_bg_only = render(&mut bg_only_renderer, &frame_bg_only);
 
     // Project a world-space box to a clamped screen-space [x0, y0, x1, y1] rect.
@@ -1165,38 +1264,42 @@ fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducki
         ]
     };
 
-    // 1. Low/mid-rise (25 m) foreground building inside the SW concave notch stays 100% visible at full height.
+    // 1. Low/mid-rise (25 m) foreground building inside the SW concave notch stays 100% solid at full height.
     let notch_rect = screen_rect(&frame_all, -150.0, -110.0, 0.0, 25.0, 180.0, 220.0);
     let notch_visible = differing_in(&px_all, &px_base, notch_rect, 6);
     assert!(
         notch_visible > 150,
-        "25 m foreground building in concave AABB notch must stay visible (not flattened/culled): visible={notch_visible}, rect={notch_rect:?}"
+        "25 m foreground building in concave AABB notch must stay visible (not ghosted/culled): visible={notch_visible}, rect={notch_rect:?}"
     );
-    let notch_vs_unducked = differing_in(&px_all, &px_unducked, notch_rect, 1);
-    assert_eq!(notch_vs_unducked, 0, "25 m foreground building in concave notch should remain 100% full height (diff vs unducked={notch_vs_unducked})");
+    let notch_vs_solid = differing_in(&px_all, &px_solid, notch_rect, 1);
+    assert_eq!(notch_vs_solid, 0, "25 m foreground building in concave notch must stay 100% solid (diff vs solid={notch_vs_solid})");
 
-    // 2. Tall (180 m) foreground tower directly blocking the camera->station sightline ducks cleanly beneath the ray.
+    // 2. Tall (180 m) foreground tower blocking the camera->station sightline fades cleanly to frosted glass
+    //    over the station core while keeping its grounded lower base (0..40 m) solid and full height intact.
     let station_core = screen_rect(&frame_all, -30.0, 30.0, 0.0, 4.0, -20.0, 20.0);
-    let occluded = differing_in(&px_all, &px_bg_only, station_core, 2);
-    assert_eq!(occluded, 0, "tall 180 m foreground blocker must duck cleanly without occluding station core (diff={occluded})");
-    // The ducked foreground blocker still renders smoothly beneath the sightline instead of vanishing to 0 m.
-    let blocker_lower = screen_rect(&frame_all, -22.0, 22.0, 0.0, 40.0, 130.0, 180.0);
-    let blocker_visible = differing_in(&px_all, &px_base, blocker_lower, 6);
-    assert!(blocker_visible > 100, "ducked 180 m foreground tower should remain visible below the ray (diff={blocker_visible})");
-    // Positive control: without ducking, the same 180 m tower heavily occludes the station core.
-    let blocked_unducked = differing_in(&px_unducked, &px_bg_only, station_core, 10);
-    assert!(blocked_unducked > 200, "positive control: unducked 180 m foreground tower must block station core (diff={blocked_unducked})");
+    let core_delta_ghost = mean_rgb_delta(&px_all, &px_bg_only, station_core);
+    let core_delta_solid = mean_rgb_delta(&px_solid, &px_bg_only, station_core);
+    assert!(core_delta_solid > 6.0, "positive control: solid 180 m foreground tower must strongly occlude station core (delta={core_delta_solid:.2})");
+    assert!(
+        core_delta_ghost < core_delta_solid * 0.45,
+        "180 m foreground blocker must ghost to frosted glass over station core (ghost={core_delta_ghost:.2}, solid={core_delta_solid:.2})"
+    );
+    // Front wall (`z = 180`) of the lower grounded base (0..40 m) sits far below the sightline and stays 100% solid.
+    let blocker_lower = screen_rect(&frame_all, -20.0, 20.0, 2.0, 40.0, 179.0, 180.0);
+    let blocker_lower_visible = differing_in(&px_all, &px_base, blocker_lower, 6);
+    assert!(blocker_lower_visible > 50, "lower grounded base of 180 m tower must be visible (diff={blocker_lower_visible})");
+    let blocker_lower_diff = differing_in(&px_all, &px_solid, blocker_lower, 1);
+    assert_eq!(blocker_lower_diff, 0, "lower grounded base (0..40 m) of 180 m tower below sightline must stay 100% solid (diff={blocker_lower_diff})");
 
     // 3. Background 140 m tower behind the 600 m station AABB stays 100% solid at full height.
     let bg_rect = screen_rect(&frame_all, -35.0, 35.0, 0.0, 140.0, -365.0, -315.0);
     let bg_visible = differing_in(&px_all, &px_base, bg_rect, 10);
     assert!(bg_visible > 200, "background 140 m tower behind 600 m station must be clearly visible (diff={bg_visible}, rect={bg_rect:?})");
-    let bg_vs_unducked = differing_in(&px_all, &px_unducked, bg_rect, 1);
-    assert_eq!(bg_vs_unducked, 0, "background 140 m tower behind station must stay 100% full height (diff vs unducked={bg_vs_unducked})");
+    let bg_vs_solid = differing_in(&px_all, &px_solid, bg_rect, 1);
+    assert_eq!(bg_vs_solid, 0, "background 140 m tower behind station must stay 100% solid at full height (diff vs solid={bg_vs_solid})");
 
     // 4. Tall (140 m) foreground blocker strictly OUTSIDE `s_near` in front of a laterally offset
-    //    East wing (outside `duck_against_corridor`): `in_notch == 0` preserves exact near-edge
-    //    ducking so it never pokes above the camera->wing sightline.
+    //    East wing: `in_notch == 0` preserves exact near-edge sightline ghosting so the East wing shines through.
     let wing_blocker = rect_feature(140.0, 130.0, -370.0, 170.0, -330.0);
     let (wing_assets, mut wing_renderer) = build_scene_gpu(&[wing_blocker]);
     let make_wing_frame = |assets: &Arc<SceneAssets>| {
@@ -1216,21 +1319,264 @@ fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducki
     let frame_wing_base = make_wing_frame(&base_assets);
     let frame_wing = make_wing_frame(&wing_assets);
     assert_eq!(frame_wing.buildings.len(), 1, "wing near-edge blocker chunk must be in frustum");
-    let mut frame_wing_unducked = frame_wing.clone();
-    frame_wing_unducked.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
-    frame_wing_unducked.bldg_protect_params[3] = 0.0;
+    let mut frame_wing_solid = frame_wing.clone();
+    frame_wing_solid.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+    frame_wing_solid.bldg_protect_params[3] = 0.0;
 
     let px_wing_base = render(&mut base_renderer, &frame_wing_base);
     let px_wing = render(&mut wing_renderer, &frame_wing);
-    let px_wing_unducked = render(&mut wing_renderer, &frame_wing_unducked);
+    let px_wing_solid = render(&mut wing_renderer, &frame_wing_solid);
 
     // Region on the East wing surface strictly behind `z = +300` along the blocker's sightline.
     let wing_surface = screen_rect(&frame_wing, 145.0, 185.0, 0.0, 2.0, 240.0, 290.0);
-    let wing_occluded = differing_in(&px_wing, &px_wing_base, wing_surface, 2);
-    assert_eq!(
-        wing_occluded, 0,
-        "tall foreground blocker strictly outside s_near must duck beneath the near-edge wing sightline (diff={wing_occluded}, rect={wing_surface:?})"
+    let wing_delta_ghost = mean_rgb_delta(&px_wing, &px_wing_base, wing_surface);
+    let wing_delta_solid = mean_rgb_delta(&px_wing_solid, &px_wing_base, wing_surface);
+    assert!(wing_delta_solid > 4.0, "positive control: solid near-edge wing blocker must occlude East wing surface (delta={wing_delta_solid:.2})");
+    assert!(
+        wing_delta_ghost < wing_delta_solid * 0.45,
+        "tall foreground blocker strictly outside s_near must ghost to frosted glass over East wing (ghost={wing_delta_ghost:.2}, solid={wing_delta_solid:.2})"
     );
-    let wing_blocked_unducked = differing_in(&px_wing_unducked, &px_wing_base, wing_surface, 10);
-    assert!(wing_blocked_unducked > 150, "positive control: unducked near-edge wing blocker must occlude East wing surface (diff={wing_blocked_unducked})");
+}
+
+#[test]
+fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservatively() {
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    let geo = knz_core::testkit::Geo::default();
+    let rect_feature = |height: f64, e0: f64, n0: f64, e1: f64, n1: f64| {
+        let pt = |e: f64, n: f64| {
+            let (lon, lat) = geo.lon_lat(e, n);
+            format!("[{lon:.8},{lat:.8}]")
+        };
+        let ring = format!("[{},{},{},{},{}]", pt(e0, n0), pt(e1, n0), pt(e1, n1), pt(e0, n1), pt(e0, n0));
+        format!(
+            "{{\"type\":\"Feature\",\"properties\":{{\"surface_kind\":\"neighbor_building\",\"base_z_m\":0.0,\"height_m\":{height}}},\"geometry\":{{\"type\":\"Polygon\",\"coordinates\":[{ring}]}}}}"
+        )
+    };
+
+    let build_scene_gpu = |extra_features: &[String]| {
+        let mut fixture = knz_scene::testkit::synthetic_station(&grounded());
+        {
+            let (_, bytes) = fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+            let mut text = String::from_utf8(bytes.clone()).expect("utf8").replace("\"height_m\"", "\"ignored_height_m\"");
+            if !extra_features.is_empty() {
+                let marker = "\"features\":[";
+                let at = text.find(marker).expect("features array") + marker.len();
+                let extra = extra_features.join(",");
+                text.insert_str(at, &format!("{extra},"));
+            }
+            *bytes = text.into_bytes();
+        }
+        let pkg = Arc::new(LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("open"));
+        let mut assets = SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets");
+        let wide_bounds = knz_scene::math::Aabb { min: knz_scene::math::vec3(-400.0, -10.0, -400.0), max: knz_scene::math::vec3(400.0, 260.0, 400.0) };
+        assets.bounds.union(&wide_bounds);
+        assets.outdoor_bounds = knz_scene::math::Aabb { min: knz_scene::math::vec3(-600.0, -10.0, -600.0), max: knz_scene::math::vec3(600.0, 260.0, 600.0) };
+        let assets = Arc::new(assets);
+        let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+        renderer.upload(&gpu, &assets);
+        (assets, renderer)
+    };
+
+    let mean_rgb_delta = |a: &[u8], b: &[u8], rect: [u32; 4]| -> f64 {
+        let (mut sum, mut n) = (0u64, 0u64);
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                let pa = pixel(a, x, y);
+                let pb = pixel(b, x, y);
+                sum += u64::from(pa[0].abs_diff(pb[0])) + u64::from(pa[1].abs_diff(pb[1])) + u64::from(pa[2].abs_diff(pb[2]));
+                n += 3;
+            }
+        }
+        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
+    };
+
+    let target = Offscreen::new(&gpu, W, H, FORMAT, RendererOptions::default().sample_count);
+    let render = |renderer: &mut Renderer, frame: &FrameSnapshot| {
+        gpu.validated(|| render_to_rgba(&gpu, renderer, frame, &target)).expect("no validation error").expect("readback").0
+    };
+    let (_, mut base_renderer) = build_scene_gpu(&[]);
+    let (base_assets, _) = build_scene_gpu(&[]);
+
+    // ── Regression 1 (B1 — perspective amplification near camera):
+    // Camera at `span = 260 m` (`eye ≈ (0, 341, 508)`) looking north toward `(0, 0, 0)`.
+    // Place an off-center near-camera foreground tower (`east = +24..+56`, `north = -350..-320` -> `world z = +320..+350`,
+    // centroid `x = +40, z = +335`, `db ≈ 178 m`, height = 240 m) so its center ray suffers ~2.9x perspective amplification
+    // at `z = 0` (`q0 ≈ 114 m >> ro + rb = 65 m`) while its inner west face (`x = +24`) cuts directly inside the capsule
+    // (`corr_r = 22, feather = 20`) at `y ≈ 224 m`.
+    let near_offcenter = rect_feature(240.0, 24.0, -350.0, 56.0, -320.0);
+    let (b1_assets, mut b1_renderer) = build_scene_gpu(&[near_offcenter]);
+    let make_b1_frame = |assets: &Arc<SceneAssets>| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(Theme::STA_NAVI_DARK);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        s.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(260.0), Some(0.0), Some(TILT_3D));
+        s.settle();
+        let mut f = s.snapshot();
+        f.haze_outer_half = [0.0, 0.0];
+        // Isolate corridor capsule (`corr_r = 22, feather = 20`) with a narrow station box so perspective amplification triggers.
+        f.bldg_protect_box = [0.0, 0.0, 12.0, 12.0];
+        f.bldg_protect_params = [0.0, 20.0, 4.0, 22.0];
+        f.bldg_corridor = [0.0, 0.0, 0.0, 0.0];
+        f
+    };
+    let f_b1_base = make_b1_frame(&base_assets);
+    let f_b1 = make_b1_frame(&b1_assets);
+    assert_eq!(f_b1.buildings.len(), 1, "B1 near-camera tower must be in frustum (eye={:?})", f_b1.camera.eye);
+    let mut f_b1_solid = f_b1.clone();
+    f_b1_solid.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+    f_b1_solid.bldg_protect_params[3] = 0.0;
+
+    let px_b1_base = render(&mut base_renderer, &f_b1_base);
+    let px_b1 = render(&mut b1_renderer, &f_b1);
+    let px_b1_solid = render(&mut b1_renderer, &f_b1_solid);
+
+    let b1_edge_pt = f_b1.camera.project(knz_scene::math::vec3(26.0, 232.0, 335.0));
+    let b1_rect = [
+        (b1_edge_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
+        (b1_edge_pt.y.floor() as i32 - 14).clamp(0, H as i32) as u32,
+        (b1_edge_pt.x.ceil() as i32 + 14).clamp(0, W as i32) as u32,
+        (b1_edge_pt.y.ceil() as i32 + 14).clamp(0, H as i32) as u32,
+    ];
+    assert!(b1_rect[2] > b1_rect[0] + 8 && b1_rect[3] > b1_rect[1] + 8, "B1 rect must lie inside viewport: {b1_rect:?}");
+    let b1_solid_delta = mean_rgb_delta(&px_b1_solid, &px_b1_base, b1_rect);
+    let b1_ghost_delta = mean_rgb_delta(&px_b1, &px_b1_base, b1_rect);
+    assert!(b1_solid_delta > 8.0, "B1 positive control: near-camera tower must visibly render when solid (delta={b1_solid_delta:.2})");
+    assert!(
+        b1_ghost_delta < b1_solid_delta * 0.55,
+        "B1 regression: near-camera off-center tower overlapping sightline edge must route to Slot B and ghost (ghost={b1_ghost_delta:.2}, solid={b1_solid_delta:.2})"
+    );
+
+    // ── Regression 2 (B2 — 60 m active-nav corridor height lower bound + far-end check):
+    // Steep oblique camera (`span = 110 m, tilt = 0.65 rad`, `eye ≈ (0, 205, 156)`) looking at `(0, 0, 0)`
+    // with a 60 m active-nav corridor `f0 = (0, +35)` -> `f1 = (0, -25)` and `bldg_protect_box` disabled.
+    // A low 12 m building right in front of `f0` (`world z = +45..+65`) is explicitly verified to fail the old
+    // `sm = max(l0, l1)` bound (`rl_old > threshold`) while passing the exact `s_min_corr` bound (`rl_new <= threshold`),
+    // routing cleanly to Slot B and ghosting, while a matching building behind `f1` (`world z = -70..-50`) stays 100% solid.
+    let low_front = rect_feature(12.0, -12.0, -65.0, 12.0, -45.0);
+    let low_behind = rect_feature(12.0, -12.0, 50.0, 12.0, 70.0);
+    let (b2_assets, mut b2_renderer) = build_scene_gpu(&[low_front, low_behind]);
+    let make_b2_frame = |assets: &Arc<SceneAssets>| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(Theme::STA_NAVI_DARK);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        s.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(110.0), Some(0.0), Some(0.65));
+        s.settle();
+        let mut f = s.snapshot();
+        f.haze_outer_half = [0.0, 0.0];
+        // Isolate 60 m corridor protector (`f0 = (0, +35)`, `f1 = (0, -25)`).
+        f.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+        f.bldg_protect_params = [0.0, 16.0, 4.0, 20.0];
+        f.bldg_corridor = [0.0, 35.0, 0.0, -25.0];
+        f
+    };
+    let f_b2_base = make_b2_frame(&base_assets);
+    let f_b2 = make_b2_frame(&b2_assets);
+    assert_eq!(f_b2.buildings.len(), 2, "B2 front and behind buildings must both be in frustum (eye={:?})", f_b2.camera.eye);
+    // Non-vacuous check: prove the old `max(l0, l1)` formula would have misrouted `low_front` to Slot A.
+    let ez_b2 = f_b2.camera.eye.z;
+    let ey_b2 = f_b2.camera.eye.y;
+    let db_front = (ez_b2 - 55.0).abs();
+    let rb_front = 12.0_f32.hypot(10.0);
+    let l0 = (ez_b2 - 35.0).abs();
+    let l1 = (ez_b2 - (-25.0)).abs();
+    let rl_old = ey_b2 * (1.0 - ((db_front + rb_front) / l0.max(l1)).clamp(0.0, 1.0));
+    let rl_new = ey_b2 * (1.0 - ((db_front + rb_front) / l0.min(l1)).clamp(0.0, 1.0));
+    let b2_threshold = 12.0 + (20.0 + 16.0) + 4.0 + 12.0;
+    assert!(
+        rl_old > b2_threshold && rl_new <= b2_threshold,
+        "B2 test must be non-vacuous (eye={:?}): rl_old={rl_old:.2} must exceed threshold={b2_threshold:.2} while rl_new={rl_new:.2} <= threshold",
+        f_b2.camera.eye
+    );
+    let mut f_b2_solid = f_b2.clone();
+    f_b2_solid.bldg_protect_params[3] = 0.0;
+
+    let px_b2_base = render(&mut base_renderer, &f_b2_base);
+    let px_b2 = render(&mut b2_renderer, &f_b2);
+    let px_b2_solid = render(&mut b2_renderer, &f_b2_solid);
+
+    let b2_front_pt = f_b2.camera.project(knz_scene::math::vec3(0.0, 12.0, 52.0));
+    let b2_front_rect = [
+        (b2_front_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
+        (b2_front_pt.y.floor() as i32 - 10).clamp(0, H as i32) as u32,
+        (b2_front_pt.x.ceil() as i32 + 14).clamp(0, W as i32) as u32,
+        (b2_front_pt.y.ceil() as i32 + 10).clamp(0, H as i32) as u32,
+    ];
+    assert!(b2_front_rect[2] > b2_front_rect[0] + 8 && b2_front_rect[3] > b2_front_rect[1] + 8, "B2 front rect must lie inside viewport: {b2_front_rect:?}");
+    let b2_front_solid = mean_rgb_delta(&px_b2_solid, &px_b2_base, b2_front_rect);
+    let b2_front_ghost = mean_rgb_delta(&px_b2, &px_b2_base, b2_front_rect);
+    assert!(b2_front_solid > 6.0, "B2 positive control: low building in front of 60 m corridor must render when solid (delta={b2_front_solid:.2})");
+    assert!(
+        b2_front_ghost < b2_front_solid * 0.55,
+        "B2 regression: low building in front of 60 m corridor near end must route to Slot B and ghost (ghost={b2_front_ghost:.2}, solid={b2_front_solid:.2})"
+    );
+
+    let b2_back_pt = f_b2.camera.project(knz_scene::math::vec3(0.0, 12.0, -60.0));
+    let b2_back_rect = [
+        (b2_back_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
+        (b2_back_pt.y.floor() as i32 - 10).clamp(0, H as i32) as u32,
+        (b2_back_pt.x.ceil() as i32 + 14).clamp(0, W as i32) as u32,
+        (b2_back_pt.y.ceil() as i32 + 10).clamp(0, H as i32) as u32,
+    ];
+    assert!(b2_back_rect[2] > b2_back_rect[0] + 8 && b2_back_rect[3] > b2_back_rect[1] + 8, "B2 back rect must lie inside viewport: {b2_back_rect:?}");
+    assert!(
+        differing_in(&px_b2, &px_b2_base, b2_back_rect, 8) > 60,
+        "B2 positive control: building behind 60 m corridor must visibly render"
+    );
+    assert_eq!(
+        differing_in(&px_b2, &px_b2_solid, b2_back_rect, 1),
+        0,
+        "B2 regression: building strictly behind 60 m corridor far end must stay 100% solid in Slot A"
+    );
+
+    // ── Regression 3 (B3 — wedge straddling a station AABB corner while box center lies outside):
+    // Isolate station box (`corr_r = 0.0`) positioned east of center (`x ∈ [50, 210], z ∈ [-140, +80]`,
+    // center `(130, -30)` outside the building's wedge, SW near corner `(50, +80)` strictly inside `[ur, ul]`).
+    // A tall foreground building straddling the corner sightline (`x ∈ [18, 52], z ∈ [+135, +169]`, height = 180 m)
+    // must be routed cleanly to Slot B via the 4-corner loop and fade smoothly with no grazing-ray seam.
+    let corner_straddler = rect_feature(180.0, 18.0, -169.0, 52.0, -135.0);
+    let (b3_assets, mut b3_renderer) = build_scene_gpu(&[corner_straddler]);
+    let make_b3_frame = |assets: &Arc<SceneAssets>| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(Theme::STA_NAVI_DARK);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        s.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(170.0), Some(0.0), Some(TILT_3D));
+        s.settle();
+        let mut f = s.snapshot();
+        f.haze_outer_half = [0.0, 0.0];
+        f.bldg_protect_box = [130.0, -30.0, 80.0, 110.0];
+        f.bldg_protect_params = [0.0, 18.0, 4.0, 0.0];
+        f.bldg_corridor = [0.0; 4];
+        f
+    };
+    let f_b3_base = make_b3_frame(&base_assets);
+    let f_b3 = make_b3_frame(&b3_assets);
+    assert_eq!(f_b3.buildings.len(), 1, "B3 corner-straddling tower must be in frustum (eye={:?})", f_b3.camera.eye);
+    let mut f_b3_solid = f_b3.clone();
+    f_b3_solid.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+
+    let px_b3_base = render(&mut base_renderer, &f_b3_base);
+    let px_b3 = render(&mut b3_renderer, &f_b3);
+    let px_b3_solid = render(&mut b3_renderer, &f_b3_solid);
+
+    let b3_pt = f_b3.camera.project(knz_scene::math::vec3(46.0, 130.0, 152.0));
+    let b3_rect = [
+        (b3_pt.x.floor() as i32 - 14).clamp(0, W as i32) as u32,
+        (b3_pt.y.floor() as i32 - 14).clamp(0, H as i32) as u32,
+        (b3_pt.x.ceil() as i32 + 14).clamp(0, W as i32) as u32,
+        (b3_pt.y.ceil() as i32 + 14).clamp(0, H as i32) as u32,
+    ];
+    assert!(b3_rect[2] > b3_rect[0] + 8 && b3_rect[3] > b3_rect[1] + 8, "B3 rect must lie inside viewport: {b3_rect:?}");
+    let b3_solid_delta = mean_rgb_delta(&px_b3_solid, &px_b3_base, b3_rect);
+    let b3_ghost_delta = mean_rgb_delta(&px_b3, &px_b3_base, b3_rect);
+    assert!(b3_solid_delta > 8.0, "B3 positive control: corner-straddling tower must render when solid (delta={b3_solid_delta:.2})");
+    assert!(
+        b3_ghost_delta < b3_solid_delta * 0.55,
+        "B3 regression: tower whose wedge straddles a station AABB corner must route to Slot B and ghost cleanly (ghost={b3_ghost_delta:.2}, solid={b3_solid_delta:.2})"
+    );
 }
