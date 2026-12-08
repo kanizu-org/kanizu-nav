@@ -644,6 +644,12 @@ final class StationController: SensorCollectorDelegate {
         defaults.set(enabled, forKey: Self.keyPrepareHaptics)
     }
 
+    /// Plays a sample directional haptic pattern from Settings so riders can learn left vs right.
+    func previewHaptic(_ kind: String) {
+        guard state.hapticsEnabled else { return }
+        onHaptic(kind)
+    }
+
     func setLiveSensorsEnabled(_ enabled: Bool) {
         if !enabled {
             reducedAccuracyHintShown = false

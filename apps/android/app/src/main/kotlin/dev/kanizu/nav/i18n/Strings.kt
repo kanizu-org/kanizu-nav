@@ -164,6 +164,9 @@ object Str {
     val headphonesAlerts = L10n(ja = "ヘッドホン接続中：通知のみ", en = "Headphones: alerts only", zhHant = "耳機已連接：僅提醒", zhHans = "耳机已连接：仅提醒", ko = "헤드폰 연결됨: 알림만")
     val haptics = L10n(ja = "振動", en = "Haptics", zhHant = "觸覺回饋", zhHans = "触觉反馈", ko = "햅틱")
     val prepareHaptics = L10n(ja = "事前通知バイブ", en = "Prepare haptics", zhHant = "預備觸覺回饋", zhHans = "预备触觉反馈", ko = "사전 알림 햅틱")
+    val feelTurnPatterns = L10n(ja = "曲がる振動を試す", en = "Feel turn patterns", zhHant = "體驗轉彎震動", zhHans = "体验转弯震动", ko = "방향 진동 체험")
+    val testTurnLeft = L10n(ja = "左折", en = "Left", zhHant = "左轉", zhHans = "左转", ko = "좌회전")
+    val testTurnRight = L10n(ja = "右折", en = "Right", zhHant = "右轉", zhHans = "右转", ko = "우회전")
     val fixMyLocation = L10n(ja = "現在地を修正する", en = "Fix my location", zhHant = "修正我的位置", zhHans = "修正我的位置", ko = "내 위치 수정")
     val fixSheetTitle = L10n(ja = "現在地を修正", en = "Fix location", zhHant = "修正位置", zhHans = "修正位置", ko = "위치 수정")
     val fixSheetHint = L10n(ja = "近くの出口・改札・目印をタップしてください", en = "Tap a nearby exit, gate, or landmark", zhHant = "請點選附近的出口、閘門或地標", zhHans = "请点选附近的出口、闸机或地标", ko = "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
@@ -435,6 +438,9 @@ object Str {
         "headphonesAlerts" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "haptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "prepareHaptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "feelTurnPatterns" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "testTurnLeft" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "testTurnRight" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "arrivedOnFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "fixMyLocation" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "fixSheetTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),

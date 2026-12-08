@@ -530,6 +530,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     onVoicePref = { controller?.setVoicePref(it) },
                     onHapticsEnabled = { controller?.setHapticsEnabled(it) },
                     onPrepareHaptics = { controller?.setPrepareHaptics(it) },
+                    onTestHaptic = { controller?.previewHaptic(it) },
                     onLiveSensorsEnabled = { enabled ->
                         if (enabled) {
                             val locationOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||

@@ -96,6 +96,7 @@ fun MenuSheet(
     onVoicePref: (VoicePreference) -> Unit = {},
     onHapticsEnabled: (Boolean) -> Unit = {},
     onPrepareHaptics: (Boolean) -> Unit = {},
+    onTestHaptic: (String) -> Unit = {},
     onLiveSensorsEnabled: (Boolean) -> Unit = {},
     onTripRecordingEnabled: (Boolean) -> Unit = {},
     onOpenTutorial: () -> Unit = {},
@@ -204,6 +205,7 @@ fun MenuSheet(
                 row { SwitchRow(Str.haptics.get(lang), state.hapticsEnabled, onHapticsEnabled) }
                 if (state.hapticsEnabled) {
                     row { SwitchRow(Str.prepareHaptics.get(lang), state.prepareHaptics, onPrepareHaptics) }
+                    row { FeelTurnPatternsRow(lang, onTestHaptic) }
                 }
             }
 
@@ -456,6 +458,42 @@ private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Uni
     ) {
         Text(text, style = SnText.row, color = SnColor.ink, modifier = Modifier.weight(1f))
         SnSwitch(checked)
+    }
+}
+
+/** Compact Left / Right feel-test chips so riders can learn pocket turn rhythms in 5 seconds. */
+@Composable
+private fun FeelTurnPatternsRow(lang: Lang, onTestHaptic: (String) -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Text(Str.feelTurnPatterns.get(lang), style = SnText.caption, color = SnColor.ink3)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            SnButton(
+                text = Str.testTurnLeft.get(lang),
+                kind = ButtonKind.Soft,
+                small = true,
+                icon = SnIcons.turnLeft,
+                maxLines = 1,
+                modifier = Modifier.weight(1f).testTag("menu.haptics.testLeft"),
+                onClick = { onTestHaptic("turn_left") },
+            )
+            SnButton(
+                text = Str.testTurnRight.get(lang),
+                kind = ButtonKind.Soft,
+                small = true,
+                icon = SnIcons.turnRight,
+                maxLines = 1,
+                modifier = Modifier.weight(1f).testTag("menu.haptics.testRight"),
+                onClick = { onTestHaptic("turn_right") },
+            )
+        }
     }
 }
 

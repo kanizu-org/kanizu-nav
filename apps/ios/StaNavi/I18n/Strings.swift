@@ -153,6 +153,9 @@ enum Str {
     static let headphonesAlerts = L10n("ヘッドホン接続中：通知のみ", "Headphones: alerts only", zhHant: "耳機已連接：僅提醒", zhHans: "耳机已连接：仅提醒", ko: "헤드폰 연결됨: 알림만")
     static let haptics = L10n("振動", "Haptics", zhHant: "觸覺回饋", zhHans: "触觉反馈", ko: "햅틱")
     static let prepareHaptics = L10n("事前通知バイブ", "Prepare haptics", zhHant: "預備觸覺回饋", zhHans: "预备触觉反馈", ko: "사전 알림 햅틱")
+    static let feelTurnPatterns = L10n("曲がる振動を試す", "Feel turn patterns", zhHant: "體驗轉彎震動", zhHans: "体验转弯震动", ko: "방향 진동 체험")
+    static let testTurnLeft = L10n("左折", "Left", zhHant: "左轉", zhHans: "左转", ko: "좌회전")
+    static let testTurnRight = L10n("右折", "Right", zhHant: "右轉", zhHans: "右转", ko: "우회전")
     static let fixMyLocation = L10n("現在地を修正する", "Fix my location", zhHant: "修正我的位置", zhHans: "修正我的位置", ko: "내 위치 수정")
     static let fixSheetTitle = L10n("現在地を修正", "Fix location", zhHant: "修正位置", zhHans: "修正位置", ko: "위치 수정")
     static let fixSheetHint = L10n("近くの出口・改札・目印をタップしてください", "Tap a nearby exit, gate, or landmark", zhHant: "請點選附近的出口、閘門或地標", zhHans: "请点选附近的出口、闸机或地标", ko: "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
@@ -397,6 +400,9 @@ enum Str {
         ("headphonesAlerts", headphonesAlerts),
         ("haptics", haptics),
         ("prepareHaptics", prepareHaptics),
+        ("feelTurnPatterns", feelTurnPatterns),
+        ("testTurnLeft", testTurnLeft),
+        ("testTurnRight", testTurnRight),
         ("fixMyLocation", fixMyLocation),
         ("fixSheetTitle", fixSheetTitle),
         ("fixSheetHint", fixSheetHint),
@@ -644,6 +650,9 @@ enum Str {
         "headphonesAlerts": [.zhHant, .zhHans, .ko],
         "haptics": [.zhHant, .zhHans, .ko],
         "prepareHaptics": [.zhHant, .zhHans, .ko],
+        "feelTurnPatterns": [.zhHant, .zhHans, .ko],
+        "testTurnLeft": [.zhHant, .zhHans, .ko],
+        "testTurnRight": [.zhHant, .zhHans, .ko],
         "arrivedOnFloor": [.zhHant, .zhHans, .ko],
         "fixMyLocation": [.zhHant, .zhHans, .ko],
         "fixSheetTitle": [.zhHant, .zhHans, .ko],
