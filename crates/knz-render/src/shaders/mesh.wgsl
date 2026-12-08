@@ -152,7 +152,8 @@ fn eval_duck_cap(
     if (w <= 0.001) {
         return full_h;
     }
-    let s_occ = max(s_near, d_b + r_bldg + notch_gap);
+    let in_notch = smoothstep(0.0, 24.0, d_b + r_bldg - s_near);
+    let s_occ = max(s_near, d_b + r_bldg + notch_gap * in_notch);
     let frac = clamp(min(d_b + r_bldg, s_occ) / max(s_occ, 1.0), 0.0, 1.0);
     let cap_h = max(0.0, mix(eye_y, y_target, frac) - clearance_m - base_y);
     return mix(full_h, min(full_h, cap_h), w);

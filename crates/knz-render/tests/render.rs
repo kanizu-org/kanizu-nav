@@ -1193,4 +1193,44 @@ fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducki
     assert!(bg_visible > 200, "background 140 m tower behind 600 m station must be clearly visible (diff={bg_visible}, rect={bg_rect:?})");
     let bg_vs_unducked = differing_in(&px_all, &px_unducked, bg_rect, 1);
     assert_eq!(bg_vs_unducked, 0, "background 140 m tower behind station must stay 100% full height (diff vs unducked={bg_vs_unducked})");
+
+    // 4. Tall (140 m) foreground blocker strictly OUTSIDE `s_near` in front of a laterally offset
+    //    East wing (outside `duck_against_corridor`): `in_notch == 0` preserves exact near-edge
+    //    ducking so it never pokes above the camera->wing sightline.
+    let wing_blocker = rect_feature(140.0, 130.0, -370.0, 170.0, -330.0);
+    let (wing_assets, mut wing_renderer) = build_scene_gpu(&[wing_blocker]);
+    let make_wing_frame = |assets: &Arc<SceneAssets>| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(Theme::STA_NAVI);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        // Focus at (x=0, north=-200 -> world z=+200) so `bldg_corridor` stays on x=0 while the
+        // south edge of the 600 m box (z=+300) and the East wing blocker (x=150, z=350) are in frame.
+        s.camera_mut().fly_to(Some(0.0), Some(-200.0), Some(0.0), Some(380.0), Some(0.0), Some(TILT_3D));
+        s.settle();
+        let mut frame = s.snapshot();
+        frame.haze_outer_half = [0.0, 0.0];
+        frame
+    };
+    let frame_wing_base = make_wing_frame(&base_assets);
+    let frame_wing = make_wing_frame(&wing_assets);
+    assert_eq!(frame_wing.buildings.len(), 1, "wing near-edge blocker chunk must be in frustum");
+    let mut frame_wing_unducked = frame_wing.clone();
+    frame_wing_unducked.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+    frame_wing_unducked.bldg_protect_params[3] = 0.0;
+
+    let px_wing_base = render(&mut base_renderer, &frame_wing_base);
+    let px_wing = render(&mut wing_renderer, &frame_wing);
+    let px_wing_unducked = render(&mut wing_renderer, &frame_wing_unducked);
+
+    // Region on the East wing surface strictly behind `z = +300` along the blocker's sightline.
+    let wing_surface = screen_rect(&frame_wing, 145.0, 185.0, 0.0, 2.0, 240.0, 290.0);
+    let wing_occluded = differing_in(&px_wing, &px_wing_base, wing_surface, 2);
+    assert_eq!(
+        wing_occluded, 0,
+        "tall foreground blocker strictly outside s_near must duck beneath the near-edge wing sightline (diff={wing_occluded}, rect={wing_surface:?})"
+    );
+    let wing_blocked_unducked = differing_in(&px_wing_unducked, &px_wing_base, wing_surface, 10);
+    assert!(wing_blocked_unducked > 150, "positive control: unducked near-edge wing blocker must occlude East wing surface (diff={wing_blocked_unducked})");
 }
