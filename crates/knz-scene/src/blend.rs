@@ -46,8 +46,16 @@ pub const PLAN_FADE_END: f32 = 0.65;
 
 /// Normalised tilt band `[BUILDING_RISE_START, BUILDING_RISE_END]` over which
 /// surrounding LOD1 buildings rise from flush (`0`) to full height (`1`).
-pub const BUILDING_RISE_START: f32 = 0.15;
+/// Starts at `0.25` (once 3D station massing is 100% opaque) so buildings never
+/// overlap a mid-fade translucent floor slab or opaque 2D underlay.
+pub const BUILDING_RISE_START: f32 = 0.25;
 pub const BUILDING_RISE_END: f32 = 0.95;
+
+/// Normalised tilt band `[HOST_CROWN_RISE_START, HOST_CROWN_RISE_END]` over
+/// which elevated `host_building` upper tower crowns fade/rise in after the
+/// 2D plan has nearly dissolved.
+pub const HOST_CROWN_RISE_START: f32 = 0.55;
+pub const HOST_CROWN_RISE_END: f32 = 1.0;
 
 /// Cubic Hermite smoothstep on `[edge0, edge1]`.
 #[inline]
@@ -139,14 +147,21 @@ pub fn mesh_alpha(tau: f32) -> f32 {
 /// Rising height factor `building_rise(τ) ∈ [0, 1]` for surrounding LOD1
 /// buildings.
 ///
-/// Stays completely flush (`0.0`) through [`BUILDING_RISE_START`] so footprints
-/// remain flat in pure 2D and early tilt, then rises with cubic ease-out
-/// `1 - (1 - smoothstep(0.15, 0.95, τ))^3` to full height (`1.0`).
+/// Stays completely flush (`0.0`) through [`BUILDING_RISE_START`] (`0.25`) so
+/// footprints remain flat in pure 2D and early tilt, then rises with cubic
+/// ease-out `1 - (1 - smoothstep(0.25, 0.95, τ))^3` to full height (`1.0`).
 #[inline]
 pub fn building_rise(tau: f32) -> f32 {
     let t = smoothstep(BUILDING_RISE_START, BUILDING_RISE_END, tau);
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
+}
+
+/// Delayed rise factor `host_crown_rise(τ) ∈ [0, 1]` for elevated
+/// `host_building` upper tower crowns (`smoothstep(0.55, 1.0, τ)`).
+#[inline]
+pub fn host_crown_rise(tau: f32) -> f32 {
+    smoothstep(HOST_CROWN_RISE_START, HOST_CROWN_RISE_END, tau)
 }
 
 /// Whether multi-storey circulation should use the exploded Y-scale matrix
@@ -192,6 +207,8 @@ pub struct TiltBlend {
     pub mesh_alpha: f32,
     /// Rising height factor (`0..=1`) of surrounding LOD1 buildings.
     pub building_rise: f32,
+    /// Delayed rising factor (`0..=1`) of elevated `host_building` upper crowns.
+    pub host_crown_rise: f32,
     /// True when multi-storey circulation uses `explode_y(k, 0.0)`.
     pub explode_circulation: bool,
 }
@@ -212,6 +229,7 @@ impl TiltBlend {
             plan_alpha: plan_alpha(tau),
             mesh_alpha: mesh_alpha(tau),
             building_rise: building_rise(tau),
+            host_crown_rise: host_crown_rise(tau),
             explode_circulation: use_exploded_circulation(tau),
         }
     }
@@ -318,19 +336,29 @@ mod tests {
         assert_eq!(TiltBlend::from_tau(BUILDING_RISE_START, false).building_rise, 0.0);
         assert_eq!(TiltBlend::from_tau(BUILDING_RISE_END, false).building_rise, 1.0);
         assert_eq!(TiltBlend::from_tau(1.0, false).building_rise, 1.0);
-        let mid = TiltBlend::from_tau(0.55, false).building_rise;
-        // At t = 0.5, cubic ease-out 1 - (1 - 0.5)^3 = 0.875.
+        let mid = TiltBlend::from_tau(0.60, false).building_rise;
+        // At t = 0.5 (midpoint of [0.25, 0.95]), cubic ease-out 1 - (1 - 0.5)^3 = 0.875.
         assert!((mid - 0.875).abs() < 1e-5, "mid building_rise = {mid}");
 
         let mut prev = 0.0f32;
+        let mut prev_crown = 0.0f32;
         for step in 0..=100 {
             let tau = step as f32 / 100.0;
-            let r = TiltBlend::from_tau(tau, false).building_rise;
-            assert!(r >= prev - 1e-6 && (0.0..=1.0).contains(&r), "tau={tau}, r={r}, prev={prev}");
-            prev = r;
+            let b = TiltBlend::from_tau(tau, false);
+            assert!(b.building_rise >= prev - 1e-6 && (0.0..=1.0).contains(&b.building_rise), "tau={tau}, r={}, prev={prev}", b.building_rise);
+            assert!(
+                b.host_crown_rise >= prev_crown - 1e-6 && (0.0..=1.0).contains(&b.host_crown_rise),
+                "tau={tau}, crown={}, prev={prev_crown}",
+                b.host_crown_rise
+            );
+            prev = b.building_rise;
+            prev_crown = b.host_crown_rise;
 
-            let reduced = TiltBlend::from_tau(tau, true).building_rise;
-            assert!(reduced == 0.0 || reduced == 1.0, "reduced_motion must snap building_rise: {reduced}");
+            let reduced = TiltBlend::from_tau(tau, true);
+            assert!(reduced.building_rise == 0.0 || reduced.building_rise == 1.0, "reduced_motion must snap building_rise: {}", reduced.building_rise);
+            assert!(reduced.host_crown_rise == 0.0 || reduced.host_crown_rise == 1.0, "reduced_motion must snap host_crown_rise: {}", reduced.host_crown_rise);
         }
+        assert_eq!(TiltBlend::from_tau(HOST_CROWN_RISE_START, false).host_crown_rise, 0.0);
+        assert_eq!(TiltBlend::from_tau(1.0, false).host_crown_rise, 1.0);
     }
 }

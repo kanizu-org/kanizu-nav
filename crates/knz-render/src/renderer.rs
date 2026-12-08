@@ -15,10 +15,10 @@ use knz_scene::SceneAssets;
 
 use crate::gpu::{Gpu, RenderError};
 
-pub const MESH_WGSL: &str = include_str!("shaders/mesh.wgsl");
-pub const OVERLAY_WGSL: &str = include_str!("shaders/overlay.wgsl");
-pub const PLAN_WGSL: &str = include_str!("shaders/plan.wgsl");
-pub const PIP_WGSL: &str = include_str!("shaders/pip.wgsl");
+pub const MESH_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/mesh.wgsl"));
+pub const OVERLAY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/overlay.wgsl"));
+pub const PLAN_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/plan.wgsl"));
+pub const PIP_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/pip.wgsl"));
 
 /// Every shader module, as `(name, source)`.
 pub const SHADERS: [(&str, &str); 4] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl", OVERLAY_WGSL), ("plan.wgsl", PLAN_WGSL), ("pip.wgsl", PIP_WGSL)];
@@ -26,7 +26,7 @@ pub const SHADERS: [(&str, &str); 4] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 384;
+const GLOBALS_BYTES: u64 = 432;
 const DRAW_BYTES: u64 = 144;
 const PIP_QUAD_BYTES: u64 = 64;
 /// Length of the maneuver arrowhead along the ribbon, in ribbon widths.
@@ -753,6 +753,7 @@ struct PipelineSpec<'a> {
     fragment: (&'a str, Option<wgpu::BlendState>, wgpu::ColorWrites),
     buffers: &'a [wgpu::VertexBufferLayout<'a>],
     depth: Depth,
+    cull: Option<wgpu::Face>,
     samples: u32,
     format: wgpu::TextureFormat,
 }
@@ -770,12 +771,10 @@ fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipel
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: spec.buffers,
         },
-        // Massing is drawn two-sided: exporters disagree on winding for thin panels,
-        // and a maquette has no interior worth culling at these triangle counts.
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
+            cull_mode: spec.cull,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -861,14 +860,15 @@ impl Renderer {
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
         let all = wgpu::ColorWrites::ALL;
         let (mesh_buffers, prop_buffers) = ([MESH_LAYOUT], [MESH_LAYOUT, INSTANCE_LAYOUT]);
-        let lit = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment, buffers, depth, samples, format })
-        };
+        let lit =
+            |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth, cull| {
+                pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment, buffers, depth, cull, samples, format })
+            };
         let over = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment, buffers, depth, samples, format })
+            pipeline(device, &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment, buffers, depth, cull: None, samples, format })
         };
         let flat = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &plan_layout, module: &plan, vertex, fragment, buffers, depth, samples, format })
+            pipeline(device, &PipelineSpec { label, layout: &plan_layout, module: &plan, vertex, fragment, buffers, depth, cull: None, samples, format })
         };
         let pipelines = Pipelines {
             // 0. The 2D plan, in place of the massing of its storeys: fills, then outlines.
@@ -893,28 +893,37 @@ impl Renderer {
             plan_fill_blend: flat("knz plan fill blend", "vs_plan_fill", ("fs_plan", alpha, all), &[PLAN_FILL_LAYOUT], (Equal, false, 0, 0.0)),
             plan_segment_blend: flat("knz plan segment blend", "vs_plan_segment", ("fs_plan", alpha, all), &[PLAN_SEGMENT_LAYOUT], (Equal, false, 0, 0.0)),
             // 1. Opaque massing (`fs_lit` stays 100% free of `discard` for TBDR Early-Z HSR).
-            opaque: lit("knz opaque", "vs_mesh", ("fs_lit", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
+            opaque: lit("knz opaque", "vs_mesh", ("fs_lit", None, all), &mesh_buffers, (Less, true, 0, 0.0), None),
             // 1b. Upward-leaving cutaway connectors clipped at head height (`+1.8 m`) via `fs_lit_clip`.
-            opaque_clipped: lit("knz opaque clipped", "vs_mesh", ("fs_lit_clip", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
+            opaque_clipped: lit("knz opaque clipped", "vs_mesh", ("fs_lit_clip", None, all), &mesh_buffers, (Less, true, 0, 0.0), None),
             // 1c. Pre-warmed PiP cutaway massing (`fs_lit_pip` camera-side upper-slab cutback).
-            opaque_pip: lit("knz opaque pip", "vs_mesh", ("fs_lit_pip", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
+            opaque_pip: lit("knz opaque pip", "vs_mesh", ("fs_lit_pip", None, all), &mesh_buffers, (Less, true, 0, 0.0), None),
             // 4. Instanced props: one draw per catalog id.
-            props: lit("knz props", "vs_prop", ("fs_lit", None, all), &prop_buffers, (Less, true, 0, 0.0)),
+            props: lit("knz props", "vs_prop", ("fs_lit", None, all), &prop_buffers, (Less, true, 0, 0.0), None),
             // 2. Ghost: depth prepass, then equal-depth blend, so a ghosted
             //    floor is one translucent layer however many walls overlap.
-            ghost_prepass: lit("knz ghost prepass", "vs_mesh", ("fs_depth_only", None, wgpu::ColorWrites::empty()), &mesh_buffers, (Less, true, 0, 0.0)),
-            ghost_color: lit("knz ghost colour", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0)),
-            glass: lit("knz glass", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Less, false, 0, 0.0)),
-            // 2b. Rising LOD1 neighbor buildings: depth prepass (`Less`) then `Equal`-depth
-            //     frosted translucent blend so overlapping towers never double-blend.
+            ghost_prepass: lit("knz ghost prepass", "vs_mesh", ("fs_depth_only", None, wgpu::ColorWrites::empty()), &mesh_buffers, (Less, true, 0, 0.0), None),
+            ghost_color: lit("knz ghost colour", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0), None),
+            glass: lit("knz glass", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Less, false, 0, 0.0), None),
+            // 2b. Rising LOD1 surrounding & host-crown buildings: back-face culled (`Face::Back`),
+            //     matching unbiased `(0, 0.0)` depth on `Less` prepass and `Equal` colour blend so
+            //     overlapping towers never double-blend.
             building_prepass: lit(
                 "knz building prepass",
                 "vs_building",
                 ("fs_depth_only", None, wgpu::ColorWrites::empty()),
                 &mesh_buffers,
                 (Less, true, 0, 0.0),
+                Some(wgpu::Face::Back),
             ),
-            building_color: lit("knz building colour", "vs_building", ("fs_building", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0)),
+            building_color: lit(
+                "knz building colour",
+                "vs_building",
+                ("fs_building", alpha, all),
+                &mesh_buffers,
+                (Equal, false, 0, 0.0),
+                Some(wgpu::Face::Back),
+            ),
             // 3. Route ribbon: where it is hidden (depth Greater) as a tint,
             //    then where it is in view, biased towards the camera.
             // 3a. Single floor: the stretches on other storeys as a faint tint, under everything after it.
@@ -934,6 +943,7 @@ impl Renderer {
                     fragment: ("fs_pip_quad", alpha, all),
                     buffers: &[],
                     depth: (Always, false, 0, 0.0),
+                    cull: None,
                     samples,
                     format,
                 },
@@ -1259,6 +1269,7 @@ impl Renderer {
         self.upload.buffers += buf_added;
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn encode_globals(
         out: &mut Vec<u8>,
@@ -1278,6 +1289,9 @@ impl Renderer {
         cut_origin: [f32; 4],
         haze_box: [f32; 4],
         haze_params: [f32; 4],
+        bldg_protect_box: [f32; 4],
+        bldg_protect_params: [f32; 4],
+        bldg_corridor: [f32; 4],
     ) -> bool {
         let sun = light.sun_direction();
         let eye = camera.eye;
@@ -1340,6 +1354,9 @@ impl Renderer {
             cut_origin,
             haze_box,
             haze_params,
+            bldg_protect_box,
+            bldg_protect_params,
+            bldg_corridor,
         ] {
             floats(out, &block);
         }
@@ -1367,6 +1384,9 @@ impl Renderer {
             [0.0; 4],
             frame.haze_box,
             [frame.haze_outer_half[0], frame.haze_outer_half[1], OUTDOOR_HAZE_INNER_RATIO, frame.building_rise.clamp(0.0, 1.0)],
+            frame.bldg_protect_box,
+            frame.bldg_protect_params,
+            frame.bldg_corridor,
         );
         let mut pip_halo = false;
         if include_pip {
@@ -1387,6 +1407,9 @@ impl Renderer {
                 frame.pip.halo,
                 frame.pip.cut_plane,
                 frame.pip.cut_origin,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0, 0.0, -1.0, -1.0],
                 [0.0; 4],
                 [0.0; 4],
             );
@@ -1563,10 +1586,10 @@ impl Renderer {
             self.write_pip_quad(gpu, frame);
         }
 
-        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings][props][plan][pip opaque][pip cutback][pip glass].
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings][host_buildings][props][plan][pip opaque][pip cutback][pip glass].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
-        let lists: [&[DrawItem]; 5] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass, &frame.buildings];
+        let lists: [&[DrawItem]; 6] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass, &frame.buildings, &frame.host_buildings];
         let pip_lists: [&[DrawItem]; 3] = if should_render_pip { [&frame.pip.opaque, &frame.pip.opaque_cutback, &frame.pip.glass] } else { [&[], &[], &[]] };
         // The plans this frame draws that are on the GPU, shell first.
         self.plan_draws.clear();
@@ -1630,13 +1653,15 @@ impl Renderer {
             FrameStats { pip_rendered: should_render_pip, pip_cached_hit, pip_deferred: pip_cached_hit && pip_key_changed, ..FrameStats::default() };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
-        let (opaque, opaque_clipped, ghost, glass, buildings) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len(), lists[4].len());
+        let (opaque, opaque_clipped, ghost, glass, buildings, host_buildings) =
+            (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len(), lists[4].len(), lists[5].len());
         let opaque_base = 0;
         let opaque_clipped_base = opaque;
         let ghost_base = opaque_clipped_base + opaque_clipped;
         let glass_base = ghost_base + ghost;
         let buildings_base = glass_base + glass;
-        let prop_base = buildings_base + buildings;
+        let host_buildings_base = buildings_base + buildings;
+        let prop_base = host_buildings_base + host_buildings;
         let plan_base = prop_base + prop_draws;
         let pip_opaque_base = plan_base + self.plan_draws.len();
         let pip_cutback_base = pip_opaque_base + pip_lists[0].len();
@@ -1805,6 +1830,15 @@ impl Renderer {
                 count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass));
                 count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend));
             }
+            // Slot A: solid Apple Maps surrounding neighbor & lateral host-wing buildings BEFORE
+            // `halo`, `route`, `ghost`, and `glass` so background skyline shines through ghosted
+            // floors and refracts behind indoor glass while foreground towers duck cleanly.
+            if buildings > 0 {
+                pass.set_pipeline(&self.pipelines.building_prepass);
+                count(self.draw_items(&mut pass, lists[4], buildings_base));
+                pass.set_pipeline(&self.pipelines.building_color);
+                count(self.draw_items(&mut pass, lists[4], buildings_base));
+            }
 
             if self.halo {
                 pass.set_pipeline(&self.pipelines.halo);
@@ -1832,11 +1866,13 @@ impl Renderer {
                 pass.set_pipeline(&self.pipelines.glass);
                 count(self.draw_items(&mut pass, lists[3], glass_base));
             }
-            if buildings > 0 {
+            // Slot B: translucent frosted-crystal `host_building` upper tower crowns AFTER `glass`
+            // and BEFORE `pip_quad`, reusing the exact same building prepass + colour pipelines.
+            if host_buildings > 0 {
                 pass.set_pipeline(&self.pipelines.building_prepass);
-                count(self.draw_items(&mut pass, lists[4], buildings_base));
+                count(self.draw_items(&mut pass, lists[5], host_buildings_base));
                 pass.set_pipeline(&self.pipelines.building_color);
-                count(self.draw_items(&mut pass, lists[4], buildings_base));
+                count(self.draw_items(&mut pass, lists[5], host_buildings_base));
             }
             if pip_active && self.pip_has_rendered {
                 if let Some(pip_target) = &self.pip_target {

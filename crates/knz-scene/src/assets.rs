@@ -13,7 +13,7 @@ use knz_core::package::levels::{GroupIdx, LevelIdx};
 use knz_core::package::poi::PoiIdx;
 use knz_core::package::LoadedPackage;
 
-use crate::buildings::build_neighbor_buildings;
+use crate::buildings::{build_station_buildings, ExtrudedBuildings, HostBuildingMeta};
 use crate::circulation::{synthesize, CirculationSpec};
 use crate::connector_views::ConnectorViews;
 use crate::error::SceneError;
@@ -162,11 +162,18 @@ pub struct SceneAssets {
     /// chunk by chunk; never part of a storey's slab, the pick index or
     /// [`bounds`](Self::bounds).
     pub ground_meshes: Range<u32>,
-    /// Extruded LOD1 surrounding `neighbor_building` massing built once from
-    /// `context/plan.geojson`, spatially chunked, as a range of `meshes`.
-    /// Never part of a storey's slab, the pick index, [`bounds`](Self::bounds),
-    /// or the cutaway PiP.
+    /// Extruded LOD1 surrounding `neighbor_building` (and lateral `host_wing`)
+    /// massing built once from `context/plan.geojson`, spatially chunked, as a
+    /// range of `meshes` (Slot A). Never part of a storey's slab, the pick
+    /// index, [`bounds`](Self::bounds), or the cutaway PiP.
     pub building_meshes: Range<u32>,
+    /// Elevated `host_building` upper tower crowns built from
+    /// `context/plan.geojson` as a range of `meshes` immediately following
+    /// [`building_meshes`](Self::building_meshes) (Slot B). Never part of a
+    /// storey's slab, the pick index, [`bounds`](Self::bounds), or the PiP.
+    pub host_building_meshes: Range<u32>,
+    /// Per-chunk cutaway metadata parallel to [`host_building_meshes`](Self::host_building_meshes).
+    pub host_building_meta: Vec<HostBuildingMeta>,
     /// World bounds of outdoor context (`ground_meshes` ∪ `building_meshes`)
     /// used solely for radial distance haze; never widens station framing.
     pub outdoor_bounds: Aabb,
@@ -464,7 +471,7 @@ enum Decoded {
     },
     Context(Vec<MeshPart>),
     Ground(Vec<MeshChunk>),
-    Buildings(Vec<MeshChunk>),
+    Buildings(ExtrudedBuildings),
     Circulation(Circulation),
     /// The archive does not serve the job's GLB; knz-core already warned.
     Missing(String),
@@ -485,9 +492,8 @@ struct Circulation {
 impl Decoded {
     fn release_geometry(&mut self) {
         let chunks: Box<dyn Iterator<Item = &mut MeshChunk>> = match self {
-            Self::Floor { chunks, .. } | Self::Ground(chunks) | Self::Buildings(chunks) | Self::Circulation(Circulation { chunks, .. }) => {
-                Box::new(chunks.iter_mut())
-            }
+            Self::Floor { chunks, .. } | Self::Ground(chunks) | Self::Circulation(Circulation { chunks, .. }) => Box::new(chunks.iter_mut()),
+            Self::Buildings(ext) => Box::new(ext.neighbors.iter_mut().chain(ext.hosts.iter_mut())),
             Self::Context(parts) => Box::new(parts.iter_mut().flat_map(|p| p.chunks.iter_mut())),
             Self::Missing(_) => return,
         };
@@ -520,7 +526,7 @@ fn decode_job(pkg: &LoadedPackage, job: &Job<'_>, floor_refs: &[FloorRef], palet
         Job::Ground(path) => {
             Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Ground(ground_chunks(glb.parts))))
         }
-        Job::Buildings(_) => Ok(Decoded::Buildings(build_neighbor_buildings(pkg))),
+        Job::Buildings(_) => Ok(Decoded::Buildings(build_station_buildings(pkg))),
         Job::Circulation { spec, glb } => {
             let mut out =
                 Circulation { chunks: Vec::new(), features: FeatureTable::default(), source: CirculationSource::None, missing: None, delegated: 0, dropped: 0 };
@@ -608,6 +614,10 @@ pub struct Context3dDecoded {
     pub parts: Vec<(usize, Vec<MeshChunk>, Aabb)>,
     /// Spatially chunked extruded LOD1 `neighbor_building` meshes from `context/plan.geojson`.
     pub buildings: Vec<MeshChunk>,
+    /// Elevated `host_building` upper tower crown chunks from `context/plan.geojson`.
+    pub host_buildings: Vec<MeshChunk>,
+    /// Per-chunk metadata parallel to [`host_buildings`](Self::host_buildings).
+    pub host_building_meta: Vec<HostBuildingMeta>,
     /// Chunks of `3d/context_ground.glb`, after every part's and building's.
     pub ground: Vec<MeshChunk>,
     pub warnings: Vec<String>,
@@ -621,13 +631,18 @@ impl Context3dDecoded {
             }
         }
         self.buildings.iter_mut().for_each(MeshChunk::release_geometry);
+        self.host_buildings.iter_mut().for_each(MeshChunk::release_geometry);
         self.ground.iter_mut().for_each(MeshChunk::release_geometry);
     }
 
     /// Every chunk in the order [`SceneAssets::apply_context_3d`] places them,
     /// for one batch upload.
     pub fn chunk_slices(&self) -> Vec<&[MeshChunk]> {
-        self.parts.iter().map(|(_, chunks, _)| chunks.as_slice()).chain([self.buildings.as_slice(), self.ground.as_slice()]).collect()
+        self.parts
+            .iter()
+            .map(|(_, chunks, _)| chunks.as_slice())
+            .chain([self.buildings.as_slice(), self.host_buildings.as_slice(), self.ground.as_slice()])
+            .collect()
     }
 }
 
@@ -814,6 +829,8 @@ impl SceneAssets {
             context_meshes: 0..0,
             ground_meshes: 0..0,
             building_meshes: 0..0,
+            host_building_meshes: 0..0,
+            host_building_meta: Vec::new(),
             outdoor_bounds: Aabb::EMPTY,
             circulation: 0..0,
             circulation_features: FeatureTable::default(),
@@ -1033,12 +1050,15 @@ impl SceneAssets {
             Some(path) => decode(path)?,
             None => None,
         };
-        let buildings = build_neighbor_buildings(pkg);
+        let extruded = build_station_buildings(pkg);
+        let buildings = extruded.neighbors;
+        let host_buildings = extruded.hosts;
+        let host_building_meta = extruded.host_meta;
         let ground = match entries.context_ground_glb.as_deref() {
             Some(path) => decode(path)?.map_or_else(Vec::new, |glb| ground_chunks(glb.parts)),
             None => Vec::new(),
         };
-        if entries.context_glb.is_none() && entries.context_ground_glb.is_none() && buildings.is_empty() {
+        if entries.context_glb.is_none() && entries.context_ground_glb.is_none() && buildings.is_empty() && host_buildings.is_empty() {
             return Ok(None);
         }
         let mut out = Vec::new();
@@ -1050,7 +1070,7 @@ impl SceneAssets {
             });
             out.push((target, part.chunks, bounds));
         }
-        Ok(Some(Context3dDecoded { parts: out, buildings, ground, warnings }))
+        Ok(Some(Context3dDecoded { parts: out, buildings, host_buildings, host_building_meta, ground, warnings }))
     }
 
     /// Stage 2 decode for instanced props (`instances.json` + bundled catalog).
@@ -1075,7 +1095,7 @@ impl SceneAssets {
         let mut bounds = Aabb::EMPTY;
         for (i, m) in self.meshes.iter().enumerate() {
             let idx = i as u32;
-            if !self.ground_meshes.contains(&idx) && !self.building_meshes.contains(&idx) {
+            if !self.ground_meshes.contains(&idx) && !self.building_meshes.contains(&idx) && !self.host_building_meshes.contains(&idx) {
                 bounds.union(&m.bounds);
             }
         }
@@ -1158,6 +1178,12 @@ impl SceneAssets {
             self.meshes.push(chunk);
         }
         self.building_meshes = buildings_start..self.meshes.len() as u32;
+        let host_start = self.meshes.len() as u32;
+        for chunk in decoded.host_buildings {
+            self.meshes.push(chunk);
+        }
+        self.host_building_meshes = host_start..self.meshes.len() as u32;
+        self.host_building_meta = decoded.host_building_meta;
         let ground_start = self.meshes.len() as u32;
         for chunk in decoded.ground {
             outdoor_bounds.union(&chunk.bounds);
@@ -1228,7 +1254,7 @@ impl SceneAssets {
         let mut circulation = None;
         let mut context_parts = Vec::new();
         let mut ground = Vec::new();
-        let mut buildings = Vec::new();
+        let mut buildings = ExtrudedBuildings::default();
         for (i, done) in decoded.into_iter().enumerate() {
             match done.expect("every job ran") {
                 Decoded::Missing(path) => warnings.push(format!("mesh not available: {path}")),
@@ -1307,13 +1333,16 @@ impl SceneAssets {
             None => (PropInstances::default(), None),
         };
 
-        // The streetscape and surrounding buildings stay out of station bounds: framing fits the station, not the city around it.
+        // The streetscape and surrounding/host buildings stay out of station bounds: framing fits the station, not the city around it.
         let mut bounds = Aabb::EMPTY;
         meshes.iter().for_each(|m| bounds.union(&m.bounds));
         let mut outdoor_bounds = Aabb::EMPTY;
-        buildings.iter().chain(&ground).for_each(|m| outdoor_bounds.union(&m.bounds));
-        let building_meshes = meshes.len() as u32..(meshes.len() + buildings.len()) as u32;
-        meshes.extend(buildings);
+        buildings.neighbors.iter().chain(&ground).for_each(|m| outdoor_bounds.union(&m.bounds));
+        let building_meshes = meshes.len() as u32..(meshes.len() + buildings.neighbors.len()) as u32;
+        meshes.extend(buildings.neighbors);
+        let host_building_meshes = meshes.len() as u32..(meshes.len() + buildings.hosts.len()) as u32;
+        meshes.extend(buildings.hosts);
+        let host_building_meta = buildings.host_meta;
         let ground_meshes = meshes.len() as u32..(meshes.len() + ground.len()) as u32;
         meshes.extend(ground);
 
@@ -1366,6 +1395,8 @@ impl SceneAssets {
             context_meshes,
             ground_meshes,
             building_meshes,
+            host_building_meshes,
+            host_building_meta,
             outdoor_bounds,
             circulation,
             circulation_features,
@@ -1407,6 +1438,7 @@ impl SceneAssets {
         let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
         let mut failed = None;
         let empty = 0..0;
+        let all_buildings = self.building_meshes.start..self.host_building_meshes.end;
         stream_jobs(
             &weights,
             parallel,
@@ -1419,7 +1451,10 @@ impl SceneAssets {
                     }
                     Ok(Decoded::Circulation(c)) => (jobs[i].path(), &self.circulation, c.chunks),
                     Ok(Decoded::Ground(chunks)) => (jobs[i].path(), &self.ground_meshes, chunks),
-                    Ok(Decoded::Buildings(chunks)) => (jobs[i].path(), &self.building_meshes, chunks),
+                    Ok(Decoded::Buildings(mut ext)) => {
+                        ext.neighbors.extend(ext.hosts);
+                        (jobs[i].path(), &all_buildings, ext.neighbors)
+                    }
                     Ok(Decoded::Missing(path)) => (path, &empty, Vec::new()),
                     Err(error) => {
                         failed = Some(error);
