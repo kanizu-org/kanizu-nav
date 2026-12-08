@@ -36,6 +36,12 @@ struct Globals {
     haze_box: vec4<f32>,
     // xy = outdoor ground half-extents, z = inner fade ratio, w = LOD1 building rise factor.
     haze_params: vec4<f32>,
+    // xy = visible station protect box centre (cx, cz), zw = half-extents (hx, hz; <= 0 disables).
+    bldg_protect_box: vec4<f32>,
+    // x = y_target, y = feather_m, z = clearance_m, w = corridor_r_m (<= 0 disables corridor).
+    bldg_protect_params: vec4<f32>,
+    // xy = corridor P0.xz, zw = corridor P1.xz.
+    bldg_corridor: vec4<f32>,
 };
 
 struct Draw {

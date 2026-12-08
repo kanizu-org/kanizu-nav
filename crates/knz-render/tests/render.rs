@@ -920,3 +920,125 @@ fn rising_lod1_buildings_emerge_in_light_and_dark_with_radial_distance_haze() {
     let centre = [W / 2 - 60, H / 2 - 30, W / 2 + 60, H / 2 + 30];
     assert_eq!(differing_in(&hazy, &crisp, centre, 0), 0, "radial haze must never affect indoor station massing");
 }
+
+#[test]
+fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and_crisp() {
+    let Ok(gpu) = Gpu::headless(&GpuOptions::default()) else { return };
+    let geo = knz_core::testkit::Geo::default();
+    let rect_feature = |surface_kind: &str, base_z: f64, height: f64, max_ord: Option<i32>, e0: f64, n0: f64, e1: f64, n1: f64| {
+        let pt = |e: f64, n: f64| {
+            let (lon, lat) = geo.lon_lat(e, n);
+            format!("[{lon:.8},{lat:.8}]")
+        };
+        let ring = format!("[{},{},{},{},{}]", pt(e0, n0), pt(e1, n0), pt(e1, n1), pt(e0, n1), pt(e0, n0));
+        let ord_prop = max_ord.map_or(String::new(), |o| format!(",\"host_floor_max_ordinal\":{o}"));
+        format!(
+            "{{\"type\":\"Feature\",\"properties\":{{\"surface_kind\":\"{surface_kind}\",\"base_z_m\":{base_z},\"height_m\":{height}{ord_prop}}},\"geometry\":{{\"type\":\"Polygon\",\"coordinates\":[{ring}]}}}}"
+        )
+    };
+
+    // Helper to build a grounded station with custom building features replacing the defaults.
+    let build_scene_gpu = |extra_features: &[String]| {
+        let mut fixture = knz_scene::testkit::synthetic_station(&grounded());
+        {
+            let (_, bytes) = fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+            // Disable default neighbor_buildings so we test exact foreground & background towers cleanly.
+            let mut text = String::from_utf8(bytes.clone()).expect("utf8").replace("\"height_m\"", "\"ignored_height_m\"");
+            if !extra_features.is_empty() {
+                let marker = "\"features\":[";
+                let at = text.find(marker).expect("features array") + marker.len();
+                let extra = extra_features.join(",");
+                text.insert_str(at, &format!("{extra},"));
+            }
+            *bytes = text.into_bytes();
+        }
+        let pkg = std::sync::Arc::new(knz_core::LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("open"));
+        let assets = std::sync::Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets"));
+        let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+        renderer.upload(&gpu, &assets);
+        (assets, renderer)
+    };
+
+    // Default azimuth = 0 looks North (-Z) from South (+Z):
+    // - Foreground tower at south (north = -75..-45, i.e. world z = +45..+75), height 140 m:
+    //   stands directly between the camera eye and the station!
+    // - Background tower at north (north = +55..+95, i.e. world z = -95..-55), height 140 m:
+    //   stands directly BEHIND the station!
+    // - Host crown over the station (north = -15..+15, base_z = 12 m, height = 80 m).
+    let fg_tower = rect_feature("neighbor_building", 0.0, 140.0, None, -18.0, -75.0, 18.0, -45.0);
+    let bg_tower = rect_feature("neighbor_building", 0.0, 140.0, None, -25.0, 55.0, 25.0, 95.0);
+    let host_crown = rect_feature("host_building", 12.0, 80.0, Some(2), -20.0, -15.0, 20.0, 15.0);
+
+    let (base_assets, mut base_renderer) = build_scene_gpu(&[]);
+    let (fg_bg_assets, mut fg_bg_renderer) = build_scene_gpu(&[fg_tower, bg_tower.clone(), host_crown]);
+    let (bg_only_assets, mut bg_only_renderer) = build_scene_gpu(&[bg_tower]);
+    let target = Offscreen::new(&gpu, W, H, FORMAT, RendererOptions::default().sample_count);
+
+    let shoot = |assets: &std::sync::Arc<SceneAssets>, renderer: &mut Renderer, theme: Theme, cutaway: CutawayMode| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(theme);
+        s.set_cutaway_mode(cutaway);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        s.frame_station();
+        s.settle();
+        let frame = s.snapshot();
+        let (rgba, stats) = gpu.validated(|| render_to_rgba(&gpu, renderer, &frame, &target)).expect("no validation error").expect("readback");
+        (rgba, stats, frame)
+    };
+
+    for theme in [Theme::STA_NAVI, Theme::STA_NAVI_DARK] {
+        let (px_base, _, _) = shoot(&base_assets, &mut base_renderer, theme, CutawayMode::SingleFloor);
+        let (px_fg_bg, _, frame_fg_bg) = shoot(&fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::SingleFloor);
+        let (px_bg_only, _, _) = shoot(&bg_only_assets, &mut bg_only_renderer, theme, CutawayMode::SingleFloor);
+
+        // SingleFloor hides host_buildings completely.
+        assert!(frame_fg_bg.host_buildings.is_empty(), "{theme:?}: SingleFloor must emit 0 host_buildings");
+
+        // 1. Foreground 140 m tower ducks cleanly beneath the camera->station sightline:
+        //    station core pixels in centre of viewport stay 100% unobstructed (0 differing pixels!).
+        let station_core = [W / 2 - 70, H / 2 - 35, W / 2 + 70, H / 2 + 35];
+        let obstructed = differing_in(&px_fg_bg, &px_bg_only, station_core, 2);
+        assert_eq!(obstructed, 0, "{theme:?}: foreground 140 m tower must NOT obstruct station core pixels (diff={obstructed})");
+
+        // Positive control: turning off sightline ducking makes the same 140 m foreground tower
+        // heavily block the station core, proving the ducking shader actively cleared it.
+        let mut unducked = frame_fg_bg.clone();
+        unducked.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+        unducked.bldg_protect_params[3] = 0.0;
+        let (px_unducked, _) = gpu.validated(|| render_to_rgba(&gpu, &mut fg_bg_renderer, &unducked, &target)).expect("no validation error").expect("readback");
+        let blocked_without_ducking = differing_in(&px_unducked, &px_bg_only, station_core, 10);
+        assert!(
+            blocked_without_ducking > 500,
+            "{theme:?}: positive control failed — unducked 140 m foreground tower should block station core (diff={blocked_without_ducking})"
+        );
+
+        // 2. Background 140 m tower directly behind the station stands 100% full height and solid!
+        //    Its upper spire projects into the upper viewport (above the station): verify strong pixel
+        //    coverage and crisp Light Mode contrast vs backdrop (> 3x stronger than PR-BG1b's ~5 sRGB).
+        let upper_skyline = [W / 2 - 140, 0, W / 2 + 140, H / 2 - 40];
+        let bg_pixels = differing_in(&px_bg_only, &px_base, upper_skyline, 12);
+        assert!(bg_pixels > 800, "{theme:?}: background 140 m tower must stay full height and solid (bg_pixels={bg_pixels})");
+
+        if theme == Theme::STA_NAVI {
+            // Measure peak sRGB contrast of background tower facade vs Light backdrop (#F1F0EC).
+            let mut max_delta = 0u8;
+            for y in upper_skyline[1]..upper_skyline[3] {
+                for x in upper_skyline[0]..upper_skyline[2] {
+                    let a = pixel(&px_bg_only, x, y);
+                    let b = pixel(&px_base, x, y);
+                    let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]));
+                    max_delta = max_delta.max(d);
+                }
+            }
+            assert!(max_delta >= 20, "Light Mode Apple Maps building contrast vs backdrop must exceed 3x PR-BG1b (~5 sRGB): got max_delta={max_delta}");
+        }
+
+        // 3. Slot B host_building crown renders in StackGhost as a translucent vitrine.
+        let (px_ghost_with, _, frame_ghost_with) = shoot(&fg_bg_assets, &mut fg_bg_renderer, theme, CutawayMode::StackGhost);
+        let (px_ghost_without, _, _) = shoot(&bg_only_assets, &mut bg_only_renderer, theme, CutawayMode::StackGhost);
+        assert_eq!(frame_ghost_with.host_buildings.len(), 1, "{theme:?}: StackGhost must draw host crown");
+        let crown_diff = differing(&px_ghost_with, &px_ghost_without, 2);
+        assert!(crown_diff > 200, "{theme:?}: StackGhost host crown must render visibly (diff={crown_diff})");
+    }
+}

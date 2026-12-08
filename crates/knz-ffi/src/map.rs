@@ -1051,6 +1051,8 @@ impl Map {
         assets.context_meshes = 0..0;
         assets.ground_meshes = 0..0;
         assets.building_meshes = 0..0;
+        assets.host_building_meshes = 0..0;
+        assets.host_building_meta.clear();
         assets.outdoor_bounds = knz_scene::math::Aabb::EMPTY;
         assets.prop_catalog = None;
         assets.props = Default::default();

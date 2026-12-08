@@ -635,3 +635,140 @@ fn staged_loading_and_streamed_decode_geometry_include_rising_buildings() {
     .expect("decode_geometry");
     assert_eq!(refilled, full.building_meshes.len());
 }
+
+// ── Arena 29: host_building Slot B gating, explode sync & sightline protectors ──
+
+fn append_context_feature(fixture: &mut Fixture, feature: serde_json::Value) {
+    let (_, bytes) = fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+    let mut doc: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+    doc["features"].as_array_mut().expect("features").push(feature);
+    *bytes = serde_json::to_vec(&doc).expect("re-encode");
+}
+
+fn geo_rect_polygon(e0: f64, n0: f64, e1: f64, n1: f64) -> serde_json::Value {
+    let geo = knz_core::testkit::Geo::default();
+    let pt = |e: f64, n: f64| {
+        let (lon, lat) = geo.lon_lat(e, n);
+        serde_json::json!([lon, lat])
+    };
+    serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[pt(e0, n0), pt(e1, n0), pt(e1, n1), pt(e0, n1), pt(e0, n0)]]
+    })
+}
+
+#[test]
+fn host_building_is_excluded_from_2d_plan_and_gated_by_mode_span_ordinal_and_explode() {
+    let base_pkg = station(&with_ground());
+    let base_shell = shell(&base_pkg);
+    let base_assets = assets(&base_pkg);
+
+    let mut fixture = synthetic_station(&with_ground());
+    append_context_feature(
+        &mut fixture,
+        serde_json::json!({
+            "type": "Feature",
+            "properties": {
+                "surface_kind": "host_building",
+                "base_z_m": 16.0,
+                "height_m": 120.0,
+                "host_floor_max_ordinal": 2
+            },
+            "geometry": geo_rect_polygon(-20.0, -15.0, 20.0, 15.0)
+        }),
+    );
+    let host_pkg = open(fixture);
+    let host_shell = shell(&host_pkg);
+    let host_assets = assets(&host_pkg);
+
+    // 1. 2D plan ignores `host_building` completely (zero 2D clutter).
+    assert_eq!(host_shell.underlay_indices, base_shell.underlay_indices);
+    assert_eq!(host_shell.underlay_segments, base_shell.underlay_segments);
+    assert_eq!(host_shell.vertices.len(), base_shell.vertices.len());
+
+    // 2. Host crown extrudes into `host_building_meshes` without widening station bounds.
+    assert_eq!(host_assets.host_building_meshes.len(), 1);
+    assert_eq!(host_assets.host_building_meta.len(), 1);
+    assert_eq!(host_assets.host_building_meta[0].host_floor_max_ordinal, Some(2));
+    assert!((host_assets.host_building_meta[0].cut_base_z_m - 16.0).abs() < 1e-3);
+    assert_eq!(host_assets.bounds, base_assets.bounds, "host crowns never widen station bounds");
+
+    // 3. Strictly hidden in Pure 2D, SingleFloor, RouteStack, Active Nav Follow, and Basement.
+    assert!(scene(&host_assets, ViewMode::Plan2d, F2, CutawayMode::StackGhost).snapshot().host_buildings.is_empty());
+    assert!(scene(&host_assets, ViewMode::Oblique3d, F2, CutawayMode::SingleFloor).snapshot().host_buildings.is_empty());
+    assert!(scene(&host_assets, ViewMode::Oblique3d, B1, CutawayMode::StackGhost).snapshot().host_buildings.is_empty());
+
+    let route = plan_route(&host_pkg, nodes::PLATFORM_B1, nodes::ENTRANCE);
+    let mut rs = scene(&host_assets, ViewMode::Oblique3d, F2, CutawayMode::RouteStack);
+    rs.set_route(Some(route.clone()));
+    rs.settle();
+    assert!(rs.snapshot().host_buildings.is_empty(), "RouteStack must hide host crowns");
+
+    let mut nav = scene(&host_assets, ViewMode::Oblique3d, F2, CutawayMode::StackGhost);
+    nav.set_route(Some(route));
+    nav.set_trip_active(true);
+    nav.settle();
+    let nav_frame = nav.snapshot();
+    assert!(nav_frame.host_buildings.is_empty(), "Active Nav Follow must hide host crowns");
+    assert_eq!(nav_frame.bldg_protect_params[3], 22.0, "Active Nav activates 22 m corridor protector");
+
+    // 4. Visible in StackGhost with vertical explode sync `cut_base_z_m * (explode - 1.0)`.
+    let mut ghost_s = scene(&host_assets, ViewMode::Oblique3d, F1, CutawayMode::StackGhost);
+    ghost_s.set_explode(1.5);
+    ghost_s.settle();
+    let gf = ghost_s.snapshot();
+    assert_eq!(gf.host_buildings.len(), 1, "StackGhost displays host crown");
+    let crown_item = gf.host_buildings[0];
+    assert!((crown_item.recede - 1.0).abs() < 1e-5, "host crown carries recede == 1.0");
+    assert!((crown_item.slab_y - 1.0).abs() < 1e-5, "settled 3D host_crown_rise == 1.0");
+    let expected_lift = 16.0 * (gf.explode - 1.0);
+    let actual_lift = crown_item.model.0[13] - host_assets.meshes[crown_item.mesh as usize].model.0[13];
+    assert!((actual_lift - expected_lift).abs() < 1e-2, "explode sync mismatch: actual={actual_lift}, expected={expected_lift}");
+
+    // 5. Stack mode: hidden on lower ordinal (1F < max_ordinal 2) and close-up (`span <= 90 m`),
+    //    visible on wide overview (`span > 90 m`) at top ordinal (F2 == 2).
+    let mut stack_lo = scene(&host_assets, ViewMode::Oblique3d, F1, CutawayMode::Stack);
+    stack_lo.settle();
+    assert!(stack_lo.snapshot().host_buildings.is_empty(), "lower-floor Stack must hide host crown");
+
+    // Note: F2 in synthetic_station has ordinal 1 or 2; check actual ordinal of highest floor.
+    let top_floor = host_assets.floors.len() - 1;
+    let top_ord = host_assets.floors[top_floor].ordinal;
+    if top_ord >= 2 {
+        let mut stack_top = scene(&host_assets, ViewMode::Oblique3d, top_floor, CutawayMode::Stack);
+        // Zoom out wide (`span > 165 m`).
+        stack_top.gesture(640.0, 400.0, 0.0, 0.0, 0.4, 0.0, 0.0);
+        stack_top.settle();
+        let wide_f = stack_top.snapshot();
+        assert!(wide_f.camera.rig.span > 165.0, "wide span={}", wide_f.camera.rig.span);
+        assert_eq!(wide_f.host_buildings.len(), 1, "wide top-floor Stack shows host crown");
+        // Zoom in close (`span < 85 m`).
+        for _ in 0..4 {
+            stack_top.gesture(640.0, 400.0, 0.0, 0.0, 2.0, 0.0, 0.0);
+            stack_top.settle();
+        }
+        let close_f = stack_top.snapshot();
+        assert!(close_f.camera.rig.span < 85.0, "close span={}", close_f.camera.rig.span);
+        assert!(close_f.host_buildings.is_empty(), "close-up Stack (span <= 90 m) hides host crown");
+    }
+
+    // 6. Staged loading & `decode_geometry` round-trip both neighbor & host building chunks.
+    let (mut staged, _, _) = SceneAssets::stage0_from_package(&host_pkg, None, &SceneOptions::default()).expect("stage 0");
+    let floors = staged.floors.clone();
+    let decoded = SceneAssets::decode_context_3d(&host_pkg, &floors, &staged.palette).expect("decode").expect("context");
+    assert_eq!(decoded.host_buildings.len(), 1);
+    let _ = staged.apply_context_3d(decoded);
+    assert_eq!(staged.host_building_meshes.len(), 1);
+
+    let lean = SceneAssets::from_package(&host_pkg, &SceneOptions { keep_geometry: false, ..SceneOptions::default() }).expect("lean");
+    assert_eq!(lean.host_building_meshes, host_assets.host_building_meshes);
+    let mut got_total = 0usize;
+    lean.decode_geometry(&host_pkg, true, |first, chunks| {
+        if first == lean.building_meshes.start {
+            got_total = chunks.len();
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .expect("decode_geometry");
+    assert_eq!(got_total, host_assets.building_meshes.len() + host_assets.host_building_meshes.len());
+}
