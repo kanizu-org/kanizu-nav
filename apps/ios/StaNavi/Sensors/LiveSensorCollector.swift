@@ -44,11 +44,172 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private(set) var isActive = false
 
     private struct MotionSnapshot {
+        var timestampMs: Int64
         var yawRelDeg: Double
         var gravity: (x: Double, y: Double, z: Double)
         var accelG: [Double]
         var gyroRadS: [Double]
         var magAccuracy: Int
+        var calibratedMagFieldUt: Double?
+    }
+
+    struct MotionRingSample {
+        let timestampMs: Int64
+        let yawRelDeg: Double
+        let gravity: (x: Double, y: Double, z: Double)
+    }
+
+    struct MotionRingBuffer {
+        static let defaultCapacity = 250
+        private var storage: [MotionRingSample?]
+        private var writeIndex: Int = 0
+        private(set) var count: Int = 0
+        let capacity: Int
+
+        init(capacity: Int = MotionRingBuffer.defaultCapacity) {
+            let cap = max(1, capacity)
+            self.capacity = cap
+            self.storage = Array(repeating: nil, count: cap)
+        }
+
+        mutating func append(_ sample: MotionRingSample) {
+            storage[writeIndex] = sample
+            writeIndex = (writeIndex + 1) % capacity
+            if count < capacity {
+                count += 1
+            }
+        }
+
+        mutating func removeAll() {
+            for i in 0..<storage.count {
+                storage[i] = nil
+            }
+            writeIndex = 0
+            count = 0
+        }
+
+        func nearestSample(atMs targetMs: Int64, maxDeltaMs: Int64 = 500) -> MotionRingSample? {
+            guard count > 0 else { return nil }
+            var best: MotionRingSample?
+            var bestDiff = Int64.max
+            for i in 0..<count {
+                guard let sample = storage[i] else { continue }
+                let diff = sample.timestampMs >= targetMs
+                    ? (sample.timestampMs - targetMs)
+                    : (targetMs - sample.timestampMs)
+                if diff <= maxDeltaMs && diff < bestDiff {
+                    bestDiff = diff
+                    best = sample
+                }
+            }
+            return best
+        }
+    }
+
+    /// Zero-Angular-Rate Update (ZARU) tracker for stationary 3-axis body-frame gyro bias estimation.
+    ///
+    /// CoreMotion `CMAttitude.yaw` is CCW around world vertical (`+Z_world` = UP), whereas
+    /// `rotationRate` is in the device body frame and `dm.gravity` points DOWNWARD in the body frame
+    /// (`u_up = -g_hat`). Projecting the learned body-frame bias `(bx, by, bz)` onto `u_up` yields
+    /// `driftRateRadS = -(b · g_hat)` (CCW around world UP), whose integral `cumulativeDriftRad` is
+    /// subtracted directly from `attitude.yaw` prior to clockwise degree conversion.
+    struct ZaruBiasTracker {
+        static let stationaryOmegaThresholdRadS: Double = 0.03
+        static let stationaryMinDurationMs: Int64 = 1_500
+        static let stepQuietWindowMs: Int64 = 1_500
+        static let maxSampleGapMs: Int64 = 250
+        static let maxBiasRadS: Double = 0.02
+        static let emaAlpha: Double = 0.02
+
+        private(set) var biasXRadS: Double = 0.0
+        private(set) var biasYRadS: Double = 0.0
+        private(set) var biasZRadS: Double = 0.0
+        private(set) var cumulativeDriftRad: Double = 0.0
+        private var lastTimestampMs: Int64?
+        private var stationarySinceMs: Int64?
+        private var lastStepMs: Int64?
+
+        mutating func reset() {
+            biasXRadS = 0.0
+            biasYRadS = 0.0
+            biasZRadS = 0.0
+            cumulativeDriftRad = 0.0
+            lastTimestampMs = nil
+            stationarySinceMs = nil
+            lastStepMs = nil
+        }
+
+        mutating func noteStep(atMs timestampMs: Int64) {
+            if let prev = lastStepMs {
+                lastStepMs = max(prev, timestampMs)
+            } else {
+                lastStepMs = timestampMs
+            }
+            stationarySinceMs = nil
+        }
+
+        @discardableResult
+        mutating func update(
+            timestampMs: Int64,
+            gx: Double,
+            gy: Double,
+            gz: Double,
+            gravity: (x: Double, y: Double, z: Double)
+        ) -> Double {
+            guard gx.isFinite, gy.isFinite, gz.isFinite,
+                  gravity.x.isFinite, gravity.y.isFinite, gravity.z.isFinite else {
+                stationarySinceMs = nil
+                return cumulativeDriftRad
+            }
+            let gNorm = sqrt(gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z)
+            guard gNorm.isFinite, gNorm > 1e-6 else {
+                stationarySinceMs = nil
+                return cumulativeDriftRad
+            }
+
+            var gapOk = true
+            if let prev = lastTimestampMs {
+                let dtMs = timestampMs - prev
+                if dtMs <= 0 {
+                    stationarySinceMs = nil
+                    return cumulativeDriftRad
+                }
+                if dtMs > Self.maxSampleGapMs {
+                    stationarySinceMs = nil
+                    gapOk = false
+                }
+                let dtS = min(Double(dtMs) / 1000.0, 1.0)
+                // CoreMotion gravity points DOWN, so world-up unit vector is -g_hat.
+                let driftRateRadS = -((biasXRadS * gravity.x + biasYRadS * gravity.y + biasZRadS * gravity.z) / gNorm)
+                cumulativeDriftRad += driftRateRadS * dtS
+            }
+            lastTimestampMs = timestampMs
+
+            let omegaNorm = sqrt(gx * gx + gy * gy + gz * gz)
+            let stepQuiet: Bool
+            if let lastStep = lastStepMs {
+                stepQuiet = (timestampMs - lastStep) >= Self.stepQuietWindowMs
+            } else {
+                stepQuiet = true
+            }
+            if gapOk && omegaNorm < Self.stationaryOmegaThresholdRadS && stepQuiet {
+                if let since = stationarySinceMs {
+                    if (timestampMs - since) >= Self.stationaryMinDurationMs {
+                        let nextX = biasXRadS + Self.emaAlpha * (gx - biasXRadS)
+                        let nextY = biasYRadS + Self.emaAlpha * (gy - biasYRadS)
+                        let nextZ = biasZRadS + Self.emaAlpha * (gz - biasZRadS)
+                        biasXRadS = min(max(nextX, -Self.maxBiasRadS), Self.maxBiasRadS)
+                        biasYRadS = min(max(nextY, -Self.maxBiasRadS), Self.maxBiasRadS)
+                        biasZRadS = min(max(nextZ, -Self.maxBiasRadS), Self.maxBiasRadS)
+                    }
+                } else {
+                    stationarySinceMs = timestampMs
+                }
+            } else {
+                stationarySinceMs = nil
+            }
+            return cumulativeDriftRad
+        }
     }
 
     static let maxImuChunksPerFlush = 64
@@ -64,6 +225,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     }()
     private let motionLock = NSLock()
     private var latestMotionSnapshot: MotionSnapshot?
+    private var motionRing = MotionRingBuffer()
+    private var zaruTracker = ZaruBiasTracker()
     private var pendingImuChunks: [[Double]] = []
     private var lastImuTimestampS: TimeInterval?
     private var recordImuChunks = false
@@ -104,6 +267,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         maxEmittedTimestampMs = 0
         motionLock.lock()
         latestMotionSnapshot = nil
+        motionRing.removeAll()
+        zaruTracker.reset()
         pendingImuChunks.removeAll(keepingCapacity: true)
         lastImuTimestampS = nil
         recordImuChunks = (traceSink != nil)
@@ -138,6 +303,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         pendingRadio.removeAll()
         motionLock.lock()
         latestMotionSnapshot = nil
+        motionRing.removeAll()
+        zaruTracker.reset()
         pendingImuChunks.removeAll()
         lastImuTimestampS = nil
         recordImuChunks = false
@@ -230,8 +397,9 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         return (deltaSteps, 0.7)
     }
 
-    /// Distributes `deltaSteps` evenly across `(intervalStart ... endMs]`, keeping timestamps
-    /// strictly inside `PositionEngine::admit`'s 1 000 ms `reorder_tolerance_ms` window.
+    /// Distributes `deltaSteps` evenly across `(intervalStart ... endMs]`, preserving realistic
+    /// multi-second `CMPedometer` batch cadence while staying strictly within
+    /// `PositionEngine::admit_step`'s 3 500 ms step reorder tolerance.
     static func distributeStepTimestamps(
         deltaSteps: Int,
         endMs: Int64,
@@ -239,7 +407,11 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         maxEmittedTimestampMs: Int64
     ) -> [Int64] {
         guard deltaSteps > 0 else { return [] }
-        let raw = max(lastPedometerEndMs ?? (endMs - Int64(deltaSteps) * 500), maxEmittedTimestampMs - 900, endMs - 900)
+        let raw = max(
+            lastPedometerEndMs ?? (endMs - Int64(deltaSteps) * 500),
+            maxEmittedTimestampMs - 3_400,
+            endMs - 3_500
+        )
         let intervalStart = min(raw, endMs - 1)
         let span = endMs - intervalStart
         var timestamps: [Int64] = []
@@ -249,6 +421,59 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
             timestamps.append(t)
         }
         return timestamps
+    }
+
+    /// Looks up the nearest historical motion sample within `±maxDeltaMs` (default 500 ms),
+    /// falling back to `fallback` when no ring entry falls within the window.
+    static func lookupMotionSample(
+        atMs targetMs: Int64,
+        in ring: MotionRingBuffer,
+        fallback: MotionRingSample? = nil,
+        maxDeltaMs: Int64 = 500
+    ) -> MotionRingSample? {
+        ring.nearestSample(atMs: targetMs, maxDeltaMs: maxDeltaMs) ?? fallback
+    }
+
+    /// Resolves historical `(yawRelDeg, poseChanged)` per step timestamp from the 4-second motion
+    /// ring buffer, updating gravity step-by-step so mid-batch turns and pose flips land on the
+    /// exact step where they occurred.
+    static func resolvePerStepMotion(
+        stepTimestamps: [Int64],
+        ring: MotionRingBuffer,
+        fallback: MotionRingSample?,
+        initialGravity: (x: Double, y: Double, z: Double)?
+    ) -> (entries: [(yawRelDeg: Double?, poseChanged: Bool)], finalGravity: (x: Double, y: Double, z: Double)?) {
+        var entries: [(yawRelDeg: Double?, poseChanged: Bool)] = []
+        entries.reserveCapacity(stepTimestamps.count)
+        var prevGravity = initialGravity
+        for stepTs in stepTimestamps {
+            if let sample = lookupMotionSample(atMs: stepTs, in: ring, fallback: fallback) {
+                let poseChanged: Bool
+                if let prev = prevGravity {
+                    poseChanged = didPoseChange(prev: prev, curr: sample.gravity)
+                } else {
+                    poseChanged = false
+                }
+                prevGravity = sample.gravity
+                entries.append((yawRelDeg: sample.yawRelDeg, poseChanged: poseChanged))
+            } else {
+                entries.append((yawRelDeg: nil, poseChanged: false))
+            }
+        }
+        return (entries, prevGravity)
+    }
+
+    /// Computes total magnetic field magnitude `|B|` (µT) only when CoreMotion reports a calibrated
+    /// field (`accuracy != .uncalibrated`), preventing raw uncalibrated hard-iron offsets from
+    /// tripping `MAG-VETO`.
+    static func calibratedMagneticFieldMagnitudeUt(
+        accuracy: CMMagneticFieldCalibrationAccuracy,
+        x: Double,
+        y: Double,
+        z: Double
+    ) -> Double? {
+        guard accuracy != .uncalibrated else { return nil }
+        return magneticFieldMagnitudeUt(x: x, y: y, z: z)
     }
 
     /// Resolves compass heading from `CLHeading` values; falls back to 180° uncertainty when unavailable.
@@ -343,37 +568,14 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 guard deltaSteps > 0 else { return }
 
                 let compass: (headingDeg: Double, accuracyDeg: Double, isTrue: Bool)
-                var magFieldUt: Double?
                 if let h = self.latestHeading {
                     compass = Self.compassHeading(
                         trueHeading: h.trueHeading,
                         magneticHeading: h.magneticHeading,
                         headingAccuracy: h.headingAccuracy
                     )
-                    magFieldUt = Self.magneticFieldMagnitudeUt(x: h.x, y: h.y, z: h.z)
                 } else {
                     compass = (0.0, 180.0, false)
-                }
-
-                var yawRelDeg: Double?
-                var poseChanged = false
-                self.motionLock.lock()
-                let motionSnap = self.latestMotionSnapshot
-                self.motionLock.unlock()
-                if let motionSnap {
-                    yawRelDeg = motionSnap.yawRelDeg
-                    let currGravity = motionSnap.gravity
-                    if let prevGravity = self.lastGravity {
-                        poseChanged = Self.didPoseChange(prev: prevGravity, curr: currGravity)
-                    }
-                    self.lastGravity = currGravity
-                } else if let dm = self.motionManager.deviceMotion {
-                    yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
-                    let currGravity = (x: dm.gravity.x, y: dm.gravity.y, z: dm.gravity.z)
-                    if let prevGravity = self.lastGravity {
-                        poseChanged = Self.didPoseChange(prev: prevGravity, curr: currGravity)
-                    }
-                    self.lastGravity = currGravity
                 }
 
                 let stepTimestamps = Self.distributeStepTimestamps(
@@ -386,16 +588,58 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 if let last = stepTimestamps.last {
                     self.maxEmittedTimestampMs = max(self.maxEmittedTimestampMs, last)
                 }
+
+                var magFieldUt: Double?
+                self.motionLock.lock()
+                if let lastTs = stepTimestamps.last {
+                    self.zaruTracker.noteStep(atMs: lastTs)
+                }
+                let fallbackSample: MotionRingSample?
+                if let snap = self.latestMotionSnapshot {
+                    fallbackSample = MotionRingSample(
+                        timestampMs: snap.timestampMs,
+                        yawRelDeg: snap.yawRelDeg,
+                        gravity: snap.gravity
+                    )
+                    magFieldUt = snap.calibratedMagFieldUt
+                } else if let dm = self.motionManager.deviceMotion {
+                    let drift = self.zaruTracker.cumulativeDriftRad
+                    fallbackSample = MotionRingSample(
+                        timestampMs: Self.bootTimeToEpochMs(dm.timestamp),
+                        yawRelDeg: Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw - drift),
+                        gravity: (x: dm.gravity.x, y: dm.gravity.y, z: dm.gravity.z)
+                    )
+                    magFieldUt = Self.calibratedMagneticFieldMagnitudeUt(
+                        accuracy: dm.magneticField.accuracy,
+                        x: dm.magneticField.field.x,
+                        y: dm.magneticField.field.y,
+                        z: dm.magneticField.field.z
+                    )
+                } else {
+                    fallbackSample = nil
+                }
+                let resolved = Self.resolvePerStepMotion(
+                    stepTimestamps: stepTimestamps,
+                    ring: self.motionRing,
+                    fallback: fallbackSample,
+                    initialGravity: self.lastGravity
+                )
+                self.motionLock.unlock()
+
+                let perStepEntries = resolved.entries
+                self.lastGravity = resolved.finalGravity
+
                 for (i, stepTs) in stepTimestamps.enumerated() {
+                    let motion = perStepEntries[i]
                     var step: [String: Any] = [
                         "timestamp_ms": stepTs,
                         "step_length_m": stepLengthM,
                         "heading_deg": compass.headingDeg,
                         "heading_accuracy_deg": compass.accuracyDeg,
                         "heading_true": compass.isTrue,
-                        "pose_changed": i == 0 && poseChanged,
+                        "pose_changed": motion.poseChanged,
                     ]
-                    if let yawRelDeg = yawRelDeg {
+                    if let yawRelDeg = motion.yawRelDeg {
                         step["yaw_rel_deg"] = yawRelDeg
                     }
                     if let magFieldUt = magFieldUt {
@@ -420,7 +664,6 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     }
 
     private func handleDeviceMotion(_ dm: CMDeviceMotion) {
-        let yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
         let gx = dm.gravity.x
         let gy = dm.gravity.y
         let gz = dm.gravity.z
@@ -430,21 +673,45 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         let rx = dm.rotationRate.x
         let ry = dm.rotationRate.y
         let rz = dm.rotationRate.z
-        let snap = MotionSnapshot(
-            yawRelDeg: yawRelDeg,
-            gravity: (x: gx, y: gy, z: gz),
-            accelG: [ax, ay, az],
-            gyroRadS: [rx, ry, rz],
-            magAccuracy: Int(dm.magneticField.accuracy.rawValue)
+        let calibratedMagUt = Self.calibratedMagneticFieldMagnitudeUt(
+            accuracy: dm.magneticField.accuracy,
+            x: dm.magneticField.field.x,
+            y: dm.magneticField.field.y,
+            z: dm.magneticField.field.z
         )
         let linAz = Self.verticalLinearAccelG(
             userAccel: (x: dm.userAcceleration.x, y: dm.userAcceleration.y, z: dm.userAcceleration.z),
             gravity: (x: gx, y: gy, z: gz)
         )
         let ts = dm.timestamp
+        let epochMs = Self.bootTimeToEpochMs(ts)
 
         motionLock.lock()
+        let driftRad = zaruTracker.update(
+            timestampMs: epochMs,
+            gx: rx,
+            gy: ry,
+            gz: rz,
+            gravity: (x: gx, y: gy, z: gz)
+        )
+        let yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw - driftRad)
+        let snap = MotionSnapshot(
+            timestampMs: epochMs,
+            yawRelDeg: yawRelDeg,
+            gravity: (x: gx, y: gy, z: gz),
+            accelG: [ax, ay, az],
+            gyroRadS: [rx, ry, rz],
+            magAccuracy: Int(dm.magneticField.accuracy.rawValue),
+            calibratedMagFieldUt: calibratedMagUt
+        )
         latestMotionSnapshot = snap
+        motionRing.append(
+            MotionRingSample(
+                timestampMs: epochMs,
+                yawRelDeg: yawRelDeg,
+                gravity: (x: gx, y: gy, z: gz)
+            )
+        )
         if recordImuChunks && pendingImuChunks.count < Self.maxImuChunksPerFlush {
             let dtMs: Double
             if let prev = lastImuTimestampS {
@@ -604,6 +871,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
         motionLock.lock()
         let motionSnap = latestMotionSnapshot
+        let zaruDriftRad = zaruTracker.cumulativeDriftRad
         let imuChunks = pendingImuChunks
         pendingImuChunks.removeAll(keepingCapacity: true)
         motionLock.unlock()
@@ -634,7 +902,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 gyroRadS = motionSnap.gyroRadS
                 magAccuracy = motionSnap.magAccuracy
             } else if let dm = motionManager.deviceMotion {
-                yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
+                yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw - zaruDriftRad)
                 gravityG = [dm.gravity.x, dm.gravity.y, dm.gravity.z]
                 accelG = [
                     dm.gravity.x + dm.userAcceleration.x,
