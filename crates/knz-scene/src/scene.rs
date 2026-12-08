@@ -1281,7 +1281,8 @@ impl Scene {
     fn ground_look(&self) -> Option<(f32, f32, f32)> {
         let floors = &self.assets.floors;
         let base = if self.theme.dark_remap > 0.5 { GROUND_RECEDE_DARK } else { GROUND_RECEDE_LIGHT };
-        let Some(street) = self.assets.street_floor() else { return Some((0.0, 1.0, base)) };
+        // A basement-only station has no street storey: every storey is below ground.
+        let street = self.assets.street_floor()?;
         let ordinal = floors[street].ordinal;
         // Below street level the streetscape would bury the active basement,
         // whatever else the cutaway shows.

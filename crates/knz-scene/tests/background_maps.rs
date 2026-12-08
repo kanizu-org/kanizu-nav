@@ -337,6 +337,18 @@ fn a_basement_on_its_own_is_never_covered_by_the_street() {
     assert!(drawn(F1, CutawayMode::SingleFloor));
     assert!(drawn(F2, CutawayMode::SingleFloor));
     assert!(drawn(F1, CutawayMode::Stack));
+
+    // A basement-only station: every storey below ground, so no street to draw.
+    let mut sunk = SceneAssets::from_package(&station(&with_ground()), &SceneOptions::default()).expect("scene assets");
+    let deepest = sunk.floors.iter().map(|f| f.ordinal).max().expect("floors") + 1;
+    sunk.floors.iter_mut().for_each(|f| f.ordinal -= deepest);
+    let sunk = Arc::new(sunk);
+    assert!(sunk.street_floor().is_none() && !sunk.ground_meshes.is_empty());
+    for floor in 0..sunk.floors.len() {
+        for cutaway in [CutawayMode::SingleFloor, CutawayMode::Stack] {
+            assert!(ground_items(&sunk, &scene(&sunk, ViewMode::Oblique3d, floor, cutaway).snapshot()).is_empty(), "storey {floor} {cutaway:?}");
+        }
+    }
 }
 
 #[test]
