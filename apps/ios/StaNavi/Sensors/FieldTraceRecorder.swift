@@ -245,6 +245,8 @@ final class FieldTraceRecorder: FieldTraceRecording {
             "device_model": deviceModel,
             "app_version": appVersion,
             "live_sensors_active": liveSensorsActive,
+            "imu_accel_convention": "coremotion_neg_proper",
+            "imu_lin_az_sign": "up_positive",
             "started_unix_ms": startedUnix,
             "started_monotonic_ms": startedMono,
         ]

@@ -165,8 +165,12 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
     // MARK: - Pure sensor physics helpers (unit-tested)
 
-    /// Gravity-projected vertical user acceleration in g's (`-(userAccel · gravity_unit)`),
-    /// positive upward because CoreMotion's `gravity` vector points downward.
+    /// Gravity-projected upward kinematic acceleration in g's (`+(userAccel · gravity_unit)`).
+    ///
+    /// CoreMotion's raw accelerometer measures `-f = -(a_kin - g)` (flat face-up reads `z = -1`)
+    /// and `gravity` points downward (`z = -1` face-up), so `userAcceleration = raw - gravity = -a_kin`.
+    /// Lifting the phone face-up gives `userAcceleration.z < 0`, so `+(userAccel · gravity_unit)`
+    /// yields upward-positive acceleration matching Android's `lin_az_g`.
     static func verticalLinearAccelG(
         userAccel: (x: Double, y: Double, z: Double),
         gravity: (x: Double, y: Double, z: Double)
@@ -174,8 +178,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         let mag = sqrt(gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z)
         guard mag.isFinite, mag > 1e-6 else { return 0.0 }
         let dot = (userAccel.x * gravity.x + userAccel.y * gravity.y + userAccel.z * gravity.z) / mag
-        let up = -dot
-        return up.isFinite ? up : 0.0
+        return dot.isFinite ? dot : 0.0
     }
 
     /// Converts CoreMotion `CMAttitude.yaw` (CCW radians around +Z) to clockwise degrees in `[0, 360)`.
@@ -442,7 +445,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
         motionLock.lock()
         latestMotionSnapshot = snap
-        if recordImuChunks {
+        if recordImuChunks && pendingImuChunks.count < Self.maxImuChunksPerFlush {
             let dtMs: Double
             if let prev = lastImuTimestampS {
                 dtMs = max(0.0, (ts - prev) * 1000.0)
@@ -450,9 +453,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 dtMs = 0.0
             }
             lastImuTimestampS = ts
-            if pendingImuChunks.count < Self.maxImuChunksPerFlush {
-                pendingImuChunks.append([dtMs, ax, ay, az, rx, ry, rz, linAz])
-            }
+            pendingImuChunks.append([dtMs, ax, ay, az, rx, ry, rz, linAz])
         }
         motionLock.unlock()
     }

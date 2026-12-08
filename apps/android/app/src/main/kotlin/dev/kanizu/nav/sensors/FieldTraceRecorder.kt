@@ -220,6 +220,8 @@ class FieldTraceRecorder(
                 put("device_model", deviceModel)
                 put("app_version", appVersion)
                 put("live_sensors_active", liveSensorsActive)
+                put("imu_accel_convention", "android_proper")
+                put("imu_lin_az_sign", "up_positive")
                 put("started_unix_ms", startedUnix)
                 put("started_monotonic_ms", startedMono)
             },

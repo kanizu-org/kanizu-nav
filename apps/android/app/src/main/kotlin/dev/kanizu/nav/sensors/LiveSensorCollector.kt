@@ -295,11 +295,11 @@ class LiveSensorCollector(
                     val ayG = event.values[1].toDouble() / GRAVITY_MPS2
                     val azG = event.values[2].toDouble() / GRAVITY_MPS2
                     latestAccelG = listOf(axG, ayG, azG)
-                    val dtMs = lastImuEventNs?.let { prev ->
-                        ((event.timestamp - prev).coerceAtLeast(0L)) / 1_000_000.0
-                    } ?: 0.0
-                    lastImuEventNs = event.timestamp
                     if (pendingImuChunks.size < MAX_IMU_CHUNKS_PER_FLUSH) {
+                        val dtMs = lastImuEventNs?.let { prev ->
+                            ((event.timestamp - prev).coerceAtLeast(0L)) / 1_000_000.0
+                        } ?: 0.0
+                        lastImuEventNs = event.timestamp
                         val gyro = latestGyroRadS
                         val gx = gyro?.getOrElse(0) { 0.0 } ?: 0.0
                         val gy = gyro?.getOrElse(1) { 0.0 } ?: 0.0

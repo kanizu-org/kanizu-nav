@@ -476,6 +476,8 @@ class FieldTraceRecorderTest {
         val parsed = file.readLines().map { Json.parseToJsonElement(it).jsonObject }
         assertEquals(6, parsed.size)
         assertEquals("knz-field-trace-v2", parsed[0]["schema"]!!.jsonPrimitive.content)
+        assertEquals("android_proper", parsed[0]["imu_accel_convention"]!!.jsonPrimitive.content)
+        assertEquals("up_positive", parsed[0]["imu_lin_az_sign"]!!.jsonPrimitive.content)
 
         val fix = parsed[1]
         assertEquals("user_fix", fix["type"]!!.jsonPrimitive.content)

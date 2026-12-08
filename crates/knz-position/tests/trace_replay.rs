@@ -62,7 +62,7 @@ fn parses_v1_and_v2_and_tolerates_truncated_tail() {
     let report = replay::replay_trace(&pkg, &v1_trace, &[]);
     assert_eq!(report.metadata.schema, "knz-field-trace-v1");
     assert_eq!(report.metadata.malformed_lines, 1, "truncated trailing line must be ignored cleanly");
-    assert!(report.metadata.seeded_from_v1_snapshot);
+    assert!(report.metadata.seeded_from_initial_snapshot);
     assert_eq!(report.metadata.baro_replayed, 1);
     assert_eq!(report.metadata.gt_checkpoints, 1);
     assert_eq!(report.gate1_floor_accuracy.status, replay::GateStatus::Pass);
@@ -243,7 +243,7 @@ fn replays_v2_user_fix_sensors_and_scores_all_four_gates() {
     assert_eq!(report.metadata.baro_replayed, 2);
     assert_eq!(report.metadata.imu_chunks_seen, 2);
     assert_eq!(report.metadata.gt_checkpoints, 4);
-    assert!(!report.metadata.seeded_from_v1_snapshot);
+    assert!(!report.metadata.seeded_from_initial_snapshot);
 
     // Gate 2: intervals 1 -> 2 (floor A) and 3 -> 4 (floor B) had 0 false flips.
     assert_eq!(report.gate2_false_flips.same_floor_intervals, 2);
@@ -312,4 +312,108 @@ fn detects_false_floor_flip_and_high_horizontal_error() {
     assert_eq!(report.gate2_false_flips.status, replay::GateStatus::Fail);
     assert_eq!(report.gate3_horizontal_error.status, replay::GateStatus::Fail);
     assert!(!report.all_applicable_gates_passed);
+}
+
+#[test]
+fn seeds_v2_trace_from_initial_snapshot_when_recording_starts_after_pin() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let graph = pkg.graph();
+    let levels = pkg.levels();
+
+    let node_a: u32 = 0;
+    let level_a = graph.node_level(node_a);
+    let node_a_id = graph.node_id(node_a);
+    let xyz_a = graph.node_xyz(node_a);
+    let level_a_id = levels.get(level_a).level_id.clone();
+
+    let base_unix: i64 = 1_700_000_000_000;
+    // Reference engine pinned at node_a, then fed baro + step to get expected end coordinates.
+    let mask = GraphOverlayMask::new(graph);
+    let mut ref_engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let _ = ref_engine.pin_node(&mask, node_a, base_unix + 50);
+    let _ = ref_engine.on_barometer(&mask, knz_position::BaroSample { timestamp_ms: base_unix + 500, pressure_hpa: 1013.25 });
+    let est_after = ref_engine
+        .on_step(&mask, knz_position::PdrStep::simple(base_unix + 500, 0.7, 90.0, 15.0))
+        .expect("step after seed must produce estimate");
+
+    // v2 trace with ZERO `user_fix` events: opens with forced `engine_snapshot` carrying `node_id`,
+    // followed by an equal-timestamp baro+step flush and two GT marks.
+    let trace = [
+        json!({
+            "type": "header",
+            "schema": "knz-field-trace-v2",
+            "station_id": "synthetic-station",
+            "platform": "ios",
+            "imu_accel_convention": "coremotion_neg_proper",
+            "imu_lin_az_sign": "up_positive",
+            "started_unix_ms": base_unix,
+            "started_monotonic_ms": 1_000_i64
+        }),
+        json!({
+            "type": "engine_snapshot",
+            "unix_ms": base_unix + 50,
+            "monotonic_ms": 1_050_i64,
+            "elapsed_ms": 50,
+            "phase": "explore",
+            "floor_id": level_a_id,
+            "node_id": node_a_id,
+            "x_m": xyz_a[0],
+            "y_m": xyz_a[1],
+            "tier": "manual",
+            "floor_locked": true
+        }),
+        json!({
+            "type": "mark",
+            "unix_ms": base_unix + 100,
+            "monotonic_ms": 1_100_i64,
+            "elapsed_ms": 100,
+            "seq": 1,
+            "label": "start_cp",
+            "gt_node_id": node_a_id
+        }),
+        json!({
+            "type": "raw_sensors",
+            "unix_ms": base_unix + 600,
+            "monotonic_ms": 1_600_i64,
+            "elapsed_ms": 600,
+            "baro_batch": [
+                { "timestamp_ms": base_unix + 500, "pressure_hpa": 1013.25 }
+            ],
+            "steps_batch": [
+                {
+                    "timestamp_ms": base_unix + 500,
+                    "step_length_m": 0.7,
+                    "heading_deg": 90.0,
+                    "heading_accuracy_deg": 15.0
+                }
+            ]
+        }),
+        json!({
+            "type": "mark",
+            "unix_ms": base_unix + 700,
+            "monotonic_ms": 1_700_i64,
+            "elapsed_ms": 700,
+            "seq": 2,
+            "label": "after_step_cp",
+            "gt_floor_id": level_a_id,
+            "gt_x_m": est_after.xyz[0],
+            "gt_y_m": est_after.xyz[1]
+        }),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let report = replay::replay_trace(&pkg, &trace, &[]);
+    assert_eq!(report.metadata.schema, "knz-field-trace-v2");
+    assert_eq!(report.metadata.user_fix_events, 0);
+    assert!(report.metadata.seeded_from_initial_snapshot, "v2 trace without user_fix must seed from initial engine_snapshot");
+    assert_eq!(report.metadata.baro_replayed, 1);
+    assert_eq!(report.metadata.steps_replayed, 1);
+    assert!(report.metadata.replayed_estimates >= 3);
+    assert_eq!(report.gate1_floor_accuracy.status, replay::GateStatus::Pass);
+    assert_eq!(report.gate2_false_flips.status, replay::GateStatus::Pass);
+    assert_eq!(report.gate3_horizontal_error.status, replay::GateStatus::Pass);
+    assert!(report.all_applicable_gates_passed);
 }

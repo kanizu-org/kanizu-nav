@@ -74,7 +74,7 @@ pub struct TraceMetadata {
     pub marks: usize,
     pub gt_checkpoints: usize,
     pub replayed_estimates: usize,
-    pub seeded_from_v1_snapshot: bool,
+    pub seeded_from_initial_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -317,6 +317,9 @@ fn latest_estimate_at<'a>(timeline: &'a [ReplayedEstimate], elapsed_ms: i64) -> 
 
 /// Replays a `knz-field-trace-v1` or `knz-field-trace-v2` JSONL string through a real
 /// [`PositionEngine`] on `pkg` and returns the structured [`ReplayReport`].
+///
+/// Note: replay runs with an empty `GraphOverlayMask::new(pkg.graph())`, so live out-of-service
+/// asset closures active during a walk may differ from offline replay.
 pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[GtCheckpoint]) -> ReplayReport {
     let mut meta = TraceMetadata::default();
     let mut records: Vec<TraceRecord> = Vec::new();
@@ -488,21 +491,15 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
                     Step(PdrStep),
                     Radio(RadioObservation),
                 }
-                let mut inputs: Vec<(i64, SensorInput)> = Vec::new();
+                // Match `knz-ffi` equal-timestamp ordering: baro (0) -> steps (1) -> radio (2).
+                let mut inputs: Vec<(i64, u8, SensorInput)> = Vec::new();
 
-                if let Some(steps) = rec.raw.get("steps_batch").and_then(Value::as_array) {
-                    for s in steps {
-                        if let Ok(step) = serde_json::from_value::<PdrStep>(s.clone()) {
-                            inputs.push((step.timestamp_ms, SensorInput::Step(step)));
-                        }
-                    }
-                }
                 let mut had_baro_batch = false;
                 if let Some(baros) = rec.raw.get("baro_batch").and_then(Value::as_array) {
                     for b in baros {
                         if let Ok(sample) = serde_json::from_value::<BaroSample>(b.clone()) {
                             had_baro_batch = true;
-                            inputs.push((sample.timestamp_ms, SensorInput::Baro(sample)));
+                            inputs.push((sample.timestamp_ms, 0, SensorInput::Baro(sample)));
                         }
                     }
                 }
@@ -510,26 +507,33 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
                 if !had_baro_batch {
                     if let Some(kpa) = rec.raw.get("baro_kpa").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0) {
                         let changed = last_v1_baro_kpa.is_none_or(|prev| (prev - kpa).abs() > 1e-6);
-                        let due = (rec.elapsed_ms - last_v1_baro_elapsed) >= 1_000;
+                        let due = rec.elapsed_ms.saturating_sub(last_v1_baro_elapsed) >= 1_000;
                         if changed || due {
                             let ts = effective_ts(rec, tl.last_engine_ts);
-                            inputs.push((ts, SensorInput::Baro(BaroSample { timestamp_ms: ts, pressure_hpa: (kpa * 10.0) as f32 })));
+                            inputs.push((ts, 0, SensorInput::Baro(BaroSample { timestamp_ms: ts, pressure_hpa: (kpa * 10.0) as f32 })));
                             last_v1_baro_kpa = Some(kpa);
                             last_v1_baro_elapsed = rec.elapsed_ms;
+                        }
+                    }
+                }
+                if let Some(steps) = rec.raw.get("steps_batch").and_then(Value::as_array) {
+                    for s in steps {
+                        if let Ok(step) = serde_json::from_value::<PdrStep>(s.clone()) {
+                            inputs.push((step.timestamp_ms, 1, SensorInput::Step(step)));
                         }
                     }
                 }
                 if let Some(radios) = rec.raw.get("radio_batch").and_then(Value::as_array) {
                     for r in radios {
                         if let Ok(obs) = serde_json::from_value::<RadioObservation>(r.clone()) {
-                            inputs.push((obs.timestamp_ms, SensorInput::Radio(obs)));
+                            inputs.push((obs.timestamp_ms, 2, SensorInput::Radio(obs)));
                         }
                     }
                 }
 
-                // Stable chronological order within the flush batch.
-                inputs.sort_by_key(|(ts, _)| *ts);
-                for (_, input) in inputs {
+                // Stable chronological order within the flush batch (baro -> steps -> radio on ties).
+                inputs.sort_by_key(|(ts, rank, _)| (*ts, *rank));
+                for (_, _, input) in inputs {
                     let est = match input {
                         SensorInput::Baro(b) => {
                             meta.baro_replayed += 1;
@@ -584,17 +588,26 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
                 let x_m = rec.raw.get("x_m").and_then(Value::as_f64).filter(|v| v.is_finite());
                 let y_m = rec.raw.get("y_m").and_then(Value::as_f64).filter(|v| v.is_finite());
 
-                // For v1 traces (which did not record `user_fix`), seed once from the first valid
-                // snapshot if the engine has not been initialized yet.
-                if meta.schema == "knz-field-trace-v1" && engine.estimate().is_none() {
-                    if let (Some(fid), Some(x), Some(y)) = (floor_id.as_deref(), x_m, y_m) {
-                        if let Some(level) = pkg.levels().index_of(fid) {
-                            let ts = effective_ts(rec, tl.last_engine_ts);
-                            if let Ok(est) = engine.pin_point(&mask, [x as f32, y as f32], level, ts) {
-                                meta.seeded_from_v1_snapshot = true;
-                                tl.push(rec.elapsed_ms, est);
-                            }
-                        }
+                // Seed once from the first valid `engine_snapshot` when recording started after an
+                // existing pin (no preceding `user_fix` on v2, or v1 traces without `user_fix`).
+                // Prefer `pin_node` via snapshot `node_id`, falling back to `pin_point`.
+                if meta.user_fix_events == 0 && engine.estimate().is_none() {
+                    let ts = effective_ts(rec, tl.last_engine_ts);
+                    let seeded_est = rec
+                        .raw
+                        .get("node_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .and_then(|ext| pkg.graph().node_index(ext))
+                        .map(|node_idx| engine.pin_node(&mask, node_idx, ts))
+                        .or_else(|| {
+                            let (Some(fid), Some(x), Some(y)) = (floor_id.as_deref(), x_m, y_m) else { return None };
+                            let level = pkg.levels().index_of(fid)?;
+                            engine.pin_point(&mask, [x as f32, y as f32], level, ts).ok()
+                        });
+                    if let Some(est) = seeded_est {
+                        meta.seeded_from_initial_snapshot = true;
+                        tl.push(rec.elapsed_ms, est);
                     }
                 }
 
@@ -820,13 +833,23 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
         }
         transitions_total += 1;
         let window_end = b.elapsed_ms.saturating_add(TRANSITION_LOOKAHEAD_MS);
-        let first_lock = timeline
+        // Start searching after the last tick still on departure floor `fa` (up to arrival `b`),
+        // so an earlier transient flip near `a` cannot be misread as the genuine transition lock.
+        let search_after_ms = timeline
             .iter()
-            .find(|t| t.elapsed_ms >= a.elapsed_ms && t.elapsed_ms <= window_end && same_floor(pkg, fb, &t.estimate.level_id) && t.estimate.floor_locked)
-            .or_else(|| timeline.iter().find(|t| t.elapsed_ms >= a.elapsed_ms && t.elapsed_ms <= window_end && same_floor(pkg, fb, &t.estimate.level_id)));
+            .filter(|t| t.elapsed_ms >= a.elapsed_ms && t.elapsed_ms <= b.elapsed_ms && same_floor(pkg, fa, &t.estimate.level_id))
+            .map(|t| t.elapsed_ms)
+            .last()
+            .unwrap_or(a.elapsed_ms);
+        let first_lock = timeline.iter().find(|t| {
+            t.elapsed_ms > search_after_ms
+                && t.elapsed_ms <= window_end
+                && same_floor(pkg, fb, &t.estimate.level_id)
+                && t.estimate.floor_locked
+        });
         match first_lock {
             Some(tick) => {
-                let lat_ms = (tick.elapsed_ms - b.elapsed_ms).max(0);
+                let lat_ms = tick.elapsed_ms.saturating_sub(b.elapsed_ms).max(0);
                 latencies_s.push(lat_ms as f64 / 1000.0);
             }
             None => missed_transitions += 1,

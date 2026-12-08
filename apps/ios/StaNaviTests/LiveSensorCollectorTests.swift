@@ -461,19 +461,19 @@ final class TripRecorderTests: XCTestCase {
     }
 
     func testVerticalLinearAccelProjectsUpwardAcrossOrientations() {
-        // Flat face-up: CoreMotion gravity points (0, 0, -1); upward accel is (0, 0, +0.1) -> +0.1 g.
+        // Flat face-up: CoreMotion gravity points (0, 0, -1); lifting upward gives userAcceleration = -a_kin = (0, 0, -0.5) -> +0.5 g.
         let flatUp = LiveSensorCollector.verticalLinearAccelG(
-            userAccel: (x: 0.0, y: 0.0, z: 0.1),
+            userAccel: (x: 0.0, y: 0.0, z: -0.5),
             gravity: (x: 0.0, y: 0.0, z: -1.0)
         )
-        XCTAssertEqual(flatUp, 0.1, accuracy: 1e-5)
+        XCTAssertEqual(flatUp, 0.5, accuracy: 1e-5)
 
-        // Upside-down: CoreMotion gravity points (0, 0, +1); upward accel in body frame is (0, 0, -0.1) -> +0.1 g.
+        // Upside-down: CoreMotion gravity points (0, 0, +1); lifting upward gives userAcceleration = -a_kin = (0, 0, +0.5) -> +0.5 g.
         let invertedUp = LiveSensorCollector.verticalLinearAccelG(
-            userAccel: (x: 0.0, y: 0.0, z: -0.1),
+            userAccel: (x: 0.0, y: 0.0, z: 0.5),
             gravity: (x: 0.0, y: 0.0, z: 1.0)
         )
-        XCTAssertEqual(invertedUp, 0.1, accuracy: 1e-5)
+        XCTAssertEqual(invertedUp, 0.5, accuracy: 1e-5)
 
         // Zero gravity returns 0 cleanly without NaN.
         let zeroG = LiveSensorCollector.verticalLinearAccelG(

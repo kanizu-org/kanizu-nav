@@ -377,6 +377,8 @@ final class FieldTraceRecorderTests: XCTestCase {
         }
 
         XCTAssertEqual(parsed[0]["schema"] as? String, "knz-field-trace-v2")
+        XCTAssertEqual(parsed[0]["imu_accel_convention"] as? String, "coremotion_neg_proper")
+        XCTAssertEqual(parsed[0]["imu_lin_az_sign"] as? String, "up_positive")
         XCTAssertEqual(parsed[1]["type"] as? String, "user_fix")
         XCTAssertEqual(parsed[1]["kind"] as? String, "pin")
 
