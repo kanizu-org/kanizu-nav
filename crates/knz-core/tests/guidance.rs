@@ -54,11 +54,11 @@ fn step_free_trip_to_a_platform_reads_as_a_handful_of_decisions() {
         [
             ("西口から出発", "Start from the West Entrance"),
             ("エレベーター方面へ40m進む", "Walk 40 m toward the elevator"),
-            ("左に曲がり、エレベーターまで25m進む", "Turn left and walk 25 m to the elevator"),
+            ("左に曲がり、エレベーターまで25m進む", "Turn left toward the elevator (25 m)"),
             ("エレベーターで2Fへ上がる", "Take the elevator up to 2F"),
-            ("Uターンして、中央改札まで25m進む", "Make a U-turn and walk 25 m to the Central Gate"),
+            ("Uターンして、中央改札まで25m進む", "Make a U-turn toward the Central Gate (25 m)"),
             ("中央改札を通る", "Pass through the Central Gate"),
-            ("そのまま1番線ホームまで12m進む", "Continue 12 m to Platform 1"),
+            ("そのまま1番線ホームまで12m進む", "Continue to Platform 1 (12 m)"),
             ("1番線ホームに到着", "Arrive at Platform 1"),
         ]
     );
@@ -114,14 +114,14 @@ fn stairs_escalators_and_exits() {
     // Stairs up, doubling back at the top.
     let up = guide(&pkg, &request(&pkg, 100, 201, Profile::Shortest), &labels);
     assert_eq!(maneuvers(&up), [Maneuver::Start, Maneuver::Continue, Maneuver::TakeStairs, Maneuver::UTurn, Maneuver::Arrive]);
-    assert_eq!(text(&up)[1], ("階段まで25m進む", "Walk 25 m to the stairs"));
+    assert_eq!(text(&up)[1], ("階段まで25m進む", "Head toward the stairs (25 m)"));
     assert_eq!(text(&up)[2], ("階段で2Fへ上がる", "Take the stairs up to 2F"));
     assert_eq!(text(&up)[3], ("Uターンして、目的地まで15m進む", "Make a U-turn and walk 15 m to your destination"));
     assert_eq!(text(&up)[4], ("目的地に到着", "Arrive at your destination"));
     let stairs = &up.steps[2];
     assert!(!stairs.step_free && !up.summary.step_free);
     assert_eq!(stairs.asset_id.as_deref(), Some("stairs-north"));
-    assert!(stairs.detail.is_none());
+    assert_eq!(stairs.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("約30段", "~30 steps")));
     // The mid-landing is part of the drawn line and of the walked distance.
     assert_eq!(stairs.point_range.1 - stairs.point_range.0, 2);
     assert!((stairs.distance_m - 2.0 * 31.25f64.sqrt()).abs() < 0.01);
@@ -231,7 +231,7 @@ fn slight_turns_u_turns_ramps_and_walkways() {
     assert_eq!(lines[1], ("スロープ方面へ30m進む", "Walk 30 m toward the ramp"));
     assert_eq!(lines[2], ("斜め左に進み、スロープ方面へ30m進む", "Bear left and walk 30 m toward the ramp"));
     assert_eq!(lines[3], ("斜め右に進み、スロープ方面へ30m進む", "Bear right and walk 30 m toward the ramp"));
-    assert_eq!(lines[4], ("Uターンして、スロープまで30m進む", "Make a U-turn and walk 30 m to the ramp"));
+    assert_eq!(lines[4], ("Uターンして、スロープまで30m進む", "Make a U-turn toward the ramp (30 m)"));
     assert_eq!(lines[5], ("スロープを進む", "Take the ramp"));
     assert_eq!(lines[6], ("動く歩道に乗る", "Ride the moving walkway"));
     assert_eq!(lines[7], ("スロープで2Fへ上がる", "Take the ramp up to 2F"));
@@ -438,4 +438,207 @@ fn off_route_fix_snaps_to_a_node_and_replans() {
     tracker.reset();
     let guided = session.guide(&replanned, &Labels::default());
     assert_eq!(tracker.update(&guided, levels, fix(80.0, 0.0, Some(f1))).state, TrackState::OnRoute);
+}
+
+fn graph_pkg(g: &GraphAuthor) -> std::sync::Arc<LoadedPackage> {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    open(&fixture)
+}
+
+#[test]
+fn transfer_gate_between_paid_zones_classifies_named_unnamed_ic_only_and_double_hop() {
+    let mut g = GraphAuthor::new();
+    // 1 --(zone-a)--> 2 ==(named transfer gate)==> 3 --(zone-b)--> 4
+    // 4 ==(unnamed transfer gate, ic_only)==> 5 --(zone-c)--> 6
+    // 6 ==(double-hop gate: 6->7->8)==> 8 --(zone-d)--> 9
+    for (id, x, kind) in [
+        (1, 0.0, "walk"),
+        (2, 15.0, "gate"),
+        (3, 17.0, "gate"),
+        (4, 32.0, "gate"),
+        (5, 34.0, "gate"),
+        (6, 50.0, "gate"),
+        (7, 51.0, "gate"),
+        (8, 52.0, "gate"),
+        (9, 68.0, "walk"),
+    ] {
+        g.node(id, x, 0.0, LEVEL_1F, kind);
+    }
+    g.edge(1, 2, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-xfer-named", "name": { "ja": "連絡改札", "en": "Link Gate" } }));
+    g.edge(3, 4, json!({ "fare_zone_id": "zone-b" }));
+    g.edge(4, 5, json!({ "fare_gate": true, "asset_id": "gate-xfer-ic", "ic_only": true }));
+    g.edge(5, 6, json!({ "fare_zone_id": "zone-c" }));
+    g.edge(6, 7, json!({ "fare_gate": true, "asset_id": "gate-xfer-dbl-1" }));
+    g.edge(7, 8, json!({ "fare_gate": true, "asset_id": "gate-xfer-dbl-2" }));
+    g.edge(8, 9, json!({ "fare_zone_id": "zone-d" }));
+
+    let pkg = graph_pkg(&g);
+
+    // 1. Named transfer gate (zone-a -> zone-b)
+    let named = guide(&pkg, &request(&pkg, 1, 4, Profile::Fastest), &Labels::default());
+    let g1 = named.steps.iter().find(|s| s.maneuver == Maneuver::PassTicketGate).expect("named transfer gate");
+    assert_eq!(g1.gate_direction, Some(GateDirection::Transfer));
+    assert!(!g1.ic_only);
+    assert_eq!((g1.instruction.ja.as_str(), g1.instruction.en.as_str()), ("連絡改札を通る", "Pass through Link Gate"));
+    assert_eq!(g1.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("路線間の乗り換え改札です", "Transfer gate between lines")));
+    let wire = serde_json::to_value(&named).unwrap();
+    let wire_gate = wire["steps"].as_array().unwrap().iter().find(|s| s["maneuver"] == "pass_ticket_gate").unwrap();
+    assert_eq!(wire_gate["gate_direction"], "transfer");
+
+    // 2. Unnamed IC-only transfer gate (zone-b -> zone-c)
+    let unnamed = guide(&pkg, &request(&pkg, 3, 6, Profile::Fastest), &Labels::default());
+    let g2 = unnamed.steps.iter().find(|s| s.maneuver == Maneuver::PassTicketGate).expect("unnamed transfer gate");
+    assert_eq!(g2.gate_direction, Some(GateDirection::Transfer));
+    assert!(g2.ic_only);
+    assert_eq!((g2.instruction.ja.as_str(), g2.instruction.en.as_str()), ("乗り換え改札を通る", "Pass through the transfer gate"));
+    assert_eq!(g2.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("ICカード専用の乗り換え改札です", "IC-card-only transfer gate")));
+    // Preceding walk also names the unnamed transfer gate cleanly.
+    assert_eq!(
+        (unnamed.steps[1].instruction.ja.as_str(), unnamed.steps[1].instruction.en.as_str()),
+        ("乗り換え改札まで15m進む", "Head toward the transfer gate (15 m)")
+    );
+
+    // 3. Consecutive double-hop transfer gate (zone-c -> zone-d) classifies both hops as Transfer
+    let dbl = guide(&pkg, &request(&pkg, 5, 9, Profile::Fastest), &Labels::default());
+    let dbl_gates: Vec<_> = dbl.steps.iter().filter(|s| s.maneuver == Maneuver::PassTicketGate).collect();
+    assert_eq!(dbl_gates.len(), 2);
+    assert!(dbl_gates.iter().all(|s| s.gate_direction == Some(GateDirection::Transfer)));
+}
+
+#[test]
+fn out_of_gate_transfer_hints_only_for_distinct_paid_zones_across_unpaid_concourse() {
+    let mut g = GraphAuthor::new();
+    // 1 --(zone-a)--> 2 ==(exit gate A)==> 3 --(unpaid)--> 4 ==(enter gate B)==> 5 --(zone-b)--> 6
+    // Also branch from 3 --(unpaid)--> 7 ==(enter gate A2)==> 8 --(zone-a)--> 9 (same-zone re-entry)
+    // Also branch from 1 --(zone-a)--> 10 ==(ic_only exit gate)==> 11 --(unpaid)--> 4
+    for (id, x, y, kind) in [
+        (1, 0.0, 0.0, "walk"),
+        (2, 15.0, 0.0, "gate"),
+        (3, 17.0, 0.0, "gate"),
+        (4, 35.0, 0.0, "gate"),
+        (5, 37.0, 0.0, "gate"),
+        (6, 55.0, 0.0, "walk"),
+        (7, 17.0, 20.0, "gate"),
+        (8, 17.0, 22.0, "gate"),
+        (9, 17.0, 40.0, "walk"),
+        (10, 15.0, -10.0, "gate"),
+        (11, 17.0, -10.0, "gate"),
+    ] {
+        g.node(id, x, y, LEVEL_1F, kind);
+    }
+    g.edge(1, 2, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-a-exit" }));
+    g.edge(3, 4, json!({}));
+    g.edge(4, 5, json!({ "fare_gate": true, "asset_id": "gate-b-enter" }));
+    g.edge(5, 6, json!({ "fare_zone_id": "zone-b" }));
+    g.edge(3, 7, json!({}));
+    g.edge(7, 8, json!({ "fare_gate": true, "asset_id": "gate-a-reenter" }));
+    g.edge(8, 9, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(1, 10, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(10, 11, json!({ "fare_gate": true, "asset_id": "gate-a-ic-exit", "ic_only": true }));
+    g.edge(11, 4, json!({}));
+
+    let pkg = graph_pkg(&g);
+
+    // 1. Out-of-gate transfer (zone-a -> unpaid -> zone-b): Exit gate carries the hint; Enter gate stays normal.
+    let xfer = guide(&pkg, &request(&pkg, 1, 6, Profile::Fastest), &Labels::default());
+    let gates: Vec<_> = xfer.steps.iter().filter(|s| s.maneuver == Maneuver::PassTicketGate).collect();
+    assert_eq!(gates.len(), 2);
+    assert_eq!(gates[0].gate_direction, Some(GateDirection::Exit));
+    assert_eq!(
+        gates[0].detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+        Some(("改札外乗り換えのため一度出場します", "Out-of-gate transfer — exit here and re-enter at the next line's gate"))
+    );
+    assert_eq!(gates[1].gate_direction, Some(GateDirection::Enter));
+    assert_eq!(gates[1].detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札内へ入場", "Enter the paid area")));
+
+    // 2. IC-only Exit gate in an out-of-gate transfer combines both notices.
+    let mut session = fresh_session(&pkg);
+    session.block_asset("gate-a-exit").unwrap();
+    let route = expect_route(session.route(&request(&pkg, 1, 6, Profile::Fastest), NOW_MS).unwrap());
+    let ic_xfer = session.guide(&route, &Labels::default());
+    let ic_exit = ic_xfer.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-a-ic-exit")).expect("ic exit gate");
+    assert_eq!(ic_exit.gate_direction, Some(GateDirection::Exit));
+    assert!(ic_exit.ic_only);
+    assert_eq!(
+        ic_exit.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+        Some(("ICカード専用・改札外乗り換えのため一度出場します", "IC cards only · out-of-gate transfer — exit and re-enter at the next gate",))
+    );
+
+    // 3. Same-zone re-entry (zone-a -> unpaid -> zone-a): MUST NOT trigger out-of-gate transfer hint.
+    let mut req_same = request(&pkg, 1, 9, Profile::Fastest);
+    req_same.fare_policy = knz_core::routing::FarePolicy::Ignore;
+    let same_zone = guide(&pkg, &req_same, &Labels::default());
+    let same_exit = same_zone.steps.iter().find(|s| s.gate_direction == Some(GateDirection::Exit)).expect("exit gate");
+    assert_eq!(same_exit.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札外へ出場", "Exit the paid area")));
+
+    // 4. Normal terminal exit (zone-a -> unpaid, no subsequent Enter): MUST NOT trigger hint.
+    let terminal = guide(&pkg, &request(&pkg, 1, 4, Profile::Fastest), &Labels::default());
+    let term_exit = terminal.steps.iter().find(|s| s.gate_direction == Some(GateDirection::Exit)).expect("exit gate");
+    assert_eq!(term_exit.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札外へ出場", "Exit the paid area")));
+}
+
+#[test]
+fn post_gate_short_hop_lookahead_and_stair_riser_counts() {
+    const LEVEL_MEZZ: (&str, f64) = ("level-2f", 3.3);
+    let mut g = GraphAuthor::new();
+    // Case A: Gate followed by 6 m walk (<= 10 m) into stairs (dz = 3.3 m -> 20 steps).
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 12.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 14.0, 0.0, LEVEL_1F, "gate");
+    g.node(4, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(5, 26.0, 0.0, LEVEL_MEZZ, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-short" }));
+    g.edge(3, 4, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(4, 5, json!({ "connector": "stairs", "step_free": false, "asset_id": "stairs-20", "fare_zone_id": "zone-a" }));
+
+    // Case B: Gate immediately followed by escalator (0 m walk) -> lookahead triggers.
+    g.node(11, 0.0, 30.0, LEVEL_1F, "walk");
+    g.node(12, 10.0, 30.0, LEVEL_1F, "gate");
+    g.node(13, 12.0, 30.0, LEVEL_1F, "gate");
+    g.node(14, 22.0, 30.0, LEVEL_MEZZ, "walk");
+    g.edge(11, 12, json!({}));
+    g.edge(12, 13, json!({ "fare_gate": true, "asset_id": "gate-zero" }));
+    g.edge(13, 14, json!({ "connector": "escalator", "step_free": false, "asset_id": "esc-zero", "fare_zone_id": "zone-a" }));
+
+    // Case C: Gate followed by 15 m walk (> 10 m) into stairs -> NO lookahead.
+    g.node(21, 0.0, 60.0, LEVEL_1F, "walk");
+    g.node(22, 10.0, 60.0, LEVEL_1F, "gate");
+    g.node(23, 12.0, 60.0, LEVEL_1F, "gate");
+    g.node(24, 27.0, 60.0, LEVEL_1F, "walk");
+    g.node(25, 33.0, 60.0, LEVEL_MEZZ, "walk");
+    g.edge(21, 22, json!({}));
+    g.edge(22, 23, json!({ "fare_gate": true, "asset_id": "gate-long" }));
+    g.edge(23, 24, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(24, 25, json!({ "connector": "stairs", "step_free": false, "asset_id": "stairs-long", "fare_zone_id": "zone-a" }));
+
+    let pkg = graph_pkg(&g);
+
+    // Case A: 6 m walk after gate -> lookahead appended + stairs show ~20 steps.
+    let short_hop = guide(&pkg, &request(&pkg, 1, 5, Profile::Shortest), &Labels::default());
+    let gate_a = short_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-short")).unwrap();
+    assert_eq!(
+        gate_a.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+        Some(("改札内へ入場・通過後すぐ階段（2Fへ）", "Enter the paid area · Then the stairs to 2F right past the gate"))
+    );
+    let stairs_a = short_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("stairs-20")).unwrap();
+    assert_eq!(stairs_a.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("約20段", "~20 steps")));
+
+    // Case B: 0 m walk after gate -> lookahead appended directly.
+    let zero_hop = guide(&pkg, &request(&pkg, 11, 14, Profile::Shortest), &Labels::default());
+    let gate_b = zero_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-zero")).unwrap();
+    assert_eq!(
+        gate_b.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+        Some(("改札内へ入場・通過後すぐエスカレーター（2Fへ）", "Enter the paid area · Then the escalator to 2F right past the gate"))
+    );
+
+    // Case C: 15 m walk after gate -> NO lookahead appended.
+    let long_hop = guide(&pkg, &request(&pkg, 21, 25, Profile::Shortest), &Labels::default());
+    let gate_c = long_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-long")).unwrap();
+    assert_eq!(gate_c.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札内へ入場", "Enter the paid area")));
 }

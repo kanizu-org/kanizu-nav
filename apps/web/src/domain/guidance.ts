@@ -55,7 +55,7 @@ export interface RouteStep {
   icOnly?: boolean;
   direction?: 'up' | 'down';
   uturn?: boolean;
-  gateDirection?: 'enter' | 'exit';
+  gateDirection?: 'enter' | 'exit' | 'transfer';
   turn?: Turn;
   outdoor?: boolean;
   /** POI id of the ILNM landmark anchored to this step, if any. */

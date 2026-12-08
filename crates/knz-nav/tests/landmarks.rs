@@ -332,9 +332,9 @@ fn fare_gate_banner_names_the_gate() {
     let pkg = open(&station(&g, Vec::new()));
     let guided = guide(&pkg, 1, 4, Profile::Fastest);
     let en: Vec<String> = demo_walk(&pkg, &guided, Locale::En).iter().map(|s| s.banner.primary.text.clone()).collect();
-    assert!(en.iter().any(|t| t == "Through Central Gate"), "{en:?}");
+    assert!(en.iter().any(|t| t == "Enter through Central Gate"), "{en:?}");
     let ja: Vec<String> = demo_walk(&pkg, &guided, Locale::Ja).iter().map(|s| s.banner.primary.text.clone()).collect();
-    assert!(ja.iter().any(|t| t == "中央改札を通る"), "{ja:?}");
+    assert!(ja.iter().any(|t| t == "中央改札から入場"), "{ja:?}");
 }
 
 /// Three parallel up escalators at x = -2, 0, 2, riding north from y = 0 to 12.
@@ -603,7 +603,7 @@ fn fare_gate_named_only_in_the_graph_still_shows_its_sign_name() {
     let pkg = open(&station(&g, Vec::new()));
     let guided = guide(&pkg, 1, 4, Profile::Fastest);
     let en = demo_walk(&pkg, &guided, Locale::En);
-    let gate = en.iter().find(|s| s.banner.primary.text == "Through Central Gate").expect("gate banner");
+    let gate = en.iter().find(|s| s.banner.primary.text == "Enter through Central Gate").expect("gate banner");
     assert_eq!(gate.banner.anchor_ja.as_deref(), Some("中央改札"));
     let ja = demo_walk(&pkg, &guided, Locale::Ja);
     assert!(ja.iter().all(|s| s.banner.anchor_ja.is_none()), "already in Japanese");
@@ -777,5 +777,99 @@ fn generic_poi_with_sign_code_shows_code_not_category_name_across_all_locales() 
         assert_eq!(banner.primary.text, expected, "locale {locale:?} must show sign code S4, not category_name");
         assert_eq!(banner.anchor_ja, None, "locale {locale:?} shows S4 directly so anchor_ja is omitted");
         assert_banner_rules(banner);
+    }
+}
+
+#[test]
+fn directional_gate_banners_distinguish_enter_exit_and_transfer_in_all_locales() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 22.0, 0.0, LEVEL_1F, "gate");
+    g.node(4, 50.0, 0.0, LEVEL_1F, "gate");
+    g.node(5, 52.0, 0.0, LEVEL_1F, "gate");
+    g.node(6, 80.0, 0.0, LEVEL_1F, "gate");
+    g.node(7, 82.0, 0.0, LEVEL_1F, "gate");
+    g.node(8, 100.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-enter" }));
+    g.edge(3, 4, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(4, 5, json!({ "fare_gate": true, "asset_id": "gate-xfer" }));
+    g.edge(5, 6, json!({ "fare_zone_id": "zone-b" }));
+    g.edge(6, 7, json!({ "fare_gate": true, "asset_id": "gate-exit" }));
+    g.edge(7, 8, json!({}));
+
+    let pkg = open(&station(&g, Vec::new()));
+    let enter_route = guide(&pkg, 1, 4, Profile::Fastest);
+    let transfer_route = guide(&pkg, 3, 6, Profile::Fastest);
+    let exit_route = guide(&pkg, 5, 8, Profile::Fastest);
+
+    for (locale, enter, transfer, exit) in [
+        (Locale::Ja, "改札から入場", "乗り換え改札を通る", "改札から出場"),
+        (Locale::En, "Enter through the gate", "Through the transfer gate", "Exit through the gate"),
+        (Locale::ZhHant, "從驗票閘門進站", "通過轉乘閘門", "從驗票閘門出站"),
+        (Locale::ZhHans, "从检票闸机进站", "通过换乘闸机", "从检票闸机出站"),
+        (Locale::Ko, "개찰구로 입장", "환승 개찰구 통과", "개찰구로 퇴장"),
+    ] {
+        for (route, expected) in [(&enter_route, enter), (&transfer_route, transfer), (&exit_route, exit)] {
+            let states = demo_walk(&pkg, route, locale);
+            for s in &states {
+                assert_banner_rules(&s.banner);
+            }
+            let primaries: Vec<&str> = states.iter().map(|s| s.banner.primary.text.as_str()).collect();
+            assert!(primaries.contains(&expected), "{locale:?} missing {expected:?} in {primaries:?}");
+        }
+    }
+}
+
+#[test]
+fn ic_only_gate_surfaces_warning_on_banner_and_prepare_cue_once() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 40.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 42.0, 0.0, LEVEL_1F, "gate");
+    g.node(4, 60.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-ic", "ic_only": true, "name": { "ja": "東改札", "en": "East Gate" } }));
+    g.edge(3, 4, json!({ "fare_zone_id": "zone-a" }));
+
+    let pkg = open(&station(&g, Vec::new()));
+    let guided = guide(&pkg, 1, 4, Profile::Fastest);
+    let gate_step = guided.steps.iter().position(|s| s.maneuver == Maneuver::PassTicketGate).expect("gate step") as u32;
+
+    for (locale, expected_warn, expected_spoken) in [
+        (Locale::Ja, "ICカード専用改札です", "東改札から入場。ICカード専用改札です"),
+        (Locale::En, "IC cards only", "Enter through East Gate. IC cards only"),
+        (Locale::ZhHant, "僅限IC卡閘門", "從東改札進站。僅限IC卡閘門"),
+        (Locale::ZhHans, "仅限IC卡闸机", "从東改札进站。仅限IC卡闸机"),
+        (Locale::Ko, "IC카드 전용 개찰구", "East Gate로 입장. IC카드 전용 개찰구"),
+    ] {
+        let states = demo_walk(&pkg, &guided, locale);
+        for s in &states {
+            assert_banner_rules(&s.banner);
+        }
+        // Cruise stage (> 25 m away) must NOT prematurely show the IC-only warning lookahead.
+        let cruise = states.iter().find(|s| matches!(s.phase, TripPhase::Guiding { maneuver, stage: knz_nav::ManeuverStage::Cruise } if maneuver == gate_step));
+        assert!(cruise.is_some(), "{locale:?} should have a Cruise state for the gate");
+        assert!(
+            cruise.unwrap().banner.lookahead.as_ref().is_none_or(|l| l.text.text != expected_warn),
+            "{locale:?} Cruise should not show IC-only warning yet"
+        );
+
+        // Prepare stage (~25 m away) surfaces the warning on the banner with Glyph::Warning.
+        let prepare_banner = states
+            .iter()
+            .find(|s| matches!(s.phase, TripPhase::Guiding { maneuver, stage: knz_nav::ManeuverStage::Prepare } if maneuver == gate_step))
+            .expect("prepare state");
+        let la = prepare_banner.banner.lookahead.as_ref().expect("IC-only banner lookahead");
+        assert_eq!(la.glyph, knz_nav::Glyph::Warning);
+        assert_eq!(la.text.text, expected_warn);
+
+        // Prepare cue emits ONCE with the combined spoken string and Alerts voice level.
+        let prep_cues: Vec<_> =
+            states.iter().flat_map(|s| s.cues.iter()).filter(|c| c.kind == knz_nav::CueKind::Prepare && c.step_index == Some(gate_step)).collect();
+        assert_eq!(prep_cues.len(), 1, "{locale:?} must emit exactly 1 Prepare cue without spamming");
+        assert_eq!(prep_cues[0].voice_level, knz_nav::VoiceLevel::Alerts);
+        assert_eq!(prep_cues[0].spoken.as_ref().map(|s| s.text.as_str()), Some(expected_spoken));
     }
 }

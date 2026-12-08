@@ -5,7 +5,7 @@
 //! [`Cue`] events, and a `Copy` [`NavView`] for the map camera bridge.
 
 use knz_core::guidance::tracker::{remaining_duration_s, Progress, RouteTracker, TrackerConfig};
-use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
+use knz_core::guidance::{GateDirection, GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
 use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalMode};
 use knz_core::package::l10n::CompactL10n;
 use knz_core::package::levels::{LevelIdx, Levels};
@@ -1754,8 +1754,19 @@ impl Trip {
             return;
         }
         self.prepared_steps[step_idx] = true;
-        let spoken = self.step_spoken(step_idx);
-        self.emit_cue(CueKind::Prepare, Some(step_idx as u32), None, Some(spoken), VoiceLevel::Full, Some(at_m + 2.0), now_ms);
+        let is_ic_only_gate = self.route.steps.get(step_idx).is_some_and(|s| s.maneuver == Maneuver::PassTicketGate && s.ic_only);
+        let mut spoken = self.step_spoken(step_idx);
+        if is_ic_only_gate {
+            let warn = self.phrase0(Phrase::IcOnlyGate);
+            let sep = match self.options.locale {
+                Locale::Ja | Locale::ZhHant | Locale::ZhHans => "。",
+                Locale::En | Locale::Ko => ". ",
+            };
+            spoken.text.push_str(sep);
+            spoken.text.push_str(&warn.text);
+        }
+        let voice_level = if is_ic_only_gate { VoiceLevel::Alerts } else { VoiceLevel::Full };
+        self.emit_cue(CueKind::Prepare, Some(step_idx as u32), None, Some(spoken), voice_level, Some(at_m + 2.0), now_ms);
     }
 
     fn emit_maneuver_imminent(&mut self, step_idx: usize, at_m: f64, now_ms: i64) {
@@ -2011,9 +2022,14 @@ impl Trip {
     fn anchor_steps(&self, step_index: usize) -> (Option<usize>, Option<usize>) {
         let last = self.route.steps.len().saturating_sub(1);
         match &self.state.phase {
-            TripPhase::Guiding { maneuver, .. } => {
+            TripPhase::Guiding { maneuver, stage } => {
                 let idx = self.guiding_step(*maneuver, step_index);
-                (Some(idx), self.route.steps.get(idx + 1..).and_then(|rest| rest.iter().position(is_decision_step)).map(|off| idx + 1 + off))
+                let ic_warn = self.route.steps.get(idx).is_some_and(|s| s.maneuver == Maneuver::PassTicketGate && s.ic_only)
+                    && matches!(stage, ManeuverStage::Prepare | ManeuverStage::Imminent);
+                let next = (!ic_warn)
+                    .then(|| self.route.steps.get(idx + 1..).and_then(|rest| rest.iter().position(is_decision_step)).map(|off| idx + 1 + off))
+                    .flatten();
+                (Some(idx), next)
             }
             // A warning names no landmark, so the map pins none.
             TripPhase::Transition { stage: RideStage::WrongStop, .. } => (None, None),
@@ -2188,7 +2204,7 @@ impl Trip {
             }
             TripPhase::Paused { .. } => (simple(Glyph::Continue, self.phrase0(Phrase::Paused), Tone::Route), 0.0),
             TripPhase::Ended => (simple(Glyph::Arrive, self.phrase0(Phrase::Ended), Tone::Route), 0.0),
-            TripPhase::Guiding { maneuver, .. } => {
+            TripPhase::Guiding { maneuver, stage } => {
                 let idx = self.guiding_step(*maneuver, step_index);
                 let step = &self.route.steps[idx];
                 let at_m = step_start_m(step);
@@ -2201,17 +2217,22 @@ impl Trip {
                     let leg = step_start_m(next_step) - at_m;
                     (leg > 0.0 && leg < self.config.chained_leg_m && next_step.maneuver != Maneuver::Arrive).then(|| step_glyph(next_step))
                 });
-                let lookahead = next_idx.and_then(|ni| {
-                    let next_step = &self.route.steps[ni];
-                    let leg = step_start_m(next_step) - at_m;
-                    let show = leg <= 15.0 || next_step.floor_change.is_some();
-                    // A maneuver close behind this one reads as a quick "then".
-                    let text = match act_for(next_step.maneuver) {
-                        Some(act) if chained.is_some() => self.phrase2(Phrase::ThenAct, "", act_word(act, self.options.locale)),
-                        _ => self.step_phrase(ni),
+                let lookahead =
+                    if step.maneuver == Maneuver::PassTicketGate && step.ic_only && matches!(stage, ManeuverStage::Prepare | ManeuverStage::Imminent) {
+                        Some(Lookahead { glyph: Glyph::Warning, text: self.phrase0(Phrase::IcOnlyGate) })
+                    } else {
+                        next_idx.and_then(|ni| {
+                            let next_step = &self.route.steps[ni];
+                            let leg = step_start_m(next_step) - at_m;
+                            let show = leg <= 15.0 || next_step.floor_change.is_some();
+                            // A maneuver close behind this one reads as a quick "then".
+                            let text = match act_for(next_step.maneuver) {
+                                Some(act) if chained.is_some() => self.phrase2(Phrase::ThenAct, "", act_word(act, self.options.locale)),
+                                _ => self.step_phrase(ni),
+                            };
+                            show.then_some(Lookahead { glyph: step_glyph(next_step), text })
+                        })
                     };
-                    show.then_some(Lookahead { glyph: step_glyph(next_step), text })
-                });
                 let primary = self.step_phrase(idx);
                 let anchor_ja = self.named_ja(idx);
                 (Banner { glyph, chained, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja }, to_m)
@@ -2271,13 +2292,19 @@ impl Trip {
                 }
             }
             Maneuver::PassTicketGate => {
+                let (named_phrase, default_phrase) = match step.gate_direction {
+                    Some(GateDirection::Enter) => (Phrase::GateEnter, Phrase::GateEnterDefault),
+                    Some(GateDirection::Exit) => (Phrase::GateExit, Phrase::GateExitDefault),
+                    Some(GateDirection::Transfer) => (Phrase::GateTransfer, Phrase::GateTransferDefault),
+                    None => (Phrase::Gate, Phrase::GateDefault),
+                };
                 if let Some(name) = step.name.as_ref() {
-                    format_named(Phrase::Gate, compact_text(name, locale, spoken))
+                    format_named(named_phrase, compact_text(name, locale, spoken))
                 } else if let Some(lm) = self.landmark(idx) {
                     let text = if spoken { lm.spoken_name(locale) } else { lm.display_name(locale) };
-                    format_named(Phrase::Gate, text)
+                    format_named(named_phrase, text)
                 } else {
-                    self.phrase0(Phrase::GateDefault)
+                    self.phrase0(default_phrase)
                 }
             }
             Maneuver::Arrive => {

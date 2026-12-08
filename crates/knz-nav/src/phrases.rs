@@ -167,6 +167,13 @@ pub enum Phrase {
     /// `{0}` gate name.
     Gate,
     GateDefault,
+    GateEnter,
+    GateEnterDefault,
+    GateExit,
+    GateExitDefault,
+    GateTransfer,
+    GateTransferDefault,
+    IcOnlyGate,
     /// `{0}` [`Side`], `{1}` floor.
     BankEscalatorUp,
     BankEscalatorDown,
@@ -292,6 +299,20 @@ const PHRASES: &[[&str; LOCALES]] = &[
     ["{0}を通る", "Through {0}", "通過{0}", "通过{0}", "{0}{0:을} 통과"],
     // GateDefault
     ["改札を通る", "Through the ticket gate", "通過驗票閘門", "通过检票闸机", "개찰구 통과"],
+    // GateEnter
+    ["{0}から入場", "Enter through {0}", "從{0}進站", "从{0}进站", "{0}{0:로} 입장"],
+    // GateEnterDefault
+    ["改札から入場", "Enter through the gate", "從驗票閘門進站", "从检票闸机进站", "개찰구로 입장"],
+    // GateExit
+    ["{0}から出場", "Exit through {0}", "從{0}出站", "从{0}出站", "{0}{0:로} 퇴장"],
+    // GateExitDefault
+    ["改札から出場", "Exit through the gate", "從驗票閘門出站", "从检票闸机出站", "개찰구로 퇴장"],
+    // GateTransfer
+    ["{0}で乗り換え", "Transfer through {0}", "通過{0}轉乘", "通过{0}换乘", "{0}{0:로} 환승"],
+    // GateTransferDefault
+    ["乗り換え改札を通る", "Through the transfer gate", "通過轉乘閘門", "通过换乘闸机", "환승 개찰구 통과"],
+    // IcOnlyGate
+    ["ICカード専用改札です", "IC cards only", "僅限IC卡閘門", "仅限IC卡闸机", "IC카드 전용 개찰구"],
     // BankEscalatorUp
     ["{0}のエスカレーター（上り）", "{0} escalator, up", "{0}電扶梯（上行）", "{0}扶梯（上行）", "{0} 에스컬레이터 (상행)"],
     // BankEscalatorDown
@@ -643,6 +664,42 @@ mod tests {
         assert_eq!(render(Phrase::ApproachElevator, Locale::Ko, "2F", "").text, "엘리베이터로 2F로");
         assert_eq!(render(Phrase::Gate, Locale::Ko, "중앙 개찰구", "").text, "중앙 개찰구를 통과");
         assert_eq!(render(Phrase::Gate, Locale::Ko, "서쪽 출입문", "").text, "서쪽 출입문을 통과");
+        assert_eq!(render(Phrase::GateEnter, Locale::Ko, "중앙 개찰구", "").text, "중앙 개찰구로 입장");
+        assert_eq!(render(Phrase::GateEnter, Locale::Ko, "서쪽 출입문", "").text, "서쪽 출입문으로 입장");
+        assert_eq!(render(Phrase::GateExit, Locale::Ko, "중앙 개찰구", "").text, "중앙 개찰구로 퇴장");
+        assert_eq!(render(Phrase::GateExit, Locale::Ko, "서쪽 출입문", "").text, "서쪽 출입문으로 퇴장");
+        assert_eq!(render(Phrase::GateTransfer, Locale::Ko, "환승 개찰구", "").text, "환승 개찰구로 환승");
+        assert_eq!(render(Phrase::GateTransfer, Locale::Ko, "남쪽 출입문", "").text, "남쪽 출입문으로 환승");
+    }
+
+    #[test]
+    fn directional_gate_and_ic_only_phrases_fit_banner_cap_in_all_locales() {
+        for phrase in [Phrase::GateDefault, Phrase::GateEnterDefault, Phrase::GateExitDefault, Phrase::GateTransferDefault, Phrase::IcOnlyGate] {
+            for locale in Locale::ALL {
+                let t = render(phrase, locale, "", "");
+                assert!(width(&t.text) <= BANNER_CAP, "{phrase:?} {locale:?}: {:?} ({})", t.text, width(&t.text));
+                if locale == Locale::Ja {
+                    assert!(t.text.chars().count() <= 14, "{phrase:?} ja over 14 chars: {:?}", t.text);
+                }
+            }
+        }
+        assert_eq!(render(Phrase::GateEnter, Locale::Ja, "北改札", "").text, "北改札から入場");
+        assert_eq!(render(Phrase::GateEnter, Locale::En, "North Gate", "").text, "Enter through North Gate");
+        assert_eq!(render(Phrase::GateEnter, Locale::ZhHant, "北閘門", "").text, "從北閘門進站");
+        assert_eq!(render(Phrase::GateEnter, Locale::ZhHans, "北闸机", "").text, "从北闸机进站");
+        assert_eq!(render(Phrase::GateExit, Locale::Ja, "南改札", "").text, "南改札から出場");
+        assert_eq!(render(Phrase::GateExit, Locale::En, "South Gate", "").text, "Exit through South Gate");
+        assert_eq!(render(Phrase::GateExit, Locale::ZhHant, "南閘門", "").text, "從南閘門出站");
+        assert_eq!(render(Phrase::GateExit, Locale::ZhHans, "南闸机", "").text, "从南闸机出站");
+        assert_eq!(render(Phrase::GateTransfer, Locale::Ja, "連絡改札", "").text, "連絡改札で乗り換え");
+        assert_eq!(render(Phrase::GateTransfer, Locale::En, "Link Gate", "").text, "Transfer through Link Gate");
+        assert_eq!(render(Phrase::GateTransfer, Locale::ZhHant, "轉乘閘門", "").text, "通過轉乘閘門轉乘");
+        assert_eq!(render(Phrase::GateTransfer, Locale::ZhHans, "换乘闸机", "").text, "通过换乘闸机换乘");
+        assert_eq!(render(Phrase::IcOnlyGate, Locale::Ja, "", "").text, "ICカード専用改札です");
+        assert_eq!(render(Phrase::IcOnlyGate, Locale::En, "", "").text, "IC cards only");
+        assert_eq!(render(Phrase::IcOnlyGate, Locale::ZhHant, "", "").text, "僅限IC卡閘門");
+        assert_eq!(render(Phrase::IcOnlyGate, Locale::ZhHans, "", "").text, "仅限IC卡闸机");
+        assert_eq!(render(Phrase::IcOnlyGate, Locale::Ko, "", "").text, "IC카드 전용 개찰구");
     }
 
     #[test]
