@@ -139,7 +139,7 @@ impl OutdoorProps {
         if let Some(ver) = obj.get("schema_version") {
             let valid = match ver {
                 Value::Number(n) => n.as_u64() == Some(1) || n.as_f64().is_some_and(|v| (v - 1.0).abs() < 1e-6),
-                Value::String(s) => s == "1" || s.starts_with("1."),
+                Value::String(s) => s == "1" || s.strip_prefix("1.").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())),
                 _ => false,
             };
             if !valid {
@@ -210,7 +210,7 @@ impl OutdoorProps {
             let kind = OutdoorPropKind::ALL[idx];
             // Generous horizontal pad for cantilevered lamp arms / glow pools.
             let horiz_mult = match kind {
-                OutdoorPropKind::StreetLamp => 7.0,
+                OutdoorPropKind::StreetLamp => 8.5,
                 OutdoorPropKind::TrafficSignal => 2.5,
                 _ => 1.5,
             };
@@ -598,9 +598,11 @@ mod tests {
         assert_eq!(parsed.instance_count(), 1);
         assert_eq!(parsed.batches[0].instances[0].position, vec3(3.0, 0.5, -4.0));
 
-        // Unsupported schema_version fails cleanly.
-        let bad_ver = br#"{"schema_version":2,"props":[]}"#;
-        assert!(OutdoorProps::parse("context/props.json", bad_ver, 0.0).is_err());
+        // Unsupported or malformed schema_version strings/numbers fail cleanly.
+        for bad_ver in [r#"{"schema_version":2,"props":[]}"#, r#"{"schema_version":"1.x","props":[]}"#, r#"{"schema_version":"1.","props":[]}"#] {
+            assert!(OutdoorProps::parse("context/props.json", bad_ver.as_bytes(), 0.0).is_err(), "{bad_ver}");
+        }
+        assert!(OutdoorProps::parse("context/props.json", br#"{"schema_version":"1.2","props":[]}"#, 0.0).is_ok());
     }
 
     #[test]

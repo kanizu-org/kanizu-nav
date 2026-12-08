@@ -526,11 +526,14 @@ fn shade_outdoor_prop(in: Varyings, n: vec3<f32>) -> vec4<f32> {
         let up_lift = 0.88 + 0.16 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
         let sun_facet = max(dot(n, globals.sun_dir.xyz), 0.0) * 0.18;
         let day_col = clamp(shade(n, albedo) * up_lift + albedo * sun_facet, vec3<f32>(0.0), vec3<f32>(1.0));
-        let dark_albedo = vec3<f32>(albedo.r * 0.11, albedo.g * 0.21, albedo.b * 0.30);
-        let dark_col = clamp(shade(n, dark_albedo) * (1.15 + 0.25 * clamp(n.y, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Deep evening twilight pine/slate-emerald in Dark mode.
+        let dark_albedo = vec3<f32>(albedo.r * 0.055, albedo.g * 0.115, albedo.b * 0.185);
+        let dark_col = clamp(shade(n, dark_albedo) * (0.85 + 0.20 * clamp(n.y, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
         color = veil(mix(day_col, dark_col, scheme), r * 0.28, 0.35);
     } else {
-        let dark_albedo = mix(street_dark(albedo) * 1.35, dark_remap(albedo, false), 0.45);
+        let dark_matte = street_dark(albedo) * 0.92;
+        let dark_metal = mix(street_dark(albedo) * 1.25, dark_remap(albedo, false), 0.25);
+        let dark_albedo = select(dark_matte, dark_metal, in.feature.y == CLASS_METAL);
         color = shade(n, mix(albedo, dark_albedo, scheme));
         if (in.feature.y == CLASS_METAL) {
             let v_raw = globals.eye.xyz - in.world_pos;
