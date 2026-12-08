@@ -736,15 +736,20 @@ impl Map {
 
     /// Ensures storey `floor`'s 2D plan metadata and `PlanPick2d` exist on CPU
     /// (on-demand single-storey streaming scan if Stage 1 has not reached it yet),
-    /// uploading it immediately if a renderer is attached. Also rebuilds and
-    /// uploads a floor whose metadata survived a GPU reset while its `PlanStore`
-    /// and GPU buffers were dropped.
+    /// uploading it immediately if a renderer is attached and not suspended.
+    /// While `self.suspended` is true, GPU uploads are skipped and deferred in
+    /// `self.plan_store` until resumed so background state updates never submit
+    /// Metal/Vulkan work. Also rebuilds and uploads a floor whose metadata
+    /// survived a GPU reset while its `PlanStore` and GPU buffers were dropped.
     fn ensure_floor_plan_ready(&mut self, floor: usize) {
         if floor >= self.scene.assets().floors.len() {
             return;
         }
         let has_meta = self.scene.assets().plans.floor(floor).is_some();
         if has_meta {
+            if self.suspended {
+                return;
+            }
             let needs_gpu_upload = match (&self.gpu, &mut self.renderer) {
                 (Some(gpu), Some(renderer)) => {
                     if renderer.has_plan(floor) {
@@ -782,11 +787,16 @@ impl Map {
                     self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
                     self.scene.refresh_camera_bounds();
                 }
-                if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-                    renderer.install_plan(gpu, floor, plan);
-                } else if floor < self.plan_store.floors.len() {
-                    self.plan_store.floors[floor] = Some(plan);
+                if !self.suspended {
+                    if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                        renderer.install_plan(gpu, floor, plan);
+                        return;
+                    }
                 }
+                if self.plan_store.floors.len() <= floor {
+                    self.plan_store.floors.resize_with(floor + 1, || None);
+                }
+                self.plan_store.floors[floor] = Some(plan);
             }
         }
     }
@@ -795,7 +805,7 @@ impl Map {
     /// suspended skipped [`upload_stage0_plans`](Self::upload_stage0_plans).
     #[cfg(any(target_arch = "wasm32", test))]
     fn ensure_shell_plan_ready(&mut self) {
-        if self.package.manifest().entries.imdf_manifest.is_none() {
+        if self.suspended || self.package.manifest().entries.imdf_manifest.is_none() {
             return;
         }
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
@@ -1248,6 +1258,7 @@ impl Map {
             WorkerMsg::PlanReady { floor, meta, pick2d, slab, upload } => {
                 self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
                 self.scene.refresh_camera_bounds();
+                let _ = self.plan_store.take_floor(floor);
                 if let (Some(renderer), Some(upload)) = (&mut self.renderer, upload) {
                     renderer.install_plan_upload(floor, upload);
                 }
@@ -1256,6 +1267,7 @@ impl Map {
                 }
             }
             WorkerMsg::Stage1Done => {
+                self.plan_store = PlanStore::default();
                 for f in 0..self.scene.assets().floors.len() {
                     self.mark_floor_plan_scanned(f);
                 }
@@ -1688,16 +1700,46 @@ impl Map {
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
         self.dirty |= !suspended;
-        if !suspended {
-            self.presented_on_surface = false;
+        if suspended {
+            // The mesh worker first: once it is parked, the wait below covers everything it submitted.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(worker) = &self.worker {
+                worker.gate.set_suspended(true);
+            }
+            if let Some(gpu) = &self.gpu {
+                self.presenter.set_suspended(gpu, true);
+            }
+            return;
         }
-        // The mesh worker first: once it is parked, the wait below covers everything it submitted.
+        self.presented_on_surface = false;
+        if let Some(gpu) = &self.gpu {
+            self.presenter.set_suspended(gpu, false);
+        }
+        // Flush any active-floor 2D plan deferred while suspended BEFORE unparking the mesh worker
+        // so there are zero concurrent queue submissions on resume.
+        #[cfg(any(target_arch = "wasm32", test))]
+        let stepper_active = self.stepper.is_some();
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        let stepper_active = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let worker_active = self.worker.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let worker_active = false;
+        if !stepper_active && self.gpu.is_some() && self.renderer.is_some() {
+            let active = self.scene.active_floor();
+            if !worker_active {
+                self.ensure_floor_plan_ready(active);
+            } else if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                if !renderer.has_plan(active) {
+                    if let Some(plan) = self.plan_store.take_floor(active) {
+                        renderer.install_plan(gpu, active, plan);
+                    }
+                }
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.worker {
-            worker.gate.set_suspended(suspended);
-        }
-        if let Some(gpu) = &self.gpu {
-            self.presenter.set_suspended(gpu, suspended);
+            worker.gate.set_suspended(false);
         }
     }
 

@@ -146,14 +146,35 @@ fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
     (kind, backend)
 }
 
-async fn open(instance: &wgpu::Instance, adapter: wgpu::Adapter, limits: wgpu::Limits, webgl2_limits: bool) -> Result<Gpu, String> {
-    let descriptor = wgpu::DeviceDescriptor {
+/// Bounded wait timeout for [`Gpu::wait_idle`] so a revoked or wedged mobile
+/// command buffer (e.g. iOS 26.2 `MTLCommandBufferStatus::Error`) cannot spin
+/// indefinitely on the main thread and trigger a watchdog kill (`0x8badf00d`).
+#[cfg(not(target_arch = "wasm32"))]
+const WAIT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn device_descriptor(limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor {
         label: Some("knz-render"),
         required_features: wgpu::Features::empty(),
-        required_limits: limits.clone(),
-        memory_hints: wgpu::MemoryHints::Performance,
+        required_limits: limits,
+        // Drops Android Vulkan gpu-allocator min block reservations 16x (128/64 MB -> 8/4 MB).
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
-    };
+    }
+}
+
+fn instance_flags(base: wgpu::InstanceFlags, debug_assertions: bool) -> wgpu::InstanceFlags {
+    let mut flags = base;
+    if !debug_assertions {
+        // knz-render issues zero indirect draws (verified by renderer tests); omit
+        // wgpu-core's internal indirect-draw validation compute shaders in release.
+        flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    flags
+}
+
+async fn open(instance: &wgpu::Instance, adapter: wgpu::Adapter, limits: wgpu::Limits, webgl2_limits: bool) -> Result<Gpu, String> {
+    let descriptor = device_descriptor(limits.clone());
     match adapter.request_device(&descriptor).await {
         Ok((device, queue)) => {
             let (instance, info, downlevel) = (instance.clone(), adapter.get_info(), adapter.get_downlevel_capabilities());
@@ -207,6 +228,7 @@ impl Gpu {
         #[cfg(not(target_arch = "wasm32"))]
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends;
+        descriptor.flags = instance_flags(descriptor.flags, cfg!(debug_assertions));
         wgpu::Instance::new(descriptor)
     }
 
@@ -280,12 +302,17 @@ impl Gpu {
         }
     }
 
-    /// Blocks until everything submitted so far has finished on the GPU. A
-    /// browser cannot block: there it only polls, and the browser orders
-    /// the work against the canvas itself.
+    /// Blocks (bounded to 500 ms natively) until everything submitted so far has
+    /// finished on the GPU. If polling times out or fails (for example when iOS
+    /// revokes an in-flight command buffer on backgrounding), marks the device
+    /// lost instead of spinning forever on the main thread. A browser cannot
+    /// block: there it only polls, and the browser orders the work against the
+    /// canvas itself.
     pub fn wait_idle(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(WAIT_IDLE_TIMEOUT) }).is_err() {
+            self.mark_lost();
+        }
         #[cfg(target_arch = "wasm32")]
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
@@ -357,5 +384,27 @@ mod tests {
         assert_eq!(sample_count_for_adapter(&adapter("PowerVR Rogue GE8320", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 1);
         assert_eq!(sample_count_for_adapter(&adapter("Mali-G52 MC2", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 1);
         assert_eq!(sample_count_for_adapter(&adapter("Adreno (TM) 610", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 1);
+    }
+
+    #[test]
+    fn device_descriptor_uses_memory_usage_and_release_omits_indirect_validation() {
+        let defaults = GpuOptions::default();
+        assert_eq!(defaults.backends, wgpu::Backends::PRIMARY);
+        assert!(defaults.allow_software);
+        assert!(defaults.webgl2_limits);
+        assert_eq!(GpuOptions::gles().backends, wgpu::Backends::GL);
+
+        let desc = device_descriptor(wgpu::Limits::downlevel_webgl2_defaults());
+        assert!(matches!(desc.memory_hints, wgpu::MemoryHints::MemoryUsage));
+
+        // Release builds drop unused indirect-draw validation compute shaders; debug retains validation.
+        let release_flags = instance_flags(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, false);
+        assert!(!release_flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+        let debug_flags = instance_flags(wgpu::InstanceFlags::debugging(), true);
+        assert!(debug_flags.contains(wgpu::InstanceFlags::VALIDATION));
+        assert!(debug_flags.contains(wgpu::InstanceFlags::DEBUG));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(WAIT_IDLE_TIMEOUT, std::time::Duration::from_millis(500));
     }
 }

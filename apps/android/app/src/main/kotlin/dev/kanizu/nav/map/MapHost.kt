@@ -19,6 +19,175 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
+ * Target refresh rate and SurfaceFlinger compatibility hint for `Surface.setFrameRate`.
+ */
+internal data class FrameRateSpec(
+    val hz: Float,
+    val compatibility: Int,
+)
+
+/**
+ * Selects the Android `Surface.setFrameRate` parameters for [pacing] and [thermalTier].
+ *
+ * Uses `FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` for 30 fps cruise / thermal caps so LTPO panels
+ * lock cleanly onto 30 Hz without hunting, and `FRAME_RATE_COMPATIBILITY_DEFAULT` otherwise.
+ */
+@Suppress("InlinedApi")
+internal fun surfaceFrameRateSpec(pacing: Int, thermalTier: Int): FrameRateSpec = when (pacing) {
+    MapFrame.PACING_SLOW -> FrameRateSpec(
+        hz = 30f,
+        compatibility = Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+    )
+    MapFrame.PACING_FULL -> when (thermalTier) {
+        ThermalLadder.TIER_NOMINAL -> FrameRateSpec(
+            hz = 0f,
+            compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+        )
+        ThermalLadder.TIER_CRITICAL -> FrameRateSpec(
+            hz = 30f,
+            compatibility = Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+        )
+        else -> FrameRateSpec(
+            hz = 60f,
+            compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+        )
+    }
+    else -> FrameRateSpec(
+        hz = 0f,
+        compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+    )
+}
+
+/**
+ * Synchronized lifecycle gate shared by the UI thread and render thread inside [MapHost].
+ *
+ * Prevents Android 16 Vulkan `vkAcquireNextImageKHR()` crashes and `Surface.setFrameRate()` races
+ * by serializing `paused`, `hasSurface`, `attached`, `scheduled`, and cached frame-rate state
+ * under a single [lock].
+ */
+internal class SurfaceRenderGate(val lock: Any = Any()) {
+    @Volatile var isPaused: Boolean = false
+        private set
+    @Volatile var isAttached: Boolean = false
+        private set
+
+    var hasSurface: Boolean = false
+        private set
+    var isScheduled: Boolean = false
+        private set
+    var appliedFrameRate: Float = -1f
+        private set
+    var appliedCompatibility: Int = -1
+        private set
+
+    fun canAttach(): Boolean = synchronized(lock) { !isPaused && hasSurface && !isAttached }
+
+    /**
+     * Cancels scheduled callbacks BEFORE taking [lock] (so teardown can never deadlock against
+     * an in-flight render frame), then marks paused under [lock].
+     */
+    fun <T> beginPause(cancelScheduled: () -> Unit, underLock: () -> T): T {
+        cancelScheduled()
+        return synchronized(lock) {
+            isPaused = true
+            isScheduled = false
+            underLock()
+        }
+    }
+
+    /**
+     * Cancels scheduled callbacks BEFORE taking [lock], then clears surface/attached/rate state
+     * under [lock] so any in-flight `drawFrame` or `setFrameRate` finishes before detach.
+     */
+    fun <T> beginSurfaceDestroyed(cancelScheduled: () -> Unit, underLock: () -> T): T {
+        cancelScheduled()
+        return synchronized(lock) {
+            hasSurface = false
+            isAttached = false
+            isScheduled = false
+            resetFrameRateLocked()
+            underLock()
+        }
+    }
+
+    /** Clears paused under [lock] and returns true when a valid surface is waiting for attach. */
+    fun onResumeLocked(): Boolean {
+        isPaused = false
+        return hasSurface && !isAttached
+    }
+
+    fun onSurfaceAvailableLocked() {
+        hasSurface = true
+        resetFrameRateLocked()
+    }
+
+    fun onAttachedLocked() {
+        isAttached = true
+    }
+
+    fun onDetachedLocked() {
+        isAttached = false
+        resetFrameRateLocked()
+    }
+
+    /** Marks the swapchain detached after `SURFACE_LOST`; returns true only if safe to re-attach now. */
+    fun onSurfaceLostLocked(): Boolean {
+        isAttached = false
+        resetFrameRateLocked()
+        return !isPaused && hasSurface
+    }
+
+    fun onMapReplacedLocked() {
+        isAttached = false
+        resetFrameRateLocked()
+    }
+
+    fun resetFrameRateLocked() {
+        appliedFrameRate = -1f
+        appliedCompatibility = -1
+    }
+
+    fun clearScheduledLocked() {
+        isScheduled = false
+    }
+
+    /** Returns true if a frame callback should be posted to Choreographer. */
+    fun trySchedule(): Boolean = synchronized(lock) {
+        if (isPaused || isScheduled) return false
+        isScheduled = true
+        true
+    }
+
+    /** Returns true if a delayed slow-pacing callback should be posted to Choreographer. */
+    fun tryScheduleDelayed(): Boolean = synchronized(lock) {
+        if (isPaused || !hasSurface || !isAttached) return false
+        isScheduled = true
+        true
+    }
+
+    /** Marks the fired callback unscheduled and returns true iff rendering is permitted now. */
+    fun consumeScheduledAndCanRenderLocked(): Boolean {
+        isScheduled = false
+        return !isPaused && hasSurface && isAttached
+    }
+
+    /**
+     * Applies [spec] under [lock] so `Surface.setFrameRate` can never race `surfaceDestroyed()`.
+     * Returns true iff [apply] was invoked and succeeded.
+     */
+    fun tryApplyFrameRate(spec: FrameRateSpec, apply: (FrameRateSpec) -> Boolean): Boolean = synchronized(lock) {
+        if (isPaused || !hasSurface) return false
+        if (spec.hz == appliedFrameRate && spec.compatibility == appliedCompatibility) return false
+        val applied = apply(spec)
+        if (applied) {
+            appliedFrameRate = spec.hz
+            appliedCompatibility = spec.compatibility
+        }
+        applied
+    }
+}
+
+/**
  * Binds a [KnzMap] to a SurfaceView's surface and drives its frames.
  *
  * Threads:
@@ -31,30 +200,27 @@ import kotlinx.coroutines.flow.asStateFlow
  *   something animates, 30 fps while route chevrons flow, nothing when idle
  *   until [requestRender].
  *
- * [lock] is held around each frame and around taking the map away, so a map
- * is never freed while the render thread is inside it. Detaching does not take
- * it: the library serialises a map's calls itself, and a frame after a detach
- * is simply skipped.
+ * [lock] is held around each frame, `Surface.setFrameRate`, taking the map away,
+ * and `paused` / `surface` teardown so neither a frame nor a frame-rate hint can
+ * race a destroyed Vulkan surface or freed map.
  */
 class MapHost : SurfaceHolder.Callback {
     private val thread = HandlerThread("knz-render").apply { start() }
     private val handler = Handler(thread.looper)
-    private val lock = Any()
+    private val gate = SurfaceRenderGate()
+    private val lock = gate.lock
     private val frameBuffer = FrameBuffer(MAX_LABELS)
 
     @Volatile private var map: KnzMap? = null
-    @Volatile private var paused = false
     @Volatile private var thermalTier = ThermalLadder.TIER_NOMINAL
-    @Volatile private var appliedFrameRate = -1f
 
-    // UI thread (surface is also read from the render thread for Surface.setFrameRate)
+    // UI thread (surface is read under [lock] on the render thread for drawFrame / setFrameRate)
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var surface: Surface? = null
     private var widthPx = 0
     private var heightPx = 0
     private var viewWidthPx = 0
     private var viewHeightPx = 0
-    private var attached = false
     /** The map last framed on its first attach: a map shows the whole station when it first appears. */
     private var framed: KnzMap? = null
     private var padding = floatArrayOf(0f, 0f, 0f, 0f)
@@ -77,14 +243,20 @@ class MapHost : SurfaceHolder.Callback {
     val renderScaleCap: Float
         get() = ThermalLadder.scaleCapForTier(thermalTier)
 
-    // Render thread
-    private lateinit var choreographer: Choreographer
-    private var scheduled = false
+    // Render thread (choreographer is also read safely on UI thread to remove callbacks)
+    @Volatile private var choreographer: Choreographer? = null
     private var lastFrameNanos = 0L
     private val labelFader = LabelFader()
     private val frameCallback = Choreographer.FrameCallback { nanos ->
-        scheduled = false
         drawFrame(nanos)
+    }
+    private val scheduleRunnable = Runnable { schedule() }
+    private val cancelRunnable = Runnable {
+        choreographer?.removeFrameCallback(frameCallback)
+        synchronized(lock) {
+            gate.clearScheduledLocked()
+        }
+        lastFrameNanos = 0L
     }
 
     private val _frames = MutableStateFlow<MapFrame?>(null)
@@ -113,11 +285,19 @@ class MapHost : SurfaceHolder.Callback {
     /** Replaces the map (on a package switch); the old one is detached and freed here. UI thread. */
     fun setMap(next: KnzMap?) {
         val old: KnzMap?
+        val isPaused: Boolean
+        val currentSurface: Surface?
         synchronized(lock) {
             old = map
             map = next
+            gate.onMapReplacedLocked()
+            isPaused = gate.isPaused
+            currentSurface = surface
         }
         old?.close()
+        if (isPaused) {
+            next?.setSuspended(true)
+        }
         if (framed === old) framed = null
         sentObstacles = null
         sendObstacles()
@@ -126,12 +306,12 @@ class MapHost : SurfaceHolder.Callback {
         sendPip()
         sentThermalTier = -1
         sendThermalTier()
-        attached = false
-        appliedFrameRate = -1f
         _frames.value = null
         handler.post { labelFader.reset() }
-        surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
-        requestRender()
+        if (!gate.isPaused) {
+            currentSurface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+            requestRender()
+        }
     }
 
     /** Updates the native view size in physical display pixels so scaled backing stores keep exact dp coordinates. UI thread. */
@@ -177,10 +357,14 @@ class MapHost : SurfaceHolder.Callback {
         backendPrefs?.resetFallback()
         val m = map ?: return
         runCatching { m.call("map.recover", """{"backend":"auto"}""") }
-        attached = false
-        appliedFrameRate = -1f
-        surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
-        requestRender()
+        val currentSurface = synchronized(lock) {
+            gate.onDetachedLocked()
+            surface
+        }
+        if (!gate.isPaused) {
+            currentSurface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+            requestRender()
+        }
     }
 
     /**
@@ -190,7 +374,7 @@ class MapHost : SurfaceHolder.Callback {
     fun setObstacles(payload: String) {
         if (payload == obstacles) return
         obstacles = payload
-        if (sendObstacles() && attached) onViewportChanged()
+        if (sendObstacles() && gate.isAttached) onViewportChanged()
     }
 
     /**
@@ -233,12 +417,14 @@ class MapHost : SurfaceHolder.Callback {
         val next = floatArrayOf(top, right, bottom, left)
         if (paddingKnown && next.contentEquals(padding)) return
         padding = next
-        if (attached) {
-            updateViewport()
+        if (gate.isAttached) {
+            if (!gate.isPaused) updateViewport()
         } else if (!paddingKnown) {
             paddingKnown = true
-            surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
-            requestRender()
+            if (!gate.isPaused) {
+                surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+                requestRender()
+            }
         }
     }
 
@@ -265,23 +451,46 @@ class MapHost : SurfaceHolder.Callback {
 
     /** Wakes the frame loop after anything that may change the picture. Any thread. */
     fun requestRender() {
-        handler.post { schedule() }
+        if (gate.isPaused) return
+        handler.post(scheduleRunnable)
     }
 
-    /** Activity.onPause: returns once the GPU is idle. */
+    private fun cancelPendingFrames() {
+        handler.removeCallbacks(scheduleRunnable)
+        choreographer?.let { ch ->
+            runCatching { ch.removeFrameCallback(frameCallback) }
+        }
+        handler.post(cancelRunnable)
+    }
+
+    /** Activity.onPause: cancels scheduled frames, halts rendering, and returns once the GPU is idle. */
     fun onPause() {
-        paused = true
-        map?.setSuspended(true)
+        val m = gate.beginPause(cancelScheduled = ::cancelPendingFrames) { map }
+        m?.setSuspended(true)
     }
 
     fun onResume() {
-        paused = false
-        map?.setSuspended(false)
+        handler.removeCallbacks(cancelRunnable)
+        val m: KnzMap?
+        val currentSurface: Surface?
+        val needsAttach: Boolean
+        synchronized(lock) {
+            needsAttach = gate.onResumeLocked()
+            m = map
+            currentSurface = surface
+        }
+        m?.setSuspended(false)
+        if (needsAttach) {
+            currentSurface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+        } else if (gate.isAttached && widthPx > 0 && heightPx > 0) {
+            updateViewport()
+        }
         requestRender()
     }
 
     /** Frees the map and stops the render thread. UI thread, once. */
     fun release() {
+        cancelPendingFrames()
         setMap(null)
         thread.quitSafely()
         thread.join(1_000)
@@ -290,34 +499,45 @@ class MapHost : SurfaceHolder.Callback {
     // ── SurfaceHolder.Callback (UI thread) ───────────────────────────────
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        surface = holder.surface
-        appliedFrameRate = -1f
+        synchronized(lock) {
+            surface = holder.surface
+            gate.onSurfaceAvailableLocked()
+        }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        surface = holder.surface
-        widthPx = width
-        heightPx = height
-        if (!attached) {
+        val wasAttached: Boolean
+        synchronized(lock) {
+            surface = holder.surface
+            widthPx = width
+            heightPx = height
+            gate.onSurfaceAvailableLocked()
+            wasAttached = gate.isAttached
+        }
+        if (!wasAttached) {
             attach(holder.surface)
-        } else {
+        } else if (!gate.isPaused) {
             updateViewport()
         }
-        requestRender()
+        if (!gate.isPaused) requestRender()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        // Before returning: Android frees the window as soon as this callback is done.
-        map?.detach()
-        attached = false
-        appliedFrameRate = -1f
-        surface = null
+        // Cancel scheduled frames and drain any in-flight drawFrame / setFrameRate BEFORE
+        // detaching the swapchain: Android frees the native window as soon as this returns.
+        val m = gate.beginSurfaceDestroyed(cancelScheduled = ::cancelPendingFrames) {
+            surface = null
+            map
+        }
+        m?.detach()
     }
 
     private fun attach(surface: Surface) {
-        if (!paddingKnown) return
+        if (gate.isPaused || !paddingKnown || widthPx <= 0 || heightPx <= 0) return
         val m = map ?: return
-        appliedFrameRate = -1f
+        synchronized(lock) {
+            gate.resetFrameRateLocked()
+        }
         if (backendPrefs?.preferGles == true) {
             runCatching { m.call("map.set_backend", """{"backend":"gles"}""") }
         }
@@ -342,9 +562,14 @@ class MapHost : SurfaceHolder.Callback {
     }
 
     private fun attachAndConfigure(m: KnzMap, surface: Surface) {
+        if (gate.isPaused) return
+        // Ensure Rust Map suspended state matches host pause state before swapchain attach.
+        m.setSuspended(gate.isPaused)
         val vp = viewport()
         m.attach(surface, vp)
-        attached = true
+        synchronized(lock) {
+            gate.onAttachedLocked()
+        }
         // Before the station is framed: framing keeps clear of the controls.
         sendObstacles()
         sendThermalTier()
@@ -365,45 +590,45 @@ class MapHost : SurfaceHolder.Callback {
 
     private fun viewport() = Viewport(widthPx, heightPx, effectiveScale(), padding[0], padding[1], padding[2], padding[3])
 
+    @Suppress("InlinedApi")
     private fun applySurfaceFrameRate(pacing: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        val targetHz = when (pacing) {
-            MapFrame.PACING_SLOW -> 30f
-            MapFrame.PACING_FULL -> when (thermalTier) {
-                ThermalLadder.TIER_NOMINAL -> 0f
-                ThermalLadder.TIER_CRITICAL -> 30f
-                else -> 60f
-            }
-            else -> 0f
-        }
-        if (targetHz == appliedFrameRate) return
-        val s = surface ?: return
-        if (!s.isValid) return
-        runCatching {
-            s.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-            appliedFrameRate = targetHz
+        val spec = surfaceFrameRateSpec(pacing, thermalTier)
+        gate.tryApplyFrameRate(spec) { target ->
+            val s = surface ?: return@tryApplyFrameRate false
+            if (!s.isValid) return@tryApplyFrameRate false
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    s.setFrameRate(target.hz, target.compatibility, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                } else {
+                    s.setFrameRate(target.hz, target.compatibility)
+                }
+            }.isSuccess
         }
     }
 
     // ── Render thread ────────────────────────────────────────────────────
 
     private fun schedule() {
-        if (scheduled || paused || !::choreographer.isInitialized) return
-        scheduled = true
-        choreographer.postFrameCallback(frameCallback)
+        val ch = choreographer ?: return
+        if (!gate.trySchedule()) return
+        ch.postFrameCallback(frameCallback)
     }
 
     private fun drawFrame(nanos: Long) {
+        if (gate.isPaused) return
         val dt = if (lastFrameNanos == 0L) 1f / 60f else ((nanos - lastFrameNanos) / 1e9f).coerceIn(0f, 0.1f)
         lastFrameNanos = nanos
         val frame = synchronized(lock) {
+            if (!gate.consumeScheduledAndCanRenderLocked()) return
             val m = map ?: return
+            if (surface == null) return
             try {
                 m.renderFrame(dt, frameBuffer)
                 MapFrame.read(frameBuffer.buffer).let { it.copy(labels = labelFader.update(it.labels, dt)) }
             } catch (e: KnzException) {
                 Log.e(TAG, "render_frame", e)
-                if (e.code == "map_build_failed") Handler(android.os.Looper.getMainLooper()).post { onError(e, m) }
+                if (e.code == "map_build_failed") mainHandler.post { onError(e, m) }
                 null
             }
         } ?: return
@@ -422,11 +647,16 @@ class MapHost : SurfaceHolder.Callback {
                     } else {
                         runCatching { map?.call("map.recover", "") }
                     }
-                    attached = false
-                    appliedFrameRate = -1f
-                    surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+                    val currentSurface = synchronized(lock) {
+                        if (gate.onSurfaceLostLocked()) surface else null
+                    }
+                    if (gate.isPaused) return@post
+                    currentSurface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
                     requestRender()
                 }
+            }
+            gate.isPaused -> {
+                lastFrameNanos = 0L
             }
             // A label fading in or out runs at the full rate too.
             frame.pacing == MapFrame.PACING_FULL || labelFader.isFading -> {
@@ -435,9 +665,11 @@ class MapHost : SurfaceHolder.Callback {
             }
             frame.pacing == MapFrame.PACING_SLOW -> {
                 applySurfaceFrameRate(MapFrame.PACING_SLOW)
-                scheduled = true
-                val delayMs = if (thermalTier >= ThermalLadder.TIER_CRITICAL) CRITICAL_FRAME_DELAY_MS else SLOW_FRAME_DELAY_MS
-                choreographer.postFrameCallbackDelayed(frameCallback, delayMs)
+                val ch = choreographer
+                if (ch != null && gate.tryScheduleDelayed()) {
+                    val delayMs = if (thermalTier >= ThermalLadder.TIER_CRITICAL) CRITICAL_FRAME_DELAY_MS else SLOW_FRAME_DELAY_MS
+                    ch.postFrameCallbackDelayed(frameCallback, delayMs)
+                }
             }
             // Idle: nothing moves. The next requestRender starts the clock afresh.
             else -> {

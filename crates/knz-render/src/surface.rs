@@ -79,6 +79,24 @@ pub fn canvas_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFor
     formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
 }
 
+/// Builds the swapchain configuration for a surface: vsync, opaque alpha, and
+/// double-buffered latency (`desired_maximum_frame_latency = 1`, which maps to
+/// `CAMetalLayer.maximumDrawableCount = 2` on iOS Metal and lets Vulkan clamp
+/// up to `caps.min_image_count - 1` when required).
+fn surface_config(format: wgpu::TextureFormat, view_format: wgpu::TextureFormat, alpha_mode: wgpu::CompositeAlphaMode) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: 0,
+        height: 0,
+        // Vsync, on every backend: the display link paces the frames.
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 1,
+        alpha_mode,
+        view_formats: if view_format == format { Vec::new() } else { vec![view_format] },
+    }
+}
+
 impl SurfacePresenter {
     pub fn new() -> Self {
         Self::default()
@@ -122,17 +140,7 @@ impl SurfacePresenter {
         } else {
             capabilities.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
         };
-        self.config = Some(wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: 0,
-            height: 0,
-            // Vsync, on every backend: the display link paces the frames.
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode,
-            view_formats: if view_format == format { Vec::new() } else { vec![view_format] },
-        });
+        self.config = Some(surface_config(format, view_format, alpha_mode));
         self.surface = Some(surface);
         if let Err(error) = self.resize(gpu, width_px, height_px) {
             // A surface that could not be configured is not kept: nothing may go on pointing at the host's window.
@@ -266,5 +274,18 @@ mod tests {
         let presenter = SurfacePresenter::new();
         assert!(!presenter.is_attached() && !presenter.is_suspended() && !presenter.is_configured());
         assert_eq!(presenter.format(), None);
+    }
+
+    #[test]
+    fn surface_config_uses_double_buffered_frame_latency() {
+        let srgb = surface_config(Bgra8UnormSrgb, Bgra8UnormSrgb, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!(srgb.desired_maximum_frame_latency, 1);
+        assert_eq!(srgb.present_mode, wgpu::PresentMode::Fifo);
+        assert_eq!(srgb.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+        assert!(srgb.view_formats.is_empty());
+
+        let linear_with_srgb_view = surface_config(Bgra8Unorm, Bgra8UnormSrgb, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!(linear_with_srgb_view.desired_maximum_frame_latency, 1);
+        assert_eq!(linear_with_srgb_view.view_formats, vec![Bgra8UnormSrgb]);
     }
 }
