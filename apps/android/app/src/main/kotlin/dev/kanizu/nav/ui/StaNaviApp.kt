@@ -1,6 +1,9 @@
 package dev.kanizu.nav.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -10,13 +13,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -72,6 +75,7 @@ import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.ToastAction
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
+import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -160,6 +164,12 @@ fun StaNaviApp(vm: StationViewModel) {
             @Suppress("DEPRECATION")
             hostView.announceForAccessibility(cue.text)
         }
+    }
+
+    LaunchedEffect(state.pendingFieldTraceSharePath) {
+        val path = state.pendingFieldTraceSharePath ?: return@LaunchedEffect
+        controller?.consumeFieldTraceShare()
+        shareFieldTrace(context, File(path))
     }
 
     LaunchedEffect(controller, nav?.walk?.playing == true, resumed) {
@@ -277,7 +287,21 @@ fun StaNaviApp(vm: StationViewModel) {
                     }
                 }
                 Row(verticalAlignment = Alignment.Top) {
-                    Spacer(Modifier.weight(1f))
+                    val traceStartMono = state.fieldTraceStartedMonotonicMs
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.TopStart) {
+                        if (state.fieldTraceRecording && traceStartMono != null) {
+                            FieldTraceHudPill(
+                                startedMonotonicMs = traceStartMono,
+                                markCount = state.fieldTraceMarkCount,
+                                lang = lang,
+                                onMark = { controller?.recordFieldTraceMark() },
+                                onStop = { controller?.setFieldTraceRecording(false) },
+                                onSnapshotPoll = { controller?.pollFieldTraceSnapshot() },
+                                onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                                modifier = Modifier.padding(end = SnSpace.s2),
+                            )
+                        }
+                    }
                     if (info != null && phase !is Phase.Search) {
                         val in3d = frame?.viewMode == MapFrame.VIEW_OBLIQUE_3D
                         val rail = remember(info) { FloorRailModel.railFloors(info) }
@@ -554,6 +578,11 @@ fun StaNaviApp(vm: StationViewModel) {
                         }
                     },
                     onTripRecordingEnabled = { controller?.setTripRecordingEnabled(it) },
+                    onAppVersionTap = { controller?.onAppVersionTap() },
+                    onFieldTraceRecording = { controller?.setFieldTraceRecording(it) },
+                    onExportLastTrace = {
+                        state.lastFieldTracePath?.let { path -> shareFieldTrace(context, File(path)) }
+                    },
                     onOpenTutorial = { vm.onboarding.openTutorial() },
                     onOpenMySpots = { controller?.openMySpots() },
                     onLoadPlaceContent = { sidecarPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
@@ -690,6 +719,25 @@ fun StaNaviApp(vm: StationViewModel) {
             }
         }
     }
+}
+
+private fun shareFieldTrace(context: Context, file: File) {
+    if (!file.exists()) return
+    val uri = runCatching {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }.getOrNull() ?: return
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/x-ndjson"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        clipData = ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(send, file.name).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(chooser) }
 }
 
 /**

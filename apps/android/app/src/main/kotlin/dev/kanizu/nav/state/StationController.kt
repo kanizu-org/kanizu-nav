@@ -29,8 +29,11 @@ import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.CueDispatcher
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
+import dev.kanizu.nav.sensors.EngineSnapshotSample
+import dev.kanizu.nav.sensors.FieldTraceRecording
 import dev.kanizu.nav.sensors.SensorCollecting
 import dev.kanizu.nav.sensors.TripRecording
+import dev.kanizu.nav.sensors.VersionTapUnlocker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +47,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.io.File
 import java.util.Base64
 import kotlin.math.PI
 import kotlin.math.abs
@@ -291,6 +295,18 @@ data class UiState(
     val liveSensorsEnabled: Boolean = false,
     /** Opt-in debug `.knztrip` recording toggle persisted across sessions. */
     val tripRecordingEnabled: Boolean = false,
+    /** Persisted flag unlocked by 5-tapping App Version in Release builds (visible automatically in Debug). */
+    val fieldToolsUnlocked: Boolean = false,
+    /** Opt-in Field Trace JSONL recording state (never persisted; always OFF on cold launch). */
+    val fieldTraceRecording: Boolean = false,
+    /** Monotonic timestamp (`elapsedRealtime`) when active field trace started, for `REC MM:SS.t`. */
+    val fieldTraceStartedMonotonicMs: Long? = null,
+    /** Count of manual checkpoints marked during the active field trace (0 when stopped). */
+    val fieldTraceMarkCount: Int = 0,
+    /** Path of the most recently finished field trace `.jsonl` file for re-export from Settings. */
+    val lastFieldTracePath: String? = null,
+    /** One-shot path queued to open the native Share Sheet when a field trace finishes. */
+    val pendingFieldTraceSharePath: String? = null,
     /** True while the Fix Location modal sheet is open. */
     val fixSheetOpen: Boolean = false,
     /** Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet. */
@@ -349,6 +365,8 @@ interface GuidancePrefsStore {
     fun setTripRecordingEnabled(enabled: Boolean) {}
     fun getShowDemoControls(): Boolean = false
     fun setShowDemoControls(enabled: Boolean) {}
+    fun getFieldToolsUnlocked(): Boolean = false
+    fun setFieldToolsUnlocked(unlocked: Boolean) {}
 }
 
 /**
@@ -373,6 +391,7 @@ class StationController(
     private val onAnnounce: (text: String, lang: String, priority: AnnouncePriority) -> Unit = { _, _, _ -> },
     private val sensorCollector: SensorCollecting? = null,
     private val tripRecorder: TripRecording? = null,
+    private val fieldTraceRecorder: FieldTraceRecording? = null,
     private val mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
     private val now: () -> Long = System::currentTimeMillis,
 ) {
@@ -384,6 +403,8 @@ class StationController(
             liveSensorsEnabled = prefs.getLiveSensorsEnabled(),
             tripRecordingEnabled = prefs.getTripRecordingEnabled(),
             showDemoControls = prefs.getShowDemoControls(),
+            fieldToolsUnlocked = prefs.getFieldToolsUnlocked(),
+            lastFieldTracePath = fieldTraceRecorder?.lastFinishedPath,
         ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -392,7 +413,9 @@ class StationController(
     var map: JsonCaller? = null
 
     private val cueDispatcher = CueDispatcher()
+    private val versionTapUnlocker = VersionTapUnlocker()
     private var sensorsStartedBySelf = false
+    private var fieldTraceStartedBySelf = false
 
     private var clock = 0L
     private var toastId = 0
@@ -498,6 +521,7 @@ class StationController(
     // ── Loading ──────────────────────────────────────────────────────────
 
     fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
+        stopFieldTrace(triggerShare = false)
         stopLiveSensorsAndRecording()
         resetGuidance()
         val visible = pois.filter { !it.hidden }
@@ -523,6 +547,8 @@ class StationController(
             prepareHaptics = state.value.prepareHaptics,
             liveSensorsEnabled = state.value.liveSensorsEnabled,
             tripRecordingEnabled = state.value.tripRecordingEnabled,
+            fieldToolsUnlocked = state.value.fieldToolsUnlocked,
+            lastFieldTracePath = state.value.lastFieldTracePath ?: fieldTraceRecorder?.lastFinishedPath,
             mySpots = resolvedSpots,
         )
         // A new map opens on a single floor at the default spread: carry the user's choice over.
@@ -646,7 +672,162 @@ class StationController(
         syncSensorsForNavigation()
     }
 
+    /** Registers a tap on the App Version row; 5 taps within 3 seconds unlocks Field Diagnostics. */
+    fun onAppVersionTap(nowMs: Long = now()): Boolean {
+        if (state.value.fieldToolsUnlocked) return false
+        if (!versionTapUnlocker.registerTap(nowMs)) return false
+        unlockFieldTools()
+        return true
+    }
+
+    fun unlockFieldTools() {
+        prefs.setFieldToolsUnlocked(true)
+        _state.update { it.copy(fieldToolsUnlocked = true) }
+        if (state.value.hapticsEnabled) {
+            onHaptic("tick")
+        }
+        toast(Str.fieldToolsUnlockedToast)
+    }
+
+    /** Starts or stops opt-in Field Trace JSONL recording; stopping triggers share when [triggerShareOnStop] is true. */
+    fun setFieldTraceRecording(enabled: Boolean, triggerShareOnStop: Boolean = true): File? {
+        if (!enabled) {
+            return stopFieldTrace(triggerShare = triggerShareOnStop)
+        }
+        if (state.value.fieldTraceRecording) return null
+        val recorder = fieldTraceRecorder ?: return null
+        val s = state.value
+        val nav = s.phase as? Phase.Navigating
+        val demoPlaying = (liveWalk ?: nav?.walk)?.playing == true
+        if (s.liveSensorsEnabled && !demoPlaying && sensorCollector != null && !sensorCollector.isActive) {
+            sensorCollector.start()
+            sensorsStartedBySelf = true
+        }
+        val liveActive = sensorCollector?.isActive == true
+        val stationId = s.station?.stationId?.takeIf { it.isNotBlank() } ?: "station"
+        val gen = (s.station?.generation ?: 0L).toInt()
+        val startedMono = recorder.start(
+            stationId = stationId,
+            packageGeneration = gen,
+            liveSensorsActive = liveActive,
+        ) ?: return null
+        fieldTraceStartedBySelf = true
+        sensorCollector?.setTraceSink(recorder)
+        _state.update {
+            it.copy(
+                fieldTraceRecording = true,
+                fieldTraceStartedMonotonicMs = startedMono,
+                fieldTraceMarkCount = 0,
+                pendingFieldTraceSharePath = null,
+            )
+        }
+        maybeRecordEngineSnapshot(force = true)
+        return null
+    }
+
+    fun stopFieldTrace(triggerShare: Boolean = false): File? {
+        val active = state.value.fieldTraceRecording || fieldTraceStartedBySelf
+        if (!active) return null
+        val wasSelf = fieldTraceStartedBySelf
+        fieldTraceStartedBySelf = false
+        if (wasSelf) {
+            sensorCollector?.setTraceSink(null)
+        }
+        val file = if (wasSelf) fieldTraceRecorder?.stop() else null
+        _state.update { s ->
+            s.copy(
+                fieldTraceRecording = false,
+                fieldTraceStartedMonotonicMs = null,
+                fieldTraceMarkCount = 0,
+                lastFieldTracePath = file?.absolutePath ?: s.lastFieldTracePath,
+                pendingFieldTraceSharePath = if (triggerShare && file != null) file.absolutePath else s.pendingFieldTraceSharePath,
+            )
+        }
+        syncSensorsForNavigation()
+        return file
+    }
+
+    /** Records a numbered manual checkpoint (`mark`) at the current estimated position. */
+    fun recordFieldTraceMark(label: String? = null): Int? {
+        if (!state.value.fieldTraceRecording) return null
+        val here = liveHere ?: state.value.here
+        val seq = fieldTraceRecorder?.recordMark(
+            label = label,
+            floorId = here?.levelId,
+            xM = here?.xyz?.getOrNull(0),
+            yM = here?.xyz?.getOrNull(1),
+        ) ?: return null
+        _state.update { it.copy(fieldTraceMarkCount = seq) }
+        if (state.value.hapticsEnabled) {
+            onHaptic("tick")
+        }
+        maybeRecordEngineSnapshot(force = true)
+        return seq
+    }
+
+    /** Periodic (~2 Hz) engine snapshot heartbeat called while the HUD recording pill is visible. */
+    fun pollFieldTraceSnapshot() {
+        maybeRecordEngineSnapshot(force = false)
+    }
+
+    fun consumeFieldTraceShare() {
+        _state.update { if (it.pendingFieldTraceSharePath != null) it.copy(pendingFieldTraceSharePath = null) else it }
+    }
+
+    /** Refreshes `lastFieldTracePath` from the shared recorder after a previous controller flushes on station switch. */
+    fun syncLastFieldTracePath() {
+        val path = fieldTraceRecorder?.lastFinishedPath ?: return
+        if (state.value.lastFieldTracePath != path) {
+            _state.update { it.copy(lastFieldTracePath = path) }
+        }
+    }
+
+    private fun maybeRecordEngineSnapshot(force: Boolean) {
+        if (!state.value.fieldTraceRecording) return
+        val recorder = fieldTraceRecorder ?: return
+        val s = state.value
+        val here = liveHere ?: s.here
+        val navPhase = s.phase as? Phase.Navigating
+        val phaseWire = when (s.phase) {
+            Phase.Browse -> "explore"
+            is Phase.Search -> "search"
+            is Phase.Results -> "results"
+            Phase.MySpots -> "my_spots"
+            is Phase.Detail -> "detail"
+            is Phase.Designated -> "designated"
+            is Phase.Preview -> "preview"
+            is Phase.PickOnMap -> "pick_on_map"
+            is Phase.Navigating -> "navigating"
+        }
+        val activeStepIdx = liveNav?.stepIndex
+            ?: navPhase?.nav?.stepIndex
+            ?: liveProgress?.stepIndex
+            ?: navPhase?.progress?.stepIndex
+        val remainingM = liveNav?.hud?.remainingM
+            ?: navPhase?.nav?.hud?.remainingM
+            ?: liveProgress?.remainingM
+            ?: navPhase?.progress?.remainingM
+        val routeProfile = navPhase?.profile?.wire ?: (s.phase as? Phase.Preview)?.profile?.wire
+        recorder.recordEngineSnapshot(
+            EngineSnapshotSample(
+                phase = phaseWire,
+                floorId = here?.levelId,
+                xM = here?.xyz?.getOrNull(0),
+                yM = here?.xyz?.getOrNull(1),
+                headingDeg = here?.headingDeg,
+                confidence = here?.floorConfidence,
+                uncertaintyM = here?.accuracyM,
+                stale = here == null || PositionStatus.of(here) != PositionStatus.Locked,
+                activeStepIdx = activeStepIdx,
+                remainingM = remainingM,
+                routeProfile = routeProfile,
+            ),
+            force = force,
+        )
+    }
+
     fun shutdownSensors() {
+        stopFieldTrace(triggerShare = false)
         sensorsStartedBySelf = true
         stopLiveSensorsAndRecording()
     }
@@ -683,18 +864,22 @@ class StationController(
         val s = state.value
         val nav = s.phase as? Phase.Navigating
         val demoPlaying = (liveWalk ?: nav?.walk)?.playing == true
-        val shouldRun = nav != null && s.liveSensorsEnabled && !demoPlaying
-        if (shouldRun) {
+        val shouldRunSensors = s.liveSensorsEnabled && !demoPlaying && (nav != null || s.fieldTraceRecording)
+        val shouldRunTrip = nav != null && s.liveSensorsEnabled && !demoPlaying && s.tripRecordingEnabled
+        if (shouldRunSensors) {
             if (sensorCollector != null && !sensorCollector.isActive) {
                 sensorCollector.start()
                 sensorsStartedBySelf = true
             }
-            if (s.tripRecordingEnabled && tripRecorder != null && !tripRecorder.isRecording) {
+            if (s.fieldTraceRecording && fieldTraceRecorder != null) {
+                sensorCollector?.setTraceSink(fieldTraceRecorder)
+            }
+            if (shouldRunTrip && tripRecorder != null && !tripRecorder.isRecording) {
                 val stationId = s.station?.stationId ?: "unknown"
                 val gen = (s.station?.generation ?: 0L).toInt()
                 tripRecorder.start(stationId, gen)
                 sensorsStartedBySelf = true
-            } else if (!s.tripRecordingEnabled && tripRecorder?.isRecording == true) {
+            } else if (!shouldRunTrip && tripRecorder?.isRecording == true) {
                 tripRecorder.stop()
             }
         } else {
@@ -1714,6 +1899,7 @@ class StationController(
             }
         }
         syncSensorsForNavigation()
+        maybeRecordEngineSnapshot(force = true)
     }
 
     /**
@@ -2462,6 +2648,7 @@ class StationController(
         }
         syncMarkers()
         syncResultSet()
+        maybeRecordEngineSnapshot(force = true)
     }
 
     private fun resolveNavOrigin(origin: RouteEndpoint, here: Estimate?): RouteEndpoint {
@@ -2722,6 +2909,7 @@ class StationController(
         }
         dispatchCues(result.nav)
         follow()
+        maybeRecordEngineSnapshot(force = false)
     }
 
     private fun effectiveVoiceMode(): String =

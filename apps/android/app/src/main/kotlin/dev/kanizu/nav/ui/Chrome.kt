@@ -1,6 +1,8 @@
 package dev.kanizu.nav.ui
 
+import android.os.SystemClock
 import android.provider.Settings
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -78,6 +80,7 @@ import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.TransitionState
 import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.i18n.Str
+import dev.kanizu.nav.sensors.FieldTraceRecorder
 import dev.kanizu.nav.state.CutawayMode
 import dev.kanizu.nav.state.FloorGroupKey
 import dev.kanizu.nav.state.FloorRailModel
@@ -1235,5 +1238,134 @@ fun ToastPill(
                 .testTag("toast.pill")
                 .semantics { liveRegion = LiveRegionMode.Polite },
         )
+    }
+}
+
+/**
+ * Compact, opt-in HUD pill rendered ONLY while field trace recording is actively ON.
+ * Shows a pulsing red indicator + tabular-figures monotonic clock (`REC MM:SS.t` at 10 Hz
+ * for screen-recording frame sync), a `Mark` checkpoint button with count badge, and a Stop action.
+ */
+@Composable
+fun FieldTraceHudPill(
+    startedMonotonicMs: Long,
+    markCount: Int,
+    lang: Lang,
+    onMark: () -> Unit,
+    onStop: () -> Unit,
+    onSnapshotPoll: () -> Unit,
+    onObstacle: (String, FloatArray?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val reducedMotion = remember(context) {
+        try {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        } catch (_: Throwable) {
+            false
+        }
+    }
+    var elapsedMs by remember(startedMonotonicMs) {
+        mutableLongStateOf((SystemClock.elapsedRealtime() - startedMonotonicMs).coerceAtLeast(0L))
+    }
+
+    LaunchedEffect(startedMonotonicMs) {
+        var tick = 0
+        while (true) {
+            elapsedMs = (SystemClock.elapsedRealtime() - startedMonotonicMs).coerceAtLeast(0L)
+            if (tick % 5 == 0) {
+                onSnapshotPoll()
+            }
+            tick++
+            delay(100L)
+        }
+    }
+
+    val dotAlpha = if (reducedMotion) {
+        1f
+    } else {
+        val phase = ((elapsedMs % 1000L).toFloat() / 1000f)
+        if (phase < 0.5f) 1f - phase * 1.2f else 0.4f + (phase - 0.5f) * 1.2f
+    }
+    val clockText = FieldTraceRecorder.formatRecClock(elapsedMs)
+    val markLabel = if (markCount > 0) "${Str.fieldTraceMark.get(lang)} ($markCount)" else Str.fieldTraceMark.get(lang)
+
+    Row(
+        modifier = modifier
+            .obstacle("field_trace", onObstacle)
+            .material(RoundedCornerShape(SnRadius.lg))
+            .padding(horizontal = SnSpace.s2, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
+    ) {
+        Row(
+            modifier = Modifier
+                .testTag("fieldTrace.recPill")
+                .padding(start = SnSpace.s2, end = SnSpace.s1)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = "${Str.fieldTraceRecordingLabel.get(lang)} $clockText"
+                },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .graphicsLayer { alpha = dotAlpha }
+                    .clip(CircleShape)
+                    .background(SnColor.danger),
+            )
+            Text(
+                clockText,
+                style = SnText.sign.copy(fontFeatureSettings = "tnum"),
+                color = SnColor.ink,
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .testTag("fieldTrace.markButton")
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(SnRadius.md))
+                .clickable(role = Role.Button, onClick = onMark)
+                .padding(horizontal = SnSpace.s2, vertical = SnSpace.s1),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(SnColor.brandSoft)
+                    .padding(horizontal = SnSpace.s3, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    markLabel,
+                    style = SnText.caption.copy(fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                    color = SnColor.brandInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .testTag("fieldTrace.stopButton")
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(SnRadius.md))
+                .clickable(role = Role.Button, onClick = onStop)
+                .semantics { contentDescription = Str.fieldTraceStop.get(lang) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(SnColor.dangerSoft),
+                contentAlignment = Alignment.Center,
+            ) {
+                SnIcon(SnIcons.stop, SnColor.danger, size = 14.sp)
+            }
+        }
     }
 }

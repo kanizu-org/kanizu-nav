@@ -231,6 +231,14 @@ object Str {
     val routeEnded = L10n(ja = "案内を終了しました", en = "Route ended", zhHant = "已結束導航", zhHans = "已结束导航", ko = "안내가 종료되었습니다")
     val sensorPermissionDenied = L10n(ja = "位置情報または身体活動の許可が必要です", en = "Location or motion permission is required for live sensors", zhHant = "啟用即時感測器需要位置或活動權限", zhHans = "启用实时传感器需要位置或活动权限", ko = "실시간 센서를 사용하려면 위치 또는 동작 권한이 필요합니다")
     val openSettings = L10n(ja = "設定を開く", en = "Open Settings", zhHant = "開啟設定", zhHans = "打开设置", ko = "설정 열기")
+    val fieldDiagnosticsSection = L10n(ja = "フィールド診断", en = "Field Diagnostics", zhHant = "現場診斷", zhHans = "现场诊断", ko = "현장 진단")
+    val recordFieldTrace = L10n(ja = "フィールドトレースを記録", en = "Record field trace", zhHant = "記錄現場軌跡", zhHans = "记录现场轨迹", ko = "현장 트레이스 기록")
+    val exportLastTrace = L10n(ja = "直近のトレースを共有", en = "Export last trace", zhHant = "匯出最近一次軌跡", zhHans = "导出最近一次轨迹", ko = "최근 트레이스 내보내기")
+    val fieldTraceHint = L10n(ja = "歩行検証用にセンサー値と位置スナップショットを端末内のみに JSONL 形式で保存します。", en = "Records sensors, position snapshots, and checkpoints locally on-device as JSONL for walk analysis.", zhHant = "僅在本機以 JSONL 格式記錄感測器、位置快照與標記點，供步行分析使用。", zhHans = "仅在本地以 JSONL 格式记录传感器、位置快照与标记点，供步行分析使用。", ko = "보행 분석을 위해 센서, 위치 스냅샷, 체크포인트를 기기 내부에만 JSONL 형식으로 기록합니다.")
+    val fieldToolsUnlockedToast = L10n(ja = "フィールド診断を有効にしました", en = "Field Diagnostics unlocked", zhHant = "已啟用現場診斷", zhHans = "已启用现场诊断", ko = "현장 진단이 활성화되었습니다")
+    val fieldTraceMark = L10n(ja = "記録点", en = "Mark", zhHant = "標記", zhHans = "标记", ko = "마크")
+    val fieldTraceStop = L10n(ja = "トレース記録を停止", en = "Stop recording", zhHant = "停止記錄", zhHans = "停止记录", ko = "기록 중지")
+    val fieldTraceRecordingLabel = L10n(ja = "フィールドトレース記録中", en = "Recording field trace", zhHant = "正在記錄現場軌跡", zhHans = "正在记录现场轨迹", ko = "현장 트레이스 기록 중")
 
     fun showInsideGates(count: Int): L10n = L10n(ja = "改札内の${count}件を表示", en = "Show ${count} inside the gates", zhHant = "顯示閘門內的 ${count} 個地點", zhHans = "显示闸机内的 ${count} 个地点", ko = "개찰구 안 ${count}곳 표시")
     fun showOutsideGates(count: Int): L10n = L10n(ja = "改札外の${count}件を表示", en = "Show ${count} outside the gates", zhHant = "顯示閘門外的 ${count} 個地點", zhHans = "显示闸机外的 ${count} 个地点", ko = "개찰구 밖 ${count}곳 표시")
@@ -508,6 +516,14 @@ object Str {
         "routeEnded" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "sensorPermissionDenied" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "openSettings" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fieldDiagnosticsSection" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "recordFieldTrace" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "exportLastTrace" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fieldTraceHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fieldToolsUnlockedToast" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fieldTraceMark" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fieldTraceStop" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fieldTraceRecordingLabel" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.restroom" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.locker" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.elevator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),

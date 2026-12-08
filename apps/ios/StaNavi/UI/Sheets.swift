@@ -36,6 +36,7 @@ struct StationSheet: View {
     @State private var pendingTutorial = false
     @State private var pendingFixSheet = false
     @State private var pendingClearPosition = false
+    @State private var shareItem: ShareTraceItem?
     /// The centred dialog on show; follows `requestedDialog` without a presentation slide.
     @State private var shownDialog: SheetDialog?
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
@@ -79,10 +80,15 @@ struct StationSheet: View {
                     detent = .medium
                 }
             }
+            .onChange(of: state.pendingFieldTraceSharePath) { _, _ in
+                presentPendingTraceShareIfReady(state)
+            }
             .sheet(isPresented: $menuOpen, onDismiss: {
                 if pendingTutorial {
                     pendingTutorial = false
                     store.onboarding.openTutorial()
+                } else {
+                    presentPendingTraceShareIfReady(store.controller?.state ?? UiState())
                 }
             }) {
                 MenuView(
@@ -107,6 +113,8 @@ struct StationSheet: View {
                             if pendingClearPosition {
                                 pendingClearPosition = false
                                 store.controller?.requestClearPosition()
+                            } else {
+                                presentPendingTraceShareIfReady(store.controller?.state ?? UiState())
                             }
                         }) {
                             FixLocationSheet(
@@ -135,13 +143,29 @@ struct StationSheet: View {
                             if pendingFixSheet {
                                 pendingFixSheet = false
                                 store.controller?.openFixSheet()
+                            } else {
+                                presentPendingTraceShareIfReady(store.controller?.state ?? UiState())
                             }
                         }) { dialog in
                             dialogView(dialog, lang: state.lang)
                                 .presentationBackground(.clear)
                         }
+                    Color.clear
+                        .sheet(item: $shareItem) { item in
+                            ShareSheetView(activityItems: [item.url])
+                        }
                 }
             )
+    }
+
+    private func presentPendingTraceShareIfReady(_ state: UiState) {
+        guard !menuOpen, !state.fixSheetOpen, shownDialog == nil,
+              let path = state.pendingFieldTraceSharePath,
+              FileManager.default.fileExists(atPath: path) else {
+            return
+        }
+        store.controller?.consumeFieldTraceShare()
+        shareItem = ShareTraceItem(url: URL(fileURLWithPath: path))
     }
 
     /// At most one dialog at a time; a confirmation the user asked for wins over a prompt the app raised.

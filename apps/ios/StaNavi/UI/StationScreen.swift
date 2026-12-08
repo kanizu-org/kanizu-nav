@@ -11,6 +11,7 @@ struct StationScreen: View {
     @State private var detent: PresentationDetent = .large
     @State private var sheetPresented = false
     @State private var menuOpen = false
+    @State private var shareItem: ShareTraceItem?
     @State private var floorTaps = 0
     @State private var chromeBottom: CGFloat = 0
     @State private var safeFrame: CGRect = .zero
@@ -109,6 +110,17 @@ struct StationScreen: View {
                 }
 
                 HStack(alignment: .top) {
+                    if state.fieldTraceRecording, let startMono = state.fieldTraceStartedMonotonicMs {
+                        FieldTraceHudPill(
+                            startedMonotonicMs: startMono,
+                            markCount: state.fieldTraceMarkCount,
+                            lang: lang,
+                            onMark: { controller?.recordFieldTraceMark() },
+                            onStop: { controller?.setFieldTraceRecording(false) },
+                            onSnapshotPoll: { controller?.pollFieldTraceSnapshot() },
+                            onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) }
+                        )
+                    }
                     Spacer(minLength: 0)
                     if let info = state.station, !isSearching(state.phase) {
                         MapControls(
@@ -236,6 +248,16 @@ struct StationScreen: View {
         )
         .sheet(isPresented: $sheetPresented) {
             StationSheet(store: store, menuOpen: $menuOpen, detent: $detent)
+        }
+        .background(
+            Color.clear.sheet(item: $shareItem) { item in
+                ShareSheetView(activityItems: [item.url])
+            }
+        )
+        .onChange(of: state.pendingFieldTraceSharePath) { _, path in
+            guard !sheetPresented, let path, FileManager.default.fileExists(atPath: path) else { return }
+            controller?.consumeFieldTraceShare()
+            shareItem = ShareTraceItem(url: URL(fileURLWithPath: path))
         }
         .onChange(of: shouldShowSheet, initial: true) { _, show in
             sheetPresented = show

@@ -24,7 +24,13 @@ import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.map.GpuBackendPrefs
 import dev.kanizu.nav.map.MapHost
 import dev.kanizu.nav.map.ThermalMonitor
+import dev.kanizu.nav.sensors.EngineSnapshotSample
+import dev.kanizu.nav.sensors.FieldTraceRawSink
+import dev.kanizu.nav.sensors.FieldTraceRecorder
+import dev.kanizu.nav.sensors.FieldTraceRecording
 import dev.kanizu.nav.sensors.LiveSensorCollector
+import dev.kanizu.nav.sensors.RawLocationSample
+import dev.kanizu.nav.sensors.RawSensorsSample
 import dev.kanizu.nav.sensors.SensorCollecting
 import dev.kanizu.nav.sensors.SensorCollectorListener
 import dev.kanizu.nav.sensors.SessionDispatcher
@@ -103,6 +109,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val guidanceHaptics = GuidanceHaptics(app)
     private val guidanceSpeaker = GuidanceSpeaker(app)
     private val tripRecorder = TripRecorder(app)
+    private val fieldTraceRecorder = FieldTraceRecorder(app)
     private val sensorCollector = LiveSensorCollector(
         context = app,
         listener = object : SensorCollectorListener {
@@ -269,6 +276,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         _error.value = null
         _loading.value = false
         _controller.value = next.controller
+        next.controller.syncLastFieldTracePath()
         pendingAnchorUrl?.let { pending ->
             pendingAnchorUrl = null
             next.controller.handleIncomingAnchorUrl(pending)
@@ -336,6 +344,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 sensorCollector = sensorCollector,
                 tripRecorder = tripRecorder,
+                fieldTraceRecorder = fieldTraceRecorder,
                 mySpotsStore = mySpotsStore,
             ).also {
                 it.map = map
@@ -418,8 +427,10 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         thermalMonitor.stop()
         _controller.value?.shutdownSensors()
+        sensorCollector.setTraceSink(null)
         sensorCollector.stop()
         tripRecorder.stop()
+        fieldTraceRecorder.stop()
         guidanceSpeaker.shutdown()
         mapHost.release()
         loaded?.let {
@@ -471,6 +482,12 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             prefs.edit().putBoolean(KEY_SHOW_DEMO_CONTROLS, enabled).apply()
         }
 
+        override fun getFieldToolsUnlocked(): Boolean = prefs.getBoolean(KEY_FIELD_TOOLS_UNLOCKED, false)
+
+        override fun setFieldToolsUnlocked(unlocked: Boolean) {
+            prefs.edit().putBoolean(KEY_FIELD_TOOLS_UNLOCKED, unlocked).apply()
+        }
+
         private companion object {
             const val KEY_VOICE_PREF = "voice_pref"
             const val KEY_HAPTICS_ENABLED = "haptics_enabled"
@@ -478,6 +495,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             const val KEY_LIVE_SENSORS_ENABLED = "live_sensors_enabled"
             const val KEY_TRIP_RECORDING_ENABLED = "trip_recording_enabled"
             const val KEY_SHOW_DEMO_CONTROLS = "show_demo_controls"
+            const val KEY_FIELD_TOOLS_UNLOCKED = "field_tools_unlocked"
         }
     }
 
@@ -505,6 +523,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             isHeadphonesConnected: () -> Boolean,
             sensorCollector: SensorCollecting,
             tripRecorder: TripRecording,
+            fieldTraceRecorder: FieldTraceRecording? = null,
             mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
             isScreenReaderActive: () -> Boolean = { false },
             onAnnounce: (text: String, lang: String, priority: AnnouncePriority) -> Unit = { _, _, _ -> },
@@ -526,6 +545,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 override fun refreshPermissions() {
                     if (isInstalled()) sensorCollector.refreshPermissions()
                 }
+                override fun setTraceSink(sink: FieldTraceRawSink?) {
+                    if (isInstalled()) sensorCollector.setTraceSink(sink)
+                }
             }
             val gatedRecorder = object : TripRecording {
                 override val isRecording: Boolean
@@ -545,6 +567,33 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                     if (isInstalled()) tripRecorder.recordConfirmFloor(levelId, timestampMs)
                 }
             }
+            val gatedFieldTrace = fieldTraceRecorder?.let { recorder ->
+                object : FieldTraceRecording {
+                    override val isRecording: Boolean
+                        get() = isInstalled() && recorder.isRecording
+                    override val startedMonotonicMs: Long?
+                        get() = if (isInstalled()) recorder.startedMonotonicMs else null
+                    override val markCount: Int
+                        get() = if (isInstalled()) recorder.markCount else 0
+                    override val lastFinishedPath: String?
+                        get() = recorder.lastFinishedPath
+                    override fun start(stationId: String, packageGeneration: Int, liveSensorsActive: Boolean): Long? =
+                        if (isInstalled()) recorder.start(stationId, packageGeneration, liveSensorsActive) else null
+                    override fun stop(): File? =
+                        if (isInstalled()) recorder.stop() else null
+                    override fun recordLocation(sample: RawLocationSample) {
+                        if (isInstalled()) recorder.recordLocation(sample)
+                    }
+                    override fun recordSensors(sample: RawSensorsSample) {
+                        if (isInstalled()) recorder.recordSensors(sample)
+                    }
+                    override fun recordEngineSnapshot(sample: EngineSnapshotSample, force: Boolean) {
+                        if (isInstalled()) recorder.recordEngineSnapshot(sample, force)
+                    }
+                    override fun recordMark(label: String?, floorId: String?, xM: Double?, yM: Double?): Int? =
+                        if (isInstalled()) recorder.recordMark(label, floorId, xM, yM) else null
+                }
+            }
             return StationController(
                 session = session,
                 requestRender = { if (isInstalled()) requestRender() },
@@ -555,6 +604,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 isHeadphonesConnected = isHeadphonesConnected,
                 sensorCollector = gatedSensors,
                 tripRecorder = gatedRecorder,
+                fieldTraceRecorder = gatedFieldTrace,
                 mySpotsStore = mySpotsStore,
                 isScreenReaderActive = isScreenReaderActive,
                 onAnnounce = { text, lang, priority -> if (isInstalled()) onAnnounce(text, lang, priority) },
