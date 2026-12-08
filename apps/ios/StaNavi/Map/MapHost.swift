@@ -128,7 +128,10 @@ final class MapHost {
     private var labelFader = LabelFader()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "map")
     private let observers = ObserverBag()
-    private(set) var thermalTier: ThermalTier = ThermalTier(processInfoState: ProcessInfo.processInfo.thermalState)
+    private let thermalCooldownTimer = CooldownTimerBox()
+    private var thermalGovernor: ThermalGovernor
+    private let thermalSnapshot: ThermalSnapshotBox
+    private(set) var thermalTier: ThermalTier
     private var sentThermalTier: ThermalTier?
 
     /// Room for every label a busy view shows; the library keeps the most important first.
@@ -139,6 +142,18 @@ final class MapHost {
     static let minFramed: CGFloat = 0.25
 
     init() {
+        let info = ProcessInfo.processInfo
+        let initialGovernor = ThermalGovernor(
+            initialState: ThermalTier(processInfoState: info.thermalState),
+            isLowPowerModeEnabled: info.isLowPowerModeEnabled
+        )
+        self.thermalGovernor = initialGovernor
+        self.thermalTier = initialGovernor.effectiveTier
+        self.thermalSnapshot = ThermalSnapshotBox(
+            tier: initialGovernor.effectiveTier,
+            lowPowerMode: initialGovernor.isLowPowerModeEnabled
+        )
+
         let center = NotificationCenter.default
         // Synchronous quiescing (`queue: nil`) on the posting main thread: displayLink pauses and
         // GPU work drains BEFORE these notifications return and iOS revokes Metal access.
@@ -167,12 +182,30 @@ final class MapHost {
         observers.add(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in
             handleLifecycle(false)
         })
-        // 4-tier fixed-MSAA OS thermal ladder (never toggles MSAA at runtime).
-        observers.add(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.setThermalTier(ThermalTier(processInfoState: ProcessInfo.processInfo.thermalState))
+        // Closed-loop thermal governor: OS thermal state + Low Power Mode floor + 60 s hysteresis.
+        let handleThermalInput: @Sendable () -> Void = { [weak self] in
+            let apply: @Sendable () -> Void = { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.refreshThermalGovernor()
+                }
             }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
+        }
+        observers.add(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { _ in
+            handleThermalInput()
         })
+        observers.add(center.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: nil) { _ in
+            handleThermalInput()
+        })
+    }
+
+    /// Lock-free read of the governed thermal tier and Low Power Mode state for field traces.
+    nonisolated func currentThermalSnapshot() -> (tier: ThermalTier, lowPowerMode: Bool) {
+        thermalSnapshot.read()
     }
 
     /// Capped backing-store render scale for `displayScale` (`<= 2.0x` Gem #8 + thermal ladder).
@@ -180,11 +213,41 @@ final class MapHost {
         thermalTier.cappedScale(for: displayScale)
     }
 
+    private func refreshThermalGovernor(now: TimeInterval = CACurrentMediaTime()) {
+        let info = ProcessInfo.processInfo
+        let next = thermalGovernor.update(
+            thermalStateTier: ThermalTier(processInfoState: info.thermalState),
+            isLowPowerModeEnabled: info.isLowPowerModeEnabled,
+            now: now
+        )
+        applyGovernedThermalTier(next, now: now)
+    }
+
+    private func applyGovernedThermalTier(_ next: ThermalTier, now: TimeInterval) {
+        thermalSnapshot.update(tier: next, lowPowerMode: thermalGovernor.isLowPowerModeEnabled)
+        if !suspended, let remaining = thermalGovernor.remainingCooldown(now: now) {
+            thermalCooldownTimer.schedule(after: remaining + 0.05) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.suspended else { return }
+                    let tickNow = CACurrentMediaTime()
+                    let cooled = self.thermalGovernor.tick(now: tickNow)
+                    self.applyGovernedThermalTier(cooled, now: tickNow)
+                }
+            }
+        } else {
+            thermalCooldownTimer.cancel()
+        }
+        if next != thermalTier {
+            setThermalTier(next)
+        }
+    }
+
     /// Applies the 4-tier OS thermal ladder (`Nominal`..`Critical`), updating Rust `map.set_thermal_tier`,
     /// capped backing-store scale, and display-link frame rate range without toggling MSAA.
     func setThermalTier(_ next: ThermalTier) {
         let changed = next != thermalTier
         thermalTier = next
+        thermalSnapshot.update(tier: next, lowPowerMode: thermalGovernor.isLowPowerModeEnabled)
         sendThermalTier()
         if changed && !suspended {
             if let view, view.window != nil {
@@ -378,6 +441,7 @@ final class MapHost {
             // Pause the display link BEFORE suspending Rust/Metal so no callback races
             // background quiescing; idempotent across willResignActive + didEnterBackground.
             displayLink?.isPaused = true
+            thermalCooldownTimer.cancel()
             lastTimestamp = 0
             pacing = nil
             guard !suspended else { return }
@@ -386,6 +450,7 @@ final class MapHost {
         } else {
             guard suspended else { return }
             suspended = false
+            refreshThermalGovernor()
             map?.setSuspended(false)
             if attached {
                 updateViewport()
@@ -588,6 +653,55 @@ private final class ObserverBag {
         for token in tokens {
             center.removeObserver(token)
         }
+    }
+}
+
+/// Manages a one-shot `DispatchSourceTimer` for thermal upshift cooldown and cancels it on teardown.
+private final class CooldownTimerBox {
+    private var timer: DispatchSourceTimer?
+
+    func schedule(after delay: TimeInterval, handler: @escaping @Sendable () -> Void) {
+        cancel()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + max(0.0, delay))
+        t.setEventHandler(handler: handler)
+        timer = t
+        t.resume()
+    }
+
+    func cancel() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
+/// Thread-safe snapshot box so non-main-actor telemetry readers (e.g. `FieldTraceRecorder`)
+/// can read `MapHost`'s governed thermal tier and Low Power Mode state without hopping actors.
+private final class ThermalSnapshotBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tier: ThermalTier
+    private var lowPowerMode: Bool
+
+    init(tier: ThermalTier, lowPowerMode: Bool) {
+        self.tier = tier
+        self.lowPowerMode = lowPowerMode
+    }
+
+    func update(tier: ThermalTier, lowPowerMode: Bool) {
+        lock.lock()
+        self.tier = tier
+        self.lowPowerMode = lowPowerMode
+        lock.unlock()
+    }
+
+    func read() -> (tier: ThermalTier, lowPowerMode: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (tier, lowPowerMode)
     }
 }
 

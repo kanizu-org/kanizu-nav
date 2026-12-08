@@ -1,5 +1,6 @@
 package dev.kanizu.nav.sensors
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import android.os.SystemClock
@@ -49,6 +50,14 @@ data class RawSensorsSample(
     val imuChunks: List<List<Double>>? = null,
 )
 
+/** Lightweight thermal and memory telemetry snapshot for field trace diagnostics. */
+data class SystemTelemetrySnapshot(
+    val thermalTier: Int? = null,
+    val thermalHeadroom: Float? = null,
+    val lowPowerMode: Boolean? = null,
+    val availMemMb: Int? = null,
+)
+
 /** Periodic / throttled navigation & positioning engine snapshot for walk alignment. */
 data class EngineSnapshotSample(
     val phase: String,
@@ -75,6 +84,10 @@ data class EngineSnapshotSample(
     val baroAltitudeM: Double? = null,
     val baroFilteredHpa: Double? = null,
     val radioVerdict: String? = null,
+    val thermalTier: Int? = null,
+    val thermalHeadroom: Float? = null,
+    val lowPowerMode: Boolean? = null,
+    val availMemMb: Int? = null,
 )
 
 /** Optional raw-sample sink attached to [LiveSensorCollector] only while recording is active. */
@@ -156,8 +169,15 @@ class FieldTraceRecorder(
     private val appVersion: String = BuildConfig.VERSION_NAME,
     private val osVersion: String = defaultOsVersion(),
     private val deviceModel: String = defaultDeviceModel(),
+    private val telemetryProvider: () -> SystemTelemetrySnapshot? = { null },
 ) : FieldTraceRecording {
-    constructor(context: Context) : this(File(context.cacheDir, TRACES_DIR_NAME))
+    constructor(
+        context: Context,
+        telemetryProvider: () -> SystemTelemetrySnapshot? = { defaultSystemTelemetry(context) },
+    ) : this(
+        tracesDir = File(context.cacheDir, TRACES_DIR_NAME),
+        telemetryProvider = telemetryProvider,
+    )
 
     private val lock = Any()
     private var writer: BufferedWriter? = null
@@ -209,6 +229,7 @@ class FieldTraceRecorder(
         startedMonotonicMs = startedMono
         isRecording = true
 
+        val initialTelemetry = runCatching { telemetryProvider() }.getOrNull()
         writeLineLocked(
             buildJsonObject {
                 put("type", "header")
@@ -224,6 +245,12 @@ class FieldTraceRecorder(
                 put("imu_lin_az_sign", "up_positive")
                 put("started_unix_ms", startedUnix)
                 put("started_monotonic_ms", startedMono)
+                putSystemTelemetry(
+                    thermalTier = initialTelemetry?.thermalTier,
+                    thermalHeadroom = initialTelemetry?.thermalHeadroom,
+                    lowPowerMode = initialTelemetry?.lowPowerMode,
+                    availMemMb = initialTelemetry?.availMemMb,
+                )
             },
         )
         startedMono
@@ -368,6 +395,11 @@ class FieldTraceRecorder(
             lastSnapshotMonoMs = monoNow
             val unixNow = unixMs()
             val elapsed = (monoNow - startMonoMs).coerceAtLeast(0L)
+            val needsTelemetry = sample.thermalTier == null ||
+                sample.thermalHeadroom == null ||
+                sample.lowPowerMode == null ||
+                sample.availMemMb == null
+            val telemetry = if (needsTelemetry) runCatching { telemetryProvider() }.getOrNull() else null
             val obj = buildJsonObject {
                 put("type", "engine_snapshot")
                 put("unix_ms", unixNow)
@@ -397,6 +429,12 @@ class FieldTraceRecorder(
                 putFiniteDouble("baro_altitude_m", sample.baroAltitudeM)
                 putFiniteDouble("baro_filtered_hpa", sample.baroFilteredHpa)
                 sample.radioVerdict?.takeIf { it.isNotBlank() }?.let { put("radio_verdict", it) }
+                putSystemTelemetry(
+                    thermalTier = sample.thermalTier ?: telemetry?.thermalTier,
+                    thermalHeadroom = sample.thermalHeadroom ?: telemetry?.thermalHeadroom,
+                    lowPowerMode = sample.lowPowerMode ?: telemetry?.lowPowerMode,
+                    availMemMb = sample.availMemMb ?: telemetry?.availMemMb,
+                )
             }
             if (writeLineLocked(obj)) eventCount++
         }
@@ -484,6 +522,20 @@ class FieldTraceRecorder(
         }
     }
 
+    private fun JsonObjectBuilder.putSystemTelemetry(
+        thermalTier: Int?,
+        thermalHeadroom: Float?,
+        lowPowerMode: Boolean?,
+        availMemMb: Int?,
+    ) {
+        thermalTier?.let { put("thermal_tier", it) }
+        if (thermalHeadroom != null && thermalHeadroom.isFinite() && thermalHeadroom >= 0f) {
+            put("thermal_headroom", thermalHeadroom.toDouble())
+        }
+        lowPowerMode?.let { put("low_power_mode", it) }
+        availMemMb?.takeIf { it >= 0 }?.let { put("avail_mem_mb", it) }
+    }
+
     private fun JsonObjectBuilder.putFiniteVec3(key: String, vec: List<Double>?) {
         if (vec != null && vec.size == 3 && vec.all { it.isFinite() }) {
             put(
@@ -529,6 +581,17 @@ class FieldTraceRecorder(
             fmt.timeZone = TimeZone.getTimeZone("UTC")
             return fmt.format(Date(unixMs))
         }
+
+        /** Lightweight available system memory in MiB via `ActivityManager.MemoryInfo`. */
+        fun readAvailableMemoryMb(context: Context): Int? = runCatching {
+            val am = context.getSystemService(ActivityManager::class.java) ?: return null
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            (info.availMem / (1024L * 1024L)).toInt().takeIf { it >= 0 }
+        }.getOrNull()
+
+        private fun defaultSystemTelemetry(context: Context): SystemTelemetrySnapshot =
+            SystemTelemetrySnapshot(availMemMb = readAvailableMemoryMb(context))
 
         private fun defaultOsVersion(): String {
             val release = runCatching { Build.VERSION.RELEASE }.getOrNull()?.takeIf { it.isNotBlank() }

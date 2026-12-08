@@ -43,14 +43,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.mapHost.onResume()
+        vm.onHostResume()
         // Pick up packages pushed with adb while the app was away.
         vm.refreshPackages()
     }
 
     override fun onPause() {
         // Returns once the GPU is idle: nothing is drawn while the app is not in front.
-        vm.mapHost.onPause()
+        vm.onHostPause()
         super.onPause()
     }
 }

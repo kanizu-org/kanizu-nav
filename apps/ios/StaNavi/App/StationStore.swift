@@ -11,7 +11,7 @@ import os
 @MainActor
 @Observable
 final class StationStore {
-    let mapHost = MapHost()
+    let mapHost: MapHost
     let onboarding: OnboardingCoordinator
     /// Downsampled sidecar hero photos of the station on show; emptied on every station or sidecar swap.
     let heroPhotos = HeroPhotoCache()
@@ -34,7 +34,7 @@ final class StationStore {
     private let guidanceSpeaker = GuidanceSpeaker()
     private let sensorCollector = LiveSensorCollector()
     private let tripRecorder = TripRecorder()
-    private let fieldTraceRecorder = FieldTraceRecorder()
+    private let fieldTraceRecorder: FieldTraceRecorder
     private let mySpotsStore: MySpotStore
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
@@ -79,8 +79,20 @@ final class StationStore {
         onboardingPrefs: OnboardingPrefsStore = UserDefaultsOnboardingStore(),
         mySpotsStore: MySpotStore = MySpotStore(persistence: FileMySpotPersistence())
     ) {
+        let host = MapHost()
+        self.mapHost = host
         self.onboarding = OnboardingCoordinator(prefs: onboardingPrefs)
         self.mySpotsStore = mySpotsStore
+        self.fieldTraceRecorder = FieldTraceRecorder(telemetryProvider: { [weak host] in
+            if let snap = host?.currentThermalSnapshot() {
+                return SystemTelemetrySnapshot(
+                    thermalTier: snap.tier.rawValue,
+                    lowPowerMode: snap.lowPowerMode,
+                    availMemMb: FieldTraceRecorder.defaultAvailableMemoryMb()
+                )
+            }
+            return FieldTraceRecorder.defaultSystemTelemetry()
+        })
         mapHost.onError = { [weak self] error, failed in
             self?.error = error.localizedDescription
             // The map could not draw the package: verify every byte of it on its next open, if that map is still the one on show.

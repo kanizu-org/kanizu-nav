@@ -83,7 +83,7 @@ class GpuBackendPrefsTest {
     @Test
     fun thermalLadderMapsAndroidStatusesAndScaleCaps() {
         assertEquals(ThermalLadder.TIER_NOMINAL, ThermalLadder.tierFromAndroidStatus(PowerManager.THERMAL_STATUS_NONE))
-        assertEquals(ThermalLadder.TIER_NOMINAL, ThermalLadder.tierFromAndroidStatus(PowerManager.THERMAL_STATUS_LIGHT))
+        assertEquals(ThermalLadder.TIER_FAIR, ThermalLadder.tierFromAndroidStatus(PowerManager.THERMAL_STATUS_LIGHT))
         assertEquals(ThermalLadder.TIER_FAIR, ThermalLadder.tierFromAndroidStatus(PowerManager.THERMAL_STATUS_MODERATE))
         assertEquals(ThermalLadder.TIER_SERIOUS, ThermalLadder.tierFromAndroidStatus(PowerManager.THERMAL_STATUS_SEVERE))
         assertEquals(ThermalLadder.TIER_CRITICAL, ThermalLadder.tierFromAndroidStatus(PowerManager.THERMAL_STATUS_CRITICAL))

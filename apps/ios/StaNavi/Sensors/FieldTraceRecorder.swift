@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Raw GNSS / CoreLocation fix emitted for field trace diagnostics.
 struct RawLocationSample {
@@ -31,6 +32,13 @@ struct RawSensorsSample {
     var imuChunks: [[Double]]? = nil
 }
 
+/// Lightweight thermal and memory telemetry snapshot for field trace diagnostics.
+struct SystemTelemetrySnapshot: Equatable {
+    var thermalTier: Int? = nil
+    var lowPowerMode: Bool? = nil
+    var availMemMb: Int? = nil
+}
+
 /// Periodic / throttled navigation & positioning engine snapshot for walk alignment.
 struct EngineSnapshotSample {
     var phase: String
@@ -57,6 +65,9 @@ struct EngineSnapshotSample {
     var baroAltitudeM: Double? = nil
     var baroFilteredHpa: Double? = nil
     var radioVerdict: String? = nil
+    var thermalTier: Int? = nil
+    var lowPowerMode: Bool? = nil
+    var availMemMb: Int? = nil
 }
 
 /// Optional raw-sample sink attached to `LiveSensorCollector` only while recording is active.
@@ -147,6 +158,7 @@ final class FieldTraceRecorder: FieldTraceRecording {
     private let appVersion: String
     private let osVersion: String
     private let deviceModel: String
+    private let telemetryProvider: () -> SystemTelemetrySnapshot?
 
     private var fileHandle: FileHandle?
     private var activeURL: URL?
@@ -188,7 +200,8 @@ final class FieldTraceRecorder: FieldTraceRecording {
         monotonicMs: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000.0) },
         appVersion: String = AboutContent.appVersionText(),
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
-        deviceModel: String = FieldTraceRecorder.defaultDeviceModel()
+        deviceModel: String = FieldTraceRecorder.defaultDeviceModel(),
+        telemetryProvider: @escaping () -> SystemTelemetrySnapshot? = { FieldTraceRecorder.defaultSystemTelemetry() }
     ) {
         if let tracesDir {
             self.tracesDir = tracesDir
@@ -202,6 +215,7 @@ final class FieldTraceRecorder: FieldTraceRecording {
         self.appVersion = appVersion
         self.osVersion = osVersion
         self.deviceModel = deviceModel
+        self.telemetryProvider = telemetryProvider
     }
 
     @discardableResult
@@ -235,7 +249,7 @@ final class FieldTraceRecorder: FieldTraceRecording {
         _startedMonotonicMs = startedMono
         _isRecording = true
 
-        let header: [String: Any] = [
+        var header: [String: Any] = [
             "type": "header",
             "schema": Self.schema,
             "station_id": stationId,
@@ -250,6 +264,14 @@ final class FieldTraceRecorder: FieldTraceRecording {
             "started_unix_ms": startedUnix,
             "started_monotonic_ms": startedMono,
         ]
+        if let telemetry = telemetryProvider() {
+            Self.appendSystemTelemetry(
+                to: &header,
+                thermalTier: telemetry.thermalTier,
+                lowPowerMode: telemetry.lowPowerMode,
+                availMemMb: telemetry.availMemMb
+            )
+        }
         _ = writeLineLocked(header, sync: true)
         return startedMono
     }
@@ -423,6 +445,14 @@ final class FieldTraceRecorder: FieldTraceRecording {
         if let baroAltitudeM = sample.baroAltitudeM, baroAltitudeM.isFinite { obj["baro_altitude_m"] = baroAltitudeM }
         if let baroFilteredHpa = sample.baroFilteredHpa, baroFilteredHpa.isFinite { obj["baro_filtered_hpa"] = baroFilteredHpa }
         if let radioVerdict = sample.radioVerdict, !radioVerdict.isEmpty { obj["radio_verdict"] = radioVerdict }
+        let needsTelemetry = sample.thermalTier == nil || sample.lowPowerMode == nil || sample.availMemMb == nil
+        let telemetry = needsTelemetry ? telemetryProvider() : nil
+        Self.appendSystemTelemetry(
+            to: &obj,
+            thermalTier: sample.thermalTier ?? telemetry?.thermalTier,
+            lowPowerMode: sample.lowPowerMode ?? telemetry?.lowPowerMode,
+            availMemMb: sample.availMemMb ?? telemetry?.availMemMb
+        )
 
         if writeLineLocked(obj, sync: false) {
             eventCount += 1
@@ -562,6 +592,33 @@ final class FieldTraceRecorder: FieldTraceRecording {
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
         return formatter.string(from: Date(timeIntervalSince1970: Double(unixMs) / 1000.0))
+    }
+
+    private static func appendSystemTelemetry(
+        to dict: inout [String: Any],
+        thermalTier: Int?,
+        lowPowerMode: Bool?,
+        availMemMb: Int?
+    ) {
+        if let thermalTier { dict["thermal_tier"] = thermalTier }
+        if let lowPowerMode { dict["low_power_mode"] = lowPowerMode }
+        if let availMemMb, availMemMb >= 0 { dict["avail_mem_mb"] = availMemMb }
+    }
+
+    /// Advisory Jetsam headroom in MiB via iOS 13+ `os_proc_available_memory()`, or `nil` when 0.
+    static func defaultAvailableMemoryMb() -> Int? {
+        let bytes = os_proc_available_memory()
+        guard bytes > 0 else { return nil }
+        return Int(bytes / (1024 * 1024))
+    }
+
+    static func defaultSystemTelemetry() -> SystemTelemetrySnapshot {
+        let info = ProcessInfo.processInfo
+        return SystemTelemetrySnapshot(
+            thermalTier: ThermalTier(processInfoState: info.thermalState).rawValue,
+            lowPowerMode: info.isLowPowerModeEnabled,
+            availMemMb: defaultAvailableMemoryMb()
+        )
     }
 
     static func defaultDeviceModel() -> String {
