@@ -53,4 +53,20 @@ class MainActivity : ComponentActivity() {
         vm.onHostPause()
         super.onPause()
     }
+
+    override fun onStop() {
+        vm.onHostStop()
+        super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        vm.onHostTrimMemory(level)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        vm.onHostLowMemory()
+    }
 }

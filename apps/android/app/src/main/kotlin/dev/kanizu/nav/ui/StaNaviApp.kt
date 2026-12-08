@@ -215,7 +215,7 @@ fun StaNaviApp(vm: StationViewModel) {
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-            MapOverlay(frame, catalog, lang, Modifier.fillMaxSize(), relocatedSeq = state.relocatedSeq)
+            MapOverlay(frame, catalog, lang, Modifier.fillMaxSize(), relocatedSeq = state.relocatedSeq, bitmapCache = vm.labelBitmapCache)
             MarkerLayer(
                 frame = frame,
                 markers = state.markers,

@@ -152,10 +152,20 @@ fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
 #[cfg(not(target_arch = "wasm32"))]
 const WAIT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn device_descriptor(limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
+fn optional_device_features(supported: wgpu::Features) -> wgpu::Features {
+    #[cfg(not(target_arch = "wasm32"))]
+    if supported.contains(wgpu::Features::PIPELINE_CACHE) {
+        return wgpu::Features::PIPELINE_CACHE;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = supported;
+    wgpu::Features::empty()
+}
+
+fn device_descriptor(limits: wgpu::Limits, required_features: wgpu::Features) -> wgpu::DeviceDescriptor<'static> {
     wgpu::DeviceDescriptor {
         label: Some("knz-render"),
-        required_features: wgpu::Features::empty(),
+        required_features,
         required_limits: limits,
         // Drops Android Vulkan gpu-allocator min block reservations 16x (128/64 MB -> 8/4 MB).
         memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -174,7 +184,8 @@ fn instance_flags(base: wgpu::InstanceFlags, debug_assertions: bool) -> wgpu::In
 }
 
 async fn open(instance: &wgpu::Instance, adapter: wgpu::Adapter, limits: wgpu::Limits, webgl2_limits: bool) -> Result<Gpu, String> {
-    let descriptor = device_descriptor(limits.clone());
+    let required_features = optional_device_features(adapter.features());
+    let descriptor = device_descriptor(limits.clone(), required_features);
     match adapter.request_device(&descriptor).await {
         Ok((device, queue)) => {
             let (instance, info, downlevel) = (instance.clone(), adapter.get_info(), adapter.get_downlevel_capabilities());
@@ -401,8 +412,15 @@ mod tests {
         assert!(defaults.webgl2_limits);
         assert_eq!(GpuOptions::gles().backends, wgpu::Backends::GL);
 
-        let desc = device_descriptor(wgpu::Limits::downlevel_webgl2_defaults());
+        let desc = device_descriptor(wgpu::Limits::downlevel_webgl2_defaults(), optional_device_features(wgpu::Features::empty()));
         assert!(matches!(desc.memory_hints, wgpu::MemoryHints::MemoryUsage));
+        assert_eq!(desc.required_features, wgpu::Features::empty());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let with_cache = device_descriptor(wgpu::Limits::downlevel_webgl2_defaults(), optional_device_features(wgpu::Features::PIPELINE_CACHE));
+            assert_eq!(with_cache.required_features, wgpu::Features::PIPELINE_CACHE);
+        }
 
         // Release builds drop unused indirect-draw validation compute shaders; debug retains validation.
         let release_flags = instance_flags(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, false);

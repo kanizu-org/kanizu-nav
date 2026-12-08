@@ -12,6 +12,8 @@
 //! the host should ask again. With no surface it does all of that except
 //! draw, which is also how it is tested without a GPU.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU32, AtomicUsize};
@@ -23,7 +25,6 @@ use knz_core::routing::{Fence, Route};
 use knz_core::search::category::stanavi_icon_of_poi;
 use knz_core::LoadedPackage;
 use knz_position::Tier;
-#[cfg(any(target_arch = "wasm32", test))]
 use knz_render::InstalledPages;
 #[cfg(not(target_arch = "wasm32"))]
 use knz_render::PlanUpload;
@@ -53,6 +54,8 @@ use crate::api::{parse, ApiError, Package};
 #[cfg(not(target_arch = "wasm32"))]
 mod gate;
 mod nav;
+#[cfg(not(target_arch = "wasm32"))]
+mod pipeline_cache;
 pub mod records;
 #[cfg(test)]
 mod tests;
@@ -263,6 +266,63 @@ fn backends() -> wgpu::Backends {
     wgpu::Backends::PRIMARY | wgpu::Backends::GL
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static PREWARM_PRIMARY_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_arch = "wasm32"))]
+static PREWARM_GLES_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Spawns a one-shot background thread (`knz-gpu-prewarm`) at most once per
+/// backend per process to initialize [`wgpu::Instance`] off the main thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prewarm_gpu(prefer_gles: bool) -> bool {
+    let guard = if prefer_gles { &PREWARM_GLES_STARTED } else { &PREWARM_PRIMARY_STARTED };
+    if guard.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("knz-gpu-prewarm".to_owned()).spawn(move || {
+        if prefer_gles {
+            let _ = gles_instance();
+        } else {
+            let _ = instance();
+        }
+    });
+    if spawned.is_err() {
+        guard.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Additive JSON handler for `session.prewarm_gpu` and `map.prewarm_gpu`
+/// (parsed via `serde_json::Value` to avoid `Deserialize` monomorphization bloat).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+pub(crate) fn prewarm_gpu_call(payload: &[u8]) -> Result<Value, ApiError> {
+    let bad = || invalid("backend must be \"auto\" or \"gles\"");
+    let prefer_gles = if payload.iter().all(u8::is_ascii_whitespace) {
+        false
+    } else {
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let obj = root.as_object().ok_or_else(bad)?;
+        if obj.keys().any(|k| k != "backend") {
+            return Err(bad());
+        }
+        match obj.get("backend") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_str() {
+                Some("auto") | Some("vulkan") => false,
+                Some("gles") | Some("gl") => true,
+                _ => return Err(bad()),
+            },
+        }
+    };
+    let started = prewarm_gpu(prefer_gles);
+    Ok(json!({
+        "started": started,
+        "backend": if prefer_gles { "gles" } else { "auto" },
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PickCall {
@@ -410,12 +470,30 @@ fn invalid(message: impl Into<String>) -> ApiError {
 struct PriorityState {
     active_floor: AtomicUsize,
     route_floors_mask: AtomicU32,
+    /// Evicted 3D floors requested for on-demand reload while a worker is active.
+    reload_floors: Mutex<Vec<usize>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PriorityState {
     fn new(active_floor: usize, route_floors_mask: u32) -> Self {
-        Self { active_floor: AtomicUsize::new(active_floor), route_floors_mask: AtomicU32::new(route_floors_mask) }
+        Self { active_floor: AtomicUsize::new(active_floor), route_floors_mask: AtomicU32::new(route_floors_mask), reload_floors: Mutex::new(Vec::new()) }
+    }
+
+    fn enqueue_reload_floor(&self, floor: usize) {
+        let mut queue = self.reload_floors.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !queue.contains(&floor) {
+            queue.push(floor);
+        }
+    }
+
+    fn drain_reload_floors(&self, dst: &mut Vec<usize>) {
+        let mut queue = self.reload_floors.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for floor in queue.drain(..) {
+            if !dst.contains(&floor) {
+                dst.push(floor);
+            }
+        }
     }
 }
 
@@ -549,6 +627,18 @@ pub struct Map {
     /// Native background `knz-meshes` progressive Stage 1 → Stage 2 worker.
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<ProgressiveBuild>,
+    /// Per-map Vulkan `VkPipelineCache` directory override (falls back to process-wide dir).
+    #[cfg(not(target_arch = "wasm32"))]
+    pipeline_cache_dir: Option<PathBuf>,
+    /// Native resident Stage 2 3D floor pages (`floor -> (pages, lru_clock)`) for `map.trim_memory`.
+    #[cfg(not(target_arch = "wasm32"))]
+    resident_3d_floors: Vec<Option<(InstalledPages, u64)>>,
+    /// Monotonic touch counter for native 3D floor LRU eviction ordering.
+    #[cfg(not(target_arch = "wasm32"))]
+    resident_3d_lru_clock: u64,
+    /// Native floors evicted by `map.trim_memory("critical")` awaiting on-demand reload from `mmap`.
+    #[cfg(not(target_arch = "wasm32"))]
+    evicted_3d_floors: Vec<usize>,
     /// Web cooperative `<= 4 ms/frame` Stage 1 → Stage 2 stepper.
     #[cfg(any(target_arch = "wasm32", test))]
     stepper: Option<WasmLoadStepper>,
@@ -626,6 +716,14 @@ impl Map {
             gpu_error: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            resident_3d_floors: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            resident_3d_lru_clock: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            evicted_3d_floors: Vec::new(),
             #[cfg(any(target_arch = "wasm32", test))]
             stepper: None,
             build_error: None,
@@ -1075,6 +1173,11 @@ impl Map {
         for f in 0..floor_count {
             self.scene.mark_floor_3d_evicted(f);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.resident_3d_floors.clear();
+            self.evicted_3d_floors.clear();
+        }
     }
 
     /// Uploads Stage 0 active storey 2D plan + shell synchronously into `renderer`,
@@ -1154,6 +1257,12 @@ impl Map {
         self.reset_3d_gpu_state();
         let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
         let gpu = gpu.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut renderer = {
+            let cache_dir = self.pipeline_cache_dir.clone().or_else(pipeline_cache::global_dir);
+            pipeline_cache::build_renderer(&gpu, format, RendererOptions::for_gpu(&gpu), cache_dir.as_deref())?
+        };
+        #[cfg(target_arch = "wasm32")]
         let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
 
         // Stage 0: when not suspended, upload the active storey 2D plan + shell
@@ -1282,8 +1391,17 @@ impl Map {
                 let range = self.scene.assets_mut().apply_floor_3d(decoded, &self.package);
                 self.scene.refresh_camera_bounds();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.install_mesh_batch(range.start, upload);
+                    if self.resident_3d_floors.len() <= floor {
+                        self.resident_3d_floors.resize_with(floor + 1, || None);
+                    }
+                    if let Some((old_pages, _)) = self.resident_3d_floors[floor].take() {
+                        renderer.evict_pages(old_pages);
+                    }
+                    let pages = renderer.install_mesh_batch(range.start, upload);
+                    self.resident_3d_lru_clock += 1;
+                    self.resident_3d_floors[floor] = Some((pages, self.resident_3d_lru_clock));
                 }
+                self.evicted_3d_floors.retain(|&f| f != floor);
                 self.scene.mark_floor_3d_ready(floor);
                 self.load_stage = LoadStage::Stage2Meshes;
             }
@@ -1309,7 +1427,12 @@ impl Map {
             }
             WorkerMsg::Stage2Done => {
                 self.worker = None;
-                self.load_stage = LoadStage::Complete;
+                let active = self.scene.active_floor();
+                if !self.scene.is_floor_3d_ready(active) && self.evicted_3d_floors.contains(&active) {
+                    self.schedule_native_floor_reload(active);
+                } else {
+                    self.load_stage = LoadStage::Complete;
+                }
             }
             WorkerMsg::Failed(error) => {
                 self.worker = None;
@@ -1389,6 +1512,12 @@ impl Map {
         self.reset_3d_gpu_state();
         let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
         let gpu = gpu.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut renderer = {
+            let cache_dir = self.pipeline_cache_dir.clone().or_else(pipeline_cache::global_dir);
+            pipeline_cache::build_renderer(&gpu, format, RendererOptions::for_gpu(&gpu), cache_dir.as_deref())?
+        };
+        #[cfg(target_arch = "wasm32")]
         let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
         if !self.suspended {
             self.upload_stage0_plans(&gpu, &mut renderer)?;
@@ -2476,8 +2605,144 @@ impl Map {
         })) })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn schedule_native_floor_reload(&mut self, floor: usize) {
+        if self.gpu.is_none() || self.renderer.is_none() || floor >= self.scene.assets().floors.len() || self.scene.is_floor_3d_ready(floor) {
+            return;
+        }
+        if let Some(worker) = &self.worker {
+            worker.priority.enqueue_reload_floor(floor);
+            self.load_stage = LoadStage::Stage2Meshes;
+            self.dirty = true;
+            return;
+        }
+        let Some(gpu) = self.gpu.clone() else { return };
+        let active = self.scene.active_floor();
+        let route_mask = self.route_floors_mask();
+        let gate = Arc::new(gate::Gate::new(self.suspended));
+        let priority = Arc::new(PriorityState::new(active, route_mask));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
+        let palette = self.scene.assets().palette;
+        let (worker_gpu, package, held, prio) = (gpu.clone(), self.package.clone(), gate.clone(), priority.clone());
+        let spawned = std::thread::Builder::new().name("knz-meshes".to_owned()).spawn(move || {
+            let _done = held.finish_on_drop();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_native_floor_reload_worker(&worker_gpu, &package, &held, &prio, &tx, floors, palette, vec![floor])
+            }));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = tx.send(WorkerMsg::Failed(error));
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::Failed(ApiError::new("internal_panic", "the mesh reload panicked")));
+                }
+            }
+        });
+        if spawned.is_ok() {
+            self.worker = Some(ProgressiveBuild { rx, gate, priority });
+            self.load_stage = LoadStage::Stage2Meshes;
+            self.dirty = true;
+        } else if !self.suspended {
+            let sync_gate = gate::Gate::new(false);
+            let sync_prio = PriorityState::new(active, route_mask);
+            let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+            let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
+            if run_native_floor_reload_worker(&gpu, &self.package, &sync_gate, &sync_prio, &sync_tx, floors, palette, vec![floor]).is_ok() {
+                drop(sync_tx);
+                for msg in sync_rx {
+                    self.apply_worker_msg(msg);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn set_pipeline_cache_dir_call(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let bad = || invalid("map.set_pipeline_cache_dir expects {\"dir\": \"...\"}");
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let obj = root.as_object().ok_or_else(bad)?;
+        if obj.len() != 1 {
+            return Err(bad());
+        }
+        let dir_str = obj.get("dir").and_then(Value::as_str).ok_or_else(bad)?;
+        let dir = pipeline_cache::validate_dir(dir_str)?;
+        self.pipeline_cache_dir = Some(dir.clone());
+        pipeline_cache::set_global_dir(dir);
+        Ok(json!({ "configured": true, "dir": dir_str }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn trim_memory_call(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let bad = || invalid("map.trim_memory expects {\"level\": \"background\" | \"critical\"}");
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let obj = root.as_object().ok_or_else(bad)?;
+        if obj.len() != 1 {
+            return Err(bad());
+        }
+        let critical = match obj.get("level").and_then(Value::as_str) {
+            Some("background") => false,
+            Some("critical") => true,
+            _ => return Err(bad()),
+        };
+        let mut released_offscreen = false;
+        if let Some(renderer) = &mut self.renderer {
+            released_offscreen |= renderer.release_offscreen();
+        }
+        released_offscreen |= self.presenter.release_transient();
+
+        let mut evicted_floors = 0usize;
+        let mut freed_bytes = 0u64;
+        if critical {
+            let _ = self.drain_worker();
+            let active = self.scene.active_floor();
+            let mut candidates: Vec<(u64, usize)> = self
+                .resident_3d_floors
+                .iter()
+                .enumerate()
+                .filter_map(|(floor, slot)| slot.as_ref().filter(|_| floor != active).map(|(_, touched)| (*touched, floor)))
+                .collect();
+            candidates.sort_unstable_by_key(|&(touched, floor)| (touched, floor));
+            for (_, floor) in candidates {
+                if let Some((pages, _)) = self.resident_3d_floors.get_mut(floor).and_then(Option::take) {
+                    freed_bytes += pages.gpu_bytes();
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.evict_pages(pages);
+                    }
+                    if let Some(floor_asset) = self.scene.assets_mut().floors.get_mut(floor) {
+                        floor_asset.meshes = 0..0;
+                    }
+                    self.scene.mark_floor_3d_evicted(floor);
+                    if !self.evicted_3d_floors.contains(&floor) {
+                        self.evicted_3d_floors.push(floor);
+                    }
+                    evicted_floors += 1;
+                }
+            }
+        }
+        self.presented_on_surface = false;
+        Ok(json!({
+            "evicted_floors": evicted_floors,
+            "freed_bytes": freed_bytes,
+            "released_offscreen": released_offscreen,
+        }))
+    }
+
     fn on_active_floor_changed(&mut self, floor: usize) {
         self.update_worker_priority();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(Some((_, touched))) = self.resident_3d_floors.get_mut(floor) {
+                self.resident_3d_lru_clock += 1;
+                *touched = self.resident_3d_lru_clock;
+            }
+            if !self.scene.is_floor_3d_ready(floor) && self.evicted_3d_floors.contains(&floor) {
+                self.schedule_native_floor_reload(floor);
+            }
+        }
         #[cfg(any(target_arch = "wasm32", test))]
         if let Some(stepper) = &mut self.stepper {
             stepper.touch_resident(floor);
@@ -2488,8 +2753,6 @@ impl Map {
                 }
             }
         }
-        #[cfg(not(any(target_arch = "wasm32", test)))]
-        let _ = floor;
     }
 
     fn set_floor(&mut self, call: &FloorCall) -> Result<(), ApiError> {
@@ -2741,6 +3004,12 @@ impl Map {
             "map.set_thermal_tier" => self.set_thermal_tier_call(payload)?,
             "map.recover" => self.recover_call(payload)?,
             "map.set_backend" => self.set_backend_call(payload)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "map.set_pipeline_cache_dir" => self.set_pipeline_cache_dir_call(payload)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "map.trim_memory" => self.trim_memory_call(payload)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "map.prewarm_gpu" => prewarm_gpu_call(payload)?,
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
         // The selected POI's label stays on show under the chrome.
@@ -3043,6 +3312,7 @@ fn run_native_progressive_worker(
     let mut context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || package.context_plan_path().is_some();
 
     loop {
+        priority.drain_reload_floors(&mut pending_floors);
         let active = priority.active_floor.load(Ordering::Relaxed);
         let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
         let mut best: Option<((u8, usize), Stage2Task)> = None;
@@ -3077,19 +3347,8 @@ fn run_native_progressive_worker(
                 if let Some(pos) = pending_floors.iter().position(|&x| x == f) {
                     pending_floors.swap_remove(pos);
                 }
-                if let Some(mut decoded) = SceneAssets::decode_floor_3d(package, f, floors[f].group, &prefix_features[f], &palette, true)? {
-                    let mut out = None;
-                    if !upload_gated(&mut || {
-                        out = Some(MeshBatchUpload::from_chunks(gpu, &decoded.chunks));
-                    })? {
-                        return Ok(());
-                    }
-                    decoded.release_geometry();
-                    if let Some(upload) = out {
-                        if tx.send(WorkerMsg::Floor3dReady { decoded, upload }).is_err() {
-                            return Ok(());
-                        }
-                    }
+                if !decode_and_upload_floor_3d(gpu, package, gate, tx, f, floors[f].group, &prefix_features[f], &palette)? {
+                    return Ok(());
                 }
             }
             Stage2Task::Circulation => {
@@ -3146,6 +3405,74 @@ fn run_native_progressive_worker(
         }
     }
 
+    let _ = tx.send(WorkerMsg::Stage2Done);
+    Ok(())
+}
+
+/// Decodes one Stage-2 floor from `package` (`mmap`) and uploads its GPU mesh
+/// batch under `gate`, returning `Ok(false)` if cancelled or channel closed.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn decode_and_upload_floor_3d(
+    gpu: &Gpu,
+    package: &LoadedPackage,
+    gate: &gate::Gate,
+    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    floor: usize,
+    group: knz_core::package::levels::GroupIdx,
+    prefix: &FeatureTable,
+    palette: &Palette,
+) -> Result<bool, ApiError> {
+    if let Some(mut decoded) = SceneAssets::decode_floor_3d(package, floor, group, prefix, palette, true)? {
+        let mut out = None;
+        let mut val_err: Option<ApiError> = None;
+        let ran = gate.submit(&mut || match gpu.validated(|| MeshBatchUpload::from_chunks(gpu, &decoded.chunks)) {
+            Ok(batch) => out = Some(batch),
+            Err(e) => val_err = Some(e.into()),
+        });
+        if let Some(err) = val_err {
+            return Err(err);
+        }
+        if !ran {
+            return Ok(false);
+        }
+        decoded.release_geometry();
+        if let Some(upload) = out {
+            if tx.send(WorkerMsg::Floor3dReady { decoded, upload }).is_err() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Native on-demand Stage-2 reload worker for floors previously evicted by `map.trim_memory`.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_native_floor_reload_worker(
+    gpu: &Gpu,
+    package: &LoadedPackage,
+    gate: &gate::Gate,
+    priority: &PriorityState,
+    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    floors: Vec<FloorAsset>,
+    palette: Palette,
+    mut pending_floors: Vec<usize>,
+) -> Result<(), ApiError> {
+    loop {
+        priority.drain_reload_floors(&mut pending_floors);
+        let active = priority.active_floor.load(Ordering::Relaxed);
+        let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
+        let best = pending_floors.iter().enumerate().min_by_key(|(_, &f)| floor_priority(f, active, route_mask)).map(|(i, _)| i);
+        let Some(idx) = best else { break };
+        let f = pending_floors.swap_remove(idx);
+        if f >= floors.len() {
+            continue;
+        }
+        if !decode_and_upload_floor_3d(gpu, package, gate, tx, f, floors[f].group, &floors[f].features, &palette)? {
+            return Ok(());
+        }
+    }
     let _ = tx.send(WorkerMsg::Stage2Done);
     Ok(())
 }

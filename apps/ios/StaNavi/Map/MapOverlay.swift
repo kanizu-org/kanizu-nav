@@ -12,13 +12,18 @@ struct MapOverlay: View {
     let catalog: [LabelInfo]
     let lang: Lang
     var relocatedSeq: Int = 0
+    var externalBitmapCache: LabelBitmapCache? = nil
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var bitmapCache = LabelBitmapCache()
+    @State private var ownedBitmapCache = LabelBitmapCache()
     /// When the puck last jumped to a corrected place; set only while its fade-in runs.
     @State private var relocatedAt: Date?
+
+    private var bitmapCache: LabelBitmapCache {
+        externalBitmapCache ?? ownedBitmapCache
+    }
 
     private struct PreparedLabel {
         let label: MapFrame.LabelAnchor

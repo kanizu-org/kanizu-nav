@@ -1,9 +1,11 @@
 package dev.kanizu.nav.map
 
+import android.content.ComponentCallbacks2
 import android.view.Surface
 import dev.kanizu.nav.core.MapFrame
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -145,5 +147,17 @@ class MapHostLifecycleTest {
         assertEquals(45L, slowFrameDelayMs(ThermalLadder.TIER_FAIR))
         assertEquals(62L, slowFrameDelayMs(ThermalLadder.TIER_SERIOUS))
         assertEquals(62L, slowFrameDelayMs(ThermalLadder.TIER_CRITICAL))
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun trimMemoryLevelForMapsAndroidCallbacksToBackgroundAndCritical() {
+        assertEquals("critical", trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL))
+        assertEquals("critical", trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_MODERATE))
+        assertEquals("critical", trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_COMPLETE))
+        assertEquals("background", trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
+        assertEquals("background", trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
+        assertNull(trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE))
+        assertNull(trimMemoryLevelFor(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW))
     }
 }

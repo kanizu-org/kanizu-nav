@@ -1694,6 +1694,8 @@ impl Session {
     fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
             "session.fence" => self.fence_json(),
+            #[cfg(all(feature = "map", not(target_arch = "wasm32")))]
+            "session.prewarm_gpu" => crate::map::prewarm_gpu_call(payload)?,
             "package.commit_staged" => {
                 let committed = self.commit_staged_package().is_some();
                 json!({ "committed": committed, "fence": self.fence_json() })

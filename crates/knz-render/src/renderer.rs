@@ -24,6 +24,58 @@ pub const PIP_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/pip.wgsl"));
 /// Every shader module, as `(name, source)`.
 pub const SHADERS: [(&str, &str); 4] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl", OVERLAY_WGSL), ("plan.wgsl", PLAN_WGSL), ("pip.wgsl", PIP_WGSL)];
 
+/// Bumped whenever pipeline layouts, vertex formats, or shader stages change
+/// incompatibly so persisted Vulkan `VkPipelineCache` files roll over cleanly.
+const PIPELINE_LAYOUT_VERSION: &str = "knz-pso-v1";
+
+const fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+const fn compute_pipeline_cache_fingerprint_hex() -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_update(h, PIPELINE_LAYOUT_VERSION.as_bytes());
+    h = fnv1a_update(h, &[0xff]);
+    h = fnv1a_update(h, &GLOBALS_BYTES.to_le_bytes());
+    h = fnv1a_update(h, &DRAW_BYTES.to_le_bytes());
+    h = fnv1a_update(h, &PIP_QUAD_BYTES.to_le_bytes());
+    h = fnv1a_update(h, &INKS_BYTES.to_le_bytes());
+    let mut s = 0;
+    while s < SHADERS.len() {
+        h = fnv1a_update(h, &[0xff]);
+        h = fnv1a_update(h, SHADERS[s].0.as_bytes());
+        h = fnv1a_update(h, &[0xfe]);
+        h = fnv1a_update(h, SHADERS[s].1.as_bytes());
+        s += 1;
+    }
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        let shift = (15 - i) * 4;
+        out[i] = HEX[((h >> shift) & 0xf) as usize];
+        i += 1;
+    }
+    out
+}
+
+const PIPELINE_CACHE_FINGERPRINT_HEX: [u8; 16] = compute_pipeline_cache_fingerprint_hex();
+
+/// Compile-time 16-hex-char fingerprint of all embedded WGSL shaders and
+/// pipeline layout constants for keying persisted Vulkan `VkPipelineCache` files.
+pub fn pipeline_cache_fingerprint() -> &'static str {
+    match std::str::from_utf8(&PIPELINE_CACHE_FINGERPRINT_HEX) {
+        Ok(s) => s,
+        Err(_) => "0000000000000000",
+    }
+}
+
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
@@ -806,6 +858,7 @@ struct PipelineSpec<'a> {
     cull: Option<wgpu::Face>,
     samples: u32,
     format: wgpu::TextureFormat,
+    cache: Option<&'a wgpu::PipelineCache>,
 }
 
 fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipeline {
@@ -842,7 +895,7 @@ fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipel
             targets: &targets,
         }),
         multiview_mask: None,
-        cache: None,
+        cache: spec.cache,
     })
 }
 
@@ -852,6 +905,13 @@ impl Renderer {
     /// a surface (`Bgra8UnormSrgb` on a `CAMetalLayer`). The shaders output
     /// linear light; a target without an sRGB encoding gets it from the shader.
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, options: RendererOptions) -> Self {
+        Self::new_with_cache(gpu, format, options, None)
+    }
+
+    /// As [`Self::new`], optionally seeding and populating `cache` across every
+    /// compiled render pipeline (safe API; callers on Vulkan create the cache
+    /// outside `knz-render` so this crate keeps `#![forbid(unsafe_code)]`).
+    pub fn new_with_cache(gpu: &Gpu, format: wgpu::TextureFormat, options: RendererOptions, cache: Option<&wgpu::PipelineCache>) -> Self {
         let device = &gpu.device;
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let align = u64::from(gpu.limits.min_uniform_buffer_offset_alignment).max(256);
@@ -912,13 +972,16 @@ impl Renderer {
         let (mesh_buffers, prop_buffers) = ([MESH_LAYOUT], [MESH_LAYOUT, INSTANCE_LAYOUT]);
         let lit =
             |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth, cull| {
-                pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment, buffers, depth, cull, samples, format })
+                pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment, buffers, depth, cull, samples, format, cache })
             };
         let over = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment, buffers, depth, cull: None, samples, format })
+            pipeline(
+                device,
+                &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment, buffers, depth, cull: None, samples, format, cache },
+            )
         };
         let flat = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &plan_layout, module: &plan, vertex, fragment, buffers, depth, cull: None, samples, format })
+            pipeline(device, &PipelineSpec { label, layout: &plan_layout, module: &plan, vertex, fragment, buffers, depth, cull: None, samples, format, cache })
         };
         let pipelines = Pipelines {
             // 0. The 2D plan, in place of the massing of its storeys: fills, then outlines.
@@ -997,6 +1060,7 @@ impl Renderer {
                     cull: None,
                     samples,
                     format,
+                    cache,
                 },
             ),
         };
@@ -1280,6 +1344,29 @@ impl Renderer {
             vertex_bytes: batch.vertex_bytes,
             index_bytes: batch.index_bytes,
         }
+    }
+
+    /// Releases offscreen PiP render targets and shrinks oversized transient
+    /// scratch allocations while keeping uploaded station meshes and 2D plans
+    /// resident for instant foreground resume. Returns `true` if any offscreen
+    /// GPU target or PiP route buffer was freed.
+    pub fn release_offscreen(&mut self) -> bool {
+        let freed = self.pip_target.is_some() || self.route_pip.is_some();
+        self.pip_target = None;
+        self.route_pip = None;
+        self.pip_has_rendered = false;
+        self.last_pip_key = None;
+        self.last_pip_render_time_s = -1.0;
+        self.scratch.clear();
+        const BASE_SCRATCH: usize = 64 * DRAW_SLOT as usize;
+        if self.scratch.capacity() > BASE_SCRATCH {
+            self.scratch.shrink_to(BASE_SCRATCH);
+        }
+        self.plan_draws.clear();
+        if self.plan_draws.capacity() > 32 {
+            self.plan_draws.shrink_to(32);
+        }
+        freed
     }
 
     /// Evicts a single floor's GPU vertex/index buffers (low-RAM / iOS Safari LRU cap).
@@ -2223,5 +2310,14 @@ mod tests {
         }
         assert_eq!(placed.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1, 2, 3, 4]);
         assert_eq!(place(&mut Vec::new(), 10), (0, 0));
+    }
+
+    #[test]
+    fn pipeline_cache_fingerprint_is_deterministic_16_char_hex() {
+        let fp = pipeline_cache_fingerprint();
+        assert_eq!(fp.len(), 16);
+        assert!(fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "unexpected chars in fingerprint: {fp}");
+        assert_eq!(fp, pipeline_cache_fingerprint());
+        assert_ne!(fp, "0000000000000000");
     }
 }

@@ -760,3 +760,163 @@ fn ensure_floor_plan_ready_defers_gpu_upload_while_suspended_and_uploads_on_resu
     assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell plan resident after resume");
     assert!(map.plan_store.floors.is_empty(), "deferred CPU plan_store cleared after Stage 1 completes");
 }
+
+#[test]
+fn map_set_pipeline_cache_dir_validates_and_survives_corrupt_cache() {
+    let _serial = serial();
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+
+    // Input validation: deny unknown fields, empty dir, and NUL bytes.
+    assert_eq!(map.call("map.set_pipeline_cache_dir", br#"{"dir":""}"#).unwrap_err().code, "invalid_request");
+    assert_eq!(map.call("map.set_pipeline_cache_dir", br#"{"dir":"   "}"#).unwrap_err().code, "invalid_request");
+    assert_eq!(map.call("map.set_pipeline_cache_dir", br#"{"dir":"/tmp/a\u0000b"}"#).unwrap_err().code, "invalid_request");
+    assert_eq!(map.call("map.set_pipeline_cache_dir", br#"{"dir":"/tmp/ok","extra":1}"#).unwrap_err().code, "invalid_request");
+
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let dir = std::env::temp_dir().join(format!("knz-map-pso-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create pso dir");
+
+    // Pre-seed a deliberately corrupt cache blob for this adapter: fallback:true must recover cleanly.
+    let expected_name = super::pipeline_cache::cache_filename(knz_render::pipeline_cache_fingerprint(), device.info.vendor, device.info.device);
+    std::fs::write(dir.join(&expected_name), b"NOT_A_VALID_VK_PIPELINE_CACHE_HEADER").expect("seed corrupt file");
+
+    let reply: serde_json::Value =
+        serde_json::from_str(&map.call("map.set_pipeline_cache_dir", json!({ "dir": dir.to_string_lossy() }).to_string().as_bytes()).expect("set dir"))
+            .expect("json");
+    assert_eq!(reply["configured"], json!(true));
+
+    map.gpu = Some(device);
+    map.build_renderer(RGBA).expect("corrupt cache must never fail renderer creation");
+    finish_and_settle(&mut map);
+    let first_pixels = shoot(&mut map, RGBA);
+
+    // Rebuild a fresh renderer against the same cache directory (warm load) and confirm identical pixels.
+    let Some(device2) = gpu(&GpuOptions::default()) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    map.drop_gpu();
+    map.gpu = Some(device2);
+    map.build_renderer(RGBA).expect("warm cache build");
+    finish_and_settle(&mut map);
+    let second_pixels = shoot(&mut map, RGBA);
+    assert_eq!(first_pixels, second_pixels, "warm pipeline cache must render identically");
+
+    // No stray `.tmp.*` sibling files left in the cache directory.
+    let tmp_leftovers = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp.")).count();
+    assert_eq!(tmp_leftovers, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn map_trim_memory_evicts_non_active_3d_floors_and_reloads_on_floor_switch() {
+    let _serial = serial();
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+
+    // Validation + no-renderer no-op telemetry.
+    assert_eq!(map.call("map.trim_memory", br#"{"level":"mild"}"#).unwrap_err().code, "invalid_request");
+    assert_eq!(map.call("map.trim_memory", br#"{"level":"background","extra":true}"#).unwrap_err().code, "invalid_request");
+    let no_gpu: serde_json::Value = serde_json::from_str(&map.call("map.trim_memory", br#"{"level":"critical"}"#).expect("no-gpu trim")).unwrap();
+    assert_eq!(no_gpu["evicted_floors"], json!(0));
+    assert_eq!(no_gpu["freed_bytes"], json!(0));
+    assert_eq!(no_gpu["released_offscreen"], json!(false));
+
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let total_floors = map.scene().assets().floors.len();
+    assert!(total_floors >= 2, "multi-storey station required");
+    let top_floor = total_floors - 1;
+    let target_floor = 0usize;
+    assert_ne!(top_floor, target_floor);
+
+    map.gpu = Some(device);
+    map.build_renderer(RGBA).expect("initial build");
+    finish_and_settle(&mut map);
+    assert_eq!(map.load_stage(), LoadStage::Complete);
+    assert_eq!(map.scene().ready_3d_floors_count(), total_floors);
+
+    // Capture ground-truth rendered frame on `target_floor` before any eviction.
+    map.call("map.set_floor", format!(r#"{{"floor":{target_floor}}}"#).as_bytes()).expect("floor 0");
+    map.scene.settle();
+    let floor0_before = shoot(&mut map, RGBA);
+
+    // Return to `top_floor` as the active floor.
+    map.call("map.set_floor", format!(r#"{{"floor":{top_floor}}}"#).as_bytes()).expect("top floor");
+    map.scene.settle();
+    let stats_before = map.renderer.as_ref().expect("renderer").upload_stats();
+
+    // 1. `"background"` releases offscreen targets without evicting any 3D floors.
+    let bg: serde_json::Value = serde_json::from_str(&map.call("map.trim_memory", br#"{"level":"background"}"#).expect("background trim")).unwrap();
+    assert_eq!(bg["evicted_floors"], json!(0));
+    assert_eq!(bg["freed_bytes"], json!(0));
+    assert_eq!(map.scene().ready_3d_floors_count(), total_floors);
+
+    // 2. `"critical"` evicts all non-active 3D floors while keeping the active floor resident.
+    let crit: serde_json::Value = serde_json::from_str(&map.call("map.trim_memory", br#"{"level":"critical"}"#).expect("critical trim")).unwrap();
+    let evicted = crit["evicted_floors"].as_u64().expect("evicted_floors") as usize;
+    let freed_bytes = crit["freed_bytes"].as_u64().expect("freed_bytes");
+    assert_eq!(evicted, total_floors - 1, "all non-active 3D floors must be evicted");
+    assert!(freed_bytes > 0, "evicting 3D floors must free GPU vertex/index bytes");
+    assert!(map.scene().is_floor_3d_ready(top_floor), "active floor 3D mesh stays resident");
+    assert!(!map.scene().is_floor_3d_ready(target_floor), "non-active floor marked evicted");
+    assert!(map.scene().assets().floors[target_floor].meshes.is_empty(), "no dangling mesh range on evicted floor");
+
+    let stats_after_evict = map.renderer.as_ref().expect("renderer").upload_stats();
+    let bytes_before = stats_before.vertex_bytes + stats_before.index_bytes;
+    let bytes_after_evict = stats_after_evict.vertex_bytes + stats_after_evict.index_bytes;
+    assert_eq!(bytes_before - bytes_after_evict, freed_bytes, "upload stats must match freed_bytes");
+    assert!(stats_after_evict.buffers < stats_before.buffers, "GPU buffer count must decrease on eviction");
+
+    // Rendering while non-active floors are evicted must succeed with zero panics or validation errors.
+    let _ = shoot(&mut map, RGBA);
+
+    // 3. Switching back to evicted `target_floor` re-schedules & re-decodes it cleanly from `mmap`.
+    map.call("map.set_floor", format!(r#"{{"floor":{target_floor}}}"#).as_bytes()).expect("switch to evicted floor");
+    assert!(map.worker.is_some(), "switching to an evicted floor must schedule native Stage-2 reload");
+    map.finish_build().expect("reload evicted floor from mmap");
+    assert_eq!(map.load_stage(), LoadStage::Complete);
+    assert!(map.scene().is_floor_3d_ready(target_floor), "evicted floor 3D geometry is resident again");
+    assert!(!map.scene().assets().floors[target_floor].meshes.is_empty());
+    assert!(map.resident_3d_floors.get(target_floor).and_then(Option::as_ref).is_some());
+    assert!(!map.evicted_3d_floors.contains(&target_floor));
+
+    map.scene.settle();
+    let floor0_after = shoot(&mut map, RGBA);
+    assert_eq!(floor0_before, floor0_after, "reloaded floor must render identically to pre-eviction");
+
+    // Second eviction + reload cycle verifies zero leaked GPU buffers across repeated trims.
+    map.call("map.set_floor", format!(r#"{{"floor":{top_floor}}}"#).as_bytes()).expect("back to top");
+    let crit2: serde_json::Value = serde_json::from_str(&map.call("map.trim_memory", br#"{"level":"critical"}"#).expect("second critical trim")).unwrap();
+    assert_eq!(crit2["evicted_floors"], json!(1), "only the reloaded floor was resident beside active");
+    assert_eq!(map.renderer.as_ref().expect("renderer").upload_stats().buffers, stats_after_evict.buffers, "zero leaked GPU buffers");
+}
+
+#[test]
+fn session_and_map_prewarm_gpu_validate_and_are_idempotent() {
+    let _serial = serial();
+    let package = package(&StationOptions::v1_2());
+    let mut session = Session::new(&package);
+    let mut map = Map::new(&package, Some(session.bridge())).expect("map");
+
+    // Reject invalid backends and unknown fields.
+    assert_eq!(session.call("session.prewarm_gpu", br#"{"backend":"directx"}"#).unwrap_err().code, "invalid_request");
+    assert_eq!(session.call("session.prewarm_gpu", br#"{"backend":"auto","extra":1}"#).unwrap_err().code, "invalid_request");
+    assert_eq!(map.call("map.prewarm_gpu", br#"{"backend":"bogus"}"#).unwrap_err().code, "invalid_request");
+
+    // First call triggers at most once; subsequent calls on session or map are idempotent no-ops.
+    let first: serde_json::Value = serde_json::from_str(&session.call("session.prewarm_gpu", b"").expect("prewarm auto 1")).unwrap();
+    assert_eq!(first["backend"], json!("auto"));
+    let second: serde_json::Value = serde_json::from_str(&session.call("session.prewarm_gpu", br#"{"backend":"auto"}"#).expect("prewarm auto 2")).unwrap();
+    assert_eq!(second["started"], json!(false));
+    let third: serde_json::Value = serde_json::from_str(&map.call("map.prewarm_gpu", b"").expect("prewarm map auto")).unwrap();
+    assert_eq!(third["started"], json!(false));
+
+    // GLES backend pre-warm is tracked independently and is also idempotent.
+    let gles1: serde_json::Value = serde_json::from_str(&session.call("session.prewarm_gpu", br#"{"backend":"gles"}"#).expect("prewarm gles 1")).unwrap();
+    assert_eq!(gles1["backend"], json!("gles"));
+    let gles2: serde_json::Value = serde_json::from_str(&map.call("map.prewarm_gpu", br#"{"backend":"gles"}"#).expect("prewarm gles 2")).unwrap();
+    assert_eq!(gles2["started"], json!(false));
+}
