@@ -146,12 +146,14 @@ fn eval_duck_cap(
     s_near: f32,
     s_far: f32,
     w_lat: f32,
+    notch_gap: f32,
 ) -> f32 {
     let w = w_lat * smoothstep(-2.0, 14.0, s_far - d_b);
     if (w <= 0.001) {
         return full_h;
     }
-    let s_occ = max(s_near, d_b + 1.0);
+    let in_notch = smoothstep(0.0, 24.0, d_b + r_bldg - s_near);
+    let s_occ = max(s_near, d_b + r_bldg + notch_gap * in_notch);
     let frac = clamp(min(d_b + r_bldg, s_occ) / max(s_occ, 1.0), 0.0, 1.0);
     let cap_h = max(0.0, mix(eye_y, y_target, frac) - clearance_m - base_y);
     return mix(full_h, min(full_h, cap_h), w);
@@ -202,7 +204,8 @@ fn duck_against_box(
     let t_in = 1.0 - smoothstep(0.0, 2.0, abs(p_signed) - w_proj);
     let s_near = mix(clamp(savg - spr, s_lo, s_hi), s_min, t_in);
     let s_far = mix(clamp(savg + spr, s_lo, s_hi), s_max, t_in);
-    return eval_duck_cap(eye_y, y_target, clearance_m, d_b, r_bldg, base_y, full_h, s_near, s_far, w_lat);
+    let notch_gap = clamp((s_far - s_near) * 0.25, 24.0, 125.0);
+    return eval_duck_cap(eye_y, y_target, clearance_m, d_b, r_bldg, base_y, full_h, s_near, s_far, w_lat, notch_gap);
 }
 
 fn duck_against_corridor(
@@ -235,7 +238,8 @@ fn duck_against_corridor(
     let ds = s1 - s0;
     let sa = s0 + t_lo * ds;
     let sb = s0 + t_hi * ds;
-    return eval_duck_cap(eye_y, y_target, clearance_m, d_b, r_bldg, base_y, full_h, min(sa, sb) - corr_r, max(sa, sb) + corr_r, w_lat);
+    let notch_gap = max(corr_r * 0.5, 10.0);
+    return eval_duck_cap(eye_y, y_target, clearance_m, d_b, r_bldg, base_y, full_h, min(sa, sb) - corr_r, max(sa, sb) + corr_r, w_lat, notch_gap);
 }
 
 @vertex
