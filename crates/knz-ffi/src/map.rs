@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use knz_core::guidance::GuidedRoute;
@@ -470,14 +470,22 @@ fn invalid(message: impl Into<String>) -> ApiError {
 struct PriorityState {
     active_floor: AtomicUsize,
     route_floors_mask: AtomicU32,
+    /// Monotonic counter bumped on every critical `map.trim_memory` call so workers
+    /// skip remaining non-active floors and stale in-flight uploads are dropped.
+    trim_epoch: AtomicU64,
     /// Evicted 3D floors requested for on-demand reload while a worker is active.
     reload_floors: Mutex<Vec<usize>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PriorityState {
-    fn new(active_floor: usize, route_floors_mask: u32) -> Self {
-        Self { active_floor: AtomicUsize::new(active_floor), route_floors_mask: AtomicU32::new(route_floors_mask), reload_floors: Mutex::new(Vec::new()) }
+    fn new(active_floor: usize, route_floors_mask: u32, trim_epoch: u64) -> Self {
+        Self {
+            active_floor: AtomicUsize::new(active_floor),
+            route_floors_mask: AtomicU32::new(route_floors_mask),
+            trim_epoch: AtomicU64::new(trim_epoch),
+            reload_floors: Mutex::new(Vec::new()),
+        }
     }
 
     fn enqueue_reload_floor(&self, floor: usize) {
@@ -503,7 +511,7 @@ enum WorkerMsg {
     ShellPlanReady { upload: PlanUpload },
     PlanReady { floor: usize, meta: FloorPlan, pick2d: Option<PlanPick2d>, slab: SlabMask, upload: Option<PlanUpload> },
     Stage1Done,
-    Floor3dReady { decoded: Floor3dDecoded, upload: MeshBatchUpload },
+    Floor3dReady { decoded: Floor3dDecoded, upload: MeshBatchUpload, trim_epoch: u64 },
     CirculationReady { decoded: Circulation3dDecoded, upload: MeshBatchUpload },
     PropsReady { decoded: Props3dDecoded, upload: PropsUpload },
     ContextReady { decoded: Context3dDecoded, upload: MeshBatchUpload },
@@ -639,6 +647,9 @@ pub struct Map {
     /// Native floors evicted by `map.trim_memory("critical")` awaiting on-demand reload from `mmap`.
     #[cfg(not(target_arch = "wasm32"))]
     evicted_3d_floors: Vec<usize>,
+    /// Monotonic counter bumped on every critical `map.trim_memory` call (mirrored into `PriorityState`).
+    #[cfg(not(target_arch = "wasm32"))]
+    trim_epoch: u64,
     /// Web cooperative `<= 4 ms/frame` Stage 1 → Stage 2 stepper.
     #[cfg(any(target_arch = "wasm32", test))]
     stepper: Option<WasmLoadStepper>,
@@ -724,6 +735,8 @@ impl Map {
             resident_3d_lru_clock: 0,
             #[cfg(not(target_arch = "wasm32"))]
             evicted_3d_floors: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            trim_epoch: 0,
             #[cfg(any(target_arch = "wasm32", test))]
             stepper: None,
             build_error: None,
@@ -958,7 +971,7 @@ impl Map {
     #[cfg(not(target_arch = "wasm32"))]
     fn update_worker_priority(&self) {
         if let Some(worker) = &self.worker {
-            worker.priority.active_floor.store(self.scene.active_floor(), Ordering::Relaxed);
+            worker.priority.active_floor.store(self.scene.active_floor(), Ordering::Release);
             worker.priority.route_floors_mask.store(self.route_floors_mask(), Ordering::Relaxed);
         }
     }
@@ -1276,8 +1289,9 @@ impl Map {
         {
             let active = self.scene.active_floor();
             let route_mask = self.route_floors_mask();
+            let initial_trim_epoch = self.trim_epoch;
             let gate = Arc::new(gate::Gate::new(self.suspended));
-            let priority = Arc::new(PriorityState::new(active, route_mask));
+            let priority = Arc::new(PriorityState::new(active, route_mask, initial_trim_epoch));
             let (tx, rx) = std::sync::mpsc::channel();
             let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
             let palette = self.scene.assets().palette;
@@ -1301,6 +1315,7 @@ impl Map {
                         staged_store,
                         shell_uploaded,
                         uploaded_plans_mask,
+                        initial_trim_epoch,
                     )
                 }));
                 match res {
@@ -1346,9 +1361,23 @@ impl Map {
         let uploaded_mask = self.renderer.as_ref().map_or(0, Renderer::plans_gpu_mask);
         let staged_store = std::mem::take(&mut self.plan_store);
         let gate = gate::Gate::new(false);
-        let prio = PriorityState::new(self.scene.active_floor(), self.route_floors_mask());
+        let initial_trim_epoch = self.trim_epoch;
+        let prio = PriorityState::new(self.scene.active_floor(), self.route_floors_mask(), initial_trim_epoch);
         let (tx, rx) = std::sync::mpsc::channel();
-        run_native_progressive_worker(gpu, &self.package, &gate, &prio, &tx, floors, palette, cached_spec, staged_store, shell_uploaded, uploaded_mask)?;
+        run_native_progressive_worker(
+            gpu,
+            &self.package,
+            &gate,
+            &prio,
+            &tx,
+            floors,
+            palette,
+            cached_spec,
+            staged_store,
+            shell_uploaded,
+            uploaded_mask,
+            initial_trim_epoch,
+        )?;
         drop(tx);
         for msg in rx {
             self.apply_worker_msg(msg);
@@ -1386,8 +1415,24 @@ impl Map {
                     self.load_stage = LoadStage::Stage2Meshes;
                 }
             }
-            WorkerMsg::Floor3dReady { decoded, upload } => {
+            WorkerMsg::Floor3dReady { decoded, upload, trim_epoch } => {
                 let floor = decoded.floor;
+                if trim_epoch < self.trim_epoch && floor != self.scene.active_floor() {
+                    drop(upload);
+                    if let Some((old_pages, _)) = self.resident_3d_floors.get_mut(floor).and_then(Option::take) {
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.evict_pages(old_pages);
+                        }
+                    }
+                    if let Some(floor_asset) = self.scene.assets_mut().floors.get_mut(floor) {
+                        floor_asset.meshes = 0..0;
+                    }
+                    self.scene.mark_floor_3d_evicted(floor);
+                    if !self.evicted_3d_floors.contains(&floor) {
+                        self.evicted_3d_floors.push(floor);
+                    }
+                    return;
+                }
                 let range = self.scene.assets_mut().apply_floor_3d(decoded, &self.package);
                 self.scene.refresh_camera_bounds();
                 if let Some(renderer) = &mut self.renderer {
@@ -1428,7 +1473,7 @@ impl Map {
             WorkerMsg::Stage2Done => {
                 self.worker = None;
                 let active = self.scene.active_floor();
-                if !self.scene.is_floor_3d_ready(active) && self.evicted_3d_floors.contains(&active) {
+                if self.needs_3d_floor_reload(active) {
                     self.schedule_native_floor_reload(active);
                 } else {
                     self.load_stage = LoadStage::Complete;
@@ -1581,6 +1626,7 @@ impl Map {
             if let Err(error) = self.execute_wasm_stage2_task(task, active, cap) {
                 self.stepper = None;
                 self.renderer = None;
+                self.reset_3d_gpu_state();
                 self.build_error = Some(ApiError::new("map_build_failed", format!("{}: {}", error.code, error.message)));
                 break;
             }
@@ -1682,6 +1728,7 @@ impl Map {
         if !self.drain_worker() {
             if had_stepper {
                 self.renderer = None;
+                self.reset_3d_gpu_state();
             }
             return;
         }
@@ -1701,6 +1748,7 @@ impl Map {
             self.stepper = None;
         }
         self.renderer = None;
+        self.reset_3d_gpu_state();
     }
 
     /// Blocks until the progressive Stage 1 → Stage 2 build running on
@@ -1860,6 +1908,10 @@ impl Map {
             let active = self.scene.active_floor();
             if !worker_active {
                 self.ensure_floor_plan_ready(active);
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.needs_3d_floor_reload(active) {
+                    self.schedule_native_floor_reload(active);
+                }
             } else if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
                 if !renderer.has_plan(active) {
                     if let Some(plan) = self.plan_store.take_floor(active) {
@@ -2605,22 +2657,40 @@ impl Map {
         })) })
     }
 
+    /// True when `floor` has a 3D GLB in the package whose meshes are not currently GPU-resident.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_3d_floor_reload(&self, floor: usize) -> bool {
+        #[cfg(test)]
+        if self.stepper.is_some() {
+            return false;
+        }
+        if self.gpu.is_none() || self.renderer.is_none() || self.scene.is_floor_3d_ready(floor) {
+            return false;
+        }
+        let Some(floor_asset) = self.scene.assets().floors.get(floor) else { return false };
+        let Some(group) = self.package.levels().groups().get(floor_asset.group as usize) else { return false };
+        !group.glb_path.is_empty() && self.package.glb_range(&group.glb_path).is_ok()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn schedule_native_floor_reload(&mut self, floor: usize) {
-        if self.gpu.is_none() || self.renderer.is_none() || floor >= self.scene.assets().floors.len() || self.scene.is_floor_3d_ready(floor) {
+        if !self.needs_3d_floor_reload(floor) {
             return;
         }
         if let Some(worker) = &self.worker {
             worker.priority.enqueue_reload_floor(floor);
-            self.load_stage = LoadStage::Stage2Meshes;
+            if self.load_stage == LoadStage::Complete {
+                self.load_stage = LoadStage::Stage2Meshes;
+            }
             self.dirty = true;
             return;
         }
         let Some(gpu) = self.gpu.clone() else { return };
         let active = self.scene.active_floor();
         let route_mask = self.route_floors_mask();
+        let initial_trim_epoch = self.trim_epoch;
         let gate = Arc::new(gate::Gate::new(self.suspended));
-        let priority = Arc::new(PriorityState::new(active, route_mask));
+        let priority = Arc::new(PriorityState::new(active, route_mask, initial_trim_epoch));
         let (tx, rx) = std::sync::mpsc::channel();
         let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
         let palette = self.scene.assets().palette;
@@ -2628,7 +2698,7 @@ impl Map {
         let spawned = std::thread::Builder::new().name("knz-meshes".to_owned()).spawn(move || {
             let _done = held.finish_on_drop();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_native_floor_reload_worker(&worker_gpu, &package, &held, &prio, &tx, floors, palette, vec![floor])
+                run_native_floor_reload_worker(&worker_gpu, &package, &held, &prio, &tx, floors, palette, vec![floor], initial_trim_epoch)
             }));
             match res {
                 Ok(Ok(())) => {}
@@ -2646,10 +2716,10 @@ impl Map {
             self.dirty = true;
         } else if !self.suspended {
             let sync_gate = gate::Gate::new(false);
-            let sync_prio = PriorityState::new(active, route_mask);
+            let sync_prio = PriorityState::new(active, route_mask, initial_trim_epoch);
             let (sync_tx, sync_rx) = std::sync::mpsc::channel();
             let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
-            if run_native_floor_reload_worker(&gpu, &self.package, &sync_gate, &sync_prio, &sync_tx, floors, palette, vec![floor]).is_ok() {
+            if run_native_floor_reload_worker(&gpu, &self.package, &sync_gate, &sync_prio, &sync_tx, floors, palette, vec![floor], initial_trim_epoch).is_ok() {
                 drop(sync_tx);
                 for msg in sync_rx {
                     self.apply_worker_msg(msg);
@@ -2696,7 +2766,12 @@ impl Map {
 
         let mut evicted_floors = 0usize;
         let mut freed_bytes = 0u64;
-        if critical {
+        if critical && self.renderer.is_some() {
+            self.trim_epoch += 1;
+            if let Some(worker) = &self.worker {
+                worker.priority.active_floor.store(self.scene.active_floor(), Ordering::Release);
+                worker.priority.trim_epoch.store(self.trim_epoch, Ordering::Release);
+            }
             let _ = self.drain_worker();
             let active = self.scene.active_floor();
             let mut candidates: Vec<(u64, usize)> = self
@@ -2739,7 +2814,7 @@ impl Map {
                 self.resident_3d_lru_clock += 1;
                 *touched = self.resident_3d_lru_clock;
             }
-            if !self.scene.is_floor_3d_ready(floor) && self.evicted_3d_floors.contains(&floor) {
+            if self.needs_3d_floor_reload(floor) {
                 self.schedule_native_floor_reload(floor);
             }
         }
@@ -3145,6 +3220,7 @@ fn run_native_progressive_worker(
     mut staged_store: PlanStore,
     mut shell_uploaded: bool,
     mut uploaded_plans_mask: u32,
+    mut last_trim_epoch: u64,
 ) -> Result<(), ApiError> {
     let has_imdf = package.manifest().entries.imdf_manifest.is_some();
     let mut prefix_features: Vec<FeatureTable> = floors.iter().map(|f| f.features.clone()).collect();
@@ -3313,7 +3389,12 @@ fn run_native_progressive_worker(
 
     loop {
         priority.drain_reload_floors(&mut pending_floors);
-        let active = priority.active_floor.load(Ordering::Relaxed);
+        let obs_epoch = priority.trim_epoch.load(Ordering::Acquire);
+        let active = priority.active_floor.load(Ordering::Acquire);
+        if obs_epoch > last_trim_epoch {
+            last_trim_epoch = obs_epoch;
+            pending_floors.retain(|&f| f == active);
+        }
         let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
         let mut best: Option<((u8, usize), Stage2Task)> = None;
         for &f in &pending_floors {
@@ -3347,7 +3428,7 @@ fn run_native_progressive_worker(
                 if let Some(pos) = pending_floors.iter().position(|&x| x == f) {
                     pending_floors.swap_remove(pos);
                 }
-                if !decode_and_upload_floor_3d(gpu, package, gate, tx, f, floors[f].group, &prefix_features[f], &palette)? {
+                if !decode_and_upload_floor_3d(gpu, package, gate, priority, tx, f, floors[f].group, &prefix_features[f], &palette, obs_epoch)? {
                     return Ok(());
                 }
             }
@@ -3417,13 +3498,18 @@ fn decode_and_upload_floor_3d(
     gpu: &Gpu,
     package: &LoadedPackage,
     gate: &gate::Gate,
+    priority: &PriorityState,
     tx: &std::sync::mpsc::Sender<WorkerMsg>,
     floor: usize,
     group: knz_core::package::levels::GroupIdx,
     prefix: &FeatureTable,
     palette: &Palette,
+    obs_epoch: u64,
 ) -> Result<bool, ApiError> {
     if let Some(mut decoded) = SceneAssets::decode_floor_3d(package, floor, group, prefix, palette, true)? {
+        if priority.trim_epoch.load(Ordering::Acquire) > obs_epoch && floor != priority.active_floor.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let mut out = None;
         let mut val_err: Option<ApiError> = None;
         let ran = gate.submit(&mut || match gpu.validated(|| MeshBatchUpload::from_chunks(gpu, &decoded.chunks)) {
@@ -3438,7 +3524,7 @@ fn decode_and_upload_floor_3d(
         }
         decoded.release_geometry();
         if let Some(upload) = out {
-            if tx.send(WorkerMsg::Floor3dReady { decoded, upload }).is_err() {
+            if tx.send(WorkerMsg::Floor3dReady { decoded, upload, trim_epoch: obs_epoch }).is_err() {
                 return Ok(false);
             }
         }
@@ -3458,10 +3544,16 @@ fn run_native_floor_reload_worker(
     floors: Vec<FloorAsset>,
     palette: Palette,
     mut pending_floors: Vec<usize>,
+    mut last_trim_epoch: u64,
 ) -> Result<(), ApiError> {
     loop {
         priority.drain_reload_floors(&mut pending_floors);
-        let active = priority.active_floor.load(Ordering::Relaxed);
+        let obs_epoch = priority.trim_epoch.load(Ordering::Acquire);
+        let active = priority.active_floor.load(Ordering::Acquire);
+        if obs_epoch > last_trim_epoch {
+            last_trim_epoch = obs_epoch;
+            pending_floors.retain(|&f| f == active);
+        }
         let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
         let best = pending_floors.iter().enumerate().min_by_key(|(_, &f)| floor_priority(f, active, route_mask)).map(|(i, _)| i);
         let Some(idx) = best else { break };
@@ -3469,7 +3561,7 @@ fn run_native_floor_reload_worker(
         if f >= floors.len() {
             continue;
         }
-        if !decode_and_upload_floor_3d(gpu, package, gate, tx, f, floors[f].group, &floors[f].features, &palette)? {
+        if !decode_and_upload_floor_3d(gpu, package, gate, priority, tx, f, floors[f].group, &floors[f].features, &palette, obs_epoch)? {
             return Ok(());
         }
     }

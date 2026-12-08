@@ -93,15 +93,21 @@ pub(crate) fn write_cache_atomic(dir: &Path, filename: &str, data: &[u8]) -> std
     write_res
 }
 
-/// Best-effort sweep of superseded `knz-vk-pso-*.bin` files and leftover `.tmp.*` files in `dir`.
+/// Best-effort sweep of superseded `knz-vk-pso-*.bin` files and leftover foreign-PID `.bin.tmp.*` files in `dir`.
 pub(crate) fn prune_stale_files(dir: &Path, keep_filename: &str) {
     let Ok(entries) = fs::read_dir(dir) else { return };
+    let current_pid = std::process::id();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         if name == keep_filename || !name.starts_with(FILE_PREFIX) {
             continue;
         }
-        if name.ends_with(".bin") || name.contains(".bin.tmp.") {
+        if let Some((_, suffix)) = name.split_once(".bin.tmp.") {
+            let pid_str = suffix.split('.').next().unwrap_or("");
+            if pid_str.parse::<u32>().ok() != Some(current_pid) {
+                let _ = fs::remove_file(entry.path());
+            }
+        } else if name.ends_with(".bin") {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -206,9 +212,10 @@ mod tests {
         f.set_len(MAX_CACHE_BYTES + 1).unwrap();
         assert_eq!(read_cache_bytes(&oversized), None);
 
-        // Stale cache files & crashed `.tmp.*` siblings are pruned while keeping active & unrelated files.
+        // Stale cache files & crashed foreign-PID `.tmp.*` siblings are pruned while keeping active & unrelated files.
+        let other_pid = if std::process::id() == 99999 { 99998 } else { 99999 };
         let stale_bin = dir.join(cache_filename("0000000000000000", 0x5143, 0x0740));
-        let stale_tmp = dir.join(format!("{name}.tmp.99999.0"));
+        let stale_tmp = dir.join(format!("{name}.tmp.{other_pid}.0"));
         let unrelated = dir.join("other-host-file.dat");
         fs::write(&stale_bin, b"old").unwrap();
         fs::write(&stale_tmp, b"partial").unwrap();
@@ -217,8 +224,45 @@ mod tests {
         prune_stale_files(&dir, &name);
         assert!(path.exists(), "active cache file must survive prune");
         assert!(!stale_bin.exists(), "superseded cache file must be pruned");
-        assert!(!stale_tmp.exists(), "leftover tmp file must be pruned");
+        assert!(!stale_tmp.exists(), "foreign-PID leftover tmp file must be pruned");
         assert!(unrelated.exists(), "unrelated files in cache dir must never be deleted");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_stale_files_preserves_current_process_tmp_files() {
+        let dir = unique_temp_dir("prune-pid");
+        let name = cache_filename("1111222233334444", 0x5143, 0x0740);
+        let active_bin = dir.join(&name);
+        let current_pid = std::process::id();
+        let other_pid = current_pid.wrapping_add(1).max(1);
+        assert_ne!(current_pid, other_pid);
+
+        let own_tmp = dir.join(format!("{name}.tmp.{current_pid}.7"));
+        let own_tmp_no_seq = dir.join(format!("{name}.tmp.{current_pid}"));
+        let foreign_tmp = dir.join(format!("{name}.tmp.{other_pid}.3"));
+        let unparseable_tmp = dir.join(format!("{name}.tmp.notapid.0"));
+        let outdated_bin = dir.join(cache_filename("deadbeefdeadbeef", 0x5143, 0x0740));
+        let unrelated = dir.join("keep.txt");
+
+        fs::write(&active_bin, b"active").unwrap();
+        fs::write(&own_tmp, b"in-flight-same-process").unwrap();
+        fs::write(&own_tmp_no_seq, b"in-flight-same-process-no-seq").unwrap();
+        fs::write(&foreign_tmp, b"crashed-other-process").unwrap();
+        fs::write(&unparseable_tmp, b"corrupt-tmp-name").unwrap();
+        fs::write(&outdated_bin, b"old-shader-fp").unwrap();
+        fs::write(&unrelated, b"host").unwrap();
+
+        prune_stale_files(&dir, &name);
+
+        assert!(active_bin.exists(), "active cache file must survive");
+        assert!(own_tmp.exists(), "current-process .bin.tmp.<pid>.<seq> must survive");
+        assert!(own_tmp_no_seq.exists(), "current-process .bin.tmp.<pid> must survive");
+        assert!(!foreign_tmp.exists(), "foreign-PID .bin.tmp.<other_pid>.<seq> must be pruned");
+        assert!(!unparseable_tmp.exists(), "unparseable .bin.tmp.* must be pruned");
+        assert!(!outdated_bin.exists(), "outdated .bin must be pruned");
+        assert!(unrelated.exists(), "unrelated file must survive");
 
         let _ = fs::remove_dir_all(&dir);
     }
