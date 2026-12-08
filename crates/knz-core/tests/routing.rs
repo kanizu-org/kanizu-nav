@@ -15,7 +15,8 @@ use knz_core::routing::graph::{ConnectorKind, NodeIdx};
 use knz_core::routing::overlay::{Freshness, GraphOverlayMask, OverlayError, STALE_AFTER_MS};
 use knz_core::routing::{
     plan, BlockSource, FarePolicy, Fence, NoRouteReason, Profile, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch, StepFreeBlocked,
-    ASSISTED_ELEVATOR_WAIT_FACTOR, ASSISTED_STAIRS_FACTOR, DEFAULT_ASSISTED_WIDTH_M, DEFAULT_STEP_FREE_WIDTH_M, OUTDOOR_PENALTY,
+    ASSISTED_ELEVATOR_WAIT_FACTOR, ASSISTED_STAIRS_FACTOR, DEFAULT_ASSISTED_WIDTH_M, DEFAULT_STEP_FREE_WIDTH_M, INTERMEDIATE_ELEVATOR_DWELL_S,
+    OUTDOOR_PENALTY,
 };
 use knz_core::search::category::PoiCategory;
 use knz_core::session::{DetourError, FenceTracker, NavSession, PackageSlot};
@@ -373,17 +374,21 @@ fn a_three_stop_elevator_ride_waits_for_the_car_once() {
     for options in [DemoOptions::v1_1(), DemoOptions::v1_0()] {
         let pkg = open(&segmented_shaft(&options));
         let model = *pkg.graph().time_model();
-        let (walk_s, wait_s) = (5.0 / f64::from(model.walk_mps), f64::from(model.elevator_overhead_s));
+        let (walk_s, wait_s, dwell_s) =
+            (5.0 / f64::from(model.walk_mps), f64::from(model.elevator_overhead_s), f64::from(INTERMEDIATE_ELEVATOR_DWELL_S.min(model.elevator_overhead_s)));
         let mut session = fresh_session(&pkg);
         for profile in [Profile::Fastest, Profile::StepFree] {
-            // B1F → 1F → 2F in one car, in both directions.
+            // B1F → 1F → 2F in one car, in both directions: single wait + 1 intermediate stop dwell.
             for (from, to, stops) in [(305, 205, [305, 310, 110, 210, 205]), (205, 305, [205, 210, 110, 310, 305])] {
                 let ride = expect_route(session.route(&request(&pkg, from, to, profile), NOW_MS).unwrap());
                 assert_eq!(node_ids(&pkg, &ride), stops);
                 assert_eq!(assets_used(&pkg, &ride).len(), 1, "one shaft");
                 let hops: Vec<f64> = ride.hops.iter().map(|h| f64::from(h.duration_s)).collect();
-                assert!(close(hops[1], 5.0 + wait_s) && close(hops[2], 5.0), "boarding is paid on the first segment only: {hops:?}");
-                assert!(close(ride.duration_s, 2.0 * walk_s + 10.0 + wait_s), "{}", ride.duration_s);
+                assert!(
+                    close(hops[1], 5.0 + wait_s) && close(hops[2], 5.0 + dwell_s),
+                    "boarding is paid on the first segment, intermediate dwell on the second: {hops:?}"
+                );
+                assert!(close(ride.duration_s, 2.0 * walk_s + 10.0 + wait_s + dwell_s), "{}", ride.duration_s);
                 assert!(close(hops.iter().sum(), ride.duration_s));
 
                 let costs = session.costs_from(&request(&pkg, from, from, profile)).unwrap();
@@ -393,16 +398,16 @@ fn a_three_stop_elevator_ride_waits_for_the_car_once() {
             let short = expect_route(session.route(&request(&pkg, 305, 105, profile), NOW_MS).unwrap());
             assert!(close(short.duration_s, 2.0 * walk_s + 5.0 + wait_s));
         }
-        // Metres never depended on the wait; the time reported for them still pays it once.
+        // Metres never depended on the wait; the time reported for them still pays it once plus dwell.
         let shortest = expect_route(session.route(&request(&pkg, 305, 205, Profile::Shortest), NOW_MS).unwrap());
         assert!(close(shortest.distance_m, 20.0));
-        assert!(close(shortest.duration_s, 2.0 * walk_s + 10.0 + wait_s), "{}", shortest.duration_s);
+        assert!(close(shortest.duration_s, 2.0 * walk_s + 10.0 + wait_s + dwell_s), "{}", shortest.duration_s);
 
-        // The guidance card for the ride carries the single wait.
+        // The guidance card for the ride carries the single wait plus intermediate stop dwell.
         let ride = expect_route(session.route(&request(&pkg, 305, 205, Profile::StepFree), NOW_MS).unwrap());
         let guided = session.guide(&ride, &Labels::default());
         let cards: Vec<_> = guided.steps.iter().filter(|s| s.asset_id.is_some()).collect();
-        assert!(close(cards.iter().map(|s| s.duration_s).sum(), 10.0 + wait_s), "{cards:?}");
+        assert!(close(cards.iter().map(|s| s.duration_s).sum(), 10.0 + wait_s + dwell_s), "{cards:?}");
     }
 }
 
@@ -1050,9 +1055,8 @@ struct RefArc {
     edge: u32,
     weight: f64,
     effort: f64,
-    /// For an elevator under a time profile: its asset, and the share of
-    /// `weight` that is waiting to board.
-    ride: Option<(u32, f64)>,
+    /// For an elevator under a time profile: `(asset, boarding_cost, dwell_cost)`.
+    ride: Option<(u32, f64, f64)>,
 }
 
 /// Independent MLIT 2026 perceived-effort multiplier for reference Dijkstra checks.
@@ -1070,14 +1074,14 @@ impl RefArc {
     /// Cost of this traversal for a traveller who reached `tail` by elevator `via`.
     fn cost(&self, via: Option<u32>, sole_car_at_tail: Option<u32>) -> f64 {
         match self.ride {
-            // Still in the same car, at a stop no other elevator serves: no second wait.
-            Some((asset, boarding)) if via == Some(asset) && sole_car_at_tail == Some(asset) => self.weight - boarding,
+            // Still in the same car, at a stop no other elevator serves: waive boarding, pay intermediate dwell.
+            Some((asset, boarding, dwell)) if via == Some(asset) && sole_car_at_tail == Some(asset) => self.weight - boarding + dwell,
             _ => self.weight,
         }
     }
 
     fn arrives_by(&self) -> Option<u32> {
-        self.ride.map(|(asset, _)| asset)
+        self.ride.map(|(asset, _, _)| asset)
     }
 }
 
@@ -1109,6 +1113,11 @@ impl Reference<'_> {
             } else {
                 0.0
             };
+            let mut dwell = if edge.connector == Some(ConnectorKind::Elevator) && edge.boarding_s > 0.0 {
+                f64::from(INTERMEDIATE_ELEVATOR_DWELL_S.min(edge.boarding_s)) * mult
+            } else {
+                0.0
+            };
             let mut base_weight = match req.profile {
                 Profile::Shortest => f64::from(edge.cost_m),
                 _ => (f64::from(edge.time_s - edge.boarding_s) + f64::from(edge.boarding_s) * wait_factor) * mult,
@@ -1116,8 +1125,9 @@ impl Reference<'_> {
             if edge.outdoor && req.prefer_indoor {
                 base_weight *= f64::from(OUTDOOR_PENALTY);
                 boarding *= f64::from(OUTDOOR_PENALTY);
+                dwell *= f64::from(OUTDOOR_PENALTY);
             }
-            let ride = (req.profile != Profile::Shortest && edge.connector == Some(ConnectorKind::Elevator)).then_some((edge.asset, boarding));
+            let ride = (req.profile != Profile::Shortest && edge.connector == Some(ConnectorKind::Elevator)).then_some((edge.asset, boarding, dwell));
             let flipped = asset_known && edge.reversible && self.mask.is_flipped(edge.asset);
             let stairs_factor = if req.profile == Profile::Assisted && edge.connector == Some(ConnectorKind::Stairs) {
                 f64::from(ASSISTED_STAIRS_FACTOR)
@@ -1208,8 +1218,9 @@ impl Reference<'_> {
                 let outdoor = if graph_outdoor_penalised(self.pkg, req, hop.edge) { f64::from(OUTDOOR_PENALTY) } else { 1.0 };
                 let e = self.pkg.graph().edge(hop.edge);
                 let mult = self.multiplier.get(&hop.edge).copied().unwrap_or(1.0);
-                let continuing = arc.ride.is_some_and(|(asset, _)| via == Some(asset) && sole_cars[at as usize] == Some(asset));
-                let physical_s = if continuing { f64::from(e.time_s - e.boarding_s) } else { f64::from(e.time_s) } * mult;
+                let continuing = arc.ride.is_some_and(|(asset, _, _)| via == Some(asset) && sole_cars[at as usize] == Some(asset));
+                let dwell_s = if e.boarding_s > 0.0 { f64::from(INTERMEDIATE_ELEVATOR_DWELL_S.min(e.boarding_s)) } else { 0.0 };
+                let physical_s = if continuing { f64::from(e.time_s - e.boarding_s) + dwell_s } else { f64::from(e.time_s) } * mult;
                 assert!(close(f64::from(hop.duration_s), physical_s), "hop duration {} vs {physical_s}", hop.duration_s);
                 if req.profile != Profile::Assisted {
                     assert!(close(f64::from(hop.duration_s), cost / (outdoor * arc.effort)), "hop duration");
@@ -1655,4 +1666,161 @@ fn assisted_prefers_elevator_sooner_than_fastest_with_honest_wall_clock_eta() {
     assert_eq!(assets_used(&pkg, &assisted), ["ev-fast"]);
     assert!(close(assisted.duration_s, 35.0), "expected honest 35.0 s wall-clock ETA, got {}", assisted.duration_s);
     assert!(close(f64::from(assisted.hops[0].duration_s), 35.0));
+}
+
+// ------------------------------------ PR-NAV1: split xy+z heuristic & elevator dwell
+
+#[test]
+fn multi_floor_elevator_dwell_prefers_express_shaft_over_all_stop_shaft() {
+    use knz_core::testkit::{GraphAuthor, LEVEL_1F, LEVEL_2F, LEVEL_B1};
+    const LEVEL_3F: (&str, f64) = ("level-3f", 10.0);
+
+    // 4-floor station (B1F -> 1F -> 2F -> 3F, total rise = 15 m):
+    // - `ev-local` stops at every intermediate floor (B1F -> 1F -> 2F -> 3F: 2 intermediate stops = +12 s dwell).
+    // - `ev-express` runs non-stop B1F -> 3F (0 intermediate stops, same 15 m vertical travel, slightly longer 2 m approach).
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_B1, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_3F, "walk");
+
+    // Local shaft: 10 (B1F) -> 11 (1F) -> 12 (2F) -> 13 (3F)
+    g.node(10, 5.0, 0.0, LEVEL_B1, "elevator");
+    g.node(11, 5.0, 0.0, LEVEL_1F, "elevator");
+    g.node(12, 5.0, 0.0, LEVEL_2F, "elevator");
+    g.node(13, 5.0, 0.0, LEVEL_3F, "elevator");
+    g.edge(1, 10, json!({ "cost_m": 5.0 }));
+    g.edge(10, 11, json!({ "connector": "elevator", "step_free": true, "cost_m": 5.0, "asset_id": "ev-local" }));
+    g.edge(11, 12, json!({ "connector": "elevator", "step_free": true, "cost_m": 5.0, "asset_id": "ev-local" }));
+    g.edge(12, 13, json!({ "connector": "elevator", "step_free": true, "cost_m": 5.0, "asset_id": "ev-local" }));
+    g.edge(13, 2, json!({ "cost_m": 5.0 }));
+
+    // Express shaft: 20 (B1F) -> 23 (3F)
+    g.node(20, -7.0, 0.0, LEVEL_B1, "elevator");
+    g.node(23, -7.0, 0.0, LEVEL_3F, "elevator");
+    g.edge(1, 20, json!({ "cost_m": 7.0 }));
+    g.edge(20, 23, json!({ "connector": "elevator", "step_free": true, "cost_m": 15.0, "asset_id": "ev-express" }));
+    g.edge(23, 2, json!({ "cost_m": 7.0 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.manifest["floors"].as_array_mut().unwrap().push(json!({
+        "level_id": LEVEL_3F.0, "ordinal": 2, "short_name": "3F",
+        "name": { "ja": "3F", "en": "3F" }, "z_m": LEVEL_3F.1, "glb_path": "3d/floors/2f.glb"
+    }));
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+    let model = *pkg.graph().time_model();
+
+    // Express shaft (14 m walk + 15 s ride + 30 s wait = 56.2 s) beats local shaft
+    // (10 m walk + 15 s ride + 30 s wait + 2 * 6 s dwell = 65.0 s)!
+    for profile in [Profile::Fastest, Profile::StepFree, Profile::Assisted] {
+        let route = expect_route(session.route(&request(&pkg, 1, 2, profile), NOW_MS).unwrap());
+        assert_eq!(assets_used(&pkg, &route), ["ev-express"], "{profile:?} should choose express over all-stop");
+        let expected_express = 14.0 / f64::from(model.walk_mps) + 15.0 / f64::from(model.elevator_mps) + f64::from(model.elevator_overhead_s);
+        assert!(close(route.duration_s, expected_express), "{profile:?}: got {} vs {expected_express}", route.duration_s);
+    }
+
+    // With express out of service, local shaft pays 1 wait + 2 intermediate dwells (NOT 3 waits!).
+    session.block_asset("ev-express").unwrap();
+    let local = expect_route(session.route(&request(&pkg, 1, 2, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &local), ["ev-local"]);
+    let expected_local = 10.0 / f64::from(model.walk_mps)
+        + 15.0 / f64::from(model.elevator_mps)
+        + f64::from(model.elevator_overhead_s)
+        + 2.0 * f64::from(INTERMEDIATE_ELEVATOR_DWELL_S);
+    assert!(close(local.duration_s, expected_local), "local got {} vs {expected_local}", local.duration_s);
+    let hop_s: Vec<f64> = local.hops.iter().map(|h| f64::from(h.duration_s)).collect();
+    assert!(close(hop_s[1], 5.0 + 30.0) && close(hop_s[2], 5.0 + 6.0) && close(hop_s[3], 5.0 + 6.0), "hops: {hop_s:?}");
+
+    // Custom TimeModel with `elevator_overhead_s = 3.0 < INTERMEDIATE_ELEVATOR_DWELL_S`:
+    // dwell is capped at `board_s` (3.0 s), never exceeding a fresh boarding wait!
+    let mut opts = OpenOptions::default();
+    opts.time_model.elevator_overhead_s = 3.0;
+    let custom_pkg = Arc::new(LoadedPackage::from_bytes(fixture.build().into(), &opts).unwrap());
+    let mut custom_session = fresh_session_for(&custom_pkg);
+    custom_session.block_asset("ev-express").unwrap();
+    let custom_local = expect_route(custom_session.route(&request(&custom_pkg, 1, 2, Profile::StepFree), NOW_MS).unwrap());
+    let expected_capped = 10.0 / f64::from(opts.time_model.walk_mps) + 15.0 + 3.0 + 2.0 * 3.0;
+    assert!(close(custom_local.duration_s, expected_capped), "capped dwell got {} vs {expected_capped}", custom_local.duration_s);
+}
+
+#[test]
+fn split_xy_z_heuristic_strictly_stronger_than_3d_euclidean_on_multi_level_station() {
+    use knz_core::testkit::{GraphAuthor, LEVEL_1F, LEVEL_2F, LEVEL_B1};
+
+    // Multi-level station with a fast flat moving walkway (1.9 m/s -> 0.526 s/m),
+    // regular corridors (1.25 m/s -> 0.80 s/m), vertical elevator (1.0 s/m), and diagonal stairs.
+    // A single 3D Euclidean scalar gets compressed by the moving walkway to ~0.526 s/m everywhere,
+    // whereas the split `(h_xy, h_z)` bound preserves `h_z ≈ 1.0 s/m` on vertical displacement!
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_B1, "walk");
+    g.node(2, 40.0, 0.0, LEVEL_B1, "elevator");
+    g.node(3, 40.0, 0.0, LEVEL_1F, "elevator");
+    g.node(4, 40.0, 0.0, LEVEL_2F, "elevator");
+    g.node(5, 80.0, 0.0, LEVEL_2F, "walk");
+    g.node(6, 15.0, 0.0, LEVEL_1F, "walk");
+
+    g.edge(1, 2, json!({ "connector": "moving_walkway", "step_free": true, "cost_m": 40.0, "asset_id": "mw-1" }));
+    g.edge(2, 3, json!({ "connector": "elevator", "step_free": true, "cost_m": 5.0, "asset_id": "ev-1" }));
+    g.edge(3, 4, json!({ "connector": "elevator", "step_free": true, "cost_m": 5.0, "asset_id": "ev-1" }));
+    g.edge(4, 5, json!({ "cost_m": 40.0 }));
+    g.edge(1, 6, json!({ "connector": "stairs", "step_free": false, "cost_m": 16.0, "asset_id": "st-1" }));
+    g.edge(6, 3, json!({ "cost_m": 25.0 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let graph = pkg.graph();
+
+    let (h_time_xy, h_time_z) = graph.heuristic_rates_time();
+    let (h_len_xy, h_len_z) = graph.heuristic_rates_len();
+
+    // Compute what the legacy 3D Euclidean scalar lower bound would have been on this graph.
+    let mut legacy_time = f64::INFINITY;
+    let mut legacy_len = f64::INFINITY;
+    for e in graph.edges() {
+        let (a, b) = (graph.node_xyz(e.from), graph.node_xyz(e.to));
+        let dist3 = ((f64::from(b[0] - a[0])).powi(2) + (f64::from(b[1] - a[1])).powi(2) + (f64::from(b[2] - a[2])).powi(2)).sqrt();
+        if dist3 > 1e-6 {
+            legacy_len = legacy_len.min(f64::from(e.cost_m) / dist3);
+            let min_effort = f64::from(e.time_s - e.boarding_s) * if e.connector == Some(ConnectorKind::Stairs) { 1.22 } else { 1.0 };
+            legacy_time = legacy_time.min(min_effort / dist3);
+        }
+    }
+    assert!(h_time_z > legacy_time * 1.5, "split h_time_z ({h_time_z}) must strictly beat legacy 3D scalar ({legacy_time})");
+    assert!(h_len_xy > 0.99 && h_len_z > 0.0, "split len rates should both be positive: ({h_len_xy}, {h_len_z})");
+
+    // On the B1F -> 2F multi-level query (1 -> 5: dxy = 80 m, dz = 10 m):
+    let (p1, p5) = (graph.node_xyz(node(&pkg, 1)), graph.node_xyz(node(&pkg, 5)));
+    let dxy = ((f64::from(p5[0] - p1[0])).powi(2) + (f64::from(p5[1] - p1[1])).powi(2)).sqrt();
+    let dz = f64::from(p5[2] - p1[2]).abs();
+    let d3 = (dxy * dxy + dz * dz).sqrt();
+    let split_h_time = h_time_xy * dxy + h_time_z * dz;
+    let legacy_h_time = legacy_time * d3;
+    assert!(split_h_time > legacy_h_time + 9.0, "split time bound ({split_h_time:.2}) must strictly dominate 3D Euclidean ({legacy_h_time:.2})");
+    let split_h_len = h_len_xy * dxy + h_len_z * dz;
+    let legacy_h_len = legacy_len * d3;
+    assert!(split_h_len > legacy_h_len, "split len bound ({split_h_len:.2}) must strictly dominate 3D Euclidean ({legacy_h_len:.2})");
+
+    // Verify exact A* vs independent Reference Dijkstra match across all 4 profiles & all pairs.
+    let session = fresh_session_for(&pkg);
+    let no_mult = HashMap::new();
+    let reference = Reference { pkg: &pkg, mask: session.mask(), multiplier: &no_mult };
+    let mut scratch = RouteScratch::new();
+    for profile in [Profile::Shortest, Profile::Fastest, Profile::StepFree, Profile::Assisted] {
+        for from in 0..graph.node_count() as NodeIdx {
+            for to in 0..graph.node_count() as NodeIdx {
+                let req = RouteRequest::new(from, to, profile);
+                let out = plan(&pkg, session.mask(), &mut scratch, &req, NOW_MS).unwrap();
+                match (out.route(), reference.best_cost(&req)) {
+                    (Some(route), Some(best)) => assert!(close(reference.cost_of(&req, route), best), "{profile:?} {from}->{to}"),
+                    (None, None) => {}
+                    (a, b) => panic!("mismatch for {profile:?} {from}->{to}: {a:?} vs {b:?}"),
+                }
+            }
+        }
+    }
 }

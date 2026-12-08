@@ -23,8 +23,14 @@ const STRAIGHT_BELOW_DEG: f32 = 35.0;
 const SLIGHT_BELOW_DEG: f32 = 60.0;
 /// Beyond this it is a U-turn.
 const UTURN_ABOVE_DEG: f32 = 150.0;
-/// A walking leg shorter than this is not worth its own instruction.
+/// A walking leg shorter than this is not worth its own instruction for gentle turns.
 const MIN_LEG_M: f64 = 7.0;
+/// Sharp orthogonal / vestibule turns (`|turn| >= SLIGHT_BELOW_DEG`) are kept down to this leg length.
+const VESTIBULE_MIN_LEG_M: f64 = 2.5;
+/// Maximum path separation (metres) between opposite-sign micro-turns collapsed as a zigzag.
+const ZIGZAG_MAX_SPAN_M: f64 = 3.5;
+/// Maximum net heading change (degrees) for opposite-sign micro-turns to collapse as a zigzag.
+const ZIGZAG_MAX_NET_DEG: f32 = 25.0;
 /// Headings are measured over this much path either side of a vertex, so
 /// digitising jitter and gentle multi-vertex bends read as one turn.
 const HEADING_SPAN_M: f64 = 2.5;
@@ -503,6 +509,40 @@ impl Builder<'_> {
         }
     }
 
+    /// Graph node at polyline vertex `v`, or `None` when `v` is an intermediate `via` waypoint.
+    fn vertex_node(&self, v: usize) -> Option<NodeIdx> {
+        if v == 0 {
+            return self.hops.first().map(|h| h.from);
+        }
+        let h = self.points[v].hop as usize;
+        (self.hop_end.get(h).copied() == Some(v)).then(|| self.hops[h].to)
+    }
+
+    /// Count of distinct same-floor walkable (non-connector) neighbor nodes of `node`,
+    /// capped at `3` since bend suppression only distinguishes `<= 2` from `>= 3`.
+    fn same_floor_walk_degree(&self, node: NodeIdx) -> usize {
+        let levels = self.pkg.levels();
+        let level = self.graph.node_level(node);
+        let mut neighbors = [0u32; 3];
+        let mut count = 0usize;
+        for (edge_idx, other) in self.graph.node_edges(node) {
+            if other == node {
+                continue;
+            }
+            if self.graph.edge(edge_idx).connector.is_some() || !levels.same_floor(level, self.graph.node_level(other)) {
+                continue;
+            }
+            if !neighbors[..count].contains(&other) {
+                neighbors[count] = other;
+                count += 1;
+                if count == 3 {
+                    return 3;
+                }
+            }
+        }
+        count
+    }
+
     fn level_id(&self, level: LevelIdx) -> String {
         self.pkg.levels().get(level).level_id.clone()
     }
@@ -825,13 +865,42 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         match group.kind {
             GroupKind::Walk => {
                 let target = b.target_name(groups.get(gi + 1), &labels.destination);
-                // Cut the run at real corners so each card is one decision.
-                let mut cuts = vec![a];
+                // Cut the run at real corners so each card is one decision:
+                // 1. Collect candidate turn vertices (`|turn| >= STRAIGHT_BELOW_DEG`).
+                let mut candidates: Vec<(usize, f32)> = Vec::new();
                 for i in a + 1..z {
                     let (Some(into), Some(out_of)) = (b.heading(i, false, a, z), b.heading(i, true, a, z)) else { continue };
+                    let turn = turn_between(into, out_of);
+                    if turn.abs() >= STRAIGHT_BELOW_DEG {
+                        candidates.push((i, turn));
+                    }
+                }
+                // 2. Collapse opposite-sign zigzag micro-turns (`< 3.5 m` apart, net `< 25°`).
+                let mut filtered: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
+                for (i, turn) in candidates {
+                    if let Some(&(prev_i, prev_turn)) = filtered.last() {
+                        if b.cumulative[i] - b.cumulative[prev_i] < ZIGZAG_MAX_SPAN_M
+                            && prev_turn * turn < 0.0
+                            && (prev_turn + turn).abs() < ZIGZAG_MAX_NET_DEG
+                        {
+                            filtered.pop();
+                            continue;
+                        }
+                    }
+                    filtered.push((i, turn));
+                }
+                // 3. Suppress slight (`35°–60°`) bends on unbranched (`degree <= 2` / `via`)
+                //    corridors, and allow sharp (`>= 60°`) vestibule turns down to 2.5 m.
+                let mut cuts = vec![a];
+                for (i, turn) in filtered {
+                    let is_slight = turn.abs() < SLIGHT_BELOW_DEG;
+                    if is_slight && b.vertex_node(i).is_none_or(|node| b.same_floor_walk_degree(node) <= 2) {
+                        continue;
+                    }
+                    let min_leg = if is_slight { MIN_LEG_M } else { VESTIBULE_MIN_LEG_M };
                     let since_cut = b.cumulative[i] - b.cumulative[*cuts.last().expect("seeded")];
                     let remaining = b.cumulative[z] - b.cumulative[i];
-                    if turn_between(into, out_of).abs() >= STRAIGHT_BELOW_DEG && since_cut >= MIN_LEG_M && remaining >= MIN_LEG_M {
+                    if since_cut >= min_leg && remaining >= min_leg {
                         cuts.push(i);
                     }
                 }

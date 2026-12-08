@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use super::graph::{arc_flag, Csr, EdgeIdx, HalfEdge, NodeIdx, ZoneIdx, UNPAID_ZONE};
+use super::graph::{arc_flag, Csr, EdgeIdx, HalfEdge, NodeIdx, ZoneIdx, INTERMEDIATE_ELEVATOR_DWELL_S, UNPAID_ZONE};
 use super::overlay::{edge_flag, GraphOverlayMask};
 
 /// A search state: `node << 1 | riding`.
@@ -219,8 +219,10 @@ pub(crate) struct SearchSpec {
     /// Mask bits that forbid an edge: `ANY_BLOCK` normally, `0` to ask
     /// "what if nothing were out of service".
     pub block_bits: u8,
-    /// Heuristic metres → objective units. Zero turns A* into Dijkstra.
-    pub h_scale: f64,
+    /// Heuristic horizontal & vertical rates (`h = h_xy * hypot(dx, dy) + h_z * |dz|`).
+    /// Both zero turns A* into Dijkstra.
+    pub h_xy: f64,
+    pub h_z: f64,
     /// Never cross a fare gate (strict same-zone routing).
     pub forbid_gates: bool,
 }
@@ -353,11 +355,21 @@ pub(crate) fn approach(
         .filter_map(|state| {
             let i = state as usize;
             let (tier, _, gate) = tier_step(node_zone, rules, &scratch.origin_island, arc, scratch.tier[i], scratch.entry_zone[i], scratch.gate[i])?;
-            let board = if state & RIDING != 0 { 0.0 } else { arc.board_s };
+            let riding = state & RIDING != 0;
+            let board = if riding {
+                if arc.board_s > 0.0 {
+                    INTERMEDIATE_ELEVATOR_DWELL_S.min(arc.board_s)
+                } else {
+                    0.0
+                }
+            } else {
+                arc.board_s
+            };
             let ride_s = (arc.time_s - arc.board_s) * share;
             let seconds = (ride_s + board) * multiplier;
             let mut weight = if spec.time_weighted {
-                let obj_s = (ride_s + board * spec.elevator_wait_factor) * multiplier;
+                let obj_board = if riding { board } else { board * spec.elevator_wait_factor };
+                let obj_s = (ride_s + obj_board) * multiplier;
                 let mut w = obj_s * arc.effort_factor;
                 if arc.flags & arc_flag::STAIRS != 0 {
                     w *= spec.stairs_factor;
@@ -519,12 +531,13 @@ pub(crate) fn search(
     let zone_allowed = std::mem::take(&mut scratch.zone_allowed);
 
     let goal_xyz = goal.map(|g| node_xyz[g as usize]);
+    let use_h = spec.h_xy > 0.0 || spec.h_z > 0.0;
     let heuristic = |node: NodeIdx| -> f64 {
         match goal_xyz {
-            Some(target) if spec.h_scale > 0.0 => {
+            Some(target) if use_h => {
                 let p = node_xyz[node as usize];
-                let (dx, dy, dz) = (f64::from(p[0] - target[0]), f64::from(p[1] - target[1]), f64::from(p[2] - target[2]));
-                (dx * dx + dy * dy + dz * dz).sqrt() * spec.h_scale
+                let (dx, dy, dz) = (f64::from(p[0] - target[0]), f64::from(p[1] - target[1]), f64::from(p[2] - target[2]).abs());
+                (dx * dx + dy * dy).sqrt() * spec.h_xy + dz * spec.h_z
             }
             _ => 0.0,
         }

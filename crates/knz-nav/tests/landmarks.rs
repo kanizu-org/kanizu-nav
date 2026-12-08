@@ -936,3 +936,125 @@ fn ic_only_gate_imminent_bypass_emits_alert_once_without_duplicating_after_prepa
         assert_eq!(far_imm[0].spoken.as_ref().map(|s| s.text.as_str()), Some(concise));
     }
 }
+
+// ------------------------------------ PR-NAV1: wall-occlusion / line-of-sight landmark filtering
+
+#[test]
+fn wall_occluded_poi_behind_solid_wall_or_long_detour_is_rejected() {
+    // Main route: east along y = 0 from (0, 0) to (30, 0), then north to (30, 30).
+    // Parallel corridor behind a solid wall at y = -4: connected only via a 40 m detour
+    // around the west end (0, 0) -> (0, -4) -> (30, -4) = 64 m walk from corner (30, 0)
+    // (exceeds max_walk = min(4 * 2.2 + 6, 32) = 14.8 m), PLUS a disconnected corridor at y = -5.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 30.0, 30.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+
+    // Detour corridor behind solid wall: 1 -> 10(0,-4) -> 11(30,-4) (walk distance from node 2 is 64 m!).
+    g.node(10, 0.0, -4.0, LEVEL_1F, "walk");
+    g.node(11, 30.0, -4.0, LEVEL_1F, "walk");
+    g.edge(1, 10, json!({}));
+    g.edge(10, 11, json!({}));
+
+    // Completely disconnected corridor behind wall: 20(20,-4) -> 21(35,-4).
+    g.node(20, 20.0, -4.0, LEVEL_1F, "walk");
+    g.node(21, 35.0, -4.0, LEVEL_1F, "walk");
+    g.edge(20, 21, json!({}));
+
+    // High-salience POI 4 m laterally across the solid wall on the detour corridor: inside the turn cone,
+    // yet unreachable within max_walk -> MUST be rejected!
+    let mut behind_detour = g.poi("poi-behind-detour", json!({ "ja": "裏側売店", "en": "Back Shop" }), "information", LEVEL_1F, (30.0, -4.0), 11);
+    behind_detour["salience"] = json!(1.0);
+    let mut behind_disconnected = g.poi("poi-behind-disc", json!({ "ja": "別室案内", "en": "Other Hall" }), "information", LEVEL_1F, (29.0, -4.0), 20);
+    behind_disconnected["salience"] = json!(1.0);
+
+    // 1. With only wall-occluded POIs in the turn cone, no landmark is selected.
+    let pkg_blocked = open(&station(&g, vec![behind_detour.clone(), behind_disconnected.clone()]));
+    let guided_blocked = guide(&pkg_blocked, 1, 3, Profile::Fastest);
+    let turn_idx = guided_blocked.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(select(&pkg_blocked, &LandmarkIndex::build(&pkg_blocked), &guided_blocked)[turn_idx], None);
+
+    // 2. Same for mid-leg confirmation on a 40 m straight corridor: POI 4 m behind wall on disconnected corridor is rejected.
+    let mut mg = GraphAuthor::new();
+    mg.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    mg.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    mg.node(3, 40.0, 0.0, LEVEL_1F, "walk");
+    mg.edge(1, 2, json!({}));
+    mg.edge(2, 3, json!({}));
+    mg.node(10, 20.0, 4.0, LEVEL_1F, "walk");
+    mg.node(11, 40.0, 4.0, LEVEL_1F, "walk");
+    mg.edge(10, 11, json!({}));
+    let mid_occluded = mg.poi("poi-mid-wall", json!({ "ja": "壁向こう", "en": "Behind Wall" }), "information", LEVEL_1F, (20.0, 4.0), 10);
+    let pkg_mid = open(&station(&mg, vec![mid_occluded]));
+    let guided_mid = guide(&pkg_mid, 1, 3, Profile::Fastest);
+    let cont_idx = guided_mid.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
+    assert_eq!(select(&pkg_mid, &LandmarkIndex::build(&pkg_mid), &guided_mid)[cont_idx], None);
+
+    // 3. Adding a direct concourse link (length 4 m <= max_walk) makes the POI visible!
+    g.edge(2, 11, json!({}));
+    let pkg_open = open(&station(&g, vec![behind_detour]));
+    let guided_open = guide(&pkg_open, 1, 3, Profile::Fastest);
+    let turn_idx = guided_open.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(
+        select(&pkg_open, &LandmarkIndex::build(&pkg_open), &guided_open)[turn_idx].as_ref().map(|l| l.id.as_str()),
+        Some("poi-behind-detour")
+    );
+}
+
+#[test]
+fn opposite_fare_zone_poi_is_rejected_at_turn() {
+    // Route stays in unpaid concourse (1 -> 2 -> 3). Right next to the corner (2 m away),
+    // a paid-zone restroom sits behind a fare gate curtain (`2 -> 10` is a fare gate into `zone-a`).
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 30.0, 30.0, LEVEL_1F, "walk");
+    g.node(10, 30.0, -2.0, LEVEL_1F, "gate");
+    g.node(11, 30.0, -5.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(2, 10, json!({ "fare_gate": true, "asset_id": "gate-side" }));
+    g.edge(10, 11, json!({ "fare_zone_id": "zone-a" }));
+
+    // Restroom inside paid `zone-a` only 1.5 m from the turn vertex: MUST be rejected despite close Euclidean distance!
+    let mut paid_wc = g.poi("poi-paid-wc", json!({ "ja": "改札内トイレ", "en": "Paid Restroom" }), "restroom", LEVEL_1F, (30.0, -1.5), 11);
+    paid_wc["salience"] = json!(1.0);
+
+    let pkg = open(&station(&g, vec![paid_wc.clone()]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    let turn_idx = guided.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(select(&pkg, &LandmarkIndex::build(&pkg), &guided)[turn_idx], None);
+
+    // A same-zone unpaid shop beside the corner IS selected while the paid restroom stays rejected.
+    let unpaid_shop = g.poi("poi-unpaid-shop", json!({ "ja": "売店", "en": "Concourse Shop" }), "shop", LEVEL_1F, (29.0, 2.5), 2);
+    let pkg2 = open(&station(&g, vec![paid_wc, unpaid_shop]));
+    let guided2 = guide(&pkg2, 1, 3, Profile::Fastest);
+    let turn_idx2 = guided2.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(
+        select(&pkg2, &LandmarkIndex::build(&pkg2), &guided2)[turn_idx2].as_ref().map(|l| l.id.as_str()),
+        Some("poi-unpaid-shop")
+    );
+}
+
+#[test]
+fn back_facing_frontage_shop_is_rejected_while_front_facing_shop_is_selected() {
+    let g = corner();
+
+    // Back-facing shop: interior at (30, -2.5), frontage opens SOUTH to (30, -4.5) away from viewer at (30, 0).
+    let mut back_facing = g.poi("poi-back-shop", json!({ "ja": "裏向き店舗", "en": "Back-Facing Shop" }), "information", LEVEL_1F, (30.0, -2.5), 2);
+    let (bf_lon, bf_lat) = g.geo.lon_lat(30.0, -4.5);
+    back_facing["frontage"] = json!([bf_lon, bf_lat]);
+    back_facing["salience"] = json!(1.0);
+
+    // Alone, back-facing shop is rejected.
+    assert_eq!(corner_landmark(vec![back_facing.clone()]), None);
+
+    // Front-facing shop: interior at (30, -5.0), frontage opens NORTH to (30, -2.5) toward viewer at (30, 0).
+    let mut front_facing = g.poi("poi-front-shop", json!({ "ja": "表向き店舗", "en": "Front-Facing Shop" }), "shop", LEVEL_1F, (30.0, -5.0), 2);
+    let (ff_lon, ff_lat) = g.geo.lon_lat(30.0, -2.5);
+    front_facing["frontage"] = json!([ff_lon, ff_lat]);
+
+    assert_eq!(corner_landmark(vec![back_facing, front_facing]).unwrap().0, "poi-front-shop");
+}

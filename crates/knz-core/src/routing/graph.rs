@@ -26,6 +26,9 @@ pub const NO_ASSET: AssetIdx = u32::MAX;
 pub const UNPAID_ZONE: ZoneIdx = 0;
 /// Zone name for v1.0 edges that only carry `paid_zone: true`.
 pub const LEGACY_PAID_ZONE: &str = "paid";
+/// Door-cycle dwell time (seconds) paid per intermediate stopping floor passed
+/// during a continuous multi-floor elevator ride (instead of a full boarding wait).
+pub const INTERMEDIATE_ELEVATOR_DWELL_S: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,7 +170,8 @@ pub struct Edge {
     /// Seconds to cross the edge on its own, boarding included.
     pub time_s: f32,
     /// The part of `time_s` that is waiting to board. A hop that continues
-    /// an elevator ride costs `time_s - boarding_s`.
+    /// an elevator ride waives boarding and pays only [`INTERMEDIATE_ELEVATOR_DWELL_S`]
+    /// (capped at `boarding_s`).
     pub boarding_s: f32,
     /// 3D polyline length through `via`, in the package frame.
     pub geom_len_m: f32,
@@ -290,11 +294,13 @@ pub(crate) struct HalfEdge {
 
 impl HalfEdge {
     /// Seconds to cross, before congestion. `riding` says the traveller
-    /// reached the tail inside this elevator's car.
+    /// reached the tail inside this elevator's car: a continuing elevator
+    /// segment waives the boarding wait and pays only the intermediate-stop
+    /// door-cycle dwell (`INTERMEDIATE_ELEVATOR_DWELL_S`, capped at `board_s`).
     #[inline(always)]
     pub fn seconds(&self, riding: bool) -> f32 {
-        if riding {
-            self.time_s - self.board_s
+        if riding && self.board_s > 0.0 {
+            (self.time_s - self.board_s) + INTERMEDIATE_ELEVATOR_DWELL_S.min(self.board_s)
         } else {
             self.time_s
         }
@@ -356,11 +362,14 @@ pub struct Graph {
     asset_edges: Vec<EdgeIdx>,
     asset_alias: HashMap<Box<str>, AssetIdx>,
     anonymous: AnonymousConnectors,
-    /// Lower bounds on cost per metre of straight-line 3D distance, measured
-    /// on this graph in this frame. They make the A* heuristic admissible and
-    /// consistent without assuming a coordinate scale.
-    pub(crate) h_scale_len: f64,
-    pub(crate) h_scale_time: f64,
+    /// Lower bounds on cost per metre of horizontal (`xy`) and vertical (`|z|`)
+    /// displacement, measured on this graph in this frame. Two-pass construction
+    /// guarantees `h_xy * dxy + h_z * dz <= arc_min_cost` on every directed arc,
+    /// making `h(u) = h_xy * hypot(dx, dy) + h_z * |dz|` consistent and admissible.
+    pub(crate) h_len_xy: f64,
+    pub(crate) h_len_z: f64,
+    pub(crate) h_time_xy: f64,
+    pub(crate) h_time_z: f64,
     time_model: TimeModel,
     schema_version: SchemaVersion,
 }
@@ -762,17 +771,11 @@ impl Graph {
         }
 
         let mut arcs: Vec<(NodeIdx, HalfEdge)> = Vec::with_capacity(edges.len() * 2);
-        let mut h_scale_len = f64::INFINITY;
-        let mut h_scale_time = f64::INFINITY;
         for (i, e) in edges.iter().enumerate() {
             let base = if e.step_free { arc_flag::STEP_FREE } else { 0 }
                 | if e.outdoor { arc_flag::OUTDOOR } else { 0 }
                 | if e.fare_gate { arc_flag::FARE_GATE } else { 0 }
                 | if e.connector == Some(ConnectorKind::Stairs) { arc_flag::STAIRS } else { 0 };
-            let straight = f64::from(dist3(node_xyz[e.from as usize], node_xyz[e.to as usize]));
-            if straight > 1e-6 {
-                h_scale_len = h_scale_len.min(f64::from(e.cost_m) / straight);
-            }
             let mut push = |tail: NodeIdx, head: NodeIdx, flags: u16| {
                 let dz = node_xyz[head as usize][2] - node_xyz[tail as usize][2];
                 let effort_factor = effort_multiplier(e.connector, dz);
@@ -787,11 +790,6 @@ impl Graph {
                     zone: e.zone,
                     flags: base | flags | if rides_through(e, head) { arc_flag::RIDE } else { 0 },
                 };
-                if straight > 1e-6 {
-                    // The cheapest crossing continues an elevator ride and scales by perceived effort.
-                    let min_effort_s = f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
-                    h_scale_time = h_scale_time.min(min_effort_s / straight);
-                }
                 arcs.push((tail, arc));
             };
             if e.one_way {
@@ -802,6 +800,41 @@ impl Graph {
             } else {
                 push(e.from, e.to, 0);
                 push(e.to, e.from, arc_flag::REVERSED);
+            }
+        }
+        // Two-pass split `(h_xy, h_z)` lower bound:
+        // 1. `c_xy = min_{dxy > 1e-6} (arc_min_cost / dxy)`
+        // 2. `c_z  = min_{dz  > 1e-6} ((arc_min_cost - c_xy * dxy).max(0.0) / dz)`
+        // `arc_min_time` uses `ride_only = (time_s - board_s) * effort_factor`, which is
+        // strictly `<=` both `riding == true` (`ride_only + dwell`) and `riding == false`
+        // (`ride_only + board_s * wait_factor`) across every profile (including `Assisted`).
+        const EPS: f64 = 1e-6;
+        let (mut c_len_xy, mut c_time_xy) = (f64::INFINITY, f64::INFINITY);
+        for &(tail, arc) in &arcs {
+            let (a, b) = (node_xyz[tail as usize], node_xyz[arc.node as usize]);
+            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+            let dxy = (dx * dx + dy * dy).sqrt();
+            if dxy > EPS {
+                c_len_xy = c_len_xy.min(f64::from(arc.len_m) / dxy);
+                let min_effort_s = f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
+                c_time_xy = c_time_xy.min(min_effort_s / dxy);
+            }
+        }
+        let c_len_xy = if c_len_xy.is_finite() { c_len_xy.max(0.0) } else { 0.0 };
+        let c_time_xy = if c_time_xy.is_finite() { c_time_xy.max(0.0) } else { 0.0 };
+
+        let (mut c_len_z, mut c_time_z) = (f64::INFINITY, f64::INFINITY);
+        for &(tail, arc) in &arcs {
+            let (a, b) = (node_xyz[tail as usize], node_xyz[arc.node as usize]);
+            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+            let dxy = (dx * dx + dy * dy).sqrt();
+            let dz = f64::from(b[2] - a[2]).abs();
+            if dz > EPS {
+                let rem_len = (f64::from(arc.len_m) - c_len_xy * dxy).max(0.0);
+                c_len_z = c_len_z.min(rem_len / dz);
+                let min_effort_s = f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
+                let rem_time = (min_effort_s - c_time_xy * dxy).max(0.0);
+                c_time_z = c_time_z.min(rem_time / dz);
             }
         }
         // Shave one part in 10^6 so f32 coordinate rounding can never push the
@@ -839,8 +872,10 @@ impl Graph {
             asset_edges,
             asset_alias,
             anonymous,
-            h_scale_len: finish(h_scale_len),
-            h_scale_time: finish(h_scale_time),
+            h_len_xy: finish(c_len_xy),
+            h_len_z: finish(c_len_z),
+            h_time_xy: finish(c_time_xy),
+            h_time_z: finish(c_time_z),
             time_model,
             schema_version,
         })
@@ -911,6 +946,23 @@ impl Graph {
 
     pub fn edges(&self) -> &[Edge] {
         &self.edges
+    }
+
+    /// Outgoing and incoming `(edge, neighbor)` pairs incident to `node`.
+    /// Undirected edges may appear twice (forward and reverse CSR); callers
+    /// that count neighbors should deduplicate.
+    pub fn node_edges(&self, node: NodeIdx) -> impl Iterator<Item = (EdgeIdx, NodeIdx)> + '_ {
+        self.forward.out(node).iter().chain(self.reverse.out(node).iter()).map(|arc| (arc.edge, arc.node))
+    }
+
+    /// Admissible split `(h_xy, h_z)` lower-bound rates for time-weighted profiles (s/m).
+    pub fn heuristic_rates_time(&self) -> (f64, f64) {
+        (self.h_time_xy, self.h_time_z)
+    }
+
+    /// Admissible split `(h_xy, h_z)` lower-bound rates for `Profile::Shortest` (m/m).
+    pub fn heuristic_rates_len(&self) -> (f64, f64) {
+        (self.h_len_xy, self.h_len_z)
     }
 
     /// Intermediate waypoints in authored (`from → to`) order.

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub use astar::RouteScratch;
 use astar::{admits, search, SearchSpec};
+pub use graph::INTERMEDIATE_ELEVATOR_DWELL_S;
 use graph::{arc_flag, AssetIdx, ConnectorKind, EdgeIdx, Graph, NodeIdx, ZoneIdx, LEGACY_PAID_ZONE, UNPAID_ZONE};
 use overlay::{edge_flag, GraphOverlayMask, OverlayStatus};
 
@@ -282,15 +283,26 @@ impl std::error::Error for RouteError {}
 fn spec_for(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest) -> SearchSpec {
     let time_weighted = req.profile != Profile::Shortest;
     let assisted = req.profile == Profile::Assisted;
-    // Heuristic admissibility proof for `h_scale_time`:
-    // `graph.h_scale_time` is `min_arc (((time_s - board_s) * effort_factor) / straight)`,
-    // i.e. the lowest objective rate across all arcs with zero boarding wait (`riding == true`).
-    // Under every time-weighted profile (`Fastest`, `StepFree`, `Assisted`):
+    // Heuristic admissibility & consistency proof for split `(h_xy, h_z)`:
+    // For every directed arc `(u -> v)` with `dxy = hypot(dx, dy)` and `dz = |z_v - z_u|`,
+    // `Graph::build` constructs `(h_time_xy, h_time_z)` in two passes so that
+    // `h_time_xy * dxy + h_time_z * dz <= (time_s - board_s) * effort_factor` identically
+    // on flat, vertical, and diagonal arcs alike. Under every time-weighted profile
+    // (`Fastest`, `StepFree`, `Assisted`):
     // - `stairs_factor >= 1.0` (`6.0` for `Assisted`, `1.0` otherwise),
     // - `outdoor_factor >= 1.0` (`5.0` when `prefer_indoor`, `1.0` otherwise),
-    // - `board_s * elevator_wait_factor >= 0.0` (`board_s >= 0.0` and `0.7 >= 0.0`), so
-    //   `riding == false` weight `>= riding == true` weight `>= (time_s - board_s) * effort_factor * mult`.
-    // Therefore `h_scale_time * min(mask.min_multiplier, 1.0)` remains strictly admissible and consistent.
+    // - `riding == true` adds `INTERMEDIATE_ELEVATOR_DWELL_S.min(board_s) >= 0.0`,
+    // - `riding == false` adds `board_s * elevator_wait_factor >= 0.0` (`0.7 >= 0.0`),
+    // so `arc_weight(u -> v) >= (time_s - board_s) * effort_factor * mult`.
+    // Scaling both rates by `mask.min_multiplier.min(1.0)` preserves consistency via
+    // 2D Euclidean + 1D vertical triangle inequalities. The exact same proof applies to
+    // `(h_len_xy, h_len_z)` under `Profile::Shortest`.
+    let (h_xy, h_z) = if time_weighted {
+        let scale = f64::from(mask.min_multiplier.min(1.0));
+        (graph.h_time_xy * scale, graph.h_time_z * scale)
+    } else {
+        (graph.h_len_xy, graph.h_len_z)
+    };
     SearchSpec {
         time_weighted,
         require_step_free: req.profile == Profile::StepFree,
@@ -299,7 +311,8 @@ fn spec_for(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest) -> Searc
         stairs_factor: if assisted { ASSISTED_STAIRS_FACTOR } else { 1.0 },
         elevator_wait_factor: if assisted { ASSISTED_ELEVATOR_WAIT_FACTOR } else { 1.0 },
         block_bits: edge_flag::ANY_BLOCK,
-        h_scale: if time_weighted { graph.h_scale_time * f64::from(mask.min_multiplier.min(1.0)) } else { graph.h_scale_len },
+        h_xy,
+        h_z,
         forbid_gates: false,
     }
 }
@@ -426,7 +439,7 @@ fn plan_with_detour(
             spec.forbid_gates = true;
             set_allowed_zones(graph, scratch, req, req.fare_policy, true, None);
             if zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
-                let unblocked = SearchSpec { block_bits: 0, h_scale: 0.0, ..spec };
+                let unblocked = SearchSpec { block_bits: 0, h_xy: 0.0, h_z: 0.0, ..spec };
                 if !search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, Some(req.to)) {
                     strict = false;
                     spec.forbid_gates = false;
@@ -459,7 +472,7 @@ fn plan_with_detour(
     let staff = staff_assistance(pkg, scratch, req.from);
 
     // Same constraints, nothing out of service.
-    let unblocked = SearchSpec { block_bits: 0, h_scale: 0.0, ..spec };
+    let unblocked = SearchSpec { block_bits: 0, h_xy: 0.0, h_z: 0.0, ..spec };
     search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, None);
     if scratch.is_settled(req.to) {
         let (reference_hops, unblocked_reference, ..) = collect_route(graph, mask, scratch, req);
@@ -608,7 +621,7 @@ pub fn costs_from(pkg: &LoadedPackage, mask: &GraphOverlayMask, scratch: &mut Ro
     if req.from as usize >= graph.node_count() {
         return Err(RouteError::UnknownNode(req.from));
     }
-    let spec = SearchSpec { h_scale: 0.0, ..spec_for(graph, mask, req) };
+    let spec = SearchSpec { h_xy: 0.0, h_z: 0.0, ..spec_for(graph, mask, req) };
     let flood = RouteRequest { to: req.from, ..*req };
     set_allowed_zones(graph, scratch, &flood, req.fare_policy, false, None);
     search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, None);
@@ -664,11 +677,12 @@ mod tests {
         json!({ "id": id, "lon": lon, "lat": lat, "level_id": level_id, "z_m": z_m, "kind": kind })
     }
 
-    fn run_route(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest, h_scale_override: Option<f64>) -> Option<(Vec<RouteHop>, RouteSummary, f64)> {
+    fn run_route(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest, zero_heuristic: bool) -> Option<(Vec<RouteHop>, RouteSummary, f64)> {
         let mut scratch = RouteScratch::new();
         let mut spec = spec_for(graph, mask, req);
-        if let Some(h) = h_scale_override {
-            spec.h_scale = h;
+        if zero_heuristic {
+            spec.h_xy = 0.0;
+            spec.h_z = 0.0;
         }
         set_allowed_zones(graph, &mut scratch, req, req.fare_policy, false, None);
         if !search(&graph.forward, &graph.node_xyz, mask, &spec, &mut scratch, req.from, Some(req.to)) {
@@ -721,7 +735,7 @@ mod tests {
 
         for prefer_indoor in [false, true] {
             let req = RouteRequest { prefer_indoor, ..RouteRequest::new(from, to, Profile::Fastest) };
-            let (hops, summary, g) = run_route(&graph, &mask, &req, None).unwrap();
+            let (hops, summary, g) = run_route(&graph, &mask, &req, false).unwrap();
             assert_eq!(hops.len(), 1);
             assert_eq!(graph.edge(hops[0].edge).connector, Some(ConnectorKind::Escalator));
             // Honest physical wall-clock ETA: 12 / 0.50 + 3.0 = 27.0 s (NOT 27.0 * 0.71 = 19.17 s).
@@ -738,7 +752,7 @@ mod tests {
         let outdoor_graph = build_graph(&nodes, &outdoor_edges, TimeModel::default());
         let outdoor_mask = GraphOverlayMask::new(&outdoor_graph);
         let req_indoor = RouteRequest { prefer_indoor: true, ..RouteRequest::new(from, to, Profile::Fastest) };
-        let (hops, summary, g) = run_route(&outdoor_graph, &outdoor_mask, &req_indoor, None).unwrap();
+        let (hops, summary, g) = run_route(&outdoor_graph, &outdoor_mask, &req_indoor, false).unwrap();
         assert_eq!(outdoor_graph.edge(hops[0].edge).connector, Some(ConnectorKind::Stairs), "indoor stairs must beat outdoor escalator under prefer_indoor");
         let expected_wall = 12.0 / 0.65;
         assert!((summary.duration_s - expected_wall).abs() < 1e-3);
@@ -765,8 +779,8 @@ mod tests {
         let mask = GraphOverlayMask::new(&graph);
         let (n1, n2) = (graph.node_index(1).unwrap(), graph.node_index(2).unwrap());
 
-        let (up_hops, up_summary, up_g) = run_route(&graph, &mask, &RouteRequest::new(n1, n2, Profile::Fastest), None).unwrap();
-        let (down_hops, down_summary, down_g) = run_route(&graph, &mask, &RouteRequest::new(n2, n1, Profile::Fastest), None).unwrap();
+        let (up_hops, up_summary, up_g) = run_route(&graph, &mask, &RouteRequest::new(n1, n2, Profile::Fastest), false).unwrap();
+        let (down_hops, down_summary, down_g) = run_route(&graph, &mask, &RouteRequest::new(n2, n1, Profile::Fastest), false).unwrap();
 
         // Short stairs beat the 120 m detour to the distant escalator.
         assert_eq!(up_hops.len(), 1);
@@ -829,18 +843,25 @@ mod tests {
             json!({ "id": 41, "from": 5, "to": 9, "cost_m": 5.0, "step_free": true, "one_way": false, "connector": "elevator", "asset_id": "ev-shaft" }),
         ];
 
-        // Test both default TimeModel and a fast-escalator TimeModel where escalator effort/dist
-        // (0.71 s/m) is strictly below walk rate (0.80 s/m), actively constraining h_scale_time.
+        // Test both default TimeModel and a fast-escalator TimeModel where escalator effort/dxy
+        // is strictly below walk rate (0.80 s/m), actively constraining h_time_xy.
         let fast_esc = TimeModel { escalator_mps: 1.0, escalator_boarding_s: 0.0, ..TimeModel::default() };
         for (idx, model) in [TimeModel::default(), fast_esc].into_iter().enumerate() {
             let graph = build_graph(&nodes, &edges, model);
-            assert!(graph.h_scale_time > 0.0);
-            if idx == 1 {
-                assert!(graph.h_scale_time < 0.71 && graph.h_scale_time > 0.70, "expected escalator 0.71x to bound h_scale_time, got {}", graph.h_scale_time);
+            assert!(graph.h_time_xy > 0.0);
+            if idx == 0 {
+                // Default model: flat walk gives ~0.80 s/m horizontal and vertical elevator gives ~1.0 s/m vertical.
+                assert!(graph.h_time_xy > 0.79 && graph.h_time_xy < 0.81, "h_time_xy={}", graph.h_time_xy);
+                assert!(graph.h_time_z > 0.99 && graph.h_time_z < 1.01, "h_time_z={}", graph.h_time_z);
+            } else {
+                // Fast escalator (12 * 0.71 / 10.9087 ≈ 0.7810 s/m) strictly constrains h_time_xy below walk rate.
+                assert!(graph.h_time_xy < 0.79 && graph.h_time_xy > 0.77, "expected escalator 0.71x to bound h_time_xy, got {}", graph.h_time_xy);
             }
             let mask = GraphOverlayMask::new(&graph);
             let n = graph.node_count() as NodeIdx;
             for (profile, prefer_indoor) in [
+                (Profile::Shortest, false),
+                (Profile::Shortest, true),
                 (Profile::Fastest, false),
                 (Profile::Fastest, true),
                 (Profile::StepFree, false),
@@ -850,14 +871,20 @@ mod tests {
                 for from in 0..n {
                     for to in 0..n {
                         let req = RouteRequest { prefer_indoor, ..RouteRequest::new(from, to, profile) };
-                        let astar_res = run_route(&graph, &mask, &req, None);
-                        let dijkstra_res = run_route(&graph, &mask, &req, Some(0.0));
+                        let astar_res = run_route(&graph, &mask, &req, false);
+                        let dijkstra_res = run_route(&graph, &mask, &req, true);
                         match (astar_res, dijkstra_res) {
                             (Some((_, _, a_g)), Some((_, _, d_g))) => {
                                 let a = graph.node_xyz(from);
                                 let b = graph.node_xyz(to);
-                                let dist = ((f64::from(a[0] - b[0])).powi(2) + (f64::from(a[1] - b[1])).powi(2) + (f64::from(a[2] - b[2])).powi(2)).sqrt();
-                                let h = dist * graph.h_scale_time;
+                                let dxy = ((f64::from(a[0] - b[0])).powi(2) + (f64::from(a[1] - b[1])).powi(2)).sqrt();
+                                let dz = f64::from(a[2] - b[2]).abs();
+                                let (h_xy, h_z) = if profile == Profile::Shortest {
+                                    (graph.h_len_xy, graph.h_len_z)
+                                } else {
+                                    (graph.h_time_xy, graph.h_time_z)
+                                };
+                                let h = dxy * h_xy + dz * h_z;
                                 assert!(h <= d_g + 1e-6, "heuristic inadmissible for {from}->{to} ({profile:?}): h={h} > d_g={d_g}");
                                 assert!((a_g - d_g).abs() < 1e-4, "A* {a_g} != Dijkstra {d_g} for {from}->{to} ({profile:?})");
                             }
@@ -869,10 +896,10 @@ mod tests {
             }
 
             // Confirm continuous 3-stop elevator ride (2 -> 5 -> 9) pays elevator_overhead_s = 30.0 once
-            // in both objective g and wall-clock duration_s.
+            // plus INTERMEDIATE_ELEVATOR_DWELL_S = 6.0 for the intermediate stop at 1F in both g and ETA.
             let (ev_b1, ev_2f) = (graph.node_index(2).unwrap(), graph.node_index(9).unwrap());
-            let (_, ev_summary, ev_g) = run_route(&graph, &mask, &RouteRequest::new(ev_b1, ev_2f, Profile::StepFree), None).unwrap();
-            let expected_ev = 5.0 + 30.0 + 5.0; // 10 s travel + single 30 s overhead = 40 s
+            let (_, ev_summary, ev_g) = run_route(&graph, &mask, &RouteRequest::new(ev_b1, ev_2f, Profile::StepFree), false).unwrap();
+            let expected_ev = 5.0 + 30.0 + 5.0 + f64::from(INTERMEDIATE_ELEVATOR_DWELL_S); // 10 s travel + 30 s overhead + 6 s dwell = 46 s
             assert!((ev_summary.duration_s - expected_ev).abs() < 1e-3, "ev_summary={}", ev_summary.duration_s);
             assert!((ev_g - expected_ev).abs() < 1e-3, "ev_g={ev_g}");
         }
@@ -889,8 +916,8 @@ mod tests {
         let blocked_graph = build_graph(&nodes, &stepped_only, TimeModel::default());
         let blocked_mask = GraphOverlayMask::new(&blocked_graph);
         let (n1, n2) = (blocked_graph.node_index(1).unwrap(), blocked_graph.node_index(2).unwrap());
-        assert!(run_route(&blocked_graph, &blocked_mask, &RouteRequest::new(n1, n2, Profile::StepFree), None).is_none());
-        assert!(run_route(&blocked_graph, &blocked_mask, &RouteRequest::new(n2, n1, Profile::StepFree), None).is_none());
+        assert!(run_route(&blocked_graph, &blocked_mask, &RouteRequest::new(n1, n2, Profile::StepFree), false).is_none());
+        assert!(run_route(&blocked_graph, &blocked_mask, &RouteRequest::new(n2, n1, Profile::StepFree), false).is_none());
 
         // Add a step-free ramp alongside the stairs and escalator: StepFree uses only the ramp,
         // applying 1.10x generalized effort uphill vs 1.0x downhill while reporting honest wall-clock ETA.
@@ -901,8 +928,8 @@ mod tests {
         ];
         let ramp_graph = build_graph(&nodes, &with_ramp, TimeModel::default());
         let ramp_mask = GraphOverlayMask::new(&ramp_graph);
-        let (up_hops, up_summary, up_g) = run_route(&ramp_graph, &ramp_mask, &RouteRequest::new(n1, n2, Profile::StepFree), None).unwrap();
-        let (dn_hops, dn_summary, dn_g) = run_route(&ramp_graph, &ramp_mask, &RouteRequest::new(n2, n1, Profile::StepFree), None).unwrap();
+        let (up_hops, up_summary, up_g) = run_route(&ramp_graph, &ramp_mask, &RouteRequest::new(n1, n2, Profile::StepFree), false).unwrap();
+        let (dn_hops, dn_summary, dn_g) = run_route(&ramp_graph, &ramp_mask, &RouteRequest::new(n2, n1, Profile::StepFree), false).unwrap();
 
         assert_eq!(ramp_graph.edge(up_hops[0].edge).connector, Some(ConnectorKind::Ramp));
         assert_eq!(ramp_graph.edge(dn_hops[0].edge).connector, Some(ConnectorKind::Ramp));

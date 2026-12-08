@@ -1066,9 +1066,14 @@ fn directional_haptics_emit_turn_left_turn_right_off_route_wrong_floor_and_arriv
     sg.node(2, 20.0, 0.0, LEVEL_1F, "walk");
     sg.node(3, 34.14, 14.14, LEVEL_1F, "walk"); // +45 deg left -> SlightLeft
     sg.node(4, 54.14, 14.14, LEVEL_1F, "walk"); // -45 deg right -> SlightRight
+    // Side branches make nodes 2 and 3 genuine degree-3 junctions so SlightLeft/SlightRight are emitted.
+    sg.node(5, 35.0, 0.0, LEVEL_1F, "walk");
+    sg.node(6, 44.14, 24.14, LEVEL_1F, "walk");
     sg.edge(1, 2, json!({}));
     sg.edge(2, 3, json!({}));
     sg.edge(3, 4, json!({}));
+    sg.edge(2, 5, json!({}));
+    sg.edge(3, 6, json!({}));
     let mut slight_fixture = demo_station(&DemoOptions::v1_1());
     slight_fixture.graph = sg.graph("1.1");
     slight_fixture.pois = json!({ "pois": [] });

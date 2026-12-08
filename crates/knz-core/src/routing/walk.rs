@@ -139,7 +139,7 @@ fn poi_walks_with(
         return Err(RouteError::UnknownNode(req.from));
     }
     let base = spec_for(graph, mask, req);
-    let spec = SearchSpec { h_scale: 0.0, block_bits: if outages { base.block_bits } else { 0 }, ..base };
+    let spec = SearchSpec { h_xy: 0.0, h_z: 0.0, block_bits: if outages { base.block_bits } else { 0 }, ..base };
     let origin_zone = graph.node_zone(req.from);
     let rules = TierRules { origin_zone, legacy_islands: origin_zone != 0 && &*graph.zones()[origin_zone as usize] == LEGACY_PAID_ZONE };
     flood_tiers(&graph.forward, graph.node_zones(), mask, &spec, rules, scratch, req.from);
