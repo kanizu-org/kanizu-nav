@@ -14,7 +14,7 @@ use crate::package::l10n::CompactL10n;
 use crate::package::levels::LevelIdx;
 use crate::package::manifest::L10n;
 use crate::package::LoadedPackage;
-use crate::routing::graph::{AssetIdx, ConnectorKind, DoorHint, DoorSide, EdgeIdx, Graph, NodeIdx, NO_ASSET, UNPAID_ZONE};
+use crate::routing::graph::{AssetIdx, ConnectorKind, DoorHint, DoorSide, EdgeIdx, Graph, NodeIdx, ZoneIdx, NO_ASSET, UNPAID_ZONE};
 use crate::routing::{Fence, Route, RouteHop};
 
 /// Heading changes below this are "keep going".
@@ -62,6 +62,8 @@ pub enum GateDirection {
     /// Into the paid area.
     Enter,
     Exit,
+    /// Between two distinct paid fare zones.
+    Transfer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -417,6 +419,36 @@ fn connector_maneuver(kind: ConnectorKind) -> Maneuver {
     }
 }
 
+/// Standard Japanese station stair riser height (metres) for step-count estimates.
+const STAIR_RISER_M: f64 = 0.165;
+/// Maximum walk between a gate and a vertical connector for a post-gate lookahead cue.
+const POST_GATE_SHORT_HOP_M: f64 = 10.0;
+
+fn is_generic_destination(target: &L10n) -> bool {
+    target.ja == "目的地" && target.en == "your destination"
+}
+
+fn append_detail(base: Option<L10n>, mut extra: L10n) -> L10n {
+    match base {
+        Some(mut b) => {
+            if b.ja.ends_with("です") || b.ja.ends_with("します") {
+                b.ja.push('。');
+            } else {
+                b.ja.push('・');
+            }
+            b.ja.push_str(&extra.ja);
+            b.en.push_str(" · ");
+            let bytes = extra.en.as_bytes();
+            if bytes.first().is_some_and(u8::is_ascii_uppercase) && bytes.get(1).is_some_and(u8::is_ascii_lowercase) {
+                extra.en[..1].make_ascii_lowercase();
+            }
+            b.en.push_str(&extra.en);
+            b
+        }
+        None => extra,
+    }
+}
+
 fn walk_instruction(maneuver: Maneuver, distance: u32, target: &L10n, reaches_target: bool, first: bool) -> L10n {
     let (ja_lead, en_lead) = match maneuver {
         Maneuver::TurnLeft => ("左に曲がり、", "Turn left and walk"),
@@ -428,7 +460,22 @@ fn walk_instruction(maneuver: Maneuver, distance: u32, target: &L10n, reaches_ta
         _ => ("そのまま", "Continue"),
     };
     if reaches_target {
-        L10n::new(format!("{ja_lead}{}まで{distance}m進む", target.ja), format!("{en_lead} {distance} m to {}", target.en))
+        let ja = format!("{ja_lead}{}まで{distance}m進む", target.ja);
+        let en = if is_generic_destination(target) {
+            format!("{en_lead} {distance} m to {}", target.en)
+        } else {
+            let en_landmark_lead = match maneuver {
+                Maneuver::TurnLeft => "Turn left toward",
+                Maneuver::TurnRight => "Turn right toward",
+                Maneuver::SlightLeft => "Bear left toward",
+                Maneuver::SlightRight => "Bear right toward",
+                Maneuver::UTurn => "Make a U-turn toward",
+                _ if first => "Head toward",
+                _ => "Continue to",
+            };
+            format!("{en_landmark_lead} {} ({distance} m)", target.en)
+        };
+        L10n::new(ja, en)
     } else {
         L10n::new(format!("{ja_lead}{}方面へ{distance}m進む", target.ja), format!("{en_lead} {distance} m toward {}", target.en))
     }
@@ -530,12 +577,121 @@ impl Builder<'_> {
         groups
     }
 
+    /// Adjacent fare zones and direction across a gate group.
+    fn classify_gate(&self, group: &Group) -> (Option<GateDirection>, Option<ZoneIdx>, Option<ZoneIdx>) {
+        let zone_before = self.hops[..group.hops.start]
+            .iter()
+            .rev()
+            .map(|h| self.graph.edge(h.edge))
+            .find(|e| !e.fare_gate)
+            .map(|e| e.zone)
+            .or_else(|| {
+                let mut first_gate = group.hops.start;
+                while first_gate > 0 && self.graph.edge(self.hops[first_gate - 1].edge).fare_gate {
+                    first_gate -= 1;
+                }
+                Some(self.graph.node_zone(self.hops[first_gate].from))
+                    .filter(|&z| z != UNPAID_ZONE)
+                    .or_else(|| self.hops[first_gate..group.hops.start].iter().rev().map(|h| self.graph.edge(h.edge).zone).find(|&z| z != UNPAID_ZONE))
+            });
+        let zone_after = self.hops[group.hops.end..]
+            .iter()
+            .map(|h| self.graph.edge(h.edge))
+            .find(|e| !e.fare_gate)
+            .map(|e| e.zone)
+            .or_else(|| {
+                let mut last_gate = group.hops.end - 1;
+                while last_gate + 1 < self.hops.len() && self.graph.edge(self.hops[last_gate + 1].edge).fare_gate {
+                    last_gate += 1;
+                }
+                Some(self.graph.node_zone(self.hops[last_gate].to))
+                    .filter(|&z| z != UNPAID_ZONE)
+                    .or_else(|| self.hops[group.hops.end..=last_gate].iter().map(|h| self.graph.edge(h.edge).zone).find(|&z| z != UNPAID_ZONE))
+            });
+        let dir = match (zone_before, zone_after) {
+            (Some(b), Some(a)) if b != UNPAID_ZONE && a != UNPAID_ZONE && b != a => Some(GateDirection::Transfer),
+            (_, Some(after)) => Some(if after == UNPAID_ZONE { GateDirection::Exit } else { GateDirection::Enter }),
+            (Some(before), None) => Some(if before == UNPAID_ZONE { GateDirection::Enter } else { GateDirection::Exit }),
+            (None, None) => None,
+        };
+        (dir, zone_before, zone_after)
+    }
+
+    /// True when leaving `paid_a` through gate group `gi` crosses only unpaid segments
+    /// before entering a different paid zone `paid_b`.
+    fn is_out_of_gate_transfer_exit(&self, groups: &[Group], gi: usize, paid_a: ZoneIdx) -> bool {
+        if paid_a == UNPAID_ZONE {
+            return false;
+        }
+        let mut seen_unpaid = false;
+        for next_group in &groups[gi + 1..] {
+            if next_group.kind == GroupKind::Gate {
+                let (dir, next_before, next_after) = self.classify_gate(next_group);
+                if !seen_unpaid {
+                    if dir == Some(GateDirection::Exit) && next_before == Some(paid_a) {
+                        continue;
+                    }
+                    return false;
+                }
+                return dir == Some(GateDirection::Enter) && next_after.is_some_and(|paid_b| paid_b != UNPAID_ZONE && paid_b != paid_a);
+            }
+            if self.hops[next_group.hops.clone()].iter().any(|h| self.graph.edge(h.edge).zone != UNPAID_ZONE) {
+                return false;
+            }
+            seen_unpaid = true;
+        }
+        false
+    }
+
+    /// Lookahead note when a gate is immediately followed (`<= 10 m` walk or zero walk)
+    /// by a vertical connector changing storeys.
+    fn post_gate_connector_lookahead(&self, groups: &[Group], gi: usize) -> Option<L10n> {
+        let next = groups.get(gi + 1)?;
+        let conn = match next.kind {
+            GroupKind::Connector(_) => next,
+            GroupKind::Walk => {
+                let walk_a = self.hop_start(next.hops.start);
+                let walk_z = self.hop_end[next.hops.end - 1];
+                if self.cumulative[walk_z] - self.cumulative[walk_a] > POST_GATE_SHORT_HOP_M {
+                    return None;
+                }
+                let after = groups.get(gi + 2)?;
+                if !matches!(after.kind, GroupKind::Connector(_)) {
+                    return None;
+                }
+                after
+            }
+            _ => return None,
+        };
+        let GroupKind::Connector(kind) = conn.kind else { return None };
+        if !is_vertical_connector(kind) {
+            return None;
+        }
+        let first_hop = self.hops[conn.hops.start];
+        let last_hop = self.hops[conn.hops.end - 1];
+        let from_level = self.graph.node_level(first_hop.from);
+        let to_level = self.graph.node_level(last_hop.to);
+        if self.pkg.levels().same_floor(from_level, to_level) {
+            return None;
+        }
+        let edge = self.graph.edge(first_hop.edge);
+        let noun = edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind));
+        let to_floor = self.floor_name(to_level);
+        Some(L10n::new(format!("通過後すぐ{}（{to_floor}へ）", noun.ja), format!("Take {} to {to_floor} right past the gate", noun.en)))
+    }
+
     /// What the walk before `group` is heading for.
     fn target_name(&self, group: Option<&Group>, destination: &L10n) -> L10n {
         let Some(group) = group else { return destination.clone() };
         let edge = self.graph.edge(self.hops[group.hops.start].edge);
         match group.kind {
-            GroupKind::Gate => edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| L10n::new("改札", "the ticket gate")),
+            GroupKind::Gate => edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| {
+                if self.classify_gate(group).0 == Some(GateDirection::Transfer) {
+                    L10n::new("乗り換え改札", "the transfer gate")
+                } else {
+                    L10n::new("改札", "the ticket gate")
+                }
+            }),
             GroupKind::Connector(kind) => edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind)),
             GroupKind::Walk | GroupKind::LevelWalk => destination.clone(),
         }
@@ -684,19 +840,33 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
             }
             GroupKind::Gate => {
                 gates += 1;
-                let zone_after = hops.get(group.hops.end).map(|h| graph.edge(h.edge).zone);
-                let zone_before = group.hops.start.checked_sub(1).map(|i| graph.edge(hops[i].edge).zone);
-                let gate_direction = match (zone_before, zone_after) {
-                    (_, Some(after)) => Some(if after == UNPAID_ZONE { GateDirection::Exit } else { GateDirection::Enter }),
-                    (Some(before), None) => Some(if before == UNPAID_ZONE { GateDirection::Enter } else { GateDirection::Exit }),
-                    (None, None) => None,
+                let (gate_direction, zone_before, _) = b.classify_gate(group);
+                let name = first_edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| {
+                    if gate_direction == Some(GateDirection::Transfer) {
+                        L10n::new("乗り換え改札", "the transfer gate")
+                    } else {
+                        L10n::new("改札", "the ticket gate")
+                    }
+                });
+                let out_of_gate = gate_direction == Some(GateDirection::Exit) && zone_before.is_some_and(|pa| b.is_out_of_gate_transfer_exit(&groups, gi, pa));
+                let base_detail = match (first_edge.ic_only, gate_direction, out_of_gate) {
+                    (true, Some(GateDirection::Transfer), _) => Some(L10n::new("ICカード専用・乗り換え改札", "IC-card-only transfer gate")),
+                    (false, Some(GateDirection::Transfer), _) => Some(L10n::new("路線間の乗り換え改札", "Transfer gate between lines")),
+                    (true, Some(GateDirection::Exit), true) => Some(L10n::new(
+                        "ICカード専用・改札外乗り換え（一度出場）",
+                        "IC cards only · out-of-gate transfer (exit and re-enter)",
+                    )),
+                    (false, Some(GateDirection::Exit), true) => {
+                        Some(L10n::new("改札外乗り換え（一度出場）", "Out-of-gate transfer (exit and re-enter)"))
+                    }
+                    (true, _, _) => Some(L10n::new("ICカード専用改札", "IC cards only")),
+                    (false, Some(GateDirection::Enter), _) => Some(L10n::new("改札内へ入場", "Enter the paid area")),
+                    (false, Some(GateDirection::Exit), false) => Some(L10n::new("改札外へ出場", "Exit the paid area")),
+                    (false, None, _) => None,
                 };
-                let name = first_edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| L10n::new("改札", "the ticket gate"));
-                let detail = match (first_edge.ic_only, gate_direction) {
-                    (true, _) => Some(L10n::new("ICカード専用改札です", "IC cards only")),
-                    (false, Some(GateDirection::Enter)) => Some(L10n::new("改札内へ入場", "Enter the paid area")),
-                    (false, Some(GateDirection::Exit)) => Some(L10n::new("改札外へ出場", "Exit the paid area")),
-                    (false, None) => None,
+                let detail = match b.post_gate_connector_lookahead(&groups, gi) {
+                    Some(lookahead) => Some(append_detail(base_detail, lookahead)),
+                    None => base_detail,
                 };
                 steps.push(Step {
                     maneuver: Maneuver::PassTicketGate,
@@ -720,7 +890,8 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                 });
             }
             GroupKind::Connector(_) | GroupKind::LevelWalk => {
-                let floor_change = b.floor_change(from_level, to_level, graph.node_xyz(first_hop.from)[2], graph.node_xyz(last_hop.to)[2]);
+                let (from_z, to_z) = (graph.node_xyz(first_hop.from)[2], graph.node_xyz(last_hop.to)[2]);
+                let floor_change = b.floor_change(from_level, to_level, from_z, to_z);
                 let (maneuver, instruction, detail) = match (group.kind, &floor_change) {
                     (GroupKind::Connector(kind), Some(change)) => {
                         let noun = first_edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind));
@@ -732,10 +903,17 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                             format!("{}で{}へ{ja_verb}", noun.ja, change.to_short_name),
                             format!("Take {} {en_way} to {}", noun.en, change.to_short_name),
                         );
-                        let detail = (kind == ConnectorKind::Elevator).then(|| {
+                        let mut detail = (kind == ConnectorKind::Elevator).then(|| {
                             let span = format!("{} → {}", change.from_short_name, change.to_short_name);
                             L10n::same(span)
                         });
+                        if kind == ConnectorKind::Stairs {
+                            let dz_m = (f64::from(to_z) - f64::from(from_z)).abs();
+                            if dz_m >= 0.5 {
+                                let risers = (dz_m / STAIR_RISER_M).round().max(1.0) as u32;
+                                detail = Some(append_detail(detail, L10n::new(format!("約{risers}段"), format!("~{risers} steps"))));
+                            }
+                        }
                         connectors.push(ConnectorUse {
                             kind,
                             asset_id: asset_id.clone(),

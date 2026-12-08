@@ -165,7 +165,7 @@ export interface RustStep {
   step_free: boolean;
   outdoor: boolean;
   ic_only: boolean;
-  gate_direction: 'enter' | 'exit' | null;
+  gate_direction: 'enter' | 'exit' | 'transfer' | null;
   turn_deg: number | null;
   landmark_poi_id?: string | null;
 }
