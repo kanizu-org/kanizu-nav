@@ -1324,6 +1324,7 @@ fun FieldTraceHudPill(
         }
         Box(
             modifier = Modifier
+                .weight(1f, fill = false)
                 .testTag("fieldTrace.markButton")
                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 .clip(RoundedCornerShape(SnRadius.md))

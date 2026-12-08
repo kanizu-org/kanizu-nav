@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -289,19 +288,20 @@ fun StaNaviApp(vm: StationViewModel) {
                 }
                 Row(verticalAlignment = Alignment.Top) {
                     val traceStartMono = state.fieldTraceStartedMonotonicMs
-                    if (state.fieldTraceRecording && traceStartMono != null) {
-                        FieldTraceHudPill(
-                            startedMonotonicMs = traceStartMono,
-                            markCount = state.fieldTraceMarkCount,
-                            lang = lang,
-                            onMark = { controller?.recordFieldTraceMark() },
-                            onStop = { controller?.setFieldTraceRecording(false) },
-                            onSnapshotPoll = { controller?.pollFieldTraceSnapshot() },
-                            onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.TopStart) {
+                        if (state.fieldTraceRecording && traceStartMono != null) {
+                            FieldTraceHudPill(
+                                startedMonotonicMs = traceStartMono,
+                                markCount = state.fieldTraceMarkCount,
+                                lang = lang,
+                                onMark = { controller?.recordFieldTraceMark() },
+                                onStop = { controller?.setFieldTraceRecording(false) },
+                                onSnapshotPoll = { controller?.pollFieldTraceSnapshot() },
+                                onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                                modifier = Modifier.padding(end = SnSpace.s2),
+                            )
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
                     if (info != null && phase !is Phase.Search) {
                         val in3d = frame?.viewMode == MapFrame.VIEW_OBLIQUE_3D
                         val rail = remember(info) { FloorRailModel.railFloors(info) }
