@@ -26,9 +26,17 @@ use crate::package::LoadedPackage;
 use crate::search::category::PoiCategory;
 use crate::time::UnixMillis;
 
-/// Clear width a wheelchair or stroller needs, applied to
+/// Clear width a wheelchair needs, applied to
 /// [`Profile::StepFree`] unless the request overrides it.
 pub const DEFAULT_STEP_FREE_WIDTH_M: f32 = 0.8;
+/// Clear width a stroller or heavy luggage needs, applied to
+/// [`Profile::Assisted`] unless the request overrides it.
+pub const DEFAULT_ASSISTED_WIDTH_M: f32 = 0.75;
+/// Stair effort multiplier applied to the objective under [`Profile::Assisted`].
+pub const ASSISTED_STAIRS_FACTOR: f32 = 6.0;
+/// Elevator boarding-wait scale applied to the objective under [`Profile::Assisted`].
+/// Reported wall-clock ETA still charges the full physical wait.
+pub const ASSISTED_ELEVATOR_WAIT_FACTOR: f32 = 0.7;
 /// Weight factor on outdoor edges under `prefer_indoor`.
 pub const OUTDOOR_PENALTY: f32 = 5.0;
 /// Upper bound on `staff_assistance_pois`.
@@ -45,6 +53,11 @@ pub enum Profile {
     Fastest,
     /// `Fastest`, restricted to step-free edges wide enough for a wheelchair.
     StepFree,
+    /// Stroller / heavy-luggage friendly: strongly avoids stairs (`6.0x` effort
+    /// penalty), discounts elevator boarding wait in the objective (`0.7x`),
+    /// and enforces a `0.75 m` default clear width while keeping escalators and
+    /// last-resort stairs available (not a hard ADR-05 step-free filter).
+    Assisted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -77,7 +90,11 @@ impl RouteRequest {
     }
 
     fn min_width(&self) -> f32 {
-        self.min_width_m.unwrap_or(if self.profile == Profile::StepFree { DEFAULT_STEP_FREE_WIDTH_M } else { 0.0 })
+        self.min_width_m.unwrap_or(match self.profile {
+            Profile::StepFree => DEFAULT_STEP_FREE_WIDTH_M,
+            Profile::Assisted => DEFAULT_ASSISTED_WIDTH_M,
+            Profile::Shortest | Profile::Fastest => 0.0,
+        })
     }
 }
 
@@ -264,11 +281,23 @@ impl std::error::Error for RouteError {}
 
 fn spec_for(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest) -> SearchSpec {
     let time_weighted = req.profile != Profile::Shortest;
+    let assisted = req.profile == Profile::Assisted;
+    // Heuristic admissibility proof for `h_scale_time`:
+    // `graph.h_scale_time` is `min_arc (((time_s - board_s) * effort_factor) / straight)`,
+    // i.e. the lowest objective rate across all arcs with zero boarding wait (`riding == true`).
+    // Under every time-weighted profile (`Fastest`, `StepFree`, `Assisted`):
+    // - `stairs_factor >= 1.0` (`6.0` for `Assisted`, `1.0` otherwise),
+    // - `outdoor_factor >= 1.0` (`5.0` when `prefer_indoor`, `1.0` otherwise),
+    // - `board_s * elevator_wait_factor >= 0.0` (`board_s >= 0.0` and `0.7 >= 0.0`), so
+    //   `riding == false` weight `>= riding == true` weight `>= (time_s - board_s) * effort_factor * mult`.
+    // Therefore `h_scale_time * min(mask.min_multiplier, 1.0)` remains strictly admissible and consistent.
     SearchSpec {
         time_weighted,
         require_step_free: req.profile == Profile::StepFree,
         min_width_m: req.min_width(),
         outdoor_factor: if req.prefer_indoor { OUTDOOR_PENALTY } else { 1.0 },
+        stairs_factor: if assisted { ASSISTED_STAIRS_FACTOR } else { 1.0 },
+        elevator_wait_factor: if assisted { ASSISTED_ELEVATOR_WAIT_FACTOR } else { 1.0 },
         block_bits: edge_flag::ANY_BLOCK,
         h_scale: if time_weighted { graph.h_scale_time * f64::from(mask.min_multiplier.min(1.0)) } else { graph.h_scale_len },
         forbid_gates: false,
@@ -811,7 +840,13 @@ mod tests {
             }
             let mask = GraphOverlayMask::new(&graph);
             let n = graph.node_count() as NodeIdx;
-            for (profile, prefer_indoor) in [(Profile::Fastest, false), (Profile::Fastest, true), (Profile::StepFree, false)] {
+            for (profile, prefer_indoor) in [
+                (Profile::Fastest, false),
+                (Profile::Fastest, true),
+                (Profile::StepFree, false),
+                (Profile::Assisted, false),
+                (Profile::Assisted, true),
+            ] {
                 for from in 0..n {
                     for to in 0..n {
                         let req = RouteRequest { prefer_indoor, ..RouteRequest::new(from, to, profile) };

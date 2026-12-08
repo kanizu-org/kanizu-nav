@@ -249,6 +249,8 @@ pub(crate) mod arc_flag {
     pub const RIDE: u16 = 1 << 5;
     /// Crosses a fare gate: leaves one fare zone for another.
     pub const FARE_GATE: u16 = 1 << 6;
+    /// Stairs connector (`ConnectorKind::Stairs`).
+    pub const STAIRS: u16 = 1 << 7;
 }
 
 /// MLIT 2026 empirical perceived-effort multiplier for a directed traversal
@@ -765,7 +767,8 @@ impl Graph {
         for (i, e) in edges.iter().enumerate() {
             let base = if e.step_free { arc_flag::STEP_FREE } else { 0 }
                 | if e.outdoor { arc_flag::OUTDOOR } else { 0 }
-                | if e.fare_gate { arc_flag::FARE_GATE } else { 0 };
+                | if e.fare_gate { arc_flag::FARE_GATE } else { 0 }
+                | if e.connector == Some(ConnectorKind::Stairs) { arc_flag::STAIRS } else { 0 };
             let straight = f64::from(dist3(node_xyz[e.from as usize], node_xyz[e.to as usize]));
             if straight > 1e-6 {
                 h_scale_len = h_scale_len.min(f64::from(e.cost_m) / straight);

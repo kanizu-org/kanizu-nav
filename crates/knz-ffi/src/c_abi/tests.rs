@@ -832,3 +832,17 @@ fn the_header_declares_what_the_library_exports_and_documents_every_method() {
         assert!(render.contains(&format!("\"{method}\"")), "{method} is not documented in knz_ffi.h");
     }
 }
+
+#[test]
+fn assisted_profile_round_trips_through_ffi_route_search_and_nav() {
+    let h = Handles::open();
+    let planned = h.ok("route.plan", route_request(100, 201, "assisted"));
+    assert_eq!(planned["outcome"], "route");
+    assert_eq!(planned["profile"], "assisted");
+
+    let ranked = h.ok("search.query", json!({ "category": "restroom", "rank_by_walking": { "from": { "node_id": 100 }, "profile": "assisted" } }));
+    assert!(!ranked["hits"].as_array().unwrap().is_empty());
+
+    let started = h.ok("nav.start", json!({ "profile": "assisted", "now_ms": 0 }));
+    assert_eq!(started["nav"]["phase"]["kind"], "guiding");
+}

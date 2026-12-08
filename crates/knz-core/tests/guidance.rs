@@ -696,3 +696,76 @@ fn post_gate_short_hop_lookahead_and_stair_riser_counts() {
     let gate_c = long_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-long")).unwrap();
     assert_eq!(gate_c.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札内へ入場", "Enter the paid area")));
 }
+
+#[test]
+fn step_free_tight_clearance_warning_on_walk_gate_connector_and_multi_leg_isolation() {
+    let mut g = GraphAuthor::new();
+    // L-shaped walk (1 -> 2 wide 2.0 m, 90° left turn at 2, 2 -> 3 tight 0.85 m),
+    // then tight 0.85 m gate (3 -> 4), then tight 0.84 m elevator (4 -> 5),
+    // then boundary 0.90 m walk (5 -> 6) and unknown-width walk (6 -> 7).
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 20.0, 20.0, LEVEL_1F, "gate");
+    g.node(4, 20.0, 22.0, LEVEL_1F, "elevator");
+    g.node(5, 20.0, 22.0, LEVEL_2F, "elevator");
+    g.node(6, 40.0, 22.0, LEVEL_2F, "walk");
+    g.node(7, 40.0, 42.0, LEVEL_2F, "walk");
+
+    g.edge(1, 2, json!({ "width_m": 2.0 }));
+    g.edge(2, 3, json!({ "width_m": 0.85 }));
+    g.edge(3, 4, json!({ "fare_gate": true, "asset_id": "gate-tight", "width_m": 0.85 }));
+    g.edge(4, 5, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-tight", "width_m": 0.84, "fare_zone_id": "zone-a" }));
+    g.edge(5, 6, json!({ "width_m": 0.90, "fare_zone_id": "zone-a" }));
+    g.edge(6, 7, json!({ "fare_zone_id": "zone-a" })); // unknown width
+
+    let pkg = graph_pkg(&g);
+
+    // 1. Under StepFree:
+    let sf = guide(&pkg, &request(&pkg, 1, 7, Profile::StepFree), &Labels::default());
+    // Walk leg 1 (1 -> 2, width 2.0 m): NO tight-clearance warning!
+    let leg1 = &sf.steps[1];
+    assert_eq!(leg1.maneuver, Maneuver::Continue);
+    assert_eq!(leg1.detail, None, "wide leg before corner must NOT receive tight-clearance warning");
+
+    // Walk leg 2 (2 -> 3, width 0.85 m): emits tight-clearance warning ONLY on this leg!
+    let leg2 = &sf.steps[2];
+    assert_eq!(leg2.maneuver, Maneuver::TurnLeft);
+    assert_eq!(
+        leg2.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+        Some(("通路幅がやや狭め（85cm）", "Tight clearance (85 cm)"))
+    );
+
+    // Gate (3 -> 4, width 0.85 m): combines cleanly with gate detail + lookahead.
+    let gate = sf.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-tight")).unwrap();
+    let gate_d = gate.detail.as_ref().expect("gate detail");
+    assert!(gate_d.ja.starts_with("改札内へ入場"), "got {}", gate_d.ja);
+    assert!(gate_d.ja.ends_with("・幅がやや狭め（85cm）"), "got {}", gate_d.ja);
+    assert!(gate_d.en.starts_with("Enter the paid area"), "got {}", gate_d.en);
+    assert!(gate_d.en.ends_with(" · tight clearance (85 cm)"), "got {}", gate_d.en);
+
+    // Elevator (4 -> 5, width 0.84 m): combines cleanly with floor span detail.
+    let ev = sf.steps.iter().find(|s| s.asset_id.as_deref() == Some("ev-tight")).unwrap();
+    assert_eq!(
+        ev.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+        Some(("1F → 2F・通路幅がやや狭め（84cm）", "1F → 2F · tight clearance (84 cm)"))
+    );
+
+    // Walk legs after elevator (5 -> 6 width 0.90 m, 6 -> 7 unknown width): NEITHER emits warning!
+    let ev_idx = sf.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-tight")).unwrap();
+    for after_step in &sf.steps[ev_idx + 1..] {
+        assert_eq!(after_step.detail, None, "0.90 m and unknown-width steps must NOT warn: {:?}", after_step.detail);
+    }
+
+    // 2. Non-StepFree profiles (Fastest, Shortest, Assisted) MUST NOT emit tight-clearance warnings.
+    for profile in [Profile::Fastest, Profile::Shortest, Profile::Assisted] {
+        let guided = guide(&pkg, &request(&pkg, 1, 7, profile), &Labels::default());
+        for step in &guided.steps {
+            if let Some(d) = &step.detail {
+                assert!(
+                    !d.en.to_ascii_lowercase().contains("tight clearance") && !d.ja.contains("やや狭め"),
+                    "{profile:?} must not emit tight-clearance warning, got {d:?}"
+                );
+            }
+        }
+    }
+}

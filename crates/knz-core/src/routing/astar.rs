@@ -212,6 +212,10 @@ pub(crate) struct SearchSpec {
     pub min_width_m: f32,
     /// Weight factor for outdoor edges (`1.0` = no preference).
     pub outdoor_factor: f32,
+    /// Extra objective multiplier on stairs (`1.0` normally, `6.0` for `Profile::Assisted`).
+    pub stairs_factor: f32,
+    /// Objective scale on elevator boarding wait when not already riding (`1.0` normally, `0.7` for `Profile::Assisted`).
+    pub elevator_wait_factor: f32,
     /// Mask bits that forbid an edge: `ANY_BLOCK` normally, `0` to ask
     /// "what if nothing were out of service".
     pub block_bits: u8,
@@ -246,8 +250,22 @@ fn passable(spec: &SearchSpec, mask_flags: u8, arc: &HalfEdge) -> bool {
 /// `(objective weight, real seconds)` of crossing `arc`.
 #[inline(always)]
 fn arc_weight(spec: &SearchSpec, mask: &GraphOverlayMask, arc: &HalfEdge, riding: bool) -> (f32, f32) {
-    let seconds = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
-    let mut weight = if spec.time_weighted { seconds * arc.effort_factor } else { arc.len_m };
+    let mult = mask.edge_multiplier[arc.edge as usize];
+    let seconds = arc.seconds(riding) * mult;
+    let mut weight = if spec.time_weighted {
+        let obj_s = if riding || arc.board_s == 0.0 {
+            seconds
+        } else {
+            ((arc.time_s - arc.board_s) + arc.board_s * spec.elevator_wait_factor) * mult
+        };
+        let mut w = obj_s * arc.effort_factor;
+        if arc.flags & arc_flag::STAIRS != 0 {
+            w *= spec.stairs_factor;
+        }
+        w
+    } else {
+        arc.len_m
+    };
     if arc.flags & arc_flag::OUTDOOR != 0 {
         weight *= spec.outdoor_factor;
     }
@@ -336,8 +354,18 @@ pub(crate) fn approach(
             let i = state as usize;
             let (tier, _, gate) = tier_step(node_zone, rules, &scratch.origin_island, arc, scratch.tier[i], scratch.entry_zone[i], scratch.gate[i])?;
             let board = if state & RIDING != 0 { 0.0 } else { arc.board_s };
-            let seconds = ((arc.time_s - arc.board_s) * share + board) * multiplier;
-            let mut weight = if spec.time_weighted { seconds * arc.effort_factor } else { arc.len_m * share };
+            let ride_s = (arc.time_s - arc.board_s) * share;
+            let seconds = (ride_s + board) * multiplier;
+            let mut weight = if spec.time_weighted {
+                let obj_s = (ride_s + board * spec.elevator_wait_factor) * multiplier;
+                let mut w = obj_s * arc.effort_factor;
+                if arc.flags & arc_flag::STAIRS != 0 {
+                    w *= spec.stairs_factor;
+                }
+                w
+            } else {
+                arc.len_m * share
+            };
             if outdoor {
                 weight *= spec.outdoor_factor;
             }

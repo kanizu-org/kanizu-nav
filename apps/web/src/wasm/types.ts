@@ -222,10 +222,12 @@ export interface RustStaffPoi {
   straight_line_m?: number;
 }
 
+export type RustProfile = 'shortest' | 'fastest' | 'assisted' | 'step_free';
+
 export interface RustRouteSuccess {
   outcome: 'route';
   fence: RustFence;
-  profile: 'shortest' | 'fastest' | 'step_free';
+  profile: RustProfile;
   stale_overlay_warning: boolean;
   origin: number;
   destination: number;

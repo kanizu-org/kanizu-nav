@@ -15,7 +15,7 @@ use knz_core::routing::graph::{ConnectorKind, NodeIdx};
 use knz_core::routing::overlay::{Freshness, GraphOverlayMask, OverlayError, STALE_AFTER_MS};
 use knz_core::routing::{
     plan, BlockSource, FarePolicy, Fence, NoRouteReason, Profile, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch, StepFreeBlocked,
-    DEFAULT_STEP_FREE_WIDTH_M, OUTDOOR_PENALTY,
+    ASSISTED_ELEVATOR_WAIT_FACTOR, ASSISTED_STAIRS_FACTOR, DEFAULT_ASSISTED_WIDTH_M, DEFAULT_STEP_FREE_WIDTH_M, OUTDOOR_PENALTY,
 };
 use knz_core::search::category::PoiCategory;
 use knz_core::session::{DetourError, FenceTracker, NavSession, PackageSlot};
@@ -1086,7 +1086,11 @@ impl Reference<'_> {
     fn arcs(&self, req: &RouteRequest, allowed_zones: &[bool]) -> Vec<Vec<RefArc>> {
         let graph = self.pkg.graph();
         let mut out = vec![Vec::new(); graph.node_count()];
-        let min_width = req.min_width_m.unwrap_or(if req.profile == Profile::StepFree { DEFAULT_STEP_FREE_WIDTH_M } else { 0.0 });
+        let min_width = req.min_width_m.unwrap_or(match req.profile {
+            Profile::StepFree => DEFAULT_STEP_FREE_WIDTH_M,
+            Profile::Assisted => DEFAULT_ASSISTED_WIDTH_M,
+            Profile::Shortest | Profile::Fastest => 0.0,
+        });
         for (index, edge) in graph.edges().iter().enumerate() {
             let asset_known = edge.asset != knz_core::routing::graph::NO_ASSET;
             if asset_known && self.mask.is_blocked(edge.asset) {
@@ -1098,20 +1102,31 @@ impl Reference<'_> {
             if edge.width_m.is_some_and(|w| w < min_width) || !allowed_zones[edge.zone as usize] {
                 continue;
             }
+            let mult = self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0);
+            let wait_factor = if req.profile == Profile::Assisted { f64::from(ASSISTED_ELEVATOR_WAIT_FACTOR) } else { 1.0 };
+            let mut boarding = if edge.connector == Some(ConnectorKind::Elevator) {
+                f64::from(graph.time_model().elevator_overhead_s) * wait_factor * mult
+            } else {
+                0.0
+            };
             let mut base_weight = match req.profile {
                 Profile::Shortest => f64::from(edge.cost_m),
-                _ => f64::from(edge.time_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0),
+                _ => (f64::from(edge.time_s - edge.boarding_s) + f64::from(edge.boarding_s) * wait_factor) * mult,
             };
-            let mut boarding = f64::from(graph.time_model().elevator_overhead_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0);
             if edge.outdoor && req.prefer_indoor {
                 base_weight *= f64::from(OUTDOOR_PENALTY);
                 boarding *= f64::from(OUTDOOR_PENALTY);
             }
             let ride = (req.profile != Profile::Shortest && edge.connector == Some(ConnectorKind::Elevator)).then_some((edge.asset, boarding));
             let flipped = asset_known && edge.reversible && self.mask.is_flipped(edge.asset);
+            let stairs_factor = if req.profile == Profile::Assisted && edge.connector == Some(ConnectorKind::Stairs) {
+                f64::from(ASSISTED_STAIRS_FACTOR)
+            } else {
+                1.0
+            };
             let push = |out: &mut [Vec<RefArc>], tail: NodeIdx, head: NodeIdx| {
                 let dz = graph.node_xyz(head)[2] - graph.node_xyz(tail)[2];
-                let effort = if req.profile == Profile::Shortest { 1.0 } else { ref_effort_factor(edge.connector, dz) };
+                let effort = if req.profile == Profile::Shortest { 1.0 } else { ref_effort_factor(edge.connector, dz) * stairs_factor };
                 out[tail as usize].push(RefArc { head, edge: index as u32, weight: base_weight * effort, effort, ride });
             };
             if !edge.one_way || !flipped {
@@ -1191,7 +1206,14 @@ impl Reference<'_> {
             let cost = arc.cost(via, sole_cars[at as usize]);
             if req.profile != Profile::Shortest {
                 let outdoor = if graph_outdoor_penalised(self.pkg, req, hop.edge) { f64::from(OUTDOOR_PENALTY) } else { 1.0 };
-                assert!(close(f64::from(hop.duration_s), cost / (outdoor * arc.effort)), "hop duration");
+                let e = self.pkg.graph().edge(hop.edge);
+                let mult = self.multiplier.get(&hop.edge).copied().unwrap_or(1.0);
+                let continuing = arc.ride.is_some_and(|(asset, _)| via == Some(asset) && sole_cars[at as usize] == Some(asset));
+                let physical_s = if continuing { f64::from(e.time_s - e.boarding_s) } else { f64::from(e.time_s) } * mult;
+                assert!(close(f64::from(hop.duration_s), physical_s), "hop duration {} vs {physical_s}", hop.duration_s);
+                if req.profile != Profile::Assisted {
+                    assert!(close(f64::from(hop.duration_s), cost / (outdoor * arc.effort)), "hop duration");
+                }
             }
             total += cost;
             (at, via) = (arc.head, arc.arrives_by());
@@ -1253,7 +1275,7 @@ fn astar_matches_an_independent_dijkstra_under_random_masks() {
                 ..RouteRequest::new(
                     rng.below(graph.node_count() as u64) as NodeIdx,
                     rng.below(graph.node_count() as u64) as NodeIdx,
-                    [Profile::Shortest, Profile::Fastest, Profile::StepFree][rng.below(3) as usize],
+                    [Profile::Shortest, Profile::Fastest, Profile::StepFree, Profile::Assisted][rng.below(4) as usize],
                 )
             };
             let outcome = session.route(&req, NOW_MS).unwrap();
@@ -1517,4 +1539,120 @@ fn reroute_avoiding_step_preserves_cross_zone_suffix_without_breaking_same_zone_
     let ev_step = guided.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-paid")).expect("ev-paid step");
     let blocked = expect_blocked(session.reroute_avoiding_step(&guided, ev_step, &req, NOW_MS).unwrap());
     assert_eq!(blocked.blocking_asset_ids, ["ev-paid"]);
+}
+
+// ------------------------------------------------------ Profile::Assisted
+
+#[test]
+fn assisted_avoids_stairs_via_escalator_or_elevator_and_falls_back_with_honest_eta() {
+    use knz_core::testkit::{GraphAuthor, LEVEL_1F, LEVEL_2F};
+
+    // Case 1: Short stairs vs slightly farther escalator; Fastest takes stairs,
+    // Assisted avoids stairs (6.0x effort) and chooses the escalator with honest ETA.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 10.0, 0.0, LEVEL_2F, "walk");
+    g.node(3, 35.0, 0.0, LEVEL_1F, "walk");
+    g.node(4, 45.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "connector": "stairs", "step_free": false, "cost_m": 12.0, "asset_id": "st-short", "width_m": 2.0 }));
+    g.edge(1, 3, json!({ "cost_m": 35.0, "width_m": 2.0 }));
+    g.edge(3, 4, json!({ "connector": "escalator", "step_free": false, "one_way": true, "cost_m": 12.0, "asset_id": "esc-detour", "width_m": 1.0 }));
+    g.edge(4, 2, json!({ "cost_m": 35.0, "width_m": 2.0 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+    let model = pkg.graph().time_model();
+
+    let fastest = expect_route(session.route(&request(&pkg, 1, 2, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &fastest), ["st-short"]);
+
+    let assisted = expect_route(session.route(&request(&pkg, 1, 2, Profile::Assisted), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &assisted), ["esc-detour"]);
+    assert_eq!(assisted.profile, Profile::Assisted);
+    let expected_esc_s = 70.0 / f64::from(model.walk_mps) + 12.0 / f64::from(model.escalator_mps) + f64::from(model.escalator_boarding_s);
+    assert!(close(assisted.duration_s, expected_esc_s), "got {} vs {expected_esc_s}", assisted.duration_s);
+
+    // Case 2: Escalator out of service -> only stairs remain.
+    // StepFree refuses (ADR-05), while Assisted falls back to stairs with honest physical ETA.
+    session.block_asset("esc-detour").unwrap();
+    match session.route(&request(&pkg, 1, 2, Profile::StepFree), NOW_MS).unwrap() {
+        RouteOutcome::NoRoute(n) => assert_eq!(n.reason, NoRouteReason::StepFreeUnavailable),
+        other => panic!("StepFree must refuse stairs-only graph, got {other:?}"),
+    }
+    let fallback = expect_route(session.route(&request(&pkg, 1, 2, Profile::Assisted), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &fallback), ["st-short"]);
+    assert!(!fallback.step_free);
+    let expected_stairs_s = 12.0 / f64::from(model.stairs_mps);
+    assert!(close(fallback.duration_s, expected_stairs_s), "honest wall-clock ETA expected {expected_stairs_s}, got {}", fallback.duration_s);
+}
+
+#[test]
+fn assisted_enforces_075m_default_width_admitting_078m_and_rejecting_060m() {
+    use knz_core::testkit::{GraphAuthor, LEVEL_1F};
+
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 10.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 20.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({ "width_m": 0.78 }));
+    g.edge(2, 3, json!({ "width_m": 0.60 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+
+    // 0.78 m passage: Assisted (0.75 m default) admits it; StepFree (0.80 m default) rejects it.
+    let ok = expect_route(session.route(&request(&pkg, 1, 2, Profile::Assisted), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &ok), [1, 2]);
+    match session.route(&request(&pkg, 1, 2, Profile::StepFree), NOW_MS).unwrap() {
+        RouteOutcome::NoRoute(n) => assert_eq!(n.reason, NoRouteReason::StepFreeUnavailable),
+        other => panic!("StepFree must reject 0.78 m passage, got {other:?}"),
+    }
+
+    // 0.60 m pinch: Assisted rejects it with ConstraintsUnsatisfiable; Fastest admits it.
+    match session.route(&request(&pkg, 1, 3, Profile::Assisted), NOW_MS).unwrap() {
+        RouteOutcome::NoRoute(n) => assert_eq!(n.reason, NoRouteReason::ConstraintsUnsatisfiable),
+        other => panic!("Assisted must reject 0.60 m pinch, got {other:?}"),
+    }
+    let fastest = expect_route(session.route(&request(&pkg, 1, 3, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &fastest), [1, 2, 3]);
+}
+
+#[test]
+fn assisted_prefers_elevator_sooner_than_fastest_with_honest_wall_clock_eta() {
+    use knz_core::testkit::{GraphAuthor, LEVEL_1F, LEVEL_2F};
+
+    // Elevator: 5 m ride + 30 s wait = 35 s wall-clock.
+    //   Fastest objective:  5 + 30       = 35.0
+    //   Assisted objective: 5 + 30 * 0.7 = 26.0
+    // Uphill ramp: 28 m at 1.0 m/s = 28 s wall-clock, 1.10x uphill effort -> 30.8 objective.
+    // Fastest picks ramp (30.8 < 35.0); Assisted picks elevator (26.0 < 30.8) and still reports 35.0 s ETA.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "elevator");
+    g.node(2, 0.0, 0.0, LEVEL_2F, "elevator");
+    g.edge(1, 2, json!({ "connector": "elevator", "step_free": true, "cost_m": 5.0, "asset_id": "ev-fast", "width_m": 1.1 }));
+    g.edge(1, 2, json!({ "connector": "ramp", "step_free": true, "cost_m": 28.0, "asset_id": "ramp-up", "width_m": 1.5 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+
+    let fastest = expect_route(session.route(&request(&pkg, 1, 2, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &fastest), ["ramp-up"]);
+    assert!(close(fastest.duration_s, 28.0));
+
+    let assisted = expect_route(session.route(&request(&pkg, 1, 2, Profile::Assisted), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &assisted), ["ev-fast"]);
+    assert!(close(assisted.duration_s, 35.0), "expected honest 35.0 s wall-clock ETA, got {}", assisted.duration_s);
+    assert!(close(f64::from(assisted.hops[0].duration_s), 35.0));
 }
