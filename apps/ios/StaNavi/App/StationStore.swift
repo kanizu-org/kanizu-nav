@@ -40,8 +40,10 @@ final class StationStore {
     /// One package's native set, before and after it is installed.
     private final class Loaded: Closeable {
         let entry: PackageEntry
-        /// The file opened: the bundled fixture, or the private copy of a package in Documents.
+        /// The file opened: the bundled fixture, or the immutable content-addressed copy in SideloadStore.
         let url: URL
+        let contentHash: String?
+        let stationKey: String?
         let package: Knz.Package
         let session: Knz.Session
         let sessionQueue: SessionQueue
@@ -50,9 +52,11 @@ final class StationStore {
         let pois: [Poi]
         let catalog: [LabelInfo]
 
-        init(entry: PackageEntry, url: URL, package: Knz.Package, session: Knz.Session, sessionQueue: SessionQueue, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
+        init(entry: PackageEntry, url: URL, contentHash: String?, stationKey: String?, package: Knz.Package, session: Knz.Session, sessionQueue: SessionQueue, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
             self.entry = entry
             self.url = url
+            self.contentHash = contentHash
+            self.stationKey = stationKey
             self.package = package
             self.session = session
             self.sessionQueue = sessionQueue
@@ -144,6 +148,18 @@ final class StationStore {
         mapHost.requestRender()
     }
 
+    /// Persists an offline `overlay.json` for the current station and applies it to the live session.
+    @discardableResult
+    func applyOfflineOverlay(_ overlayJSON: String) -> Bool {
+        guard let active = loaded else { return false }
+        guard (try? active.sessionQueue.call("overlay.apply", overlayJSON)) != nil else { return false }
+        if let store = try? SideloadStore.defaultStore() {
+            try? store.saveOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON)
+        }
+        mapHost.requestRender()
+        return true
+    }
+
     func open(_ entry: PackageEntry) {
         loading = true
         let reduced = reducedMotion
@@ -169,6 +185,22 @@ final class StationStore {
         mapHost.setMap(next.map)
         old?.sessionQueue.close()
         old?.package.close()
+        // Deferred GC: only delete unreferenced bundle files AFTER the previous map/session/package is closed.
+        let gcOldKey = old?.stationKey
+        let gcNextKey = next.stationKey
+        let gcNextHash = next.contentHash
+        if gcOldKey != nil || gcNextKey != nil {
+            packageListing.async {
+                guard let store = try? SideloadStore.defaultStore() else { return }
+                if let oldKey = gcOldKey {
+                    let inUse: Set<String> = (oldKey == gcNextKey) ? (gcNextHash.map { [$0] } ?? []) : []
+                    store.gc(stationKey: oldKey, inUseHashes: inUse)
+                }
+                if let nextKey = gcNextKey, nextKey != gcOldKey {
+                    store.gc(stationKey: nextKey, inUseHashes: gcNextHash.map { [$0] } ?? [])
+                }
+            }
+        }
         let sessionQueue = next.sessionQueue
         let controller = StationController(
             session: sessionQueue,
@@ -302,8 +334,35 @@ final class StationStore {
     }
 
     private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool, themeScheme: String) throws -> Loaded {
-        // Documents is shared with Finder and Files: open a private copy that nothing else writes to.
-        let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
+        let store = try? SideloadStore.defaultStore()
+        if entry.bundled || store == nil {
+            let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
+            return try openVerified(entry: entry, url: url, contentHash: nil, stationKey: nil, store: store, reducedMotion: reducedMotion, themeScheme: themeScheme)
+        }
+        let sideload = store!
+        let key = entry.url.lastPathComponent
+        do {
+            _ = try sideload.install(stationKey: key, source: entry.url)
+        } catch {
+            // If an earlier healthy bundle is already installed, keep it and let openWithRollback open it.
+            if sideload.readPointer(for: key) == nil { throw error }
+        }
+        let opened = try sideload.openWithRollback(stationKey: key) { url in
+            let hash = url.deletingPathExtension().lastPathComponent
+            return try openVerified(entry: entry, url: url, contentHash: hash, stationKey: key, store: sideload, reducedMotion: reducedMotion, themeScheme: themeScheme)
+        }
+        return opened.value
+    }
+
+    private nonisolated static func openVerified(
+        entry: PackageEntry,
+        url: URL,
+        contentHash: String?,
+        stationKey: String?,
+        store: SideloadStore?,
+        reducedMotion: Bool,
+        themeScheme: String
+    ) throws -> Loaded {
         // Every byte the first time a file is opened, the index on later opens of the same file;
         // the file is remembered only once its map was built too.
         return try VerifiedPackages.open(url, { try Knz.Package(path: url.path, verify: $0) }, then: { (package: Knz.Package) throws -> Loaded in
@@ -315,12 +374,17 @@ final class StationStore {
                 let m = try Knz.Map(package: package, session: s)
                 map = m
                 let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))
+                // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
+                if let store {
+                    store.ingestSideloadedOverlay(stationId: info.stationId, entryTitle: entry.title, searchDirs: Sidecars.searchDirs())
+                    store.reapplyOverlay(stationId: info.stationId, session: s)
+                }
                 let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
                 let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
                 if themeScheme != "light" { _ = try m.call("map.set_theme", KnzJSON.encode(["scheme": themeScheme])) }
                 let sessionQueue = SessionQueue(session: s)
-                return Loaded(entry: entry, url: url, package: package, session: s, sessionQueue: sessionQueue, map: m, info: info, pois: pois, catalog: catalog)
+                return Loaded(entry: entry, url: url, contentHash: contentHash, stationKey: stationKey, package: package, session: s, sessionQueue: sessionQueue, map: m, info: info, pois: pois, catalog: catalog)
             } catch {
                 map?.close()
                 session?.close()

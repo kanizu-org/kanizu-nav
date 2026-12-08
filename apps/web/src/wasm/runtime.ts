@@ -241,6 +241,8 @@ class KnzWebRuntime {
   private themeScheme: 'light' | 'dark' = 'light';
   private suspended = false;
   private recovering = false;
+  private pendingRecoveryReason: string | null = null;
+  private recoveryCount = 0;
 
   private rafId = 0;
   private slowTimerId = 0;
@@ -442,6 +444,58 @@ class KnzWebRuntime {
     else this.wake();
   }
 
+  /**
+   * Handles browser `document.visibilitychange` (hidden-tab recovery):
+   * pauses the render loop while hidden, and triggers clean `recover()` on resume
+   * if WebGL context loss, WebGPU device loss, or `SURFACE.LOST` occurred while hidden.
+   */
+  public handleVisibilityChange(hidden: boolean): void {
+    if (hidden) {
+      this.setSuspended(true);
+      return;
+    }
+    this.suspended = false;
+    if (!this.map) return;
+    this.map.setSuspended(false);
+    const reason = this.pendingRecoveryReason ?? this.detectHiddenContextLoss();
+    if (reason) {
+      this.pendingRecoveryReason = null;
+      void this.recover(reason);
+      return;
+    }
+    this.wake();
+  }
+
+  private detectHiddenContextLoss(): string | null {
+    if (this.lastFrameOut?.surfaceStatus === SURFACE.LOST) {
+      return 'GPU surface lost while hidden';
+    }
+    if (this.backend === 'webgl2' && this.canvas) {
+      try {
+        const gl = this.canvas.getContext('webgl2');
+        if (gl && gl.isContextLost()) {
+          return 'WebGL context lost while hidden';
+        }
+      } catch {
+        /* ignore canvas context probe failures */
+      }
+    }
+    return null;
+  }
+
+  /** Queues recovery while hidden, or recovers immediately when visible. */
+  private scheduleOrRecover(why: string, canvas: HTMLCanvasElement | null = this.canvas): void {
+    if (!this.map) return;
+    if (canvas && canvas !== this.canvas) return;
+    const isHidden = this.suspended || (typeof document !== 'undefined' && document.hidden);
+    if (isHidden) {
+      this.pendingRecoveryReason = why;
+      this.stopLoop();
+      return;
+    }
+    void this.recover(why, canvas);
+  }
+
   private makeCanvas = (): HTMLCanvasElement => {
     const canvas = document.createElement('canvas');
     const { w, h } = this.viewportMetrics();
@@ -454,18 +508,32 @@ class KnzWebRuntime {
     canvas.addEventListener('webglcontextlost', (e) => {
       if (canvas !== this.canvas || !this.map) return;
       e.preventDefault();
-      void this.recover('WebGL context lost', canvas);
+      this.scheduleOrRecover('WebGL context lost', canvas);
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      if (canvas !== this.canvas || !this.map) return;
+      this.scheduleOrRecover('WebGL context restored', canvas);
     });
     return canvas;
   };
 
-  private async recover(why: string, canvas: HTMLCanvasElement | null = this.canvas): Promise<void> {
+  /**
+   * Clean GPU / surface recovery preserving camera, active floor, view mode, route,
+   * theme, markers, obstacles, and PiP state inside the existing Rust `KnzMap`.
+   */
+  public async recover(why = 'Manual recovery', canvas: HTMLCanvasElement | null = this.canvas): Promise<void> {
     if (this.recovering || !this.map || !this.backend) return;
     if (canvas && canvas !== this.canvas) return;
+    if (this.suspended || (typeof document !== 'undefined' && document.hidden)) {
+      this.pendingRecoveryReason = why;
+      this.stopLoop();
+      return;
+    }
     const targetMap = this.map;
     const lostCanvas = canvas;
     const targetBackend = this.backend;
     this.recovering = true;
+    this.pendingRecoveryReason = null;
     this.stopLoop();
     console.warn(`[knz-web] ${why}; recovering on ${targetBackend}`);
     try {
@@ -479,6 +547,7 @@ class KnzWebRuntime {
         return;
       }
       this.canvas = result.canvas;
+      this.recoveryCount++;
       if (this.container && result.canvas.parentElement !== this.container) {
         this.mountCanvasInternal(result.canvas);
       }
@@ -486,6 +555,10 @@ class KnzWebRuntime {
       this.lastLoadProgressKey = '';
       this.loadNoProgressTicks = 0;
       this.applyViewport(true);
+      if (this.suspended || (typeof document !== 'undefined' && document.hidden)) {
+        targetMap.setSuspended(true);
+        return;
+      }
       this.renderOnce(0);
       this.publishDebugHandle();
       this.wake();
@@ -559,7 +632,7 @@ class KnzWebRuntime {
             if (this.themeScheme !== 'light') {
               map.call('map.set_theme', JSON.stringify({ scheme: this.themeScheme }));
             }
-            map.onGpuLost(() => this.wake());
+            map.onGpuLost(() => this.scheduleOrRecover('WebGPU device lost'));
             const { w, h, dpr } = this.viewportMetrics();
             const { top, right, bottom, left } = this.padding;
             map.setViewport(w, h, dpr, top, right, bottom, left);
@@ -753,6 +826,7 @@ class KnzWebRuntime {
     this.lastPipResponse = null;
     this.lastResultSetKey = '';
     this.lastMarkersKey = '';
+    this.pendingRecoveryReason = null;
   }
 
   public dispose(): void {
@@ -787,6 +861,8 @@ class KnzWebRuntime {
           : null,
       routeEpoch: () => this.routeEpoch,
       lastRouteFramed: () => this.lastRouteFramed,
+      recoveryCount: () => this.recoveryCount,
+      recover: (why?: string) => this.recover(why ?? 'Manual recovery'),
     };
   }
 
@@ -826,7 +902,7 @@ class KnzWebRuntime {
     }
     if (out.surfaceStatus === SURFACE.LOST) {
       this.running = false;
-      void this.recover('GPU device lost');
+      this.scheduleOrRecover('GPU device lost');
       return;
     }
     let stillLoading = false;

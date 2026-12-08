@@ -127,7 +127,9 @@ final class MapHost {
     private var walkPacer = WalkPacer()
     private var labelFader = LabelFader()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "map")
-    private var observers: [NSObjectProtocol] = []
+    private let observers = ObserverBag()
+    private(set) var thermalTier: ThermalTier = ThermalTier(processInfoState: ProcessInfo.processInfo.thermalState)
+    private var sentThermalTier: ThermalTier?
 
     /// Room for every label a busy view shows; the library keeps the most important first.
     static let maxLabels = 96
@@ -139,12 +141,52 @@ final class MapHost {
     init() {
         let center = NotificationCenter.default
         // Before these return the GPU is idle: iOS terminates an app that draws in the background.
-        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        observers.add(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.setSuspended(true) }
         })
-        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        observers.add(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.setSuspended(false) }
         })
+        // 4-tier fixed-MSAA OS thermal ladder (never toggles MSAA at runtime).
+        observers.add(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.setThermalTier(ThermalTier(processInfoState: ProcessInfo.processInfo.thermalState))
+            }
+        })
+    }
+
+    /// Capped backing-store render scale for `displayScale` (`<= 2.0x` Gem #8 + thermal ladder).
+    func cappedRenderScale(for displayScale: CGFloat) -> CGFloat {
+        thermalTier.cappedScale(for: displayScale)
+    }
+
+    /// Applies the 4-tier OS thermal ladder (`Nominal`..`Critical`), updating Rust `map.set_thermal_tier`,
+    /// capped backing-store scale, and display-link frame rate range without toggling MSAA.
+    func setThermalTier(_ next: ThermalTier) {
+        let changed = next != thermalTier
+        thermalTier = next
+        sendThermalTier()
+        if changed {
+            if let view, view.window != nil {
+                view.applyRenderScale(cappedRenderScale(for: view.traitCollection.displayScale))
+            }
+            updateViewport()
+            if let link = displayLink, let currentPacing = pacing, !link.isPaused {
+                link.preferredFrameRateRange = thermalTier.frameRateRange(for: currentPacing)
+            }
+            requestRender()
+        }
+    }
+
+    private func sendThermalTier() {
+        guard let map, sentThermalTier != thermalTier else { return }
+        do {
+            _ = try map.call("map.set_thermal_tier", "{\"tier\":\(thermalTier.rawValue)}")
+            sentThermalTier = thermalTier
+            requestRender()
+        } catch {
+            log.error("set_thermal_tier: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Replaces the map (on a package switch); the old one is detached and freed here.
@@ -157,6 +199,8 @@ final class MapHost {
         sentObstacles = nil
         sentPip = nil
         lastPipReply = nil
+        sentThermalTier = nil
+        sendThermalTier()
         frames.reset()
         labelFader.reset()
         attachIfReady()
@@ -362,7 +406,10 @@ final class MapHost {
 
     private func currentViewport() -> Knz.Viewport? {
         guard let view, view.window != nil else { return nil }
-        let scale = view.traitCollection.displayScale
+        // Gem #8 + thermal ladder: cap native backing-store scale at <= 2.0x on 3x phones
+        // while keeping logical points, touch picking, and label anchors 100% consistent.
+        let scale = cappedRenderScale(for: view.traitCollection.displayScale)
+        view.applyRenderScale(scale)
         let size = view.bounds.size
         guard size.width >= 1, size.height >= 1 else { return nil }
         let frame = view.convert(view.bounds, to: nil)
@@ -412,6 +459,7 @@ final class MapHost {
             if suspended { map.setSuspended(true) }
             // Before the station is framed: framing keeps clear of the controls.
             updateObstacles()
+            sendThermalTier()
             if framed !== map {
                 framed = map
                 _ = try? map.call("map.frame_station", "")
@@ -464,7 +512,9 @@ final class MapHost {
         frame.labels = labelFader.update(frame.labels, dt: dt)
         frames.publish(frame, at: link.timestamp)
         if frame.surfaceStatus == .lost {
-            // The layer went away under the swapchain: attach it again.
+            // The device or layer went away under the swapchain: recover and attach again,
+            // preserving camera, floor, route, theme, and thermal tier.
+            _ = try? map.call("map.recover", "")
             map.detach()
             attached = false
             attachIfReady()
@@ -484,9 +534,23 @@ final class MapHost {
         }
         guard next != pacing else { return }
         pacing = next
-        link.preferredFrameRateRange = next == .slow
-            ? CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-            : CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = thermalTier.frameRateRange(for: next)
+    }
+}
+
+/// Removes `NotificationCenter` observer tokens automatically on teardown (nonisolated `deinit`).
+private final class ObserverBag {
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        tokens.append(token)
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for token in tokens {
+            center.removeObserver(token)
+        }
     }
 }
 

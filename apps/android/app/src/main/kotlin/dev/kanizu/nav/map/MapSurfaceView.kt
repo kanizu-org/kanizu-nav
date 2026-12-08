@@ -2,6 +2,7 @@ package dev.kanizu.nav.map
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
 import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.ViewConfiguration
@@ -10,6 +11,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.roundToInt
 
 /**
  * The map's surface and its touch input, translated into `knz_map_gesture`
@@ -29,7 +31,11 @@ class MapSurfaceView(
     private val onUserGesture: () -> Unit,
     private val onPointerDownChanged: (Boolean) -> Unit = {},
 ) : SurfaceView(context) {
-    private val density = resources.displayMetrics.density
+    private var density = resources.displayMetrics.density
+    private var renderScaleCap = host.renderScaleCap
+    private var fixedSizeApplied = false
+    private var fixedWidthPx = 0
+    private var fixedHeightPx = 0
     private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
     private enum class TwoFinger { Undecided, Transform, Tilt }
@@ -55,13 +61,81 @@ class MapSurfaceView(
     private var lastDist = 1f
     private var lastAngle = 0f
 
+    private val scaleCapObserver: (Float) -> Unit = { cap ->
+        renderScaleCap = cap.coerceIn(1f, ThermalLadder.NATIVE_SCALE_CAP)
+        if (width > 0 && height > 0) {
+            applyBackingStoreScale(width, height)
+        }
+    }
+
     init {
         host.density = density
         holder.addCallback(host)
         contentDescription = "駅構内マップ / Station map"
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        density = resources.displayMetrics.density
+        host.density = density
+        renderScaleCap = host.renderScaleCap
+        host.onRenderScaleCapChanged = scaleCapObserver
+        if (width > 0 && height > 0) {
+            applyBackingStoreScale(width, height)
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        density = resources.displayMetrics.density
+        host.density = density
+        host.setViewSizePx(w, h)
+        if (w > 0 && h > 0) {
+            applyBackingStoreScale(w, h)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Surface-preserve on rotation/density change: update scale & backing store without tearing down the GPU.
+        density = resources.displayMetrics.density
+        host.density = density
+        if (width > 0 && height > 0) {
+            host.setViewSizePx(width, height)
+            applyBackingStoreScale(width, height)
+        }
+    }
+
+    /**
+     * Gem #8 + Thermal Ladder backing-store cap: caps native backing-store pixels at
+     * `density.coerceAtMost(renderScaleCap)` (<= 2.0x on 3x phones) via SurfaceHolder.setFixedSize,
+     * while MapHost keeps logical dp / touch picking / label projection 100% consistent.
+     */
+    private fun applyBackingStoreScale(viewW: Int, viewH: Int) {
+        val native = density.coerceAtLeast(0.5f)
+        val targetScale = native.coerceAtMost(renderScaleCap)
+        if (targetScale < native - 0.01f) {
+            val ratio = targetScale / native
+            val scaledW = (viewW * ratio).roundToInt().coerceAtLeast(1)
+            val scaledH = (viewH * ratio).roundToInt().coerceAtLeast(1)
+            if (!fixedSizeApplied || scaledW != fixedWidthPx || scaledH != fixedHeightPx) {
+                fixedSizeApplied = true
+                fixedWidthPx = scaledW
+                fixedHeightPx = scaledH
+                holder.setFixedSize(scaledW, scaledH)
+            }
+        } else if (fixedSizeApplied) {
+            fixedSizeApplied = false
+            fixedWidthPx = 0
+            fixedHeightPx = 0
+            holder.setSizeFromLayout()
+        }
+    }
+
     override fun onDetachedFromWindow() {
+        if (host.onRenderScaleCapChanged === scaleCapObserver) {
+            host.onRenderScaleCapChanged = {}
+        }
         if (isPointerDown) {
             isPointerDown = false
             onPointerDownChanged(false)

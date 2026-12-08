@@ -557,6 +557,8 @@ fun StaNaviApp(vm: StationViewModel) {
                     onOpenMySpots = { controller?.openMySpots() },
                     onLoadPlaceContent = { sidecarPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
                     onClearPlaceContent = vm::clearSidecar,
+                    isUsingGlesFallback = vm.isUsingGlesFallback,
+                    onResetGpuBackend = vm::resetGpuBackendFallback,
                 )
             }
 

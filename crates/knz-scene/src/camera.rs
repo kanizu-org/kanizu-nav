@@ -1095,6 +1095,28 @@ impl Camera {
         })
     }
 
+    /// True while a non-follow eased tween (pan/zoom/tilt/floor/fly_to) or a
+    /// long-distance follow catch-up tween is actively running.
+    pub fn has_active_tween(&self) -> bool {
+        if self.tween.elapsed < self.tween.duration {
+            return true;
+        }
+        let (chase, goal, aim) = (self.chase, self.goal.values(), self.tween.aim.values());
+        self.catch_up || (0..goal.len()).any(|i| !chase[i] && goal[i] != aim[i])
+    }
+
+    /// True when the camera is either settled or only smoothly following on
+    /// planar position/bearing without any active zoom, tilt, floor-elevation,
+    /// or catch-up tween (steady straight-line navigation Cruise).
+    pub fn is_cruise_calm(&self) -> bool {
+        !self.has_active_tween()
+            && !self.subject_is_far()
+            && (self.cur.span - self.goal.span).abs() < SETTLED
+            && (self.cur.tilt - self.goal.tilt).abs() < SETTLED
+            && (self.cur.lens - self.goal.lens).abs() < SETTLED
+            && (self.cur.y_m - self.goal.y_m).abs() < SETTLED
+    }
+
     /// Advances the move under way and the follow spring. Returns true while
     /// the view is still moving; the step that ends a move lands exactly on
     /// its goal, and the next one returns false.
