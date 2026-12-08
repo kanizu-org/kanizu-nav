@@ -11,20 +11,26 @@ final class StationControllerTests: XCTestCase {
     /// How many session and map calls had been made at each frame asked for.
     private var renderedAt: [(session: Int, map: Int)] = []
     private var controller: StationController!
+    private var defaultsSuiteName: String!
+    private var defaults: UserDefaults!
 
     override func setUpWithError() throws {
+        try super.setUpWithError()
         session = FakeSession()
         map = FakeMap()
         clock = 1_000
         renders = 0
         renderedAt = []
+        defaultsSuiteName = "StationControllerTests.\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuiteName))
         controller = StationController(
             session: session,
             requestRender: { [unowned self] in
                 self.renders += 1
                 self.renderedAt.append((session: self.session.calls.count, map: self.map.calls.count))
             },
-            now: { [unowned self] in self.clock }
+            now: { [unowned self] in self.clock },
+            defaults: defaults
         )
         controller.map = map
         controller.load(
@@ -32,6 +38,16 @@ final class StationControllerTests: XCTestCase {
             pois: try KnzJSON.decode([Poi].self, poisJSON),
             lang: .ja
         )
+    }
+
+    override func tearDownWithError() throws {
+        controller = nil
+        if let suiteName = defaultsSuiteName {
+            defaults?.removePersistentDomain(forName: suiteName)
+        }
+        defaults = nil
+        defaultsSuiteName = nil
+        try super.tearDownWithError()
     }
 
     private var cafe: Poi { controller.state.pois.first { $0.poiId == "poi-cafe" }! }

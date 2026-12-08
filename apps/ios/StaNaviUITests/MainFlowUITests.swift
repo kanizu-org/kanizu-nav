@@ -20,6 +20,8 @@ final class MainFlowUITests: XCTestCase {
             "-KNZDiagnostics", "YES",
             "-kanizu_terms_accepted_v1", "YES",
             "-kanizu_tutorial_seen_v1", "YES",
+            "-knz.liveSensorsEnabled", "NO",
+            "-knz.showDemoControls", "NO",
             "-AppleLanguages", "(en)",
             "-AppleLocale", "en_US",
         ]

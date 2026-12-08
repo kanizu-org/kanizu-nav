@@ -6,24 +6,38 @@ import XCTest
 
 @MainActor
 final class LabelBitmapCacheTests: XCTestCase {
-    private func makeImage(width: Int, height: Int, scale: CGFloat = 1) -> UIImage {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
-        return renderer.image { ctx in
-            UIColor.black.setFill()
-            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        }
+    /// Builds a guaranteed 32-bit RGBA `UIImage` (`width * height * 4` bytes at `@1x`) via `CGContext`
+    /// so iOS 18 `UIGraphicsImageRenderer` grayscale/format optimizations cannot shrink `bytesPerRow`.
+    private func makeImage(width: Int, height: Int, scale: CGFloat = 1) throws -> UIImage {
+        let pixelWidth = max(Int((CGFloat(width) * scale).rounded()), 1)
+        let pixelHeight = max(Int((CGFloat(height) * scale).rounded()), 1)
+        let bytesPerRow = pixelWidth * 4
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: pixelWidth,
+                height: pixelHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        )
+        ctx.setFillColor(red: 0.1, green: 0.4, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        return UIImage(cgImage: cgImage, scale: scale, orientation: .up)
     }
 
-    func testStrictFourMiBLRUEvictionAndOverwriteAccounting() {
+    func testStrictFourMiBLRUEvictionAndOverwriteAccounting() throws {
         let cache = LabelBitmapCache()
         XCTAssertEqual(cache.maxBytes, 4 * 1024 * 1024)
         cache.invalidateIfNeeded(generation: 1, theme: 0, locale: 0, dpr: 200)
 
         // Each 512x512 @1x RGBA image costs ~1 MiB (512 * 512 * 4 = 1,048,576 bytes).
-        let img = makeImage(width: 512, height: 512, scale: 1)
+        let img = try makeImage(width: 512, height: 512, scale: 1)
         let cost = LabelBitmapCache.byteCost(of: img)
         XCTAssertGreaterThanOrEqual(cost, 1024 * 1024)
 
@@ -54,13 +68,13 @@ final class LabelBitmapCacheTests: XCTestCase {
         XCTAssertEqual(cache.totalBytes, beforeOverwrite)
     }
 
-    func testKeyEqualitySelectedFontScaleAndInvalidation() {
+    func testKeyEqualitySelectedFontScaleAndInvalidation() throws {
         let cache = LabelBitmapCache()
         cache.invalidateIfNeeded(generation: 10, theme: 0, locale: 0, dpr: 300)
 
-        let small = makeImage(width: 16, height: 16, scale: 1)
-        let large = makeImage(width: 32, height: 16, scale: 1)
-        let selectedImg = makeImage(width: 24, height: 16, scale: 1)
+        let small = try makeImage(width: 16, height: 16, scale: 1)
+        let large = try makeImage(width: 32, height: 16, scale: 1)
+        let selectedImg = try makeImage(width: 24, height: 16, scale: 1)
 
         let kBase = LabelBitmapCache.Key(labelId: 7, degrade: MapFrame.degradeFull, routeFloor: false, selected: false, fontScale: 1.0)
         let kSelected = LabelBitmapCache.Key(labelId: 7, degrade: MapFrame.degradeFull, routeFloor: false, selected: true, fontScale: 1.0)
