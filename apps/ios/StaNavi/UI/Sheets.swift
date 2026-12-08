@@ -439,7 +439,10 @@ struct StationSheet: View {
                     placeContent: state.placeContent,
                     loadStepHero: { await store.heroPhoto(for: $0) },
                     onToggleSaveDestination: onToggleSaveDest,
-                    onViewDetails: onViewDetailsDest
+                    onViewDetails: onViewDetailsDest,
+                    showDemoControls: state.showDemoControls,
+                    liveSensorsEnabled: state.liveSensorsEnabled,
+                    onScrub: { controller?.scrubDemoProgress($0) }
                 )
             }
         }
@@ -1773,6 +1776,9 @@ private struct NavHud: View {
     var loadStepHero: (String) async -> CGImage? = { _ in nil }
     var onToggleSaveDestination: (() -> Void)? = nil
     var onViewDetails: (() -> Void)? = nil
+    var showDemoControls: Bool = false
+    var liveSensorsEnabled: Bool = false
+    var onScrub: (Double) -> Void = { _ in }
 
     private var destinationPoiId: String? {
         if case .place(let poi) = navigation.destination { return poi.poiId }
@@ -1834,6 +1840,7 @@ private struct NavHud: View {
                         .foregroundStyle(SnColor.ink2)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
+                        .accessibilityIdentifier("nav.distance")
                     if positionStatus == .ambiguous {
                         Tag(
                             text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
@@ -1851,10 +1858,17 @@ private struct NavHud: View {
                         .accessibilityIdentifier("nav.hud.zoneAmbiguous")
                 }
 
+                let showProgressBar = liveSensorsEnabled || showDemoControls
                 if !strip.isEmpty {
-                    NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
-                        .padding(.horizontal, SnSpace.s4)
-                } else {
+                    NavTripStrip(
+                        segments: strip,
+                        stripAt: stripAt,
+                        lang: lang,
+                        showProgressBar: showProgressBar,
+                        onPeekFloor: onPeekFloor
+                    )
+                    .padding(.horizontal, SnSpace.s4)
+                } else if showProgressBar {
                     ProgressView(value: fraction)
                         .tint(SnColor.route)
                         .padding(.horizontal, SnSpace.s4)
@@ -1862,28 +1876,68 @@ private struct NavHud: View {
                         .accessibilityIdentifier("nav.progress")
                 }
 
-                HStack(spacing: 8) {
-                    let following = navigation.following
-                    Button { onOverview(!following) } label: {
-                        Label(
-                            following ? Str.overview.get(lang) : Str.headingUp.get(lang),
-                            systemImage: following ? "map" : "location.north.line.fill"
+                if showDemoControls {
+                    let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
+                    VStack(alignment: .leading, spacing: SnSpace.s1) {
+                        Slider(
+                            value: Binding(
+                                get: { min(max(progressM, 0), total) },
+                                set: { onScrub($0) }
+                            ),
+                            in: 0...total
                         )
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(SnButtonStyle(kind: following ? .soft : .tinted, small: true))
-                    .accessibilityIdentifier("nav.overview")
+                        .tint(SnColor.route)
+                        .accessibilityLabel(Str.routeProgress.get(lang))
+                        .accessibilityIdentifier("nav.demo.scrubber")
 
-                    Button(action: onToggleOptions) {
-                        Label(Str.options.get(lang), systemImage: "slider.horizontal.3")
+                        HStack(spacing: SnSpace.s2) {
+                            SnButton(Str.prevStep.get(lang), .soft, small: true, action: onPrevStep)
+                                .accessibilityIdentifier("nav.demo.prev")
+                            SnButton((paused ? Str.resume : Str.pause).get(lang), .tinted, small: true, action: onTogglePlay)
+                                .accessibilityIdentifier("nav.demo.playPause")
+                            SnButton(Str.nextStep.get(lang), .soft, small: true, action: onNextStep)
+                                .accessibilityIdentifier("nav.demo.next")
+                        }
+                    }
+                    .padding(SnSpace.s2)
+                    .background(SnColor.surfaceSunken, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("nav.demo.controls")
+                }
+
+                HStack(spacing: 0) {
+                    let following = navigation.following
+                    HStack(spacing: 8) {
+                        Button { onOverview(!following) } label: {
+                            Label(
+                                following ? Str.overview.get(lang) : Str.headingUp.get(lang),
+                                systemImage: following ? "map" : "location.north.line.fill"
+                            )
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                             .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SnButtonStyle(kind: following ? .soft : .tinted, small: true))
+                        .accessibilityIdentifier("nav.overview")
+
+                        Button(action: onToggleOptions) {
+                            Label(Str.options.get(lang), systemImage: "slider.horizontal.3")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SnButtonStyle(kind: navigation.optionsOpen ? .tinted : .soft, small: true))
+                        .accessibilityIdentifier("nav.options")
                     }
-                    .buttonStyle(SnButtonStyle(kind: navigation.optionsOpen ? .tinted : .soft, small: true))
-                    .accessibilityIdentifier("nav.options")
+
+                    // 16 pt visual isolation + hairline divider so walking thumb taps never accidentally hit End.
+                    Rectangle()
+                        .fill(SnColor.hairline)
+                        .frame(width: 1, height: 22)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 7)
+                        .accessibilityHidden(true)
 
                     Button(action: onEnd) {
                         Text(Str.end.get(lang))
@@ -1937,7 +1991,8 @@ private struct NavHud: View {
                     onFixPosition: onFixPosition,
                     onVoicePref: onVoicePref,
                     onHapticsEnabled: onHapticsEnabled,
-                    onPrepareHaptics: onPrepareHaptics
+                    onPrepareHaptics: onPrepareHaptics,
+                    showDemoControls: showDemoControls
                 )
                 .padding(.horizontal, SnSpace.s4)
                 .padding(.top, SnSpace.s1)
@@ -2122,6 +2177,7 @@ private struct NavTripStrip: View {
     let segments: [StripSegment]
     let stripAt: Double
     let lang: Lang
+    var showProgressBar: Bool = true
     let onPeekFloor: (Int, String) -> Void
 
     var body: some View {
@@ -2150,10 +2206,12 @@ private struct NavTripStrip: View {
                     }
                 }
             }
-            ProgressView(value: clamped)
-                .tint(SnColor.route)
-                .accessibilityLabel(Str.routeProgress.get(lang))
-                .accessibilityIdentifier("nav.progress")
+            if showProgressBar {
+                ProgressView(value: clamped)
+                    .tint(SnColor.route)
+                    .accessibilityLabel(Str.routeProgress.get(lang))
+                    .accessibilityIdentifier("nav.progress")
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nav.strip")
@@ -2289,6 +2347,7 @@ private struct NavOptionsPanel: View {
     var positionStatus: PositionStatus = .locked
     var zoneAmbiguous: Bool = false
     var onZonePrompt: () -> Void = {}
+    var showDemoControls: Bool = false
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
@@ -2369,13 +2428,15 @@ private struct NavOptionsPanel: View {
                 .accessibilityIdentifier("nav.prepareHaptics")
             }
 
-            HStack(spacing: SnSpace.s2) {
-                SnButton(Str.prevStep.get(lang), .soft, small: true, action: onPrevStep)
-                    .accessibilityIdentifier("nav.step.prev")
-                SnButton((paused ? Str.resume : Str.pause).get(lang), .tinted, small: true, action: onTogglePlay)
-                    .accessibilityIdentifier("nav.playPause")
-                SnButton(Str.nextStep.get(lang), .soft, small: true, action: onNextStep)
-                    .accessibilityIdentifier("nav.step.next")
+            if showDemoControls {
+                HStack(spacing: SnSpace.s2) {
+                    SnButton(Str.prevStep.get(lang), .soft, small: true, action: onPrevStep)
+                        .accessibilityIdentifier("nav.step.prev")
+                    SnButton((paused ? Str.resume : Str.pause).get(lang), .tinted, small: true, action: onTogglePlay)
+                        .accessibilityIdentifier("nav.playPause")
+                    SnButton(Str.nextStep.get(lang), .soft, small: true, action: onNextStep)
+                        .accessibilityIdentifier("nav.step.next")
+                }
             }
 
             SnButton(Str.fixMyLocation.get(lang), .soft, small: true, action: onFixPosition)

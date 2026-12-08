@@ -148,4 +148,63 @@ final class CueDispatcherTests: XCTestCase {
         let missing = GuidanceSpeaker.resolveVoice(for: "zh-Hant", availableVoices: [], exactLookup: { _ in nil })
         XCTAssertNil(missing)
     }
+
+    func testScreenReaderModeTriggersOneAnnouncementPerCueAndZeroTTS() {
+        let d = CueDispatcher()
+        let urgentKinds = ["act", "off_route", "wrong_floor", "wrong_way", "wrong_stop", "arrived"]
+        let politeKinds = ["prepare", "imminent", "route_updated"]
+        var seq: Int64 = 500
+        var cues: [NavCue] = []
+        for kind in urgentKinds {
+            cues.append(makeCue(seq: seq, kind: kind, voiceLevel: "alerts"))
+            seq += 1
+        }
+        for kind in politeKinds {
+            cues.append(makeCue(seq: seq, kind: kind, voiceLevel: "full"))
+            seq += 1
+        }
+
+        let actions = d.dispatch(
+            cues: cues,
+            progressM: 0,
+            voicePref: .auto,
+            isHeadphones: false,
+            prepareTick: false,
+            screenReaderActive: true
+        )
+
+        XCTAssertEqual(actions.count, cues.count)
+        XCTAssertEqual(actions.filter { $0.speak }.count, 0, "screen-reader mode must trigger 0 TTS calls")
+        XCTAssertEqual(actions.filter { $0.announce != nil }.count, cues.count, "screen-reader mode must trigger 1 announcement per cue")
+        for i in 0..<urgentKinds.count {
+            XCTAssertEqual(actions[i].announce, .assertive)
+        }
+        for i in 0..<politeKinds.count {
+            XCTAssertEqual(actions[urgentKinds.count + i].announce, .polite)
+        }
+
+        // Duplicate dispatch produces 0 additional announcements.
+        let dup = d.dispatch(
+            cues: cues,
+            progressM: 0,
+            voicePref: .auto,
+            isHeadphones: false,
+            prepareTick: false,
+            screenReaderActive: true
+        )
+        XCTAssertTrue(dup.isEmpty)
+
+        // Explicit mute (.off) produces 0 TTS and 0 announcements.
+        let muted = CueDispatcher().dispatch(
+            cues: [makeCue(seq: 600, kind: "act")],
+            progressM: 0,
+            voicePref: .off,
+            isHeadphones: false,
+            prepareTick: false,
+            screenReaderActive: true
+        )
+        XCTAssertEqual(muted.count, 1)
+        XCTAssertFalse(muted[0].speak)
+        XCTAssertNil(muted[0].announce)
+    }
 }

@@ -2,12 +2,28 @@ import type { RustNavCue, RustVoiceMode } from '../wasm/types.ts';
 
 export type VoicePreference = 'off' | 'alerts' | 'full';
 export type HapticKind = NonNullable<RustNavCue['haptic']>;
+export type AnnouncePriority = 'assertive' | 'polite';
 
 export interface CueAction {
   speak: boolean;
+  announce: AnnouncePriority | null;
   text: string;
   lang: string;
   haptic: HapticKind | null;
+}
+
+const ASSERTIVE_CUE_KINDS = new Set<string>([
+  'act',
+  'off_route',
+  'wrong_floor',
+  'wrong_way',
+  'wrong_stop',
+  'arrived',
+  'step_free_blocked',
+]);
+
+export function cueAnnouncePriority(kind: RustNavCue['kind']): AnnouncePriority {
+  return ASSERTIVE_CUE_KINDS.has(kind) ? 'assertive' : 'polite';
 }
 
 export class CueDispatcher {
@@ -22,6 +38,7 @@ export class CueDispatcher {
     progressM: number,
     voicePref: VoicePreference,
     prepareTick = false,
+    screenReaderActive = false,
   ): CueAction[] {
     const effectiveMode = resolveVoiceMode(voicePref);
     const actions: CueAction[] = [];
@@ -40,10 +57,13 @@ export class CueDispatcher {
       }
 
       const hasContent = shouldSpeak && cue.spoken != null;
+      const speak = hasContent && !screenReaderActive;
+      const announce: AnnouncePriority | null = hasContent && screenReaderActive ? cueAnnouncePriority(cue.kind) : null;
       const haptic = resolveEffectiveHaptic(cue, prepareTick);
 
       actions.push({
-        speak: hasContent,
+        speak,
+        announce,
         text: cue.spoken?.text ?? '',
         lang: cue.spoken?.lang ?? 'ja',
         haptic,

@@ -323,12 +323,14 @@ class StationControllerTest {
         val clearedAt = map.calls.indexOfLast { it.first == "map.clear_selection" }
         assertTrue("the destination stays highlighted", clearedAt > lastSelect)
         assertTrue(map.calls.drop(clearedAt + 1).none { it.first == "map.focus_poi" || it.first == "map.pick" })
-        // Ending it with the back gesture does the same.
+        // System back in Navigating never ends the trip; only explicit End clears selection and exits.
         controller.selectPoi("poi-cafe")
         controller.directions(cafe)
         controller.startNav()
+        assertFalse(controller.back())
+        assertTrue(controller.state.value.phase is Phase.Navigating)
         val before = map.calls.size
-        assertTrue(controller.back())
+        controller.endNav()
         assertEquals(Phase.Browse, controller.state.value.phase)
         assertEquals("map.clear_selection", map.calls.drop(before).first().first)
     }

@@ -1,10 +1,30 @@
 import Foundation
 
+enum AnnouncePriority: Equatable {
+    case polite
+    case assertive
+}
+
 struct CueAction: Equatable {
     let speak: Bool
     let text: String
     let lang: String
     let haptic: String?
+    let announce: AnnouncePriority?
+
+    init(
+        speak: Bool,
+        text: String,
+        lang: String,
+        haptic: String?,
+        announce: AnnouncePriority? = nil
+    ) {
+        self.speak = speak
+        self.text = text
+        self.lang = lang
+        self.haptic = haptic
+        self.announce = announce
+    }
 }
 
 enum VoicePreference: String, CaseIterable, Hashable {
@@ -23,6 +43,20 @@ enum VoicePreference: String, CaseIterable, Hashable {
 final class CueDispatcher {
     private var seen = Set<Int64>()
 
+    private static let assertiveCueKinds: Set<String> = [
+        "act",
+        "off_route",
+        "wrong_floor",
+        "wrong_way",
+        "wrong_stop",
+        "arrived",
+        "step_free_blocked",
+    ]
+
+    static func announcePriority(for kind: String) -> AnnouncePriority {
+        assertiveCueKinds.contains(kind) ? .assertive : .polite
+    }
+
     func reset() {
         seen.removeAll()
     }
@@ -32,9 +66,15 @@ final class CueDispatcher {
         progressM: Double,
         voicePref: VoicePreference,
         isHeadphones: Bool,
-        prepareTick: Bool = false
+        prepareTick: Bool = false,
+        screenReaderActive: Bool = false
     ) -> [CueAction] {
-        let effectiveMode = Self.resolveVoiceMode(pref: voicePref, isHeadphones: isHeadphones)
+        let effectiveMode: String
+        if screenReaderActive && voicePref == .auto {
+            effectiveMode = "full"
+        } else {
+            effectiveMode = Self.resolveVoiceMode(pref: voicePref, isHeadphones: isHeadphones)
+        }
         var actions: [CueAction] = []
 
         for cue in cues {
@@ -50,11 +90,14 @@ final class CueDispatcher {
             }
 
             let hasContent = shouldSpeak && cue.spoken != nil
+            let speak = hasContent && !screenReaderActive
+            let announce: AnnouncePriority? = (hasContent && screenReaderActive) ? Self.announcePriority(for: cue.kind) : nil
             actions.append(CueAction(
-                speak: hasContent,
+                speak: speak,
                 text: cue.spoken?.text ?? "",
                 lang: cue.spoken?.lang ?? "ja",
-                haptic: Self.resolveEffectiveHaptic(cue, prepareTick: prepareTick)
+                haptic: Self.resolveEffectiveHaptic(cue, prepareTick: prepareTick),
+                announce: announce
             ))
         }
 

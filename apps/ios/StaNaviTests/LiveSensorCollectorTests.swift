@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import XCTest
 @testable import StaNavi
@@ -430,6 +431,33 @@ final class TripRecorderTests: XCTestCase {
             XCTAssertLessThanOrEqual(ts, endMs)
         }
         XCTAssertEqual(timestamps.last, endMs)
+    }
+
+    func testLocationStatusMapsReducedAccuracyAndDeniedAuthorization() {
+        XCTAssertEqual(
+            LiveSensorCollector.locationStatus(authorization: .authorizedWhenInUse, accuracy: .fullAccuracy),
+            .authorizedFull
+        )
+        XCTAssertEqual(
+            LiveSensorCollector.locationStatus(authorization: .authorizedWhenInUse, accuracy: .reducedAccuracy),
+            .authorizedReducedAccuracy
+        )
+        XCTAssertEqual(
+            LiveSensorCollector.locationStatus(authorization: .authorizedAlways, accuracy: .reducedAccuracy),
+            .authorizedReducedAccuracy
+        )
+        XCTAssertEqual(
+            LiveSensorCollector.locationStatus(authorization: .denied, accuracy: .reducedAccuracy),
+            .denied
+        )
+        XCTAssertEqual(
+            LiveSensorCollector.locationStatus(authorization: .restricted, accuracy: .reducedAccuracy),
+            .denied
+        )
+        XCTAssertEqual(
+            LiveSensorCollector.locationStatus(authorization: .notDetermined, accuracy: .fullAccuracy),
+            .notDetermined
+        )
     }
 }
 

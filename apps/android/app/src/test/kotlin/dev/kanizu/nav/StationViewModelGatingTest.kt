@@ -4,6 +4,7 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.sensors.SensorCollecting
 import dev.kanizu.nav.sensors.TripRecording
@@ -187,5 +188,64 @@ class StationViewModelGatingTest {
         controller.endNav()
         assertFalse("endNav must stop tripRecorder started by this controller", recorder.isRecording)
         assertEquals(1, recorder.stops)
+    }
+
+    @Test
+    fun build_gated_controller_gates_on_announce_to_installed_controller_only() {
+        val activeFlow = MutableStateFlow<StationController?>(null)
+        val sensors = RecordingSensors()
+        val recorder = RecordingTrips()
+        val prefs = MemoryPrefs(liveSensors = false, tripRecording = false)
+        val announcements = mutableListOf<Triple<String, String, AnnouncePriority>>()
+
+        fun cueSession(): FakeSession = FakeSession(
+            navStateOverrideJson = """
+                {"seq":1,"fence":{"package_generation":1,"overlay_revision":0},"mode":"live",
+                 "phase":{"kind":"guiding","maneuver":1,"stage":"act"},"confidence":"high",
+                 "banner":{"glyph":"turn_right","countdown_m":0,"approximate":false,"primary":{"text":"Turn right","lang":"en"},"tone":"route","anchors":[]},
+                 "hud":{"remaining_m":30.0,"remaining_s":24.0,"progress":0.5,"floor_changes_left":0,"strip":[],"strip_at":0.5},
+                 "cues":[
+                   {"cue_seq":1,"kind":"act","voice_level":"alerts","spoken":{"text":"Turn right now","lang":"en"},"timestamp_ms":1000}
+                 ],
+                 "step_index":1,"step_count":4,"progress_m":10.0,"locale":"en","voice":"full"}
+            """.trimIndent(),
+        )
+
+        fun create(session: FakeSession): StationController = StationViewModel.buildGatedController(
+            activeController = { activeFlow.value },
+            session = session,
+            requestRender = {},
+            prefs = prefs,
+            onSpeak = { _, _ -> },
+            onCancelSpeech = {},
+            onHaptic = {},
+            isHeadphonesConnected = { false },
+            isScreenReaderActive = { true },
+            onAnnounce = { text, lang, priority -> announcements += Triple(text, lang, priority) },
+            sensorCollector = sensors,
+            tripRecorder = recorder,
+        )
+
+        val installed = create(cueSession()).also {
+            it.map = FakeMap()
+            it.load(info, pois, Lang.En)
+        }
+        activeFlow.value = installed
+
+        val cafe = installed.state.value.pois.first { it.poiId == "poi-cafe" }
+        installed.directions(cafe)
+        installed.startNav()
+        assertEquals("installed controller must deliver onAnnounce", 1, announcements.size)
+        assertEquals("Turn right now", announcements[0].first)
+        assertEquals(AnnouncePriority.ASSERTIVE, announcements[0].third)
+
+        // Superseded/uninstalled controller must not leak announcements.
+        val superseded = create(cueSession()).also {
+            it.map = FakeMap()
+            it.load(info, pois, Lang.En)
+        }
+        superseded.directions(cafe)
+        superseded.startNav()
+        assertEquals("uninstalled controller must not invoke onAnnounce", 1, announcements.size)
     }
 }

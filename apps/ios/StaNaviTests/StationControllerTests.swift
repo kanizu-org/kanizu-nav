@@ -264,12 +264,14 @@ final class StationControllerTests: XCTestCase {
         let clearedAt = map.calls.lastIndex { $0.method == "map.clear_selection" } ?? -1
         XCTAssertGreaterThan(clearedAt, lastSelect, "the destination stays highlighted")
         XCTAssertFalse(map.calls.dropFirst(clearedAt + 1).contains { $0.method == "map.focus_poi" || $0.method == "map.pick" })
-        // Ending it from the sheet's back gesture does the same.
+        // Back in Navigating never ends the trip; only explicit End clears selection and exits.
         controller.selectPoi("poi-cafe")
         controller.directions(to: cafe)
         controller.startNav()
+        XCTAssertFalse(controller.back())
+        XCTAssertNotNil(controller.state.phase.navigation)
         let before = map.calls.count
-        XCTAssertTrue(controller.back())
+        controller.endNav()
         XCTAssertEqual(controller.state.phase, .browse)
         XCTAssertEqual(map.calls.dropFirst(before).first?.method, "map.clear_selection")
     }
@@ -1471,5 +1473,210 @@ final class StationControllerTests: XCTestCase {
         controller.locate()
         XCTAssertEqual(navigation?.following, true)
         XCTAssertEqual(navigation?.manualPeek, false)
+    }
+
+    func testShowDemoControlsDefaultsOffAndDemoWalkStillAdvances() throws {
+        let suiteName = "test.ux1.demo.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        let demoController = StationController(session: session, defaults: defs)
+        demoController.map = map
+        demoController.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .en
+        )
+
+        XCTAssertFalse(demoController.state.showDemoControls, "showDemoControls defaults OFF for clean production-look Demo Walk")
+        XCTAssertTrue(demoController.state.autoWalk)
+
+        demoController.directions(to: cafe)
+        demoController.startNav()
+        for _ in 0..<8 {
+            demoController.tick(0.25)
+        }
+        let moved = try XCTUnwrap(demoController.state.phase.navigation)
+        XCTAssertGreaterThan(moved.walk.progressM, 1.0, "Demo Walk advances smoothly while scrubber is hidden")
+
+        demoController.setShowDemoControls(true)
+        XCTAssertTrue(demoController.state.showDemoControls)
+        demoController.scrubDemoProgress(25.0)
+        XCTAssertEqual(try XCTUnwrap(demoController.state.phase.navigation).walk.progressM, 25.0, accuracy: 0.01)
+    }
+
+    func testEndNavShows5sUndoToastAndUndoRestoresActiveNavigation() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        for _ in 0..<10 {
+            controller.tick(0.25)
+        }
+        let progressBeforeEnd = try XCTUnwrap(navigation).walk.progressM
+        XCTAssertGreaterThan(progressBeforeEnd, 2.0)
+
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+        let toast = try XCTUnwrap(controller.state.toast)
+        XCTAssertEqual(toast.text, Str.routeEnded)
+        XCTAssertEqual(toast.actionLabel, Str.undo)
+        XCTAssertEqual(toast.action, .undoEndNav)
+        XCTAssertEqual(toast.durationMs, StationController.undoToastDurationMs)
+
+        controller.undoEndNav()
+        let restored = try XCTUnwrap(navigation)
+        XCTAssertEqual(restored.walk.progressM, progressBeforeEnd, accuracy: 0.01)
+        XCTAssertEqual(restored.destination, .place(cafe))
+        XCTAssertNil(controller.state.toast)
+
+        // Expiring the Undo toast discards the snapshot.
+        controller.endNav()
+        let expiredToast = try XCTUnwrap(controller.state.toast)
+        controller.consumeToast(expiredToast.id)
+        controller.undoEndNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testReducedAccuracyAndDeniedLocationSurfaceContextualFeedback() throws {
+        let suiteName = "test.ux1.loc.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        let locController = StationController(session: session, defaults: defs)
+        locController.map = map
+        locController.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .en
+        )
+
+        locController.setLiveSensorsEnabled(true)
+        locController.onLocationStatusChanged(.authorizedReducedAccuracy)
+        XCTAssertTrue(locController.state.liveSensorsEnabled)
+        let hintToast = try XCTUnwrap(locController.state.toast)
+        XCTAssertEqual(hintToast.text, Str.reducedAccuracyHint)
+        XCTAssertEqual(hintToast.actionLabel, Str.openSettings)
+        XCTAssertEqual(hintToast.action, .openSettings)
+
+        locController.consumeToast(hintToast.id)
+        locController.onLocationStatusChanged(.denied)
+        XCTAssertFalse(locController.state.liveSensorsEnabled, "denied permission reverts Live Sensors toggle OFF")
+        let deniedToast = try XCTUnwrap(locController.state.toast)
+        XCTAssertEqual(deniedToast.text, Str.sensorPermissionDenied)
+        XCTAssertEqual(deniedToast.actionLabel, Str.openSettings)
+        XCTAssertEqual(deniedToast.action, .openSettings)
+    }
+
+    func testScreenReaderActiveRoutesCuesToAnnouncementWithZeroTTS() throws {
+        var spokenCount = 0
+        var announcements: [(String, AnnouncePriority)] = []
+        let suiteName = "test.ux1.sr.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        let srController = StationController(
+            session: session,
+            defaults: defs,
+            onSpeak: { _, _ in spokenCount += 1 },
+            isScreenReaderActive: { true },
+            onAnnounce: { text, _, priority in announcements.append((text, priority)) }
+        )
+        srController.map = map
+        srController.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .en
+        )
+        session.navStateOverrideJSON = """
+        {"seq":1,"fence":{"package_generation":1,"overlay_revision":0},"mode":"live",
+         "phase":{"kind":"guiding","maneuver":1,"stage":"prepare"},"confidence":"high",
+         "banner":{"glyph":"turn_left","countdown_m":20,"approximate":false,"primary":{"text":"Turn left","lang":"en"},"tone":"route","anchors":[]},
+         "hud":{"remaining_m":50.0,"remaining_s":40.0,"progress":0.2,"floor_changes_left":0,"strip":[],"strip_at":0.2},
+         "cues":[
+           {"cue_seq":1,"kind":"prepare","voice_level":"full","spoken":{"text":"In 20 meters turn left","lang":"en"},"timestamp_ms":1000},
+           {"cue_seq":2,"kind":"act","haptic":"double","voice_level":"alerts","spoken":{"text":"Turn left now","lang":"en"},"timestamp_ms":1001}
+         ],
+         "step_index":1,"step_count":4,"progress_m":10.0,"locale":"en","voice":"full"}
+        """
+        srController.directions(to: cafe)
+        srController.startNav()
+
+        XCTAssertEqual(spokenCount, 0, "0 TTS calls when VoiceOver is running")
+        XCTAssertEqual(announcements.count, 2, "exactly 1 announcement per cue")
+        XCTAssertEqual(announcements[0].1, .polite)
+        XCTAssertEqual(announcements[1].1, .assertive)
+    }
+
+    func testUndoAfterShorterReplannedRouteRebasesProgressWithoutJumpOrEarlyArrival() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(50.0)
+        XCTAssertEqual(try XCTUnwrap(navigation).walk.progressM, 50.0, accuracy: 0.01)
+
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+
+        // Simulate session returning a shorter 35 m route on Undo (e.g. replanned from a closer origin).
+        session.guidanceOverrideJSON = """
+        {"cumulative_m":[0.0,35.0],
+         "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[35.0,0.0,0.0]}],
+         "steps":[
+          {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+          {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":35.0,"cumulative_m":35.0,"level_id":"level-1f"}],
+         "summary":{"distance_m":35.0,"duration_s":30.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":false}}
+        """
+
+        controller.undoEndNav()
+        let restored = try XCTUnwrap(navigation)
+        XCTAssertEqual(restored.walk.totalM, 35.0, accuracy: 0.01)
+        XCTAssertEqual(restored.walk.progressM, 0.0, accuracy: 0.01, "shorter replanned route must rebase progress to 0.0 instead of jumping to 50 m")
+        XCTAssertFalse(restored.arrived, "shorter replanned route must not falsely mark trip as arrived")
+    }
+
+    func testUndoAbortsCleanlyWhenReplanFailsAndStaysInBrowse() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        for _ in 0..<8 {
+            controller.tick(0.25)
+        }
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+
+        session.noRouteRefused = true
+        controller.undoEndNav()
+
+        XCTAssertEqual(controller.state.phase, .browse, "failed Undo re-plan must remain in browse instead of half-restoring navigation")
+        let toast = try XCTUnwrap(controller.state.toast)
+        XCTAssertEqual(toast.text, Str.noRouteGeneric)
+        XCTAssertNil(toast.action, "error toast must not keep Undo action")
+
+        // Subsequent Undo calls must be a no-op since snapshot was cleared.
+        session.noRouteRefused = false
+        controller.undoEndNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testUndoClearsPoiSelectionAndReplansFromResolvedOrigin() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(25.0)
+        XCTAssertEqual(controller.state.here?.xyz[1] ?? -1.0, 25.0, accuracy: 0.01)
+
+        controller.endNav()
+        controller.selectPoi(cafe.poiId)
+        if case .detail = controller.state.phase {
+            // expected
+        } else {
+            XCTFail("expected .detail after tapping POI during undo window")
+        }
+
+        let clearSelectionBefore = map.count("map.clear_selection")
+        controller.undoEndNav()
+
+        let restored = try XCTUnwrap(navigation)
+        XCTAssertGreaterThan(map.count("map.clear_selection"), clearSelectionBefore, "Undo must clear POI selection highlight on map")
+        let fromPayload = try XCTUnwrap(session.last("route.plan")?.object("from"))
+        XCTAssertEqual(fromPayload.double("x") ?? -1.0, 0.0, accuracy: 0.01, "Demo Walk Undo must re-plan from original resolved origin (0,0)")
+        XCTAssertEqual(fromPayload.double("y") ?? -1.0, 0.0, accuracy: 0.01, "Demo Walk Undo must re-plan from original resolved origin (0,0)")
+        XCTAssertEqual(restored.walk.progressM, 25.0, accuracy: 0.01)
     }
 }

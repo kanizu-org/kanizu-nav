@@ -1,4 +1,4 @@
-import { CueDispatcher, resolveEffectiveHaptic, resolveVoiceMode, voiceLocale } from '../src/state/cueDispatcher.ts';
+import { CueDispatcher, cueAnnouncePriority, resolveEffectiveHaptic, resolveVoiceMode, voiceLocale } from '../src/state/cueDispatcher.ts';
 import type { RustNavCue } from '../src/wasm/types.ts';
 import { strict as assert } from 'node:assert';
 
@@ -155,5 +155,64 @@ assert.equal(voiceLocale('fr'), 'fr');
   const r = d.dispatch([c1, c2, c3], 0, 'full');
   assert.equal(r.length, 2, 'only new cue_seqs should produce actions');
 }
+
+// --- Screen-reader mode: exactly 1 announcement per cue and 0 TTS calls ---
+{
+  const d = new CueDispatcher();
+  const urgentKinds = ['act', 'off_route', 'wrong_floor', 'wrong_way', 'wrong_stop', 'arrived', 'step_free_blocked'] as const;
+  const politeKinds = ['prepare', 'imminent', 'route_updated'] as const;
+
+  let seq = 100;
+  const cues = [
+    ...urgentKinds.map((kind) => makeCue(seq++, { kind, voice_level: 'alerts' })),
+    ...politeKinds.map((kind) => makeCue(seq++, { kind, voice_level: 'full' })),
+  ];
+
+  const actions = d.dispatch(cues, 0, 'full', false, true);
+  assert.equal(actions.length, cues.length, 'every cue should produce 1 action');
+
+  let ttsCalls = 0;
+  let announcements = 0;
+  for (let i = 0; i < actions.length; i++) {
+    const a = actions[i];
+    if (a.speak) ttsCalls++;
+    if (a.announce != null) announcements++;
+    const expected = i < urgentKinds.length ? 'assertive' : 'polite';
+    assert.equal(a.announce, expected, `cue kind ${cues[i].kind} should announce ${expected}`);
+  }
+  assert.equal(ttsCalls, 0, 'screen-reader mode must make 0 TTS calls');
+  assert.equal(announcements, cues.length, 'screen-reader mode must trigger exactly 1 announcement per cue');
+
+  // Re-dispatching same cues must trigger 0 additional announcements.
+  const dup = d.dispatch(cues, 0, 'full', false, true);
+  assert.equal(dup.length, 0);
+}
+
+// --- Muted voice stays silent even under screen-reader mode (no double-speaking when muted) ---
+{
+  const d = new CueDispatcher();
+  const r = d.dispatch([makeCue(200, { kind: 'act' })], 0, 'off', false, true);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, false);
+  assert.equal(r[0].announce, null);
+}
+
+// --- Standard (non-screen-reader) mode uses TTS only and never double-announces ---
+{
+  const d = new CueDispatcher();
+  const r = d.dispatch([makeCue(201, { kind: 'act' })], 0, 'full', false, false);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, true);
+  assert.equal(r[0].announce, null);
+}
+
+assert.equal(cueAnnouncePriority('act'), 'assertive');
+assert.equal(cueAnnouncePriority('off_route'), 'assertive');
+assert.equal(cueAnnouncePriority('wrong_floor'), 'assertive');
+assert.equal(cueAnnouncePriority('wrong_way'), 'assertive');
+assert.equal(cueAnnouncePriority('wrong_stop'), 'assertive');
+assert.equal(cueAnnouncePriority('arrived'), 'assertive');
+assert.equal(cueAnnouncePriority('prepare'), 'polite');
+assert.equal(cueAnnouncePriority('imminent'), 'polite');
 
 console.log('OK: all cue dispatcher tests passed');
