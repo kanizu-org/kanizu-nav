@@ -376,13 +376,18 @@ pub enum Haptic {
     Warning = 2,
     Success = 3,
     StepFreeBlocked = 4,
+    TurnLeft = 5,
+    TurnRight = 6,
+    OffRoute = 7,
+    WrongFloor = 8,
+    Arrival = 9,
 }
 
-impl_unit_enum_ser!(Haptic, ["tick", "double", "warning", "success", "step_free_blocked"]);
+impl_unit_enum_ser!(Haptic, ["tick", "double", "warning", "success", "step_free_blocked", "turn_left", "turn_right", "off_route", "wrong_floor", "arrival"]);
 
 impl Haptic {
     pub fn is_warning(self) -> bool {
-        matches!(self, Self::Warning | Self::StepFreeBlocked)
+        matches!(self, Self::Warning | Self::StepFreeBlocked | Self::OffRoute | Self::WrongFloor)
     }
 }
 

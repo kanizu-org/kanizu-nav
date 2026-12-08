@@ -109,6 +109,30 @@ struct MenuView: View {
                         Toggle(Str.prepareHaptics.get(lang), isOn: Binding(get: { state.prepareHaptics }, set: { controller?.setPrepareHaptics($0) }))
                             .tint(SnColor.brand)
                             .accessibilityIdentifier("menu.prepareHaptics")
+                        VStack(alignment: .leading, spacing: SnSpace.s2) {
+                            Text(Str.feelTurnPatterns.get(lang))
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.ink3)
+                            HStack(spacing: SnSpace.s2) {
+                                Button {
+                                    controller?.previewHaptic("turn_left")
+                                } label: {
+                                    Label(Str.testTurnLeft.get(lang), systemImage: "arrow.turn.up.left")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(SnButtonStyle(kind: .soft, small: true))
+                                .accessibilityIdentifier("menu.haptics.testLeft")
+                                Button {
+                                    controller?.previewHaptic("turn_right")
+                                } label: {
+                                    Label(Str.testTurnRight.get(lang), systemImage: "arrow.turn.up.right")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(SnButtonStyle(kind: .soft, small: true))
+                                .accessibilityIdentifier("menu.haptics.testRight")
+                            }
+                        }
+                        .padding(.vertical, SnSpace.s1)
                     }
                 } header: {
                     Text(Str.voiceGuidance.get(lang))

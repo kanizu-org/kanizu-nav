@@ -7,9 +7,18 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 
-/** Pure haptic synthesis plan so budget-motor ERM fallbacks and predefined effects are unit-testable on the JVM. */
+/** One primitive pulse inside an API 30+ [VibrationEffect.Composition]. */
+internal data class PrimitiveStep(
+    val primitiveId: Int,
+    val scale: Float = 1f,
+    val delayMs: Int = 0,
+)
+
+/** Pure haptic synthesis plan so primitive compositions, predefined effects, and budget-motor ERM fallbacks are unit-testable on the JVM. */
 internal sealed interface HapticPlan {
     data class Predefined(val effectId: Int) : HapticPlan
+    data class Composition(val steps: List<PrimitiveStep>) : HapticPlan
+    data class OneShot(val durationMs: Long, val amplitude: Int) : HapticPlan
     data class AmplitudeWaveform(val timings: LongArray, val amplitudes: IntArray) : HapticPlan
     data class TimingWaveform(val timings: LongArray) : HapticPlan
 }
@@ -29,8 +38,14 @@ class GuidanceHaptics(context: Context) {
         if (!enabled || fingerDown || hapticKind == null) return
         if (!vibrator.hasVibrator()) return
         val hasAmplitude = runCatching { vibrator.hasAmplitudeControl() }.getOrDefault(false)
+        val sdkInt = Build.VERSION.SDK_INT
         val predefinedSupported = if (hasAmplitude) {
             predefinedEffectIdFor(hapticKind)?.let { isPredefinedEffectSupported(it) } ?: false
+        } else {
+            false
+        }
+        val primitivesSupported = if (hasAmplitude && sdkInt >= Build.VERSION_CODES.R) {
+            requiredPrimitivesFor(hapticKind, sdkInt)?.let { arePrimitivesSupported(it) } ?: false
         } else {
             false
         }
@@ -38,9 +53,11 @@ class GuidanceHaptics(context: Context) {
             hapticKind = hapticKind,
             hasAmplitudeControl = hasAmplitude,
             predefinedSupported = predefinedSupported,
+            primitivesSupported = primitivesSupported,
+            sdkInt = sdkInt,
         ) ?: return
         val effect = runCatching { buildEffect(plan) }.getOrElse {
-            // If an OEM rejects a predefined effect, fall back to ERM-safe timing-only pulses (>= 50 ms).
+            // If an OEM rejects a composition or predefined effect, fall back to ERM-safe timing-only pulses (>= 50 ms).
             val fallback = ermFallbackTimings(hapticKind) ?: return
             VibrationEffect.createWaveform(fallback, -1)
         }
@@ -66,6 +83,15 @@ class GuidanceHaptics(context: Context) {
         return true
     }
 
+    private fun arePrimitivesSupported(primitives: IntArray): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return runCatching {
+                vibrator.areAllPrimitivesSupported(*primitives)
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
     companion object {
         /** Minimum active pulse duration (ms) so budget ERM motors always spin up perceptibly. */
         const val MIN_ERM_PULSE_MS = 50L
@@ -77,10 +103,32 @@ class GuidanceHaptics(context: Context) {
             else -> null
         }
 
+        internal fun requiredPrimitivesFor(
+            hapticKind: String,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ): IntArray? {
+            if (sdkInt < Build.VERSION_CODES.R) return null
+            return when (hapticKind) {
+                "turn_right", "turn_left" -> intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK)
+                "arrival" -> intArrayOf(
+                    VibrationEffect.Composition.PRIMITIVE_TICK,
+                    VibrationEffect.Composition.PRIMITIVE_CLICK,
+                )
+                "wrong_floor" -> if (sdkInt >= Build.VERSION_CODES.S) {
+                    intArrayOf(VibrationEffect.Composition.PRIMITIVE_THUD)
+                } else {
+                    null
+                }
+                else -> null
+            }
+        }
+
         internal fun planEffect(
             hapticKind: String,
             hasAmplitudeControl: Boolean,
             predefinedSupported: Boolean = hasAmplitudeControl,
+            primitivesSupported: Boolean = false,
+            sdkInt: Int = Build.VERSION_CODES.R,
         ): HapticPlan? {
             if (!hasAmplitudeControl) {
                 return ermFallbackTimings(hapticKind)?.let { HapticPlan.TimingWaveform(it) }
@@ -90,6 +138,62 @@ class GuidanceHaptics(context: Context) {
                     val effectId = predefinedEffectIdFor(hapticKind)!!
                     if (predefinedSupported) {
                         HapticPlan.Predefined(effectId)
+                    } else {
+                        HapticPlan.TimingWaveform(ermFallbackTimings(hapticKind)!!)
+                    }
+                }
+                "turn_right" -> {
+                    // Three crisp even taps (0 ms, +120 ms, +120 ms).
+                    if (sdkInt >= Build.VERSION_CODES.R && primitivesSupported) {
+                        HapticPlan.Composition(
+                            listOf(
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 0),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 120),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 120),
+                            ),
+                        )
+                    } else {
+                        HapticPlan.TimingWaveform(ermFallbackTimings(hapticKind)!!)
+                    }
+                }
+                "turn_left" -> {
+                    // Two paired double-taps (CLICK + 70 ms + CLICK, 180 ms pause, CLICK + 70 ms + CLICK).
+                    if (sdkInt >= Build.VERSION_CODES.R && primitivesSupported) {
+                        HapticPlan.Composition(
+                            listOf(
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 0),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 70),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 180),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 70),
+                            ),
+                        )
+                    } else {
+                        HapticPlan.TimingWaveform(ermFallbackTimings(hapticKind)!!)
+                    }
+                }
+                "off_route" -> HapticPlan.OneShot(durationMs = 350L, amplitude = 220)
+                "wrong_floor" -> {
+                    // Two descending heavy thuds on API 31+; ERM-safe timing fallback otherwise.
+                    if (sdkInt >= Build.VERSION_CODES.S && primitivesSupported) {
+                        HapticPlan.Composition(
+                            listOf(
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_THUD, scale = 1.0f, delayMs = 0),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_THUD, scale = 0.65f, delayMs = 160),
+                            ),
+                        )
+                    } else {
+                        HapticPlan.TimingWaveform(ermFallbackTimings(hapticKind)!!)
+                    }
+                }
+                "arrival" -> {
+                    // Celebratory rising tick -> click pulse.
+                    if (sdkInt >= Build.VERSION_CODES.R && primitivesSupported) {
+                        HapticPlan.Composition(
+                            listOf(
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_TICK, scale = 0.75f, delayMs = 0),
+                                PrimitiveStep(VibrationEffect.Composition.PRIMITIVE_CLICK, scale = 1.0f, delayMs = 110),
+                            ),
+                        )
                     } else {
                         HapticPlan.TimingWaveform(ermFallbackTimings(hapticKind)!!)
                     }
@@ -111,18 +215,35 @@ class GuidanceHaptics(context: Context) {
             "tick" -> longArrayOf(0, 60)
             "double" -> longArrayOf(0, 60, 80, 60)
             "success" -> longArrayOf(0, 120)
+            "turn_right" -> longArrayOf(0, 60, 100, 60, 100, 60)
+            "turn_left" -> longArrayOf(0, 55, 65, 55, 180, 55, 65, 55)
+            "off_route" -> longArrayOf(0, 350)
+            "wrong_floor" -> longArrayOf(0, 140, 100, 80)
+            "arrival" -> longArrayOf(0, 60, 80, 140)
             "warning" -> longArrayOf(0, 100, 70, 100, 70, 100)
             "step_free_blocked" -> longArrayOf(0, 150, 100, 150, 100, 200)
             else -> null
         }
 
         internal fun vibrationUsageFor(hapticKind: String): Int = when (hapticKind) {
-            "warning", "step_free_blocked" -> VibrationAttributes.USAGE_ALARM
+            "warning", "step_free_blocked", "off_route", "wrong_floor" -> VibrationAttributes.USAGE_ALARM
             else -> VibrationAttributes.USAGE_COMMUNICATION_REQUEST
         }
 
         private fun buildEffect(plan: HapticPlan): VibrationEffect = when (plan) {
             is HapticPlan.Predefined -> VibrationEffect.createPredefined(plan.effectId)
+            is HapticPlan.Composition -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val composition = VibrationEffect.startComposition()
+                    for (step in plan.steps) {
+                        composition.addPrimitive(step.primitiveId, step.scale, step.delayMs)
+                    }
+                    composition.compose()
+                } else {
+                    error("VibrationEffect.Composition requires API 30+")
+                }
+            }
+            is HapticPlan.OneShot -> VibrationEffect.createOneShot(plan.durationMs, plan.amplitude)
             is HapticPlan.AmplitudeWaveform -> VibrationEffect.createWaveform(plan.timings, plan.amplitudes, -1)
             is HapticPlan.TimingWaveform -> VibrationEffect.createWaveform(plan.timings, -1)
         }

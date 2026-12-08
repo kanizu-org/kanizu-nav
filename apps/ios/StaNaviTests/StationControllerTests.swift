@@ -1293,6 +1293,17 @@ final class StationControllerTests: XCTestCase {
         wired.setNavOptions(profile: .stepFree)
         XCTAssertTrue(haptics.contains("step_free_blocked"))
 
+        // Settings "Feel turn patterns" preview fires directional haptics only while haptics are enabled.
+        haptics.removeAll()
+        wired.setHapticsEnabled(true)
+        wired.previewHaptic("turn_left")
+        wired.previewHaptic("turn_right")
+        XCTAssertEqual(haptics, ["turn_left", "turn_right"])
+        wired.setHapticsEnabled(false)
+        wired.previewHaptic("turn_left")
+        XCTAssertEqual(haptics, ["turn_left", "turn_right"])
+        wired.setHapticsEnabled(true)
+
         // Ending navigation resets dispatcher and cancels speech.
         let cancelsBeforeEnd = cancels
         wired.endNav()

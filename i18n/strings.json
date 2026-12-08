@@ -3616,6 +3616,33 @@
       "ko": "사전 알림 햅틱",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "feelTurnPatterns": {
+      "targets": ["android", "ios"],
+      "ja": "曲がる振動を試す",
+      "en": "Feel turn patterns",
+      "zh-Hant": "體驗轉彎震動",
+      "zh-Hans": "体验转弯震动",
+      "ko": "방향 진동 체험",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "testTurnLeft": {
+      "targets": ["android", "ios"],
+      "ja": "左折",
+      "en": "Left",
+      "zh-Hant": "左轉",
+      "zh-Hans": "左转",
+      "ko": "좌회전",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "testTurnRight": {
+      "targets": ["android", "ios"],
+      "ja": "右折",
+      "en": "Right",
+      "zh-Hant": "右轉",
+      "zh-Hans": "右转",
+      "ko": "우회전",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "arrivedOnFloor": {
       "targets": ["web", "android", "ios"],
       "params": [{ "name": "floor", "type": "string" }],
