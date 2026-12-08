@@ -3,6 +3,7 @@ package dev.kanizu.nav
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -14,7 +15,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.swipe
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -105,11 +106,16 @@ class HardwareFeatureSuiteTest {
         rule.waitUntil(timeoutMillis = 10_000L) {
             rule.onAllNodesWithTag("about.appVersion").fetchSemanticsNodes().isNotEmpty()
         }
-        // Expand the ModalBottomSheet to full height so scrolled items near the bottom are always on-screen.
-        runCatching {
-            rule.onNodeWithText(Str.appName.get(lang)).performTouchInput { swipeUp() }
-            rule.waitForIdle()
+        // Explicitly drag the ModalBottomSheet header far upward in window coordinates so Material 3
+        // settles to Expanded (rather than snapping back to PartiallyExpanded and clipping lower rows).
+        rule.onNodeWithText(Str.appName.get(lang)).performTouchInput {
+            swipe(
+                start = center,
+                end = Offset(centerX, centerY - 1200f),
+                durationMillis = 150L,
+            )
         }
+        rule.waitForIdle()
     }
 
     private fun closeMenu(controller: dev.kanizu.nav.state.StationController) {
@@ -125,7 +131,7 @@ class HardwareFeatureSuiteTest {
     @Test
     fun pr_o1_gpu_lifecycle_dpr_cap_idle_unchanged_skip_and_recreate() {
         launchMain().use { scenario ->
-            val (vm, _) = HardwareTestSupport.waitForStationReady(rule, { currentActivity(scenario) })
+            val (vm, controller) = HardwareTestSupport.waitForStationReady(rule, { currentActivity(scenario) })
             assertNull("initial GPU load must have 0 fatal errors", vm.error.value)
             val firstFrame = requireNotNull(vm.mapHost.frames.value)
             assertTrue(
@@ -177,25 +183,42 @@ class HardwareFeatureSuiteTest {
             assertEquals("idle pacing must remain PACING_IDLE", MapFrame.PACING_IDLE, afterIdle?.pacing)
             assertEquals("idle frame state must not churn continuously", settledFrame?.surfaceStatus, afterIdle?.surfaceStatus)
 
-            // Activity pause -> resume recovery.
+            // Activity pause -> resume recovery: toggle 2D/3D after resume to prove fresh post-resume rendering
+            // (not merely observing stale pre-pause `frames.value`).
+            val modeBeforePause = vm.mapHost.frames.value?.viewMode ?: MapFrame.VIEW_PLAN_2D
+            val toggledAfterResume = modeBeforePause != MapFrame.VIEW_OBLIQUE_3D
+            val expectedResumeMode = if (toggledAfterResume) MapFrame.VIEW_OBLIQUE_3D else MapFrame.VIEW_PLAN_2D
             scenario.moveToState(Lifecycle.State.STARTED)
             scenario.moveToState(Lifecycle.State.RESUMED)
-            vm.mapHost.requestRender()
-            HardwareTestSupport.waitUntilCondition(description = "wgpu renders after pause->resume") {
+            instrumentation.runOnMainSync { controller.setMapMode(toggledAfterResume) }
+            rule.waitUntil(timeoutMillis = 10_000L) {
+                val f = vm.mapHost.frames.value
                 vm.error.value == null &&
-                    vm.mapHost.frames.value != null &&
-                    vm.mapHost.frames.value?.surfaceStatus != MapFrame.SURFACE_LOST
+                    f != null &&
+                    f.viewMode == expectedResumeMode &&
+                    f.surfaceStatus != MapFrame.SURFACE_LOST
             }
 
-            // Full Activity recreate() recovery (surface destroy + new ANativeWindow attach).
+            // Full Activity recreate() recovery (surface destroy + new ANativeWindow attach):
+            // verify a fresh MapSurfaceView instance AND a freshly rendered mode change.
             scenario.recreate()
-            val (vmAfterRecreate, _) = HardwareTestSupport.waitForStationReady(rule, { currentActivity(scenario) })
+            val (vmAfterRecreate, ctrlAfterRecreate) = HardwareTestSupport.waitForStationReady(rule, { currentActivity(scenario) })
             assertNull("recreate() must recover with 0 GPU errors", vmAfterRecreate.error.value)
-            val recreatedFrame = requireNotNull(vmAfterRecreate.mapHost.frames.value)
-            assertTrue(
-                "recreated surface must render cleanly (status=${recreatedFrame.surfaceStatus})",
-                recreatedFrame.surfaceStatus != MapFrame.SURFACE_LOST,
-            )
+            val recreatedSurface = requireNotNull(HardwareTestSupport.findMapSurfaceView(currentActivity(scenario))) {
+                "recreated MainActivity must attach a fresh MapSurfaceView"
+            }
+            assertTrue("recreate() must create a fresh MapSurfaceView instance", recreatedSurface !== surfaceView)
+            val modeAfterRecreate = vmAfterRecreate.mapHost.frames.value?.viewMode ?: MapFrame.VIEW_PLAN_2D
+            val toggleAfterRecreate = modeAfterRecreate != MapFrame.VIEW_OBLIQUE_3D
+            val expectedRecreateMode = if (toggleAfterRecreate) MapFrame.VIEW_OBLIQUE_3D else MapFrame.VIEW_PLAN_2D
+            instrumentation.runOnMainSync { ctrlAfterRecreate.setMapMode(toggleAfterRecreate) }
+            rule.waitUntil(timeoutMillis = 10_000L) {
+                val f = vmAfterRecreate.mapHost.frames.value
+                vmAfterRecreate.error.value == null &&
+                    f != null &&
+                    f.viewMode == expectedRecreateMode &&
+                    f.surfaceStatus != MapFrame.SURFACE_LOST
+            }
         }
     }
 
@@ -400,20 +423,35 @@ class HardwareFeatureSuiteTest {
             rule.onNodeWithTag("nav.demo.controls").assertIsDisplayed()
             rule.onNodeWithTag("nav.demo.scrubber").assertIsDisplayed()
 
-            // Non-destructive Back during Active Nav: open Options, Back closes Options,
-            // next Back never destroys Active Nav.
+            // Non-destructive Back during Active Nav: tapping `nav.hud.options` opens options AND expands
+            // `StationSheet`, so Back #1 lowers the sheet, Back #2 closes `optionsOpen`, and Back #3
+            // keeps Active Nav alive without finishing the Activity.
             rule.onNodeWithTag("nav.hud.options").performClick()
             rule.waitUntil(timeoutMillis = 5_000L) {
                 (controller.state.value.phase as? Phase.Navigating)?.optionsOpen == true
             }
+            // Back #1: lowers expanded StationSheet.
             instrumentation.runOnMainSync {
                 currentActivity(scenario).onBackPressedDispatcher.onBackPressed()
+            }
+            rule.waitForIdle()
+            // Back #2: closes nav options panel if still open after sheet lower.
+            if ((controller.state.value.phase as? Phase.Navigating)?.optionsOpen == true) {
+                instrumentation.runOnMainSync {
+                    currentActivity(scenario).onBackPressedDispatcher.onBackPressed()
+                }
             }
             rule.waitUntil(timeoutMillis = 5_000L) {
                 val p = controller.state.value.phase as? Phase.Navigating
                 p != null && !p.optionsOpen
             }
+            // Back #3: must be non-destructive (never ends navigation or finishes Activity).
+            instrumentation.runOnMainSync {
+                currentActivity(scenario).onBackPressedDispatcher.onBackPressed()
+            }
+            rule.waitForIdle()
             assertTrue("non-destructive Back must keep Active Nav alive", controller.state.value.phase is Phase.Navigating)
+            assertFalse("non-destructive Back during Active Nav must not finish MainActivity", currentActivity(scenario).isFinishing)
 
             // Explicit End clears keepScreenOn and shows 5 s Undo toast; tapping Undo restores Active Nav!
             rule.onNodeWithTag("nav.hud.end").performClick()
@@ -501,8 +539,8 @@ class HardwareFeatureSuiteTest {
             instrumentation.runOnMainSync { collector.stop() }
         }
 
-        // Launch MainActivity with `knznav://` anchor deep-link Intent and test `stanavi://` onNewIntent.
-        val knzIntent = Intent(Intent.ACTION_VIEW, Uri.parse("knznav://anchor/node:100")).apply {
+        // Launch MainActivity with valid `knznav://anchor?node=...` deep-link Intent (matching URI_PREFIXES).
+        val knzIntent = Intent(Intent.ACTION_VIEW, Uri.parse("knznav://anchor?node=100")).apply {
             setClass(context, MainActivity::class.java)
         }
         ActivityScenario.launch<MainActivity>(knzIntent).use { scenario ->
@@ -510,12 +548,27 @@ class HardwareFeatureSuiteTest {
             assertNull("knznav:// deep-link launch must have 0 fatal errors", vm.error.value)
             assertFalse("Activity must stay open after knznav:// deep-link", currentActivity(scenario).isFinishing)
 
-            // Exercise `stanavi://` anchor URI cleanly while active.
+            // Resolve a real node/POI from the loaded station through both `knznav://` and `stanavi://`
+            // anchor URIs and verify Tier 0 anchor localization (`tier == "anchor"`).
+            val targetPoi = controller.state.value.pois.firstOrNull { !it.hidden && it.nodeId != null }
+                ?: controller.state.value.pois.first { !it.hidden }
+            val queryPart = targetPoi.nodeId?.let { "node=$it" } ?: "poi=${Uri.encode(targetPoi.poiId)}"
             instrumentation.runOnMainSync {
-                vm.handleIncomingAnchorUrl("stanavi://anchor/node:100")
+                vm.handleIncomingAnchorUrl("knznav://anchor?$queryPart")
             }
-            rule.waitForIdle()
+            rule.waitUntil(timeoutMillis = 5_000L) {
+                controller.state.value.here?.tier == "anchor"
+            }
+            assertEquals("anchor", controller.state.value.here?.tier)
+
+            instrumentation.runOnMainSync {
+                vm.handleIncomingAnchorUrl("stanavi://anchor?$queryPart")
+            }
+            rule.waitUntil(timeoutMillis = 5_000L) {
+                controller.state.value.here?.tier == "anchor"
+            }
             assertNull("stanavi:// deep-link must have 0 fatal errors", vm.error.value)
+            assertEquals("anchor", controller.state.value.here?.tier)
 
             // Exercise ManualPeek floor selection during Active Nav and return to active floor.
             val floors = controller.state.value.station?.floors.orEmpty()
@@ -524,6 +577,8 @@ class HardwareFeatureSuiteTest {
             instrumentation.runOnMainSync {
                 controller.directions(dest)
                 controller.startNav()
+                // Pause Demo Walk so short routes cannot auto-arrive before verifying ManualPeek.
+                controller.setPlaying(false)
             }
             rule.waitUntil(timeoutMillis = 10_000L) {
                 controller.state.value.phase is Phase.Navigating

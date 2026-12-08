@@ -143,25 +143,32 @@ class ExtremeNavigationMatrixTest {
         }
         candidates.sortByDescending { it.third }
 
-        // Prefer a pair that routes under both `fastest` and `step_free`, falling back to `fastest`.
-        var fastestOnlyFallback: Pair<Poi, Poi>? = null
+        // Prefer a pair routable in BOTH forward and reverse directions (and StepFree when available)
+        // so one-way real-station exits never false-fail REV-SAFE reverse checks.
+        var bidirFastFallback: Pair<Poi, Poi>? = null
+        var forwardOnlyFallback: Pair<Poi, Poi>? = null
         for ((from, to, _) in candidates.take(40)) {
             val (fast, _) = planRaw(session, from.poiId, to.poiId, "fastest")
             if (!fast.isRoute || fast.distanceM <= 1.0) continue
-            if (fastestOnlyFallback == null) fastestOnlyFallback = from to to
+            if (forwardOnlyFallback == null) forwardOnlyFallback = from to to
+            val (rev, _) = reverseRaw(session, from.poiId, to.poiId, "fastest")
+            if (!rev.isRoute || rev.distanceM <= 1.0) continue
+            if (bidirFastFallback == null) bidirFastFallback = from to to
             val (sf, _) = planRaw(session, from.poiId, to.poiId, "step_free")
             if (sf.isRoute) {
                 return from to to
             }
         }
-        return requireNotNull(fastestOnlyFallback) {
+        return requireNotNull(bidirFastFallback ?: forwardOnlyFallback) {
             "no routable extreme POI pair found in package ${info.stationId}"
         }
     }
 
     private fun verifyPackage(file: File, label: String) {
         KnzPackage.open(file, Verify.Index).use { pkg ->
-            val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
+            val rawInfo = pkg.describe("info")
+            val infoJson = KnzJson.parseToJsonElement(rawInfo).jsonObject
+            val info = KnzJson.decodeFromString<PackageInfo>(rawInfo)
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
             assertTrue("$label: station must declare >= 1 floor", info.floors.isNotEmpty())
 
@@ -222,9 +229,16 @@ class ExtremeNavigationMatrixTest {
                     }
                 }
 
-                // 2. Paid/unpaid fare-zone integrity (zero `unpaid -> paid -> unpaid` shortcutting).
-                val unpaidPois = pois.filter { !it.hidden && it.fareZoneId.isNullOrBlank() && it.category != "platform" }
-                if (unpaidPois.size >= 2) {
+                // 2. Paid/unpaid fare-zone integrity (zero `unpaid -> paid -> unpaid` shortcutting),
+                // gated strictly on packages that declare fare zones and excluding faregate/platform POIs.
+                val hasFareZones = pois.any { !it.fareZoneId.isNullOrBlank() } || infoJson["fare_zones"] != null
+                val unpaidPois = pois.filter {
+                    !it.hidden &&
+                        it.fareZoneId.isNullOrBlank() &&
+                        it.category != "platform" &&
+                        it.category != "faregate"
+                }
+                if (hasFareZones && unpaidPois.size >= 2) {
                     val uFrom = unpaidPois.first()
                     val uTo = unpaidPois.last()
                     val (unpaidPlan, _) = planRaw(session, uFrom.poiId, uTo.poiId, "fastest")

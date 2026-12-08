@@ -40,6 +40,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterOutputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.TreeMap
@@ -454,13 +456,31 @@ internal object HardwareTestSupport {
             ).toString().encodeToByteArray()
             entriesData["manifest.json"] = ZipEntry.DEFLATED to patchedManifest
 
-            ZipOutputStream(FileOutputStream(outFile)).use { zos ->
-                // Write manifest first, then all remaining members preserving STORED compression for GLBs.
+            val countingOut = CountingOutputStream(FileOutputStream(outFile))
+            ZipOutputStream(countingOut).use { zos ->
+                // Write manifest first, then all remaining members preserving 64-byte aligned STORED entries
+                // (required by knznav v1.2 zero-copy mmap loader).
                 val orderedKeys = listOf("manifest.json") + entriesData.keys.filter { it != "manifest.json" }
                 for (name in orderedKeys) {
                     val (method, bytes) = entriesData[name] ?: continue
                     val entry = ZipEntry(name).apply {
                         if (method == ZipEntry.STORED) {
+                            zos.flush()
+                            val nameUtf8 = name.encodeToByteArray()
+                            val unpadded = countingOut.written + 30L + nameUtf8.size.toLong()
+                            val rem = ((64L - (unpadded % 64L)) % 64L).toInt()
+                            // Use 0 or a spec-compliant >= 4-byte ZIP extra TLV block (0x4B5A) so
+                            // ZipEntry.setExtra never trips on 1..3-byte stubs on any Android version.
+                            val pad = if (rem in 1..3) rem + 64 else rem
+                            if (pad > 0) {
+                                val extraBuf = ByteArray(pad)
+                                val dataLen = pad - 4
+                                extraBuf[0] = 0x5A.toByte()
+                                extraBuf[1] = 0x4B.toByte()
+                                extraBuf[2] = (dataLen and 0xFF).toByte()
+                                extraBuf[3] = ((dataLen ushr 8) and 0xFF).toByte()
+                                extra = extraBuf
+                            }
                             this.method = ZipEntry.STORED
                             size = bytes.size.toLong()
                             compressedSize = bytes.size.toLong()
@@ -471,6 +491,12 @@ internal object HardwareTestSupport {
                         }
                     }
                     zos.putNextEntry(entry)
+                    if (method == ZipEntry.STORED) {
+                        zos.flush()
+                        check(countingOut.written % 64L == 0L) {
+                            "STORED entry $name misaligned at offset ${countingOut.written}"
+                        }
+                    }
                     zos.write(bytes)
                     zos.closeEntry()
                 }
@@ -478,6 +504,21 @@ internal object HardwareTestSupport {
             return outFile
         } finally {
             src.delete()
+        }
+    }
+
+    private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+        var written: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            out.write(b)
+            written += 1L
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            written += len.toLong()
         }
     }
 

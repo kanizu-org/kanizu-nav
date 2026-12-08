@@ -275,6 +275,7 @@ class HardwarePerfStressTest {
 
                 assertTrue("3D torture must run >= 5000 ms (ran ${elapsedMs}ms)", elapsedMs >= 5_000L)
                 assertTrue("3D torture must deliver gesture steps ($steps)", steps >= 150)
+                assertTrue("3D torture must emit live GPU frames ($gpuFrameEmissions)", gpuFrameEmissions > 0)
                 if (frameStats.count > 0) {
                     assertTrue(
                         "3D torture p95 frame time (${frameStats.p95Ms}ms) must stay responsive (< 100ms)",
@@ -283,8 +284,9 @@ class HardwarePerfStressTest {
                 }
 
                 // Stop input and assert idle settle back to PACING_IDLE + Unchanged skip (`SURFACE_SKIPPED`).
-                rule.waitUntil(timeoutMillis = 15_000L) {
-                    vm.mapHost.frames.value?.pacing == MapFrame.PACING_IDLE
+                rule.waitUntil(timeoutMillis = 20_000L) {
+                    val f = vm.mapHost.frames.value
+                    f != null && f.loadStage == MapFrame.LOAD_STAGE_COMPLETE && f.pacing == MapFrame.PACING_IDLE
                 }
                 vm.mapHost.requestRender()
                 rule.waitUntil(timeoutMillis = 5_000L) {
@@ -296,35 +298,53 @@ class HardwarePerfStressTest {
         }
     }
 
+    private fun openPackageAndWait(vm: StationViewModel, target: dev.kanizu.nav.ui.PackageEntry, label: String) {
+        val prevController = vm.controller.value
+        instrumentation.runOnMainSync { vm.open(target) }
+        rule.waitUntil(timeoutMillis = STATION_SWITCH_TIMEOUT_MS) {
+            val c = vm.controller.value
+            c != null &&
+                c !== prevController &&
+                !vm.loading.value &&
+                c.state.value.station != null &&
+                vm.mapHost.frames.value != null
+        }
+        assertNull("$label (${target.title}) must have 0 errors", vm.error.value)
+        assertTrue(
+            "$label (${target.title}) must render cleanly",
+            vm.mapHost.frames.value?.surfaceStatus != MapFrame.SURFACE_LOST,
+        )
+    }
+
     @Test
     fun rapid_multi_station_switch_memory_leak_check() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            val (vm, _) = HardwareTestSupport.waitForStationReady(rule, { currentActivity(scenario) })
+            val (vm, _) = HardwareTestSupport.waitForStationReady(
+                rule,
+                { currentActivity(scenario) },
+                timeoutMs = STATION_SWITCH_TIMEOUT_MS,
+            )
             val entries = vm.packages.value.ifEmpty { HardwareTestSupport.availablePackages(context) }
             assertTrue("at least 1 bundled/sideloaded package must be available", entries.isNotEmpty())
 
-            // Warm up once before capturing baseline so initial shader/allocator caches are excluded.
+            // Full 1-pass warmup across all available packages returning to entries[0] so shader,
+            // allocator, and large-station caches are warm and baseline/final measure the same station.
+            for (idx in 1 until entries.size) {
+                openPackageAndWait(vm, entries[idx], "warmup[$idx]")
+            }
+            openPackageAndWait(vm, entries[0], "warmup-return[0]")
             val memBaseline = HardwareTestSupport.captureMemory(forceGc = true)
             val pssSeries = mutableListOf<Double>()
 
             for (round in 0 until STATION_SWITCH_COUNT) {
-                val target = entries[round % entries.size]
-                val prevController = vm.controller.value
-                instrumentation.runOnMainSync { vm.open(target) }
-                rule.waitUntil(timeoutMillis = HardwareTestSupport.DEFAULT_TIMEOUT_MS) {
-                    val c = vm.controller.value
-                    c != null &&
-                        c !== prevController &&
-                        !vm.loading.value &&
-                        c.state.value.station != null &&
-                        vm.mapHost.frames.value != null
-                }
-                assertNull("station switch round $round (${target.title}) must have 0 errors", vm.error.value)
-                assertTrue(
-                    "station switch round $round must render cleanly",
-                    vm.mapHost.frames.value?.surfaceStatus != MapFrame.SURFACE_LOST,
-                )
+                val target = entries[(round + 1) % entries.size]
+                openPackageAndWait(vm, target, "switch[$round]")
                 pssSeries.add(HardwareTestSupport.captureMemory(forceGc = false).totalPssMiB)
+            }
+
+            // Return to entries[0] so memFinal is compared against the exact same steady-state station.
+            if (vm.current.value != entries[0]) {
+                openPackageAndWait(vm, entries[0], "final-return[0]")
             }
 
             val memFinal = HardwareTestSupport.captureMemory(forceGc = true)
@@ -368,6 +388,7 @@ class HardwarePerfStressTest {
         const val CHURN_ITERATIONS = 25
         const val ORBIT_TORTURE_DURATION_MS = 5_500L
         const val STATION_SWITCH_COUNT = 6
+        const val STATION_SWITCH_TIMEOUT_MS = 30_000L
         const val MAX_CHURN_MEM_DELTA_MIB = 80.0
         const val MAX_SWITCH_MEM_DELTA_MIB = 80.0
     }

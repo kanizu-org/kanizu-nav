@@ -252,26 +252,37 @@ class WeakSignalResilienceTest {
                         prevHeading = h
                     }
 
-                    // Return to normal earth magnetic field (~45 uT) for 5 consecutive readings
-                    // turning smoothly toward 135° (yaw_rel_deg += 45°), verifying smooth recovery.
-                    var recoveredHeading = prevHeading
-                    for (k in 1..5) {
-                        tMs += 600L
-                        val targetYaw = 4.0 + k * 8.0
-                        val targetMag = 94.0 + k * 8.0
+                    // Return to normal earth magnetic field (~45 uT) while holding gyro `yaw_rel_deg`
+                    // FIXED at 4.0° and introducing a +35° magnetometer discrepancy (`targetMag`).
+                    // Steps 1..2 remain vetoed; once 3+ clean samples clear MAG-VETO (and >= 5 s
+                    // LOCKED_MAG_INTERVAL_MS elapses), the magnetometer Kalman update MUST pull heading
+                    // toward `targetMag` despite zero gyro rotation — proving genuine un-latch!
+                    val heldHeading = prevHeading
+                    val targetMag = (heldHeading + 35.0) % 360.0
+                    val initialGap = angularDiffDeg(heldHeading, targetMag)
+                    var recoveredHeading = heldHeading
+                    for (k in 1..6) {
+                        tMs += 2_000L
                         val res = KnzJson.decodeFromString<PositionResult>(
                             session.call(
                                 "position.sensors",
-                                """{"steps":[{"timestamp_ms":$tMs,"step_length_m":0.7,"heading_deg":$targetMag,"heading_accuracy_deg":15.0,"yaw_rel_deg":$targetYaw,"mag_field_ut":45.0}]}""",
+                                """{"steps":[{"timestamp_ms":$tMs,"step_length_m":0.7,"heading_deg":$targetMag,"heading_accuracy_deg":10.0,"yaw_rel_deg":4.0,"mag_field_ut":45.0}]}""",
                             ),
                         )
                         val h = requireNotNull(res.estimate?.headingDeg)
                         assertTrue("heading recovery step $k must stay finite", h.isFinite())
+                        if (k <= 2) {
+                            assertTrue(
+                                "step $k (< 3 clean samples) must stay vetoed without jumping toward targetMag (h=$h, held=$heldHeading)",
+                                angularDiffDeg(h, heldHeading) < 3.0,
+                            )
+                        }
                         recoveredHeading = h
                     }
+                    val finalGap = angularDiffDeg(recoveredHeading, targetMag)
                     assertTrue(
-                        "after 3+ clean 45 uT readings, heading ($recoveredHeading) must converge smoothly toward ~134 deg",
-                        angularDiffDeg(recoveredHeading, 134.0) < 35.0,
+                        "after 3+ clean 45 uT readings, MAG-VETO must un-latch and magnetometer must pull heading toward $targetMag (held=$heldHeading, recovered=$recoveredHeading, initialGap=$initialGap, finalGap=$finalGap)",
+                        finalGap < initialGap - 3.0,
                     )
                 }
             }
