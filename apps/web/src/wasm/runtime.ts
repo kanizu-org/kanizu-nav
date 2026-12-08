@@ -112,6 +112,7 @@ import {
   type RustPipParams,
   type RustPipResponse,
   type RustPositionResponse,
+  type RustRouteFloor,
   type RustRouteOutcome,
   type RustSearchResponse,
   type RustVoiceMode,
@@ -1415,6 +1416,26 @@ class KnzWebRuntime {
       paid,
       timestamp_ms: Math.round(nowMs),
     });
+  }
+
+  public scanAnchor(
+    input: string | { payload?: string; code?: string; currentLevelId?: string | null },
+    nowMs = Date.now(),
+  ): RustPositionResponse | null {
+    const body: Record<string, unknown> = { timestamp_ms: Math.round(nowMs) };
+    if (typeof input === 'string') {
+      body.payload = input;
+    } else {
+      if (input.code) body.code = input.code;
+      else if (input.payload) body.payload = input.payload;
+      if (input.currentLevelId) body.current_level_id = input.currentLevelId;
+    }
+    return this.sessionCall<RustPositionResponse>('position.scan_anchor', body);
+  }
+
+  public routeFloors(): RustRouteFloor[] {
+    const res = this.mapCall<{ floors?: RustRouteFloor[] }>('map.route_floors');
+    return res?.floors ?? [];
   }
 
   public navAcceptReroute(nowMs = Date.now()): RustNavResponse | null {

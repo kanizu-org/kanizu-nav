@@ -5,7 +5,7 @@ import { STR } from '../../i18n/strings.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
 import { resolveVoiceMode } from '../../state/cueDispatcher.ts';
 import { floorOf, useActiveRoute, useCategoryResults, useSavedSpots } from '../../state/derived.ts';
-import { buildMapMarkers } from '../../state/mySpots.ts';
+import { buildMapMarkers, MARKER_TRANSITION_BACK_ID, MARKER_TRANSITION_NEXT_ID } from '../../state/mySpots.ts';
 import {
   demoWalkSpeedMps,
   emitNavProgress,
@@ -20,7 +20,7 @@ import {
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime, type ObstacleRect } from '../../wasm/runtime.ts';
-import type { RustPickHit } from '../../wasm/types.ts';
+import type { RustMarkerInput, RustPickHit } from '../../wasm/types.ts';
 import { shouldForwardMapWheel } from './wheelTarget.ts';
 
 export { shouldForwardMapWheel };
@@ -154,6 +154,8 @@ export function StationCanvas() {
   const routeTo = useApp((s) => s.routeTo);
   const fromMapPin = useApp((s) => s.fromMapPin);
   const toMapPin = useApp((s) => s.toMapPin);
+  const previewFloors = useApp((s) => s.previewFloors);
+  const previewLeg = useApp((s) => s.previewLeg);
   const navSessionId = useApp((s) => s.navSessionId);
   const active = useActiveRoute();
   const hasActiveRoute = active != null;
@@ -421,9 +423,52 @@ export function StationCanvas() {
     knzRuntime.setResultSet(showingResults ? results.map((p) => p.id) : []);
   }, [mode, returnMode, results, sceneVersion]);
 
-  // Map-picked pins + saved spot star pins (`saved_spot`) projected via `map.set_markers`.
+  // Query route floor legs (`map.route_floors`) when previewing a route so both 2D and 3D show transition bubbles.
+  useEffect(() => {
+    if (!knzRuntime.hasSession() || mode !== 'route' || !active) {
+      if (useApp.getState().previewFloors.length > 0 || useApp.getState().previewLeg !== null) {
+        useApp.getState().setPreviewFloors([]);
+        useApp.getState().setPreviewLeg(null);
+      }
+      return;
+    }
+    const floors = knzRuntime.routeFloors();
+    useApp.getState().setPreviewFloors(floors);
+    useApp.getState().setPreviewLeg(floors.length > 1 ? 0 : null);
+  }, [mode, active, sceneVersion]);
+
+  // Map-picked pins + saved spot star pins (`saved_spot`) + route transition bubbles projected via `map.set_markers`.
   useEffect(() => {
     if (!knzRuntime.hasSession()) return;
+    const transitionMarkers: RustMarkerInput[] = [];
+    if (mode === 'route' && previewFloors.length > 1) {
+      const activeFloorLeg =
+        (previewLeg != null && previewLeg >= 0 && previewLeg < previewFloors.length
+          ? previewFloors[previewLeg]
+          : undefined) ??
+        previewFloors.find((f) => (station.levelAlias[f.level_id] ?? f.level_id) === activeLevel) ??
+        previewFloors[0];
+      if (activeFloorLeg) {
+        if (activeFloorLeg.next_anchor && activeFloorLeg.leg_index + 1 < previewFloors.length) {
+          transitionMarkers.push({
+            id: MARKER_TRANSITION_NEXT_ID,
+            class: 'transition_next',
+            level_id: activeFloorLeg.level_id,
+            east_m: activeFloorLeg.next_anchor.east_m,
+            north_m: activeFloorLeg.next_anchor.north_m,
+          });
+        }
+        if (activeFloorLeg.prev_anchor && activeFloorLeg.leg_index > 0) {
+          transitionMarkers.push({
+            id: MARKER_TRANSITION_BACK_ID,
+            class: 'transition_back',
+            level_id: activeFloorLeg.level_id,
+            east_m: activeFloorLeg.prev_anchor.east_m,
+            north_m: activeFloorLeg.prev_anchor.north_m,
+          });
+        }
+      }
+    }
     const markers = buildMapMarkers({
       mode,
       routeFrom,
@@ -432,9 +477,10 @@ export function StationCanvas() {
       toMapPin,
       selectedMapPoint,
       savedSpots,
+      transitionMarkers,
     });
     knzRuntime.setMarkers(markers);
-  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, selectedMapPoint, savedSpots, sceneVersion]);
+  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, selectedMapPoint, savedSpots, previewFloors, previewLeg, activeLevel, station, sceneVersion]);
 
   // Category: jump to a floor that has results and frame the station so results are visible.
   useEffect(() => {
@@ -669,7 +715,7 @@ export function StationCanvas() {
         }
       }
 
-      if (s.follow && !s.navOverview) {
+      if (s.follow && !s.manualPeek && !s.navOverview) {
         const estLevel = scrubbed?.estimate?.level_id;
         const nextLevel =
           s.viewMode === '3d'
@@ -684,7 +730,7 @@ export function StationCanvas() {
         emitNavProgress();
       }
 
-      if (s.playing && s.follow && !s.navOverview) {
+      if (s.playing && s.follow && !s.manualPeek && !s.navOverview) {
         if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !isReduced) {
           // The core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
           knzRuntime.flyTo({

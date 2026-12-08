@@ -155,6 +155,10 @@ enum Str {
     static let fixMyLocation = L10n("現在地を修正する", "Fix my location", zhHant: "修正我的位置", zhHans: "修正我的位置", ko: "내 위치 수정")
     static let fixSheetTitle = L10n("現在地を修正", "Fix location", zhHant: "修正位置", zhHans: "修正位置", ko: "위치 수정")
     static let fixSheetHint = L10n("近くの出口・改札・目印をタップしてください", "Tap a nearby exit, gate, or landmark", zhHant: "請點選附近的出口、閘門或地標", zhHans: "请点选附近的出口、闸机或地标", ko: "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
+    static let signCodeLabel = L10n("案内表示コード", "Sign code", zhHant: "指示牌代碼", zhHans: "指示牌代码", ko: "안내 표지 코드")
+    static let signCodePlaceholder = L10n("案内コードを入力（例: A3, EV-2）", "Enter sign code (e.g. A3, EV-2)", zhHant: "輸入指示牌代碼（例：A3, EV-2）", zhHans: "输入指示牌代码（例：A3, EV-2）", ko: "표지 코드 입력 (예: A3, EV-2)")
+    static let signCodeSubmit = L10n("適用", "Apply", zhHant: "套用", zhHans: "应用", ko: "적용")
+    static let signCodeNotFound = L10n("この案内コードは見つかりませんでした", "Sign code not found in this station", zhHant: "在此車站找不到此指示牌代碼", zhHans: "在此车站找不到此指示牌代码", ko: "이 역에서 해당 표지 코드를 찾을 수 없습니다")
     static let paidZone = L10n("改札内", "Inside gates", zhHant: "付費區", zhHans: "付费区", ko: "개찰구 안")
     static let freeZone = L10n("改札外", "Outside gates", zhHant: "非付費區", zhHans: "非付费区", ko: "개찰구 밖")
     static let liveSensors = L10n("ライブセンサー", "Live sensors", zhHant: "即時感測器", zhHans: "实时传感器", ko: "실시간 센서")
@@ -389,6 +393,10 @@ enum Str {
         ("fixMyLocation", fixMyLocation),
         ("fixSheetTitle", fixSheetTitle),
         ("fixSheetHint", fixSheetHint),
+        ("signCodeLabel", signCodeLabel),
+        ("signCodePlaceholder", signCodePlaceholder),
+        ("signCodeSubmit", signCodeSubmit),
+        ("signCodeNotFound", signCodeNotFound),
         ("paidZone", paidZone),
         ("freeZone", freeZone),
         ("liveSensors", liveSensors),
@@ -627,6 +635,10 @@ enum Str {
         "fixMyLocation": [.zhHant, .zhHans, .ko],
         "fixSheetTitle": [.zhHant, .zhHans, .ko],
         "fixSheetHint": [.zhHant, .zhHans, .ko],
+        "signCodeLabel": [.zhHant, .zhHans, .ko],
+        "signCodePlaceholder": [.zhHant, .zhHans, .ko],
+        "signCodeSubmit": [.zhHant, .zhHans, .ko],
+        "signCodeNotFound": [.zhHant, .zhHans, .ko],
         "paidZone": [.zhHant, .zhHans, .ko],
         "freeZone": [.zhHant, .zhHans, .ko],
         "liveSensors": [.zhHant, .zhHans, .ko],

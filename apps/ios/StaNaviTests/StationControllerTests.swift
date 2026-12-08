@@ -1422,4 +1422,54 @@ final class StationControllerTests: XCTestCase {
         XCTAssertFalse(detailCalls.contains { $0.method == "map.set_mode" })
         XCTAssertEqual(detailCalls.last { $0.method == "map.focus_poi" }?.payload?.string("poi_id"), cafe.poiId)
     }
+
+    func testScanAnchorAndHttpsDeepLinkUpdatePositionAndRouteToDestination() throws {
+        session.scanAnchorJSON = """
+        {
+          "estimate": {"seq": 9, "xyz": [20.0, 5.0, 0.0], "level_id": "level-1f", "floor_short_name": "1F", "tier": "anchor", "accuracy_m": 1.0, "floor_locked": true},
+          "anchor": {"anchor_id": "A3", "matched": "sign_code", "node_id": 1, "level_id": "level-1f", "to": "\(cafe.poiId)"},
+          "to": "\(cafe.poiId)"
+        }
+        """
+        let ok = controller.handleIncomingAnchorUrl("https://nav.example.invalid/anchor?code=A3&to=\(cafe.poiId)")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(controller.state.here?.levelId, "level-1f")
+        let preview = try XCTUnwrap(controller.state.phase.preview)
+        XCTAssertEqual(preview.destination, .place(cafe))
+    }
+
+    func testTransitionBubblesRenderIn3DWhenInspectingARouteFloor() throws {
+        map.responses["map.route_floors"] = routeFloorsJSON
+        controller.directions(to: cafe)
+        controller.setMapMode(threeD: true)
+        XCTAssertNil(controller.state.phase.preview?.leg)
+        // Picking a route storey on the floor rail in 3D pages to that leg and surfaces TransitionNext.
+        controller.setFloor(1)
+        let preview = try XCTUnwrap(controller.state.phase.preview)
+        XCTAssertEqual(preview.leg, 0)
+        let bubble = try XCTUnwrap(sentMarkers().first)
+        XCTAssertEqual(sentMarkers().count, 1)
+        XCTAssertEqual(bubble.string("class"), "transition_next")
+        XCTAssertEqual(controller.state.markers.first?.floorName, "B1F")
+    }
+
+    func testManualPeekLocksViewedFloorDuringActiveNavUntilRecenter() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(navigation?.following, true)
+        XCTAssertEqual(navigation?.manualPeek, false)
+
+        // Tapping another floor enters ManualPeek and locks the floor against subsequent position updates.
+        controller.setFloor(0)
+        XCTAssertEqual(navigation?.following, false)
+        XCTAssertEqual(navigation?.manualPeek, true)
+        let setFloorsBeforeTick = map.count("map.set_floor")
+        controller.tick(0.25)
+        XCTAssertEqual(map.count("map.set_floor"), setFloorsBeforeTick)
+
+        // Recenter / Locate releases ManualPeek and snaps back to the live floor.
+        controller.locate()
+        XCTAssertEqual(navigation?.following, true)
+        XCTAssertEqual(navigation?.manualPeek, false)
+    }
 }

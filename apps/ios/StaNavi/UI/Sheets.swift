@@ -121,6 +121,7 @@ struct StationSheet: View {
                                 onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
                                 onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
                                 onClose: { store.controller?.closeFixSheet() },
+                                onScanAnchor: { store.controller?.scanAnchor($0, asCode: true) ?? false },
                                 onClearPosition: state.here == nil ? nil : { () -> Void in
                                     pendingClearPosition = true
                                     store.controller?.closeFixSheet()
@@ -349,7 +350,9 @@ struct StationSheet: View {
                     onProfile: { controller?.setProfile($0) },
                     onPreferIndoor: { controller?.setPreferIndoor($0) },
                     onStart: { controller?.startNav() },
-                    onPickWhereIAm: { controller?.openFixSheet() }
+                    onPickWhereIAm: { controller?.openFixSheet() },
+                    placeContent: state.placeContent,
+                    loadHero: { await store.heroPhoto(for: $0) }
                 )
             }
         case .pickOnMap:
@@ -433,6 +436,8 @@ struct StationSheet: View {
                         guard let poi = destPoi else { return nil }
                         return await store.heroPhoto(for: poi.poiId)
                     },
+                    placeContent: state.placeContent,
+                    loadStepHero: { await store.heroPhoto(for: $0) },
                     onToggleSaveDestination: onToggleSaveDest,
                     onViewDetails: onViewDetailsDest
                 )
@@ -1396,6 +1401,13 @@ private struct PreviewContent: View {
     let onPreferIndoor: (Bool) -> Void
     let onStart: () -> Void
     var onPickWhereIAm: () -> Void = {}
+    var placeContent: PlaceContent = PlaceContent()
+    var loadHero: (String) async -> CGImage? = { _ in nil }
+
+    private var destinationPoiId: String? {
+        if case .place(let poi) = preview.destination { return poi.poiId }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
@@ -1489,7 +1501,14 @@ private struct PreviewContent: View {
                     SnButton(Str.start.get(lang), .primary, action: onStart)
                         .padding(.horizontal, SnSpace.s4)
                         .accessibilityIdentifier("preview.start")
-                    StepList(plan: selected, floorName: floorName, lang: lang)
+                    StepList(
+                        plan: selected,
+                        floorName: floorName,
+                        lang: lang,
+                        destinationPoiId: destinationPoiId,
+                        placeContent: placeContent,
+                        loadHero: loadHero
+                    )
                 }
             } else {
                 NoRouteFoundNotice(lang: lang)
@@ -1656,6 +1675,9 @@ private struct StepList: View {
     let plan: RoutePlan
     let floorName: (String?) -> String
     let lang: Lang
+    var destinationPoiId: String? = nil
+    var placeContent: PlaceContent = PlaceContent()
+    var loadHero: (String) async -> CGImage? = { _ in nil }
 
     var body: some View {
         let steps = plan.guidance?.steps ?? []
@@ -1667,17 +1689,37 @@ private struct StepList: View {
                 .padding(.bottom, SnSpace.s1)
                 .accessibilityAddTraits(.isHeader)
             ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                HStack(spacing: SnSpace.s2) {
-                    Text(floorName(step.levelId))
-                        .font(SnText.micro)
-                        .foregroundStyle(SnColor.ink2)
-                        .frame(minWidth: 34, alignment: .leading)
-                    Text(step.instruction.get(lang))
-                        .font(SnText.callout)
-                        .foregroundStyle(SnColor.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if index > 0 && step.distanceM >= 1 {
-                        Text(Format.metres(step.distanceM)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                let thumbPoiId: String? = {
+                    if let landmark = step.landmarkPoiId, !landmark.isBlank { return landmark }
+                    if step.maneuver == "arrive" { return destinationPoiId }
+                    return nil
+                }()
+                let showThumbPoiId: String? = {
+                    guard let poiId = thumbPoiId, StoreSections.of(placeContent[poiId]).hero else { return nil }
+                    return poiId
+                }()
+                WithSidecarHero(
+                    photoKey: showThumbPoiId.map { placeContent.heroKey($0) },
+                    load: {
+                        guard let poiId = showThumbPoiId else { return nil }
+                        return await loadHero(poiId)
+                    }
+                ) { thumbImage in
+                    HStack(spacing: SnSpace.s2) {
+                        Text(floorName(step.levelId))
+                            .font(SnText.micro)
+                            .foregroundStyle(SnColor.ink2)
+                            .frame(minWidth: 34, alignment: .leading)
+                        Text(step.instruction.get(lang))
+                            .font(SnText.callout)
+                            .foregroundStyle(SnColor.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let thumbImage {
+                            SidecarThumbImage(image: thumbImage, side: 36, identifier: "step.sidecar.thumb.\(index)")
+                        }
+                        if index > 0 && step.distanceM >= 1 {
+                            Text(Format.metres(step.distanceM)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                        }
                     }
                 }
                 .padding(.horizontal, SnSpace.s4)
@@ -1727,8 +1769,15 @@ private struct NavHud: View {
     var destinationContent: ContentRecord? = nil
     var destinationPhotoKey: String = ""
     var loadDestinationHero: () async -> CGImage? = { nil }
+    var placeContent: PlaceContent = PlaceContent()
+    var loadStepHero: (String) async -> CGImage? = { _ in nil }
     var onToggleSaveDestination: (() -> Void)? = nil
     var onViewDetails: (() -> Void)? = nil
+
+    private var destinationPoiId: String? {
+        if case .place(let poi) = navigation.destination { return poi.poiId }
+        return nil
+    }
 
     var body: some View {
         let nav = navigation.nav
@@ -1894,8 +1943,15 @@ private struct NavHud: View {
                 .padding(.top, SnSpace.s1)
             }
 
-            StepList(plan: navigation.plan, floorName: floorName, lang: lang)
-                .padding(.top, SnSpace.s2)
+            StepList(
+                plan: navigation.plan,
+                floorName: floorName,
+                lang: lang,
+                destinationPoiId: destinationPoiId,
+                placeContent: placeContent,
+                loadHero: loadStepHero
+            )
+            .padding(.top, SnSpace.s2)
         }
         .padding(.top, SnSpace.s3)
         .padding(.bottom, SnSpace.s4)
@@ -1974,43 +2030,48 @@ private struct ArrivalCard: View {
                 }
             }
 
-            HStack(alignment: .center, spacing: SnSpace.s3) {
-                if sections.hero, !photoKey.isBlank {
-                    ArrivalSidecarThumbnail(photoKey: photoKey, side: 56, load: loadHero)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(SnText.title)
-                        .foregroundStyle(SnColor.ink)
-                        .lineLimit(2)
-                        .accessibilityIdentifier("nav.arrival.title")
-                    if let secondaryJa {
-                        Text(secondaryJa)
-                            .font(SnText.caption)
-                            .foregroundStyle(SnColor.ink2)
-                            .lineLimit(1)
-                            .environment(\.locale, Locale(identifier: "ja"))
-                            .accessibilityIdentifier("nav.arrival.secondaryJa")
+            WithSidecarHero(
+                photoKey: (sections.hero && !photoKey.isBlank) ? photoKey : nil,
+                load: loadHero
+            ) { arrivalImage in
+                HStack(alignment: .center, spacing: SnSpace.s3) {
+                    if let arrivalImage {
+                        SidecarThumbImage(image: arrivalImage, side: 56, identifier: "nav.arrival.hero")
                     }
-                }
-                Spacer(minLength: SnSpace.s1)
-                if let onToggleSave {
-                    Button(action: onToggleSave) {
-                        HStack(spacing: 5) {
-                            Image(systemName: isSaved ? "star.fill" : "star")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
-                            Text((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
-                                .font(SnText.caption.weight(.semibold))
-                                .foregroundStyle(isSaved ? SnColor.warn : SnColor.ink)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(SnText.title)
+                            .foregroundStyle(SnColor.ink)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("nav.arrival.title")
+                        if let secondaryJa {
+                            Text(secondaryJa)
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.ink2)
                                 .lineLimit(1)
+                                .environment(\.locale, Locale(identifier: "ja"))
+                                .accessibilityIdentifier("nav.arrival.secondaryJa")
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(isSaved ? SnColor.starSoft : SnColor.fill, in: Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("nav.arrival.save")
+                    Spacer(minLength: SnSpace.s1)
+                    if let onToggleSave {
+                        Button(action: onToggleSave) {
+                            HStack(spacing: 5) {
+                                Image(systemName: isSaved ? "star.fill" : "star")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
+                                Text((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
+                                    .font(SnText.caption.weight(.semibold))
+                                    .foregroundStyle(isSaved ? SnColor.warn : SnColor.ink)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(isSaved ? SnColor.starSoft : SnColor.fill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nav.arrival.save")
+                    }
                 }
             }
 
@@ -2228,12 +2289,6 @@ private struct NavOptionsPanel: View {
     var positionStatus: PositionStatus = .locked
     var zoneAmbiguous: Bool = false
     var onZonePrompt: () -> Void = {}
-    var savedSpot: MySpot? = nil
-    var destinationContent: ContentRecord? = nil
-    var destinationPhotoKey: String = ""
-    var loadDestinationHero: () async -> CGImage? = { nil }
-    var onToggleSaveDestination: (() -> Void)? = nil
-    var onViewDetails: (() -> Void)? = nil
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
@@ -2350,8 +2405,12 @@ private struct FixLocationSheet: View {
     let onConfirmZone: (Bool) -> Void
     let onTapOnMap: () -> Void
     let onClose: () -> Void
+    var onScanAnchor: (String) -> Bool = { _ in false }
     /// Offered only while there is a fix to clear; opens a confirmation first.
     let onClearPosition: (() -> Void)?
+
+    @State private var signCode = ""
+    @State private var signCodeError = false
 
     var body: some View {
         NavigationStack {
@@ -2361,6 +2420,42 @@ private struct FixLocationSheet: View {
                         .font(SnText.callout)
                         .foregroundStyle(SnColor.ink2)
                         .padding(.horizontal, SnSpace.s4)
+
+                    VStack(alignment: .leading, spacing: SnSpace.s1) {
+                        Text(Str.signCodeLabel.get(lang))
+                            .font(SnText.caption)
+                            .foregroundStyle(SnColor.ink2)
+                        HStack(spacing: SnSpace.s2) {
+                            TextField(Str.signCodePlaceholder.get(lang), text: $signCode)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                                .submitLabel(.go)
+                                .padding(.horizontal, SnSpace.s3)
+                                .padding(.vertical, SnSpace.s2)
+                                .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous)
+                                        .stroke(signCodeError ? SnColor.danger : SnColor.hairline, lineWidth: 1)
+                                )
+                                .onChange(of: signCode) { _, _ in
+                                    if signCodeError { signCodeError = false }
+                                }
+                                .onSubmit { submitSignCode() }
+                                .accessibilityIdentifier("fix.signCode.input")
+                            SnButton(Str.signCodeSubmit.get(lang), .primary, small: true, expand: false) {
+                                submitSignCode()
+                            }
+                            .disabled(signCode.isBlank)
+                            .accessibilityIdentifier("fix.signCode.submit")
+                        }
+                        if signCodeError {
+                            Text(Str.signCodeNotFound.get(lang))
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.dangerInk)
+                                .accessibilityIdentifier("fix.signCode.error")
+                        }
+                    }
+                    .padding(.horizontal, SnSpace.s4)
 
                     if hasZones || zoneAmbiguous {
                         HStack(spacing: SnSpace.s2) {
@@ -2436,6 +2531,17 @@ private struct FixLocationSheet: View {
                         .accessibilityIdentifier("fix.close")
                 }
             }
+        }
+    }
+
+    private func submitSignCode() {
+        let trimmed = signCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if onScanAnchor(trimmed) {
+            signCode = ""
+            signCodeError = false
+        } else {
+            signCodeError = true
         }
     }
 }

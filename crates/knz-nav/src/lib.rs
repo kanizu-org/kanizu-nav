@@ -13,7 +13,7 @@ pub mod trip;
 pub mod types;
 
 pub use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalDirection, VerticalMode};
-pub use landmarks::{EscalatorBank, Landmark, LandmarkIndex, Relation};
+pub use landmarks::{chunk_steps, EscalatorBank, Landmark, LandmarkIndex, Relation, StepChunk, MAX_CHUNK_STEPS};
 pub use trip::Trip;
 pub use types::{
     camera_intent, nav_stage, nav_view_flag, Arrival, Banner, BannerText, Confidence, Cue, CueKind, Glyph, Haptic, Hud, LevelRef, Lookahead, ManeuverStage,

@@ -143,6 +143,9 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                              ends the active guidance. "guidance": false plans a preview and leaves the
  *                              trip in progress alone, whether the preview finds a route or is refused.
  *   "route.reroute_avoiding"   {asset_id | step_index, request}    → as "route.plan"
+ *   "route.reverse"            {from?, to?, profile?, prefer_indoor?, min_width_m?,
+ *                               fare_policy?, now_unix_ms, guidance?, labels?}
+ *                              → as "route.plan" (profile-safe A* in reverse; never polyline flip; guidance defaults true)
  *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
  *                                                                    leaves every map of the session
  *   "search.query"             {text?, lang?, locale?, level_id?, category?, step_free_only?,
@@ -202,9 +205,11 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.anchors.set"       [{anchor_id, node_id?, unit_id?, poi_id?, external_codes?, level_id?,
  *                                  lon?, lat?, facing_deg?}]
  *                                → {anchors}  the number registered; replaces the registry
- *   "position.scan_anchor"       {payload, timestamp_ms, pressure_hpa?}
- *                                → {anchor: {anchor_id, matched, node_id, level_id, facing_deg}, estimate}
- *                                `payload` is what the QR code or NFC tag held, verbatim. Fixes the position,
+ *   "position.scan_anchor"       {payload | code, timestamp_ms, current_level_id?, pressure_hpa?}
+ *                                → {anchor: {anchor_id, matched, node_id, level_id, facing_deg, to?}, estimate, to?}
+ *                                `payload` is a QR/NFC/Universal URI verbatim; `code` is a manual sign code
+ *                                (resolved against registry and POI signage/asset codes without numeric node fallback,
+ *                                using `current_level_id` to disambiguate multi-floor codes). Fixes the position,
  *                                locks the floor and calibrates the barometer.
  *   "position.scrub"             {step_index | progress_m, timestamp_ms}
  *                                → {estimate}  Tier 0, along the active guidance ("no_active_route" without one)

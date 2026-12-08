@@ -63,6 +63,7 @@ final class FakeSession: JSONCaller {
     var estimateHeadingDeg: Double? = nil
     var quickPickProgressM: Double = 35.0
     var pinProgressM: Double = 42.0
+    var scanAnchorJSON: String? = nil
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
     var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
@@ -144,6 +145,9 @@ final class FakeSession: JSONCaller {
                 : estimateJSON(x, y, seq: seq, headingDeg: estimateHeadingDeg)
             let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
             return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
+        case "position.scan_anchor":
+            if let scanAnchorJSON { return scanAnchorJSON }
+            throw KnzError(code: "unknown_anchor", message: "unknown anchor")
         case "nav.start":
             navActive = true
             navPaused = false

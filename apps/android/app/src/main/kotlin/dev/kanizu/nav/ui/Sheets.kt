@@ -970,6 +970,7 @@ fun PreviewContent(
     onPreferIndoor: (Boolean) -> Unit,
     onStart: () -> Unit,
     onPickWhereIAm: () -> Unit = {},
+    heroForPoi: @Composable (String) -> ImageBitmap? = { null },
 ) {
     SheetContent(SnSpace.s3) {
         Row(
@@ -1064,7 +1065,13 @@ fun PreviewContent(
                     Tag("♿ " + Str.noStairs.get(lang), bg = SnColor.stepfreeSoft, fg = SnColor.stepfreeInk, modifier = Modifier.padding(horizontal = SnSpace.s4))
                 }
                 SnButton(Str.start.get(lang), ButtonKind.Primary, Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4), onClick = onStart)
-                StepList(selected, floorNames, lang)
+                StepList(
+                    plan = selected,
+                    floorNames = floorNames,
+                    lang = lang,
+                    destinationPoiId = (phase.destination as? RouteEndpoint.Place)?.poi?.poiId,
+                    heroForPoi = heroForPoi,
+                )
             }
         }
     }
@@ -1175,7 +1182,13 @@ private fun RefusalNotice(plan: RoutePlan, profile: RouteProfile, lang: Lang) {
 }
 
 @Composable
-private fun StepList(plan: RoutePlan, floorNames: (String?) -> String, lang: Lang) {
+private fun StepList(
+    plan: RoutePlan,
+    floorNames: (String?) -> String,
+    lang: Lang,
+    destinationPoiId: String? = null,
+    heroForPoi: @Composable (String) -> ImageBitmap? = { null },
+) {
     val steps = plan.guidance?.steps.orEmpty()
     Column(Modifier.fillMaxWidth()) {
         Text(
@@ -1185,6 +1198,8 @@ private fun StepList(plan: RoutePlan, floorNames: (String?) -> String, lang: Lan
             modifier = Modifier.padding(horizontal = SnSpace.s4).padding(bottom = SnSpace.s1).semantics { heading() },
         )
         steps.forEachIndexed { i, step ->
+            val thumbPoiId = step.landmarkPoiId ?: if (step.maneuver == "arrive") destinationPoiId else null
+            val thumbHero = thumbPoiId?.let { heroForPoi(it) }
             Row(
                 Modifier.padding(horizontal = SnSpace.s4, vertical = 6.dp).semantics(mergeDescendants = true) {},
                 verticalAlignment = Alignment.CenterVertically,
@@ -1192,6 +1207,17 @@ private fun StepList(plan: RoutePlan, floorNames: (String?) -> String, lang: Lan
             ) {
                 Text(floorNames(step.levelId), style = SnText.micro, color = SnColor.ink2, modifier = Modifier.widthIn(min = 34.dp))
                 Text(step.instruction.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f))
+                if (thumbHero != null) {
+                    Image(
+                        bitmap = thumbHero,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(SnRadius.sm))
+                            .testTag("step.sidecar.thumb.$i"),
+                    )
+                }
                 if (i > 0 && step.distanceM >= 1) Text(Format.metres(step.distanceM), style = SnText.caption, color = SnColor.ink3)
             }
         }
@@ -1241,6 +1267,7 @@ fun NavHud(
     savedSpot: MySpot? = null,
     destinationContent: ContentRecord? = null,
     destinationHero: ImageBitmap? = null,
+    heroForPoi: @Composable (String) -> ImageBitmap? = { null },
     onToggleSaveDestination: (() -> Unit)? = null,
     onViewDetails: (() -> Unit)? = null,
 ) {
@@ -1426,7 +1453,13 @@ fun NavHud(
 
         if (phase.plan.guidance != null) {
             HorizontalDivider(Modifier.padding(top = SnSpace.s1), thickness = 0.5.dp, color = SnColor.hairline)
-            StepList(phase.plan, floorNames, lang)
+            StepList(
+                plan = phase.plan,
+                floorNames = floorNames,
+                lang = lang,
+                destinationPoiId = (phase.destination as? RouteEndpoint.Place)?.poi?.poiId,
+                heroForPoi = heroForPoi,
+            )
         }
     }
 }
@@ -1458,8 +1491,7 @@ internal fun ArrivalCard(
         }
     val sections = StoreSections.of(content)
     val showSidecar = content != null && (
-        (sections.hero && hero != null) ||
-            (sections.hours && !content.hours.isNullOrBlank()) ||
+        (sections.hours && !content.hours.isNullOrBlank()) ||
             sections.badges
         )
     val isSaved = savedSpot != null
@@ -1947,10 +1979,13 @@ fun FixLocationSheet(
     onConfirmZone: (Boolean) -> Unit,
     onTapOnMap: () -> Unit,
     onClose: () -> Unit,
+    onScanAnchor: (String) -> Boolean = { false },
     /** Offered only while there is a fix to clear; opens a confirmation first. */
     onClearPosition: (() -> Unit)? = null,
 ) {
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState()
+    var signCode by remember { mutableStateOf("") }
+    var signCodeError by remember { mutableStateOf(false) }
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = onClose,
         sheetState = sheetState,
@@ -1988,6 +2023,50 @@ fun FixLocationSheet(
                 )
             }
             Text(Str.fixSheetHint.get(lang), style = SnText.callout, color = SnColor.ink2)
+
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+                Text(Str.signCodeLabel.get(lang), style = SnText.caption, color = SnColor.ink2)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                ) {
+                    OutlinedTextField(
+                        value = signCode,
+                        onValueChange = {
+                            signCode = it
+                            if (signCodeError) signCodeError = false
+                        },
+                        placeholder = { Text(Str.signCodePlaceholder.get(lang), style = SnText.callout, color = SnColor.ink3) },
+                        singleLine = true,
+                        isError = signCodeError,
+                        modifier = Modifier.weight(1f).testTag("fix.signCode.input"),
+                    )
+                    SnButton(
+                        Str.signCodeSubmit.get(lang),
+                        ButtonKind.Primary,
+                        Modifier.testTag("fix.signCode.submit"),
+                        small = true,
+                        enabled = signCode.trim().isNotEmpty(),
+                    ) {
+                        val ok = onScanAnchor(signCode.trim())
+                        if (ok) {
+                            signCode = ""
+                            signCodeError = false
+                        } else {
+                            signCodeError = true
+                        }
+                    }
+                }
+                if (signCodeError) {
+                    Text(
+                        Str.signCodeNotFound.get(lang),
+                        style = SnText.caption,
+                        color = SnColor.dangerInk,
+                        modifier = Modifier.testTag("fix.signCode.error"),
+                    )
+                }
+            }
 
             if (hasZones || zoneAmbiguous) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {

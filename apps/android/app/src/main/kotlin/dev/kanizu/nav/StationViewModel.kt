@@ -129,6 +129,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile private var lang = Lang.of(Locale.getDefault())
     @Volatile private var themeScheme = "light"
+    private var pendingAnchorUrl: String? = null
 
     init {
         mapHost.onError = { error, failed ->
@@ -178,6 +179,18 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         sensorCollector.refreshPermissions()
     }
 
+    /** Handles an incoming `https://` Universal/App Link or `knznav://`/`stanavi://` anchor URI. */
+    fun handleIncomingAnchorUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        val ctrl = _controller.value
+        if (ctrl != null) {
+            ctrl.handleIncomingAnchorUrl(trimmed)
+        } else {
+            pendingAnchorUrl = trimmed
+        }
+    }
+
     fun open(entry: PackageEntry) {
         _loading.value = true
         loads.start(
@@ -208,6 +221,10 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         _error.value = null
         _loading.value = false
         _controller.value = next.controller
+        pendingAnchorUrl?.let { pending ->
+            pendingAnchorUrl = null
+            next.controller.handleIncomingAnchorUrl(pending)
+        }
     }
 
     // Every byte the first time a file is opened, the index on later opens of the same file;

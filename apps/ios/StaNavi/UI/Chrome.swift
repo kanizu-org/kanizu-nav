@@ -6,6 +6,7 @@ struct TopChrome: View {
     let state: UiState
     let onMenu: () -> Void
     let onSearch: () -> Void
+    var loadHero: (String) async -> CGImage? = { _ in nil }
 
     var body: some View {
         let lang = state.lang
@@ -14,7 +15,12 @@ struct TopChrome: View {
                 .material(Circle())
                 .accessibilityIdentifier("topbar.menu")
             if let navigation = state.phase.navigation {
-                NavBanner(navigation: navigation, lang: lang)
+                NavBanner(
+                    navigation: navigation,
+                    lang: lang,
+                    placeContent: state.placeContent,
+                    loadHero: loadHero
+                )
             } else {
                 SearchField(stationName: state.station?.name.get(lang) ?? "", lang: lang, action: onSearch)
             }
@@ -62,10 +68,31 @@ private struct SearchField: View {
 private struct NavBanner: View {
     let navigation: Navigation
     let lang: Lang
+    var placeContent: PlaceContent = PlaceContent()
+    var loadHero: (String) async -> CGImage? = { _ in nil }
 
     var body: some View {
         let nav = navigation.nav
         let banner = nav?.banner
+        let steps = navigation.plan.guidance?.steps ?? []
+        let currentStep: GuideStep? = {
+            guard let idx = nav?.stepIndex, steps.indices.contains(idx) else { return nil }
+            return steps[idx]
+        }()
+        let destPoiId: String? = {
+            if case .place(let poi) = navigation.destination { return poi.poiId }
+            return nil
+        }()
+        let thumbPoiId: String? = {
+            if let first = banner?.anchors.compactMap({ $0 }).first(where: { !$0.isBlank }) { return first }
+            if let stepPoi = currentStep?.landmarkPoiId, !stepPoi.isBlank { return stepPoi }
+            if navigation.arrived || currentStep?.maneuver == "arrive" { return destPoiId }
+            return nil
+        }()
+        let showBannerThumb: String? = {
+            guard let poiId = thumbPoiId, StoreSections.of(placeContent[poiId]).hero else { return nil }
+            return poiId
+        }()
         let toneColor: Color = {
             if let tone = banner?.tone {
                 switch tone {
@@ -78,66 +105,77 @@ private struct NavBanner: View {
         }()
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: SnSpace.s3) {
-                if let banner {
-                    VStack(spacing: 4) {
-                        Image(systemName: navGlyphSystemName(banner.glyph))
-                            .font(.title2.weight(.bold))
-                            .frame(width: 32, height: 32)
-                            .accessibilityHidden(true)
-                        if let chained = banner.chained, !chained.isBlank {
-                            Image(systemName: navGlyphSystemName(chained))
-                                .font(.caption.weight(.bold))
-                                .padding(4)
-                                .background(Color.white.opacity(0.22), in: Circle())
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.top, 2)
+            WithSidecarHero(
+                photoKey: showBannerThumb.map { placeContent.heroKey($0) },
+                load: {
+                    guard let poiId = showBannerThumb else { return nil }
+                    return await loadHero(poiId)
                 }
-
-                VStack(alignment: .leading, spacing: 3) {
+            ) { bannerImage in
+                HStack(alignment: .top, spacing: SnSpace.s3) {
                     if let banner {
-                        if let countdownM = banner.countdownM {
-                            let countdownText: String = {
-                                if countdownM <= 0 { return Str.navNow.get(lang) }
-                                let formatted = Format.metres(Double(countdownM))
-                                return banner.approximate ? "~\(formatted)" : formatted
-                            }()
-                            Text(countdownText)
-                                .font(SnText.display.monospacedDigit())
-                                .lineLimit(1)
-                                .accessibilityIdentifier("nav.banner.countdown")
+                        VStack(spacing: 4) {
+                            Image(systemName: navGlyphSystemName(banner.glyph))
+                                .font(.title2.weight(.bold))
+                                .frame(width: 32, height: 32)
+                                .accessibilityHidden(true)
+                            if let chained = banner.chained, !chained.isBlank {
+                                Image(systemName: navGlyphSystemName(chained))
+                                    .font(.caption.weight(.bold))
+                                    .padding(4)
+                                    .background(Color.white.opacity(0.22), in: Circle())
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        let primaryText = banner.primary.text.isBlank
-                            ? (navigation.arrived ? Str.arrived.get(lang) : navigation.destination.label(lang))
-                            : banner.primary.text
-                        Text(primaryText)
-                            .font(SnText.headline)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("nav.banner.primary")
-                        if lang != .ja, let anchorJa = banner.anchorJa, !anchorJa.isBlank {
-                            Text(anchorJa)
-                                .font(SnText.caption)
-                                .opacity(0.92)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: SnRadius.xs, style: .continuous))
-                                .accessibilityIdentifier("nav.banner.anchorJa")
+                        .padding(.top, 2)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let banner {
+                            if let countdownM = banner.countdownM {
+                                let countdownText: String = {
+                                    if countdownM <= 0 { return Str.navNow.get(lang) }
+                                    let formatted = Format.metres(Double(countdownM))
+                                    return banner.approximate ? "~\(formatted)" : formatted
+                                }()
+                                Text(countdownText)
+                                    .font(SnText.display.monospacedDigit())
+                                    .lineLimit(1)
+                                    .accessibilityIdentifier("nav.banner.countdown")
+                            }
+                            let primaryText = banner.primary.text.isBlank
+                                ? (navigation.arrived ? Str.arrived.get(lang) : navigation.destination.label(lang))
+                                : banner.primary.text
+                            Text(primaryText)
+                                .font(SnText.headline)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("nav.banner.primary")
+                            if lang != .ja, let anchorJa = banner.anchorJa, !anchorJa.isBlank {
+                                Text(anchorJa)
+                                    .font(SnText.caption)
+                                    .opacity(0.92)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: SnRadius.xs, style: .continuous))
+                                    .accessibilityIdentifier("nav.banner.anchorJa")
+                            }
+                        } else if navigation.arrived {
+                            Text(Str.arrived.get(lang)).font(SnText.title)
+                            Text(navigation.destination.label(lang)).font(SnText.callout).opacity(0.9)
+                        } else {
+                            Text(navigation.destination.label(lang)).font(SnText.headline).lineLimit(2)
                         }
-                    } else if navigation.arrived {
-                        Text(Str.arrived.get(lang)).font(SnText.title)
-                        Text(navigation.destination.label(lang)).font(SnText.callout).opacity(0.9)
-                    } else {
-                        Text(navigation.destination.label(lang)).font(SnText.headline).lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let bannerImage {
+                        SidecarThumbImage(image: bannerImage, side: 36, identifier: "nav.banner.sidecarThumb")
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.vertical, SnSpace.s3)
             }
-            .padding(.horizontal, SnSpace.s4)
-            .padding(.vertical, SnSpace.s3)
 
             if let transition = nav?.transition {
                 TransitionCueRow(transition: transition, lang: lang)

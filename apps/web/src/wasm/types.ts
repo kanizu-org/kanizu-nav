@@ -163,6 +163,7 @@ export interface RustStep {
   ic_only: boolean;
   gate_direction: 'enter' | 'exit' | null;
   turn_deg: number | null;
+  landmark_poi_id?: string | null;
 }
 
 export interface RustRoutePoint {
@@ -189,6 +190,12 @@ export interface RustGuidanceSummary {
   step_free: boolean;
 }
 
+export interface RustStepChunk {
+  start_step: number;
+  end_step: number;
+  level_id: string;
+}
+
 export interface RustGuidedRoute {
   fence: RustFence;
   points: RustRoutePoint[];
@@ -196,6 +203,7 @@ export interface RustGuidedRoute {
   steps: RustStep[];
   summary: RustGuidanceSummary;
   destination: number;
+  chunks?: RustStepChunk[];
 }
 
 export interface RustStaffPoi {
@@ -348,10 +356,38 @@ export interface RustRouteProgress {
   route_is_current: boolean;
 }
 
+export interface RustAnchorResult {
+  anchor_id?: string | null;
+  matched: string;
+  node_id?: number | null;
+  level_id: string;
+  facing_deg?: number | null;
+  to?: string | null;
+}
+
 export interface RustPositionResponse {
   estimate: RustPositionEstimate | null;
   route_progress?: RustRouteProgress;
   nav?: RustNavState;
+  anchor?: RustAnchorResult;
+  to?: string | null;
+}
+
+export interface RustLegTransitionAnchor {
+  east_m: number;
+  north_m: number;
+  to_level_id: string;
+  to_floor_index?: number | null;
+  connector?: string | null;
+}
+
+export interface RustRouteFloor {
+  leg_index: number;
+  level_id: string;
+  floor_index?: number | null;
+  short_name?: string | null;
+  next_anchor?: RustLegTransitionAnchor | null;
+  prev_anchor?: RustLegTransitionAnchor | null;
 }
 
 /* ─────────────────────────── Active Navigation (`nav.*`) ─────────────────────────── */

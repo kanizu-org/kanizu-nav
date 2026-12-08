@@ -19,6 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { storeSections } from '../../data/placeContent.ts';
+import { matchStoreProfile } from '../../data/storePages.ts';
 import { formatMetres } from '../../domain/format.ts';
 import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
@@ -27,6 +29,7 @@ import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../sta
 import { getRustNavState, subscribeRustNavState } from '../../state/nav.ts';
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import type { RustNavGlyph, RustTransitionState } from '../../wasm/types.ts';
+import { useStoreHeroSrc } from '../sheets/useStoreHero.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Pill } from '../ui/Pill.tsx';
 import { DemoWalkPanel } from './DemoWalkPanel.tsx';
@@ -355,6 +358,16 @@ function TransitionCueStrip({ transition }: { transition: RustTransitionState })
   );
 }
 
+function BannerSidecarThumb({ poiId }: { poiId: string | undefined }) {
+  const station = useApp((s) => s.station);
+  const storeProfiles = useApp((s) => s.storeProfiles);
+  const poi = poiId ? station.pois.find((p) => p.id === poiId) : undefined;
+  const store = poi ? matchStoreProfile(poi, storeProfiles) : undefined;
+  const heroSrc = useStoreHeroSrc(store);
+  if (!store || !storeSections(store).hero || !heroSrc) return null;
+  return <img src={heroSrc} alt="" aria-hidden="true" className="sn-banner__thumb" />;
+}
+
 /**
  * Landmark-first active navigation banner driven solely by Rust `NavState.banner`:
  * glyph (+ chained secondary glyph), crisp numeric countdown, landmark primary line,
@@ -365,11 +378,19 @@ export function NavBanner() {
   const { t, lang } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
+  const routeTo = useApp((s) => s.routeTo);
   const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
   if (!active) return null;
 
+  const currentStep = active.route.steps[Math.min(stepIndex, active.route.steps.length - 1)];
+  const destPoiId = routeTo && routeTo !== 'here' && routeTo !== 'map' ? routeTo : undefined;
+
   if (rustNav) {
     const { banner, transition } = rustNav;
+    const thumbPoiId =
+      banner.anchors[0] ??
+      currentStep?.landmarkPoiId ??
+      (rustNav.phase.kind === 'arrived' || currentStep?.kind === 'arrive' ? destPoiId : undefined);
     const tone = banner.tone;
     const countdownLabel =
       banner.countdown_m != null
@@ -445,6 +466,7 @@ export function NavBanner() {
           )}
           {transition && <TransitionCueStrip transition={transition} />}
         </div>
+        <BannerSidecarThumb poiId={thumbPoiId} />
       </div>
     );
   }

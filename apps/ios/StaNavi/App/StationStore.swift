@@ -27,6 +27,7 @@ final class StationStore {
     @ObservationIgnored private var lang: Lang = Lang.parse(Locale.preferredLanguages.first)
     @ObservationIgnored private var reducedMotion = false
     @ObservationIgnored private var themeScheme = "light"
+    @ObservationIgnored private var pendingAnchorUrl: String?
     @ObservationIgnored private var loaded: Loaded?
     private let loads = LatestLoad<Loaded>()
     private let guidanceHaptics = GuidanceHaptics()
@@ -118,6 +119,17 @@ final class StationStore {
         controller?.setLang(next)
     }
 
+    /// Handles an incoming `https://` Universal Link or `knznav://`/`stanavi://` anchor URI.
+    func handleIncomingAnchorUrl(_ url: String) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let controller {
+            controller.handleIncomingAnchorUrl(trimmed)
+        } else {
+            pendingAnchorUrl = trimmed
+        }
+    }
+
     /// Reduce Motion: the map snaps instead of easing and its chevrons stand still.
     func setReducedMotion(_ reduced: Bool) {
         reducedMotion = reduced
@@ -189,6 +201,10 @@ final class StationStore {
         error = nil
         loading = false
         self.controller = controller
+        if let pending = pendingAnchorUrl {
+            pendingAnchorUrl = nil
+            controller.handleIncomingAnchorUrl(pending)
+        }
     }
 
     // MARK: Place content (sidecar)

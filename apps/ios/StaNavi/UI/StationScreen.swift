@@ -84,7 +84,12 @@ struct StationScreen: View {
                             onCancel: { controller?.back() }
                         )
                     } else {
-                        TopChrome(state: state, onMenu: { menuOpen = true }, onSearch: { controller?.openSearch() })
+                        TopChrome(
+                            state: state,
+                            onMenu: { menuOpen = true },
+                            onSearch: { controller?.openSearch() },
+                            loadHero: { await store.heroPhoto(for: $0) }
+                        )
                         if state.teleportArmed {
                             PromptBar(text: Str.pickTeleportPrompt.get(lang), cancel: Str.cancel.get(lang), onCancel: { controller?.armTeleport(false) })
                         }

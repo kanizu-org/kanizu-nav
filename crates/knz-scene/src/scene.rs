@@ -83,6 +83,23 @@ impl CutawayMode {
 
 /// Most storeys (distinct ordinals) a [`CutawayMode::Stack`] shows: the active one and four below.
 pub const STACK_WINDOW: usize = 5;
+/// Maximum elevation difference (metres) for sibling wings of different buildings to align on the same storey.
+pub const SIBLING_ELEV_TOLERANCE_M: f32 = 1.5;
+
+/// True when two distinct storeys belong to sibling wings at the same physical elevation (`|z_a - z_b| <= 1.5 m`).
+///
+/// Multi-building stations often number wings differently (`1F` vs `GF`, ordinal `0` vs `1`) or sit on
+/// sloped terrain where two wings share an ordinal yet differ by a full storey in `z_m`. When both floors
+/// declare a `building_id`, elevation proximity aligns different buildings and keeps same-building floors
+/// strictly distinct. When `building_id` is absent (legacy single-building packages), matching ordinals
+/// still require elevation proximity so mismatched wings never merge falsely.
+pub fn floors_are_siblings(a: &crate::assets::FloorAsset, b: &crate::assets::FloorAsset) -> bool {
+    let same_elev = (a.y - b.y).abs() <= SIBLING_ELEV_TOLERANCE_M;
+    match (&a.building_id, &b.building_id) {
+        (Some(ba), Some(bb)) => ba != bb && same_elev,
+        _ => a.ordinal == b.ordinal && same_elev,
+    }
+}
 /// The floor spread a new scene asks for: what "All floors" opens at.
 pub const DEFAULT_EXPLODE: f32 = 1.4;
 /// Spread bounds of [`explode_max`]: a tall stack is never spread wider than the first.
@@ -798,12 +815,22 @@ impl Scene {
         self.cutaway == CutawayMode::SingleFloor || (self.cutaway == CutawayMode::RouteStack && !self.has_route_floors())
     }
 
-    /// Distinct ordinals among the storeys on show (at least one).
+    fn is_sibling_floor(&self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.assets.floors.get(a), self.assets.floors.get(b)) {
+            (Some(fa), Some(fb)) => floors_are_siblings(fa, fb),
+            _ => false,
+        }
+    }
+
+    /// Distinct storeys among the floors on show (at least one).
     fn visible_storeys(&self) -> usize {
         let floors = &self.assets.floors;
         let shown = |i: usize| self.fades[i].goal > 0.5;
-        // Bottom-up, so equal ordinals of neighbouring buildings are counted once.
-        (0..floors.len()).filter(|&i| shown(i) && !(0..i).any(|j| shown(j) && floors[j].ordinal == floors[i].ordinal)).count().max(1)
+        // Bottom-up, so sibling wings aligned in elevation are counted once.
+        (0..floors.len()).filter(|&i| shown(i) && !(0..i).any(|j| shown(j) && floors_are_siblings(&floors[j], &floors[i]))).count().max(1)
     }
 
     fn apply_explode_goal(&mut self) {
@@ -1025,10 +1052,9 @@ impl Scene {
         }
         let top = self.active_y();
         if self.camera.mode() == ViewMode::Oblique3d && self.single_floor_3d() {
-            // The slabs of the storey on show, not the station's tracks: a small upper floor fills the view.
-            let ordinal = self.assets.floors.get(self.active).map_or(0, |f| f.ordinal);
+            // The slabs of the storey on show (and its elevation-aligned sibling wings), not the station's tracks.
             let mut slab = Aabb::EMPTY;
-            for (_, f) in self.assets.floors.iter().enumerate().filter(|(i, f)| *i == self.active || f.ordinal == ordinal) {
+            for (_, f) in self.assets.floors.iter().enumerate().filter(|&(i, _)| self.is_sibling_floor(i, self.active)) {
                 slab.union(&f.slab_bounds());
             }
             if !slab.is_empty() {
@@ -1141,7 +1167,7 @@ impl Scene {
     /// active floor, and the spread the view allows with them.
     fn apply_visibility_goals(&mut self) {
         let active_y = self.active_y();
-        let active_ordinal = self.assets.floors.get(self.active).map_or(0, |f| f.ordinal);
+        let active_floor = self.assets.floors.get(self.active);
         let ghost = self.theme.ghost_alpha;
         let mode = self.camera.mode();
         let assets = &*self.assets;
@@ -1149,27 +1175,28 @@ impl Scene {
         let floors = &assets.floors;
         let touches_route = |floor: usize| route_touches_floor_in(assets, route, floor);
         let route_stack_active = self.cutaway == CutawayMode::RouteStack && (0..floors.len()).any(&touches_route);
-        // Storey ranks below the active one: distinct ordinals counted downwards.
-        let steps_below = |ordinal: i32| -> u32 {
-            let between = |o: i32| o >= ordinal && o < active_ordinal;
-            (0..floors.len()).filter(|&j| between(floors[j].ordinal) && !floors[..j].iter().any(|f| f.ordinal == floors[j].ordinal)).count() as u32
+        let is_active_sibling = |i: usize| i == self.active || active_floor.is_some_and(|act| floors_are_siblings(&floors[i], act));
+        // Storey ranks below the active one: distinct elevation-aligned storeys counted downwards.
+        let steps_below = |target: usize| -> u32 {
+            let target_y = floors[target].y;
+            let between =
+                |j: usize| !is_active_sibling(j) && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
+            (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
-        let route_steps_from_active = |ordinal: i32| -> u32 {
-            let (lo, hi) = if ordinal < active_ordinal { (ordinal, active_ordinal) } else { (active_ordinal, ordinal) };
-            let between = |o: i32| o != active_ordinal && o >= lo && o <= hi;
-            (0..floors.len())
-                .filter(|&j| {
-                    let o = floors[j].ordinal;
-                    between(o) && touches_route(j) && !(0..j).any(|k| floors[k].ordinal == o && touches_route(k))
-                })
-                .count() as u32
+        let route_steps_from_active = |target: usize| -> u32 {
+            let target_y = floors[target].y;
+            let (lo, hi) = if target_y < active_y { (target_y, active_y) } else { (active_y, target_y) };
+            let between = |j: usize| {
+                !is_active_sibling(j) && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j)
+            };
+            (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         for (i, floor) in floors.iter().enumerate() {
-            let above = floor.y > active_y + crate::mesh::LEVEL_EPS;
-            let sibling = i == self.active || floor.ordinal == active_ordinal;
-            let steps = if above || sibling { 0 } else { steps_below(floor.ordinal).max(1) };
+            let sibling = is_active_sibling(i);
+            let above = !sibling && floor.y > active_y + crate::mesh::LEVEL_EPS;
+            let steps = if above || sibling { 0 } else { steps_below(i).max(1) };
             let (goal, recede) = match (mode, self.cutaway) {
-                // A plan shows one storey: the active floor and its siblings in other buildings.
+                // A plan shows one storey: the active floor and its elevation-aligned siblings in other buildings.
                 (ViewMode::Plan2d, _) => (f32::from(u8::from(sibling)), 0.0),
                 // Single floor: the plan's storey, standing in 3D.
                 (ViewMode::Oblique3d, CutawayMode::SingleFloor) => (f32::from(u8::from(sibling)), 0.0),
@@ -1180,7 +1207,7 @@ impl Scene {
                     if sibling {
                         (1.0, 0.0)
                     } else if touches_route(i) {
-                        (1.0, recession(route_steps_from_active(floor.ordinal).max(1)))
+                        (1.0, recession(route_steps_from_active(i).max(1)))
                     } else {
                         (0.0, 0.0)
                     }
@@ -2250,6 +2277,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: format!("{}F", ordinal + 1),
+            building_id: None,
             ordinal,
             y: 0.0,
             meshes: 0..0,
@@ -2362,6 +2390,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: "1F".to_owned(),
+            building_id: None,
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,
@@ -2408,6 +2437,7 @@ mod tests {
             level: idx,
             levels: vec![idx],
             short_name: format!("{}F", idx + 1),
+            building_id: None,
             ordinal: i32::from(idx),
             y,
             meshes: 0..0,
@@ -2504,6 +2534,7 @@ mod tests {
             level: idx,
             levels: vec![idx],
             short_name: format!("{}F", idx + 1),
+            building_id: None,
             ordinal: i32::from(idx),
             y,
             meshes: 0..0,
@@ -2584,6 +2615,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: "1F".into(),
+            building_id: None,
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,
@@ -2618,6 +2650,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: "1F".into(),
+            building_id: None,
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,
@@ -2665,5 +2698,63 @@ mod tests {
         scene.set_off_route_tether(None);
         let snap4 = scene.snapshot();
         assert_eq!(snap4.route.as_ref().unwrap().mesh.vertices.iter().filter(|v| v.is_tether()).count(), 0);
+    }
+
+    #[test]
+    fn sibling_building_floors_align_by_elevation_proximity_not_raw_ordinal() {
+        let bounds = Aabb { min: vec3(-60.0, -5.0, -30.0), max: vec3(60.0, 12.0, 30.0) };
+        let wing_floor = |idx: u16, building: &str, short: &str, ordinal: i32, y: f32, x0: f32, x1: f32| FloorAsset {
+            group: idx,
+            level: idx,
+            levels: vec![idx],
+            short_name: short.to_owned(),
+            building_id: Some(building.to_owned()),
+            ordinal,
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds: Aabb { min: vec3(x0, y, -20.0), max: vec3(x1, y + 3.0, 20.0) },
+            slab_bounds: Aabb { min: vec3(x0, y, -20.0), max: vec3(x1, y + 3.0, 20.0) },
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        // Wing A: 1F (ordinal 0, z = 0.0) and 2F (ordinal 1, z = 5.0)
+        // Wing B: GF (ordinal 1, z = 0.8 -> within +-1.5 m of Wing A 1F despite mismatched ordinal!)
+        // Wing C (hillside): 1F (ordinal 0, z = 6.0 -> same ordinal as Wing A 1F, but 6.0 m > 1.5 m away!)
+        let floors = vec![
+            wing_floor(0, "wing-a", "1F", 0, 0.0, -50.0, -10.0),
+            wing_floor(1, "wing-b", "GF", 1, 0.8, -10.0, 30.0),
+            wing_floor(2, "wing-a", "2F", 1, 5.0, -50.0, -10.0),
+            wing_floor(3, "wing-c", "1F", 0, 6.0, 30.0, 60.0),
+        ];
+        let assets = Arc::new(SceneAssets { floors, bounds, ..SceneAssets::default() });
+        let mut scene = Scene::new(assets, 1280, 800);
+        scene.set_active_floor(0); // Wing A 1F (y = 0.0)
+        scene.settle();
+
+        // Plan2d: Wing A 1F and Wing B GF align by elevation; Wing A 2F and Wing C 1F (6 m up) stay hidden.
+        assert!(scene.is_floor_shown(0), "active Wing A 1F shown");
+        assert!(scene.is_floor_shown(1), "Wing B GF within +-1.5 m aligns with Wing A 1F");
+        assert!(!scene.is_floor_shown(2), "Wing A 2F (same building, +5 m) stays hidden");
+        assert!(!scene.is_floor_shown(3), "Wing C 1F (same ordinal 0, but +6 m > 1.5 m) must NOT align");
+
+        // 3D SingleFloor preserves the same physical elevation alignment.
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        scene.settle();
+        assert!(scene.is_floor_shown(0));
+        assert!(scene.is_floor_shown(1));
+        assert!(!scene.is_floor_shown(2));
+        assert!(!scene.is_floor_shown(3));
+
+        // 3D Stack at Wing A 2F (y = 5.0): Wing C 1F (y = 6.0, |6 - 5| = 1.0 <= 1.5) aligns as sibling!
+        scene.set_cutaway_mode(CutawayMode::Stack);
+        scene.set_active_floor(2);
+        scene.settle();
+        assert!(scene.is_floor_shown(2), "Wing A 2F active");
+        assert!(scene.is_floor_shown(3), "Wing C 1F at 6.0 m aligns with Wing A 2F at 5.0 m");
+        assert!(scene.is_floor_shown(0), "Wing A 1F below in stack");
+        assert!(scene.is_floor_shown(1), "Wing B GF below in stack");
     }
 }

@@ -30,8 +30,16 @@ use serde::Serialize;
 pub const AT_M: f32 = 4.0;
 /// How far before the turn a landmark may stand and still read "after".
 pub const AFTER_M: f32 = 10.0;
+/// How far ahead of a turn vertex a prominent T-junction landmark may stand and read "before".
+pub const BEFORE_M: f32 = 6.0;
+/// Maximum lateral offset from the incoming axis for a T-junction "before" landmark.
+pub const BEFORE_LATERAL_M: f32 = 2.5;
 /// How far beside the incoming path a landmark may stand.
 pub const LATERAL_M: f32 = 6.0;
+/// Minimum straight `Continue` leg length (metres) that gets a mid-leg confirmation landmark.
+pub const MID_LEG_MIN_M: f64 = 25.0;
+/// Maximum cognitive chunk size (steps per chunk) for turn-list summaries.
+pub const MAX_CHUNK_STEPS: usize = 5;
 /// The forward cone opens this far behind the furthest "after" landmark.
 const CONE_APEX_BACK_M: f32 = 2.0;
 /// `cos 75°`: the forward cone's half angle.
@@ -53,6 +61,8 @@ pub enum Relation {
     At,
     /// Passed shortly before the decision point.
     After,
+    /// Directly ahead across a T-junction (`AT_M < along <= BEFORE_M`, `|lateral| <= BEFORE_LATERAL_M`).
+    Before,
 }
 
 /// One chosen landmark, with what the phrase table needs to name it.
@@ -230,6 +240,7 @@ pub fn select(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute) -
             let object = |category: Option<PoiCategory>, at: usize, radius: f32| object_anchor(pkg, index, route, category, at, radius);
             match step.maneuver {
                 Maneuver::TurnLeft | Maneuver::TurnRight | Maneuver::SlightLeft | Maneuver::SlightRight | Maneuver::UTurn => turn_anchor(pkg, index, route, i),
+                Maneuver::Continue if step.distance_m >= MID_LEG_MIN_M => mid_leg_anchor(pkg, index, route, i),
                 Maneuver::PassTicketGate => object(Some(PoiCategory::Gate), (a + z) / 2, OBJECT_RADIUS_M),
                 Maneuver::TakeElevator => object(Some(PoiCategory::Elevator), a, OBJECT_RADIUS_M),
                 Maneuver::TakeEscalator => object(Some(PoiCategory::Escalator), a, OBJECT_RADIUS_M),
@@ -312,14 +323,80 @@ pub fn relation(along: f32, lateral: f32, back: f32) -> Option<Relation> {
         Some(Relation::At)
     } else if along < -AT_M && along >= -back {
         Some(Relation::After)
+    } else if along > AT_M && along <= BEFORE_M && lateral.abs() <= BEFORE_LATERAL_M {
+        Some(Relation::Before)
     } else {
         None
     }
 }
 
+/// Picks a mid-leg confirmation landmark (`20%..80%` along the leg, within [`LATERAL_M`])
+/// for a long straight `Maneuver::Continue` step (`>= MID_LEG_MIN_M`).
+fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, i: usize) -> Option<Landmark> {
+    let step = route.steps.get(i)?;
+    let (a, z) = (step.point_range.0 as usize, step.point_range.1 as usize);
+    if z <= a || z >= route.points.len() || z >= route.cumulative_m.len() {
+        return None;
+    }
+    let start_m = route.cumulative_m[a];
+    let end_m = route.cumulative_m[z];
+    let leg_len = end_m - start_m;
+    if leg_len < MID_LEG_MIN_M {
+        return None;
+    }
+    let win_lo = start_m + leg_len * 0.20;
+    let win_hi = start_m + leg_len * 0.80;
+    let level = pkg.levels().canonical(route.points[a].level);
+
+    // Collect candidate POIs along segments intersecting the 20%..80% window.
+    let mut best: Option<(f32, PoiIdx, bool)> = None;
+    let mut seen: Vec<PoiIdx> = Vec::new();
+    for seg in a..z {
+        let m0 = route.cumulative_m[seg];
+        let m1 = route.cumulative_m[seg + 1];
+        if m1 < win_lo || m0 > win_hi {
+            continue;
+        }
+        let p0 = route.points[seg].xyz;
+        let p1 = route.points[seg + 1].xyz;
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let seg_len = dx.hypot(dy);
+        if seg_len < 0.5 {
+            continue;
+        }
+        let mid = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
+        let radius = seg_len * 0.5 + LATERAL_M;
+        let u = [dx / seg_len, dy / seg_len];
+        for e in index.near(level, mid, radius) {
+            let (along, lateral) = track_offset([p0[0], p0[1]], u, [e.x, e.y]);
+            if along < 0.0 || along > seg_len || lateral.abs() > LATERAL_M {
+                continue;
+            }
+            let proj_m = m0 + f64::from(along);
+            if proj_m < win_lo || proj_m > win_hi {
+                continue;
+            }
+            if seen.contains(&e.poi) {
+                continue;
+            }
+            seen.push(e.poi);
+            let poi = pkg.pois().get(e.poi);
+            let Some(q) = quality(poi) else { continue };
+            let frac = ((proj_m - start_m) / leg_len) as f32;
+            let center_bonus = 1.0 - 0.3 * ((frac - 0.5).abs() / 0.3).min(1.0);
+            let score = q * (1.0 - lateral.abs() / (2.0 * LATERAL_M)) * center_bonus;
+            if score >= MIN_SCORE && best.is_none_or(|(s, _, _)| score > s) {
+                best = Some((score, e.poi, lateral > 0.0));
+            }
+        }
+    }
+    best.map(|(_, poi, left)| landmark(pkg, poi, Relation::At, left))
+}
+
 fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, i: usize) -> Option<Landmark> {
     let (level, v, u, back) = turn_frame(pkg, route, i)?;
-    let reach = AFTER_M.hypot(LATERAL_M);
+    let reach = AFTER_M.max(BEFORE_M).hypot(LATERAL_M);
     let mut candidates: Vec<(PoiIdx, Relation, f32, bool, PoiCategory)> = Vec::new();
     for e in index.near(level, v, reach) {
         let (along, lateral) = track_offset(v, u, [e.x, e.y]);
@@ -327,7 +404,10 @@ fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, 
         let poi = pkg.pois().get(e.poi);
         let Some(q) = quality(poi) else { continue };
         let dist = along.hypot(lateral);
-        let score = q * (1.0 - dist / (2.0 * reach)) * if rel == Relation::After { 0.85 } else { 1.0 };
+        // ILNM weighting: pre-turn landmarks (`along <= 0`, visible as the traveller approaches)
+        // are preferred (1.15x) over landmarks past the turn vertex (`along > 0`, 0.85x).
+        let position_weight = if along <= 0.0 { 1.15 } else { 0.85 };
+        let score = q * (1.0 - dist / (2.0 * reach)) * position_weight;
         candidates.push((e.poi, rel, score, lateral > 0.0, poi.category));
     }
     let mut best: Option<(f32, usize)> = None;
@@ -343,6 +423,37 @@ fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, 
         let c = candidates[k];
         landmark(pkg, c.0, c.1, c.3)
     })
+}
+
+/// One cognitive step chunk (`<= MAX_CHUNK_STEPS` steps) for route summaries and turn lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepChunk {
+    pub start_step: usize,
+    pub end_step: usize,
+    pub level_id: String,
+}
+
+/// Partitions `route.steps` into cognitive chunks of at most [`MAX_CHUNK_STEPS`] (5) steps,
+/// opening a new chunk on floor changes so each chunk stays easy to hold in working memory.
+pub fn chunk_steps(route: &GuidedRoute) -> Vec<StepChunk> {
+    let steps = &route.steps;
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut chunk_level = steps[0].level_id.as_str();
+    for (i, step) in steps.iter().enumerate() {
+        let count = i - start;
+        let floor_changed = i > start && step.level_id != chunk_level;
+        if count >= MAX_CHUNK_STEPS || floor_changed {
+            chunks.push(StepChunk { start_step: start, end_step: i - 1, level_id: chunk_level.to_owned() });
+            start = i;
+            chunk_level = step.level_id.as_str();
+        }
+    }
+    chunks.push(StepChunk { start_step: start, end_step: steps.len() - 1, level_id: chunk_level.to_owned() });
+    chunks
 }
 
 /// The escalator bank position of each of `route`'s transitions.
@@ -403,7 +514,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relation_reads_at_and_after_and_never_before() {
+    fn relation_reads_at_after_and_t_junction_before() {
         let back = AFTER_M;
         // Right at the corner, either side, and just past it.
         assert_eq!(relation(0.0, 3.0, back), Some(Relation::At));
@@ -412,8 +523,12 @@ mod tests {
         // Passed 4 to 10 m before the turn.
         assert_eq!(relation(-4.5, 2.0, back), Some(Relation::After));
         assert_eq!(relation(-10.0, -6.0, back), Some(Relation::After));
-        // Further down the old line than the turn: the traveller never reaches it.
-        assert_eq!(relation(4.5, 0.0, back), None);
+        // Directly ahead across a T-junction (4..6 m, |lateral| <= 2.5 m).
+        assert_eq!(relation(4.5, 0.0, back), Some(Relation::Before));
+        assert_eq!(relation(6.0, -2.5, back), Some(Relation::Before));
+        // Too far off-axis for T-junction "before", or beyond BEFORE_M.
+        assert_eq!(relation(4.5, 2.6, back), None);
+        assert_eq!(relation(6.5, 0.0, back), None);
         assert_eq!(relation(20.0, 0.0, back), None);
         // Too far beside the path.
         assert_eq!(relation(0.0, 6.5, back), None);

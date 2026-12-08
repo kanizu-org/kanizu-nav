@@ -1,5 +1,7 @@
 import { ChevronDown } from 'lucide-react';
 import { Fragment } from 'react';
+import { storeSections } from '../../data/placeContent.ts';
+import { matchStoreProfile } from '../../data/storePages.ts';
 import { formatMetres } from '../../domain/format.ts';
 import type { RouteStep, StepKind } from '../../domain/guidance.ts';
 import { StepTile } from '../../icons/index.tsx';
@@ -9,6 +11,7 @@ import { floorOf, type RouteTone } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
+import { useStoreHeroSrc } from './useStoreHero.ts';
 
 /** The six connectors a journey can use. The first three change floor; the last three never do. */
 const LEGEND: { kind: StepKind; changesFloor: boolean; label: StrKey }[] = [
@@ -51,6 +54,16 @@ function ConnectorLegend() {
   );
 }
 
+function StepSidecarThumb({ poiId }: { poiId: string | undefined }) {
+  const station = useApp((s) => s.station);
+  const storeProfiles = useApp((s) => s.storeProfiles);
+  const poi = poiId ? station.pois.find((p) => p.id === poiId) : undefined;
+  const store = poi ? matchStoreProfile(poi, storeProfiles) : undefined;
+  const heroSrc = useStoreHeroSrc(store);
+  if (!store || !storeSections(store).hero || !heroSrc) return null;
+  return <img src={heroSrc} alt="" aria-hidden="true" className="sn-step__thumb" />;
+}
+
 /**
  * Turn-by-turn list. A floor divider marks every change of level, so the list reads as
  * "what I do on 1F", "what I do on 2F" — the way people chunk a station journey.
@@ -72,6 +85,8 @@ export function StepList({
 }) {
   const { t } = useT();
   const station = useApp((s) => s.station);
+  const routeTo = useApp((s) => s.routeTo);
+  const destPoiId = routeTo && routeTo !== 'here' && routeTo !== 'map' ? routeTo : undefined;
   let shownLevel: string | null = null;
   return (
     <>
@@ -109,7 +124,10 @@ export function StepList({
                       </span>
                     )}
                   </span>
-                  <span className="sn-step__dist sn-sign">{step.distanceM >= 1 && step.kind !== 'elevator' ? formatMetres(step.distanceM) : ''}</span>
+                  <span className="sn-step__trail">
+                    <StepSidecarThumb poiId={step.landmarkPoiId ?? (step.kind === 'arrive' ? destPoiId : undefined)} />
+                    <span className="sn-step__dist sn-sign">{step.distanceM >= 1 && step.kind !== 'elevator' ? formatMetres(step.distanceM) : ''}</span>
+                  </span>
                 </button>
                 {onReroute && step.kind === 'elevator' && step.connectorId && i >= current && (
                   <div className="pl-16 pr-4 pb-3">

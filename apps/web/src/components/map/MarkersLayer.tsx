@@ -8,7 +8,7 @@ import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { pickL10n, useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { floorShort, mapPinName, useCategoryResults, useHasPosition, useSavedSpots } from '../../state/derived.ts';
-import { MARKER_SAVED_SPOT_BASE } from '../../state/mySpots.ts';
+import { MARKER_SAVED_SPOT_BASE, MARKER_TRANSITION_BACK_ID, MARKER_TRANSITION_NEXT_ID } from '../../state/mySpots.ts';
 import { useApp } from '../../state/store.ts';
 import {
   DEGRADE,
@@ -63,8 +63,10 @@ export function MarkersLayer() {
   const toMapPin = useApp((s) => s.toMapPin);
   const blocked = useApp((s) => s.blocked);
   const relocatedSeq = useApp((s) => s.relocatedSeq);
+  const previewFloors = useApp((s) => s.previewFloors);
+  const previewLeg = useApp((s) => s.previewLeg);
   const hasPosition = useHasPosition();
-  const { selectPoi, openSavedSpot, setActiveLevel, setFollow } = useApp.getState();
+  const { selectPoi, openSavedSpot, setActiveLevel, peekFloor, setPreviewLeg } = useApp.getState();
   const results = useCategoryResults();
   const savedSpots = useSavedSpots();
 
@@ -119,6 +121,8 @@ export function MarkersLayer() {
   const pendingBitmapsRef = useRef(new Set<string>());
   const pinRef = useRef<HTMLDivElement>(null);
   const pinLabelRef = useRef<HTMLSpanElement>(null);
+  const nextBubbleRef = useRef<HTMLButtonElement>(null);
+  const backBubbleRef = useRef<HTMLButtonElement>(null);
   const puckRef = useRef<HTMLDivElement>(null);
   const haloRef = useRef<HTMLDivElement>(null);
   const coneRef = useRef<HTMLDivElement>(null);
@@ -213,6 +217,8 @@ export function MarkersLayer() {
     const shownStars = new Set<string>();
     const shownSlabs = new Set<string>();
     let pinPlaced = false;
+    let nextBubblePlaced = false;
+    let backBubblePlaced = false;
 
     const showSlabs = s.viewMode === '3d' && s.mode !== 'search' && !(narrow && (s.mode === 'route' || s.mode === 'nav'));
 
@@ -248,6 +254,24 @@ export function MarkersLayer() {
               if (el.dataset.hidden !== 'false') el.dataset.hidden = 'false';
               shownStars.add(resolved.spot.id);
             }
+          }
+          continue;
+        }
+        if (stickyTier === MARKER.TRANSITION_NEXT && rec.labelId === MARKER_TRANSITION_NEXT_ID) {
+          const el = nextBubbleRef.current;
+          if (el) {
+            el.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
+            if (el.dataset.hidden !== 'false') el.dataset.hidden = 'false';
+            nextBubblePlaced = true;
+          }
+          continue;
+        }
+        if (stickyTier === MARKER.TRANSITION_BACK && rec.labelId === MARKER_TRANSITION_BACK_ID) {
+          const el = backBubbleRef.current;
+          if (el) {
+            el.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
+            if (el.dataset.hidden !== 'false') el.dataset.hidden = 'false';
+            backBubblePlaced = true;
           }
           continue;
         }
@@ -454,6 +478,12 @@ export function MarkersLayer() {
     if (pinRef.current && !pinPlaced && pinRef.current.dataset.hidden !== 'true') {
       pinRef.current.dataset.hidden = 'true';
     }
+    if (nextBubbleRef.current && !nextBubblePlaced && nextBubbleRef.current.dataset.hidden !== 'true') {
+      nextBubbleRef.current.dataset.hidden = 'true';
+    }
+    if (backBubbleRef.current && !backBubblePlaced && backBubbleRef.current.dataset.hidden !== 'true') {
+      backBubbleRef.current.dataset.hidden = 'true';
+    }
 
     // Traveller position puck from `KnzFrameOut.position`.
     const puck = puckRef.current;
@@ -569,6 +599,33 @@ export function MarkersLayer() {
     }
   };
 
+  const activePreviewLeg = useMemo(() => {
+    if (mode !== 'route' || previewFloors.length <= 1) return null;
+    return (
+      (previewLeg != null && previewLeg >= 0 && previewLeg < previewFloors.length
+        ? previewFloors[previewLeg]
+        : undefined) ??
+      previewFloors.find((f) => (station.levelAlias[f.level_id] ?? f.level_id) === activeLevel) ??
+      previewFloors[0]
+    );
+  }, [mode, previewFloors, previewLeg, activeLevel, station]);
+
+  const jumpToPreviewLeg = (legIndex: number) => {
+    const target = previewFloors[legIndex];
+    if (!target) return;
+    const canon = station.levelAlias[target.level_id] ?? target.level_id;
+    setPreviewLeg(legIndex);
+    setActiveLevel(canon);
+    knzRuntime.showRouteFloor(legIndex);
+  };
+
+  const nextLegTarget = activePreviewLeg && activePreviewLeg.leg_index + 1 < previewFloors.length
+    ? previewFloors[activePreviewLeg.leg_index + 1]
+    : null;
+  const backLegTarget = activePreviewLeg && activePreviewLeg.leg_index > 0
+    ? previewFloors[activePreviewLeg.leg_index - 1]
+    : null;
+
   return (
     <div ref={hostRef} className="sn-markers">
       <canvas ref={labelCanvasRef} className="sn-markers__canvas" aria-hidden="true" />
@@ -589,8 +646,14 @@ export function MarkersLayer() {
             aria-label={t(f.name)}
             aria-pressed={isActive}
             onClick={() => {
-              if (mode === 'nav') setFollow(false);
-              setActiveLevel(f.levelId);
+              if (mode === 'route' && previewFloors.length > 0) {
+                const legIdx = previewFloors.findIndex((pf) => (station.levelAlias[pf.level_id] ?? pf.level_id) === f.levelId);
+                if (legIdx >= 0) {
+                  jumpToPreviewLeg(legIdx);
+                  return;
+                }
+              }
+              peekFloor(f.levelId);
             }}
           >
             <span className="sn-slab__badge sn-sign">{f.shortName}</span>
@@ -670,6 +733,33 @@ export function MarkersLayer() {
         <div className="sn-puck__pulse" />
         <div className="sn-puck__dot" />
       </div>
+
+      <button
+        ref={nextBubbleRef}
+        type="button"
+        className="sn-floor-bubble sn-sign"
+        data-hidden="true"
+        data-testid="transition-bubble-next"
+        aria-label={nextLegTarget ? `${t('next')}: ${nextLegTarget.short_name || floorShort(station, nextLegTarget.level_id)}` : t('next')}
+        onClick={() => {
+          if (nextLegTarget) jumpToPreviewLeg(nextLegTarget.leg_index);
+        }}
+      >
+        {nextLegTarget ? `→ ${nextLegTarget.short_name || floorShort(station, nextLegTarget.level_id)}` : ''}
+      </button>
+      <button
+        ref={backBubbleRef}
+        type="button"
+        className="sn-floor-bubble sn-floor-bubble--back sn-sign"
+        data-hidden="true"
+        data-testid="transition-bubble-back"
+        aria-label={backLegTarget ? `${t('prev')}: ${backLegTarget.short_name || floorShort(station, backLegTarget.level_id)}` : t('prev')}
+        onClick={() => {
+          if (backLegTarget) jumpToPreviewLeg(backLegTarget.leg_index);
+        }}
+      >
+        {backLegTarget ? `← ${backLegTarget.short_name || floorShort(station, backLegTarget.level_id)}` : ''}
+      </button>
 
       <div ref={pinRef} className="sn-pin" data-hidden="true">
         {pinPos && (

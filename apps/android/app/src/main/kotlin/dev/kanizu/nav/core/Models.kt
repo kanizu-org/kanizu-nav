@@ -242,6 +242,7 @@ data class GuideStep(
     @SerialName("level_id") val levelId: String? = null,
     @SerialName("asset_id") val assetId: String? = null,
     @SerialName("step_free") val stepFree: Boolean = true,
+    @SerialName("landmark_poi_id") val landmarkPoiId: String? = null,
 )
 
 @Serializable
@@ -298,10 +299,22 @@ data class QuickPick(
 data class QuickPicksResult(val picks: List<QuickPick> = emptyList())
 
 @Serializable
+data class AnchorResult(
+    @SerialName("anchor_id") val anchorId: String? = null,
+    val matched: String = "",
+    @SerialName("node_id") val nodeId: Long? = null,
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("facing_deg") val facingDeg: Double? = null,
+    val to: String? = null,
+)
+
+@Serializable
 data class PositionResult(
     val estimate: Estimate? = null,
     @SerialName("route_progress") val routeProgress: RouteProgress? = null,
     val nav: NavState? = null,
+    val anchor: AnchorResult? = null,
+    val to: String? = null,
 )
 
 // ── Active Navigation (`nav.*`) ────────────────────────────────────────────

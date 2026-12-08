@@ -58,6 +58,8 @@ export interface RouteStep {
   gateDirection?: 'enter' | 'exit';
   turn?: Turn;
   outdoor?: boolean;
+  /** POI id of the ILNM landmark anchored to this step, if any. */
+  landmarkPoiId?: string;
 }
 
 export interface RouteSummary {

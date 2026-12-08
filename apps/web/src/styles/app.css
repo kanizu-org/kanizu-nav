@@ -3638,3 +3638,116 @@ button.sn-step:active { background: var(--sn-color-fill); }
   font: var(--sn-text-caption);
   color: var(--sn-color-route);
 }
+
+/* Vertical-junction transition preview bubbles (2D + 3D) */
+.sn-floor-bubble {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 11px;
+  margin-left: -34px;
+  margin-top: -15px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--sn-color-route);
+  color: #ffffff;
+  font-size: 0.78125rem;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 0 0 2px var(--sn-color-surface), 0 3px 10px rgb(21 24 28 / 0.28);
+  will-change: transform;
+  transition: opacity var(--sn-dur-fast) ease;
+}
+.sn-floor-bubble--back {
+  background: var(--sn-color-ink);
+}
+.sn-floor-bubble[data-hidden='true'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Sign-code manual input inside FixLocationDialog (W3C COGA) */
+.sn-signcode-form {
+  display: grid;
+  gap: 6px;
+}
+.sn-signcode-form__label {
+  font: var(--sn-text-caption);
+  font-weight: 700;
+  color: var(--sn-color-ink-2);
+}
+.sn-signcode-form__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sn-signcode-form__input {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--sn-color-line-strong);
+  background: var(--sn-color-surface);
+  color: var(--sn-color-ink);
+  font: var(--sn-text-body);
+  font-size: 0.875rem;
+}
+.sn-signcode-form__input[aria-invalid='true'] {
+  border-color: var(--sn-color-danger);
+}
+.sn-signcode-form__err {
+  margin: 0;
+  font: var(--sn-text-caption);
+  color: var(--sn-color-danger);
+}
+
+/* Desktop Web "Send to phone (QR)" handoff card */
+.sn-qr-handoff {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.sn-qr-card {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--sn-color-hairline);
+  background: var(--sn-color-surface);
+  max-width: 220px;
+}
+.sn-qr-card__svg {
+  display: block;
+  border-radius: 6px;
+}
+.sn-qr-card__hint {
+  font: var(--sn-text-caption);
+  color: var(--sn-color-ink-2);
+  text-align: center;
+}
+
+/* Conditional sidecar hero thumbnails on step rows and active nav banner */
+.sn-step__trail {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sn-step__thumb,
+.sn-banner__thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex: none;
+  box-shadow: 0 0 0 1px rgb(21 24 28 / 0.12);
+}

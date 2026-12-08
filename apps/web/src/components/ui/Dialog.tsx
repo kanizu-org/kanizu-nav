@@ -1,6 +1,6 @@
 import { Dialog } from '@base-ui/react/dialog';
 import { X } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { pickL10n } from '../../i18n/lang.ts';
 import { useT } from '../../i18n/index.ts';
 import { useApp } from '../../state/store.ts';
@@ -191,7 +191,30 @@ export function FixLocationDialog() {
   const quickPicks = useApp((s) => s.quickPicks);
   const zoneAmbiguous = useApp((s) => s.zoneAmbiguous);
   const positionAvailable = useApp((s) => s.positionAvailable);
-  const { closeFixModal, applyFixQuickPick, confirmFixZone, startMapPick, showToast, openClearPositionConfirm } = useApp.getState();
+  const { closeFixModal, applyFixQuickPick, scanAnchor, confirmFixZone, startMapPick, showToast, openClearPositionConfirm } = useApp.getState();
+  const [signCode, setSignCode] = useState('');
+  const [signCodeError, setSignCodeError] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setSignCode('');
+      setSignCodeError(false);
+    }
+  }, [open]);
+
+  const onSubmitSignCode = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = signCode.trim();
+    if (!trimmed) return;
+    const res = scanAnchor(trimmed, { asCode: true });
+    if (res.ok) {
+      setSignCode('');
+      setSignCodeError(false);
+      showToast(t('positionUpdatedToast'));
+    } else {
+      setSignCodeError(true);
+    }
+  };
 
   const floorShortOf = (levelId: string): string => {
     const canon = station.levelAlias[levelId] ?? levelId;
@@ -223,6 +246,44 @@ export function FixLocationDialog() {
             </div>
             <Dialog.Description className="sn-sub m-0 mt-2">{t('fixSheetHint')}</Dialog.Description>
             <div className="sn-modal-body mt-3 grid gap-3">
+              <form className="sn-signcode-form" onSubmit={onSubmitSignCode} data-testid="sign-code-form">
+                <label className="sn-signcode-form__label" htmlFor="sn-sign-code-input">
+                  {t('signCodeLabel')}
+                </label>
+                <div className="sn-signcode-form__row">
+                  <input
+                    id="sn-sign-code-input"
+                    type="text"
+                    className="sn-signcode-form__input"
+                    value={signCode}
+                    onChange={(e) => {
+                      setSignCode(e.target.value);
+                      if (signCodeError) setSignCodeError(false);
+                    }}
+                    placeholder={t('signCodePlaceholder')}
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    aria-invalid={signCodeError || undefined}
+                    data-testid="sign-code-input"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    disabled={!signCode.trim()}
+                    data-testid="sign-code-submit"
+                  >
+                    {t('signCodeSubmit')}
+                  </Button>
+                </div>
+                {signCodeError && (
+                  <p className="sn-signcode-form__err" role="alert" data-testid="sign-code-error">
+                    {t('signCodeNotFound')}
+                  </p>
+                )}
+              </form>
+
               {(station.hasZones || zoneAmbiguous) && (
                 <div className="flex gap-2">
                   <Button

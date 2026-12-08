@@ -230,7 +230,12 @@ fun StaNaviApp(vm: StationViewModel) {
                             onConfirm = { controller?.confirmMapPick(pickCenterXPx / density, pickCenterYPx / density) },
                         )
                     } else {
-                        TopChrome(state, onMenu = { menuOpen = true }, onSearch = { controller?.openSearch() })
+                        TopChrome(
+                            state,
+                            onMenu = { menuOpen = true },
+                            onSearch = { controller?.openSearch() },
+                            heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
+                        )
                         if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
                     }
                     val failure = error
@@ -399,6 +404,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             onPreferIndoor = { controller?.setPreferIndoor(it) },
                             onStart = { controller?.startNav() },
                             onPickWhereIAm = { controller?.openFixSheet() },
+                            heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
                         )
                         is Phase.Navigating -> {
                             val destPoi = (phase.destination as? RouteEndpoint.Place)?.poi
@@ -457,6 +463,7 @@ fun StaNaviApp(vm: StationViewModel) {
                                 savedSpot = destSavedSpot,
                                 destinationContent = destContent,
                                 destinationHero = destHero,
+                                heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
                                 onToggleSaveDestination = onToggleSaveDest,
                                 onViewDetails = destPoi?.let { ({ controller?.openArrivedDetails() }) },
                             )
@@ -524,6 +531,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     onConfirmZone = { controller?.confirmZone(it) },
                     onTapOnMap = { controller?.startMapTeleportFromFixSheet() },
                     onClose = { controller?.closeFixSheet() },
+                    onScanAnchor = { controller?.scanAnchor(it, asCode = true) == true },
                     onClearPosition = if (state.here != null) ({ controller?.requestClearPosition() }) else null,
                 )
             }

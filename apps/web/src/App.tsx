@@ -69,6 +69,51 @@ const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
 /** Guard so React `<StrictMode>` double-mount only processes startup discovery & deep links once. */
 let handledStartupSearch: string | undefined;
 
+function buildAnchorPayloadFromParams(params: URLSearchParams): string | null {
+  const anchorKeys = ['anchor', 'code', 'node', 'unit'] as const;
+  let primaryKey: string | null = null;
+  let primaryVal: string | null = null;
+  for (const key of anchorKeys) {
+    const val = params.get(key)?.trim();
+    if (val) {
+      primaryKey = key;
+      primaryVal = val;
+      break;
+    }
+  }
+  const to = params.get('to')?.trim() || null;
+  const h = params.get('h')?.trim() || null;
+  const ns = params.get('ns')?.trim() || null;
+  if (!primaryKey) {
+    const poi = params.get('poi')?.trim();
+    if (poi && (to || h)) {
+      primaryKey = 'poi';
+      primaryVal = poi;
+    }
+  }
+  if (!primaryKey || !primaryVal) return null;
+  const qp = new URLSearchParams();
+  qp.set(primaryKey, primaryVal);
+  if (primaryKey === 'code' && ns) qp.set('ns', ns);
+  if (h) qp.set('h', h);
+  if (to) qp.set('to', to);
+  return `knznav://anchor?${qp.toString()}`;
+}
+
+function applyStartupDeepLinks(params: URLSearchParams): void {
+  const profile = params.get('profile')?.trim();
+  if (profile === 'fastest' || profile === 'stepfree' || profile === 'indoor') {
+    useApp.getState().setProfile(profile);
+  }
+  const anchorPayload = buildAnchorPayloadFromParams(params);
+  if (anchorPayload) {
+    const res = useApp.getState().scanAnchor(anchorPayload);
+    if (res.ok) return;
+  }
+  const poiId = params.get('poi');
+  if (poiId) useApp.getState().selectPoi(poiId);
+}
+
 export function App() {
   const { t } = useT();
   const mode = useApp((s) => s.mode);
@@ -120,12 +165,11 @@ export function App() {
     handledStartupSearch = search;
     const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
-    const poiId = params.get('poi');
 
     if (bundle === 'synthetic') {
       void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
       void openSyntheticStation({ silent: true }).then(() => {
-        if (poiId) useApp.getState().selectPoi(poiId);
+        applyStartupDeepLinks(params);
       });
       return;
     }
@@ -133,8 +177,12 @@ export function App() {
     if (bundle) {
       void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
       void openDemoBundle(bundle).then((ok) => {
-        if (ok && poiId) useApp.getState().selectPoi(poiId);
-        if (!ok) void openSyntheticStation({ silent: true });
+        if (ok) applyStartupDeepLinks(params);
+        if (!ok) {
+          void openSyntheticStation({ silent: true }).then(() => {
+            applyStartupDeepLinks(params);
+          });
+        }
       });
       return;
     }
@@ -144,12 +192,16 @@ export function App() {
       s.setDemoBundles(bundles);
       if (bundles.length > 0 && !s.loadingPackage && s.mode === 'home' && !s.query) {
         void openDemoBundle(bundles[0].slug, { silent: true }).then((ok) => {
-          if (ok && poiId) useApp.getState().selectPoi(poiId);
-          if (!ok) void openSyntheticStation({ silent: true });
+          if (ok) applyStartupDeepLinks(params);
+          if (!ok) {
+            void openSyntheticStation({ silent: true }).then(() => {
+              applyStartupDeepLinks(params);
+            });
+          }
         });
       } else {
         void openSyntheticStation({ silent: true }).then(() => {
-          if (poiId) useApp.getState().selectPoi(poiId);
+          applyStartupDeepLinks(params);
         });
       }
     });

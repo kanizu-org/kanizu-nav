@@ -8,7 +8,7 @@ import type { CategoryId, Lang, Locale, LockerSize, NodeCoord, PoiId, RouteProfi
 import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
-import type { QuickPickItem, RustNavResponse, RustPositionEstimate, ViewMode } from '../wasm/types.ts';
+import type { QuickPickItem, RustNavResponse, RustPositionEstimate, RustRouteFloor, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
@@ -169,6 +169,12 @@ export interface AppState {
   autoDemoWalk: boolean;
   demoSpeed: DemoWalkSpeed;
   follow: boolean;
+  /** True while the user manually inspects another floor during active nav (`ManualPeek`). */
+  manualPeek: boolean;
+  /** Route preview floor legs from `map.route_floors`, for vertical-junction transition bubbles. */
+  previewFloors: RustRouteFloor[];
+  /** Currently inspected route leg index in preview (or null when unpinned). */
+  previewLeg: number | null;
   /** In 3D active navigation, orient camera azimuth behind walking direction when following. */
   headingUp: boolean;
   /** In active navigation, temporarily pull back to show the full route overview (North-Up). */
@@ -254,6 +260,7 @@ export interface AppState {
   applyPositionEstimate(est: RustPositionEstimate | null): void;
   confirmFloor(levelId: string): void;
   applyFixQuickPick(item: QuickPickItem): void;
+  scanAnchor(payload: string, opts?: { asCode?: boolean }): { ok: boolean; to?: string; levelId?: string };
   confirmFixZone(paid: boolean): void;
   setVoicePref(v: VoicePreference): void;
   acceptTerms(): void;
@@ -295,6 +302,9 @@ export interface AppState {
   setAutoDemoWalk(v: boolean): void;
   setDemoSpeed(speed: DemoWalkSpeed): void;
   setFollow(f: boolean): void;
+  peekFloor(levelId: string): void;
+  setPreviewFloors(floors: RustRouteFloor[]): void;
+  setPreviewLeg(leg: number | null): void;
   setHeadingUp(h: boolean): void;
   setNavOverview(v: boolean): void;
   stepNav(delta: 1 | -1): void;
@@ -434,6 +444,9 @@ export const useApp = create<AppState>((set, get) => ({
   autoDemoWalk: true,
   demoSpeed: 1,
   follow: true,
+  manualPeek: false,
+  previewFloors: [],
+  previewLeg: null,
   headingUp: true,
   navOverview: false,
   hereNodeId: initialStation.hereNodeId,
@@ -605,6 +618,74 @@ export const useApp = create<AppState>((set, get) => ({
       }
       emitNavProgress();
     }
+  },
+  scanAnchor: (payload, opts) => {
+    const trimmed = payload.trim();
+    if (!trimmed || !knzRuntime.hasSession()) return { ok: false };
+    const cur = get();
+    const currentLevelId = cur.activeLevel || undefined;
+    const useCode = Boolean(opts?.asCode) && !trimmed.includes('://');
+    const res = knzRuntime.scanAnchor(
+      useCode ? { code: trimmed, currentLevelId } : { payload: trimmed, currentLevelId },
+      nextNavNowMs(),
+    );
+    if (!res?.estimate) return { ok: false };
+    const s = get();
+    const est = res.estimate;
+    const rawLevel = est.level_id || res.anchor?.level_id || s.activeLevel;
+    const canon = rawLevel ? (s.station.levelAlias[rawLevel] ?? rawLevel) : s.activeLevel;
+    const nextNodeId = est.node_id ?? res.anchor?.node_id ?? s.hereNodeId;
+    const nextStation =
+      nextNodeId && !s.station.nodeCoords[nextNodeId]
+        ? {
+            ...s.station,
+            nodeCoords: {
+              ...s.station.nodeCoords,
+              [nextNodeId]: { id: nextNodeId, x: est.xyz[0], y: est.xyz[1], z: est.xyz[2], levelId: canon },
+            },
+          }
+        : s.station;
+    if (res.nav) {
+      setRustNavState(res.nav);
+    }
+    set({
+      station: nextStation,
+      fixModalOpen: false,
+      noPositionDialogOpen: false,
+      playing: false,
+      manualPeek: false,
+      positionAvailable: true,
+      hereNodeId: nextNodeId,
+      baseHereNodeId: s.mode === 'nav' ? s.baseHereNodeId : nextNodeId,
+      activeLevel: canon,
+      positionAccuracyM: typeof est.accuracy_m === 'number' ? est.accuracy_m : 0,
+      positionTier: est.tier ?? 'anchor',
+      floorLocked: est.floor_locked ?? true,
+      floorConfidence: typeof est.floor_confidence === 'number' ? est.floor_confidence : 1,
+      suggestedLevelId: est.suggested_level_id ?? null,
+      zoneAmbiguous: Boolean(est.zone_ambiguous),
+      relocatedSeq: est.relocated ? s.relocatedSeq + 1 : s.relocatedSeq,
+      ...(res.nav ? { stepIndex: res.nav.step_index } : {}),
+    });
+    navState.easeTarget = null;
+    if (res.route_progress) {
+      navState.progress = res.route_progress.progress_m;
+      const activeRoute = s.activeNavRoute?.route ?? navState.route;
+      if (activeRoute) {
+        pointAt(activeRoute, navState.progress, navState);
+        navState.placed = true;
+      }
+      emitNavProgress();
+    } else if (canon) {
+      knzRuntime.setFloor(canon);
+      knzRuntime.flyTo({ east: est.xyz[0], north: est.xyz[1], span_m: 64 });
+    }
+    const toPoiId = (res.to ?? res.anchor?.to ?? undefined)?.trim();
+    if (toPoiId && nextStation.pois.some((p) => p.id === toPoiId)) {
+      get().planRoute(toPoiId, 'here');
+      return { ok: true, to: toPoiId, levelId: canon };
+    }
+    return { ok: true, levelId: canon };
   },
   confirmFixZone: (paid) => {
     if (!knzRuntime.hasSession()) return;
@@ -1122,6 +1203,9 @@ export const useApp = create<AppState>((set, get) => ({
       detent: s.selectedPoiId || s.selectedMapPoint ? 'half' : 'peek',
       stepIndex: 0,
       playing: false,
+      manualPeek: false,
+      previewFloors: [],
+      previewLeg: null,
       navOverview: false,
       hereNodeId: s.baseHereNodeId,
       rerouteNote: null,
@@ -1164,6 +1248,9 @@ export const useApp = create<AppState>((set, get) => ({
       detent: 'peek',
       stepIndex: 1,
       follow: true,
+      manualPeek: false,
+      previewFloors: [],
+      previewLeg: null,
       headingUp: true,
       navOverview: false,
       navOptionsOpen: false,
@@ -1205,6 +1292,7 @@ export const useApp = create<AppState>((set, get) => ({
       mode: 'route',
       detent: 'half',
       playing: false,
+      manualPeek: false,
       navOverview: false,
       navOptionsOpen: false,
       fixModalOpen: false,
@@ -1261,6 +1349,9 @@ export const useApp = create<AppState>((set, get) => ({
       stepIndex: 0,
       playing: false,
       follow: false,
+      manualPeek: false,
+      previewFloors: [],
+      previewLeg: null,
       navOverview: false,
       navOptionsOpen: false,
       fixModalOpen: false,
@@ -1310,10 +1401,29 @@ export const useApp = create<AppState>((set, get) => ({
       if (res?.nav) setRustNavState(res.nav);
     }
   },
-  setFollow: (follow) => set((s) => ({ follow, navOverview: follow ? false : s.navOverview })),
+  setFollow: (follow) =>
+    set((s) => ({
+      follow,
+      manualPeek: follow ? false : s.manualPeek,
+      navOverview: follow ? false : s.navOverview,
+    })),
+  peekFloor: (levelId) =>
+    set((s) => {
+      const canon = s.station.levelAlias[levelId] ?? levelId;
+      if (s.mode === 'nav') {
+        return { activeLevel: canon, follow: false, manualPeek: true };
+      }
+      return { activeLevel: canon };
+    }),
+  setPreviewFloors: (previewFloors) => set({ previewFloors }),
+  setPreviewLeg: (previewLeg) => set({ previewLeg }),
   setHeadingUp: (headingUp) => set((s) => ({ headingUp, navOverview: headingUp ? false : s.navOverview })),
   setNavOverview: (navOverview) =>
-    set(navOverview ? { navOverview: true, follow: false, headingUp: false } : { navOverview: false, follow: true, headingUp: true }),
+    set(
+      navOverview
+        ? { navOverview: true, follow: false, headingUp: false }
+        : { navOverview: false, follow: true, manualPeek: false, headingUp: true },
+    ),
   stepNav(delta) {
     if (!knzRuntime.hasSession()) return;
     const nowMs = nextNavNowMs();
@@ -1632,6 +1742,9 @@ export const useApp = create<AppState>((set, get) => ({
       blocked: [],
       rerouteNote: null,
       playing: false,
+      manualPeek: false,
+      previewFloors: [],
+      previewLeg: null,
       navOverview: false,
       fixModalOpen: false,
       quickPicks: [],
