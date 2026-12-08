@@ -225,13 +225,7 @@ enum Str {
     static let fieldDiagnosticsSection = L10n("フィールド診断", "Field Diagnostics", zhHant: "現場診斷", zhHans: "现场诊断", ko: "현장 진단")
     static let recordFieldTrace = L10n("フィールドトレースを記録", "Record field trace", zhHant: "記錄現場軌跡", zhHans: "记录现场轨迹", ko: "현장 트레이스 기록")
     static let exportLastTrace = L10n("直近のトレースを共有", "Export last trace", zhHant: "匯出最近一次軌跡", zhHans: "导出最近一次轨迹", ko: "최근 트레이스 내보내기")
-    static let fieldTraceHint = L10n(
-        "歩行検証用にセンサー値と位置スナップショットを端末内のみに JSONL 形式で保存します。",
-        "Records sensors, position snapshots, and checkpoints locally on-device as JSONL for walk analysis.",
-        zhHant: "僅在本機以 JSONL 格式記錄感測器、位置快照與標記點，供步行分析使用。",
-        zhHans: "仅在本地以 JSONL 格式记录传感器、位置快照与标记点，供步行分析使用。",
-        ko: "보행 분석을 위해 센서, 위치 스냅샷, 체크포인트를 기기 내부에만 JSONL 형식으로 기록합니다."
-    )
+    static let fieldTraceHint = L10n("歩行検証用にセンサー値と位置スナップショットを端末内のみに JSONL 形式で保存します。", "Records sensors, position snapshots, and checkpoints locally on-device as JSONL for walk analysis.", zhHant: "僅在本機以 JSONL 格式記錄感測器、位置快照與標記點，供步行分析使用。", zhHans: "仅在本地以 JSONL 格式记录传感器、位置快照与标记点，供步行分析使用。", ko: "보행 분석을 위해 센서, 위치 스냅샷, 체크포인트를 기기 내부에만 JSONL 형식으로 기록합니다.")
     static let fieldToolsUnlockedToast = L10n("フィールド診断を有効にしました", "Field Diagnostics unlocked", zhHant: "已啟用現場診斷", zhHans: "已启用现场诊断", ko: "현장 진단이 활성화되었습니다")
     static let fieldTraceMark = L10n("記録点", "Mark", zhHant: "標記", zhHans: "标记", ko: "마크")
     static let fieldTraceStop = L10n("トレース記録を停止", "Stop recording", zhHant: "停止記錄", zhHans: "停止记录", ko: "기록 중지")

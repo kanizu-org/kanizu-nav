@@ -312,4 +312,65 @@ class FieldTraceRecorderTest {
         controller.consumeFieldTraceShare()
         assertNull(controller.state.value.pendingFieldTraceSharePath)
     }
+
+    @Test
+    fun `station switch syncs lastFieldTracePath onto pre-built replacement controller`() {
+        val dir = tempFolder.newFolder("switch-traces")
+        var monoMs = 2_000L
+        val recorder = FieldTraceRecorder(
+            tracesDir = dir,
+            unixMs = { 1_700_000_000_000L + monoMs },
+            monotonicMs = { monoMs },
+        )
+        val info = KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON)
+        val pois = KnzJson.decodeFromString<List<Poi>>(POIS_JSON)
+
+        val first = StationController(
+            session = FakeSession(),
+            fieldTraceRecorder = recorder,
+        ).also {
+            it.map = FakeMap()
+            it.load(info, pois, Lang.En)
+        }
+        first.setFieldTraceRecording(true)
+        assertTrue(first.state.value.fieldTraceRecording)
+        assertNull(recorder.lastFinishedPath)
+
+        // Replacement controller is built in background BEFORE first.shutdownSensors() flushes the trace.
+        val next = StationController(
+            session = FakeSession(),
+            fieldTraceRecorder = recorder,
+        ).also {
+            it.map = FakeMap()
+            it.load(info, pois, Lang.En)
+        }
+        assertNull(next.state.value.lastFieldTracePath)
+
+        // Mirrors StationViewModel.install(): shutdown old controller, then sync lastFieldTracePath on next.
+        monoMs += 500L
+        first.shutdownSensors()
+        assertFalse(first.state.value.fieldTraceRecording)
+        assertNotNull(recorder.lastFinishedPath)
+        next.syncLastFieldTracePath()
+        assertEquals(recorder.lastFinishedPath, next.state.value.lastFieldTracePath)
+    }
+
+    @Test
+    fun `recordSensors skips invalid non-finite or malformed accel and gyro vectors`() {
+        val dir = tempFolder.newFolder("invalid-vec-traces")
+        val recorder = FieldTraceRecorder(
+            tracesDir = dir,
+            unixMs = { 1_700_000_000_000L },
+            monotonicMs = { 1_000L },
+        )
+        recorder.start("synthetic-station", 1, liveSensorsActive = true)
+        recorder.recordSensors(RawSensorsSample(accelG = listOf(Double.NaN, 0.0, 1.0)))
+        recorder.recordSensors(RawSensorsSample(gyroRadS = listOf(0.1, 0.2)))
+        val file = recorder.stop()!!
+        val lines = file.readLines()
+        // Only header + footer; invalid samples must not emit empty raw_sensors lines.
+        assertEquals(2, lines.size)
+        val footer = Json.parseToJsonElement(lines.last()).jsonObject
+        assertEquals(0, footer["event_count"]!!.jsonPrimitive.int)
+    }
 }

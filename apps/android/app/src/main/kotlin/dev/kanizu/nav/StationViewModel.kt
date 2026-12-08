@@ -276,6 +276,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         _error.value = null
         _loading.value = false
         _controller.value = next.controller
+        next.controller.syncLastFieldTracePath()
         pendingAnchorUrl?.let { pending ->
             pendingAnchorUrl = null
             next.controller.handleIncomingAnchorUrl(pending)

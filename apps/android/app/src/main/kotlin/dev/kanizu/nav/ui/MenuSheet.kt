@@ -264,6 +264,16 @@ fun MenuSheet(
                     Str.fieldDiagnosticsSection.get(lang),
                     footer = { Text(Str.fieldTraceHint.get(lang)) },
                 ) {
+                    if (!menuConfig.showDeveloper) {
+                        row {
+                            SwitchRow(
+                                text = Str.liveSensors.get(lang),
+                                checked = state.liveSensorsEnabled,
+                                onChange = onLiveSensorsEnabled,
+                                tag = "menu.fieldTrace.liveSensors",
+                            )
+                        }
+                    }
                     row {
                         SwitchRow(
                             text = Str.recordFieldTrace.get(lang),

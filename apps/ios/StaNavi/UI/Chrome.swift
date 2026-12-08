@@ -1219,6 +1219,7 @@ struct FieldTraceHudPill: View {
                     .font(SnText.sign)
                     .foregroundStyle(SnColor.ink)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .padding(.leading, SnSpace.s2)
             .padding(.trailing, SnSpace.s1)
@@ -1231,6 +1232,7 @@ struct FieldTraceHudPill: View {
                     .font(SnText.caption.weight(.bold).monospacedDigit())
                     .foregroundStyle(SnColor.brandInk)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .padding(.horizontal, SnSpace.s3)
                     .padding(.vertical, 6)
                     .background(SnColor.brandSoft, in: Capsule())
@@ -1238,7 +1240,6 @@ struct FieldTraceHudPill: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .sensoryFeedback(.impact(weight: .light), trigger: markCount) { _, next in next > 0 }
             .accessibilityIdentifier("fieldTrace.markButton")
 
             Button(action: onStop) {

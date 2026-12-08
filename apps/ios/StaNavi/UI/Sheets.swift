@@ -80,15 +80,15 @@ struct StationSheet: View {
                     detent = .medium
                 }
             }
-            .onChange(of: state.pendingFieldTraceSharePath) { _, path in
-                guard !menuOpen, let path, FileManager.default.fileExists(atPath: path) else { return }
-                store.controller?.consumeFieldTraceShare()
-                shareItem = ShareTraceItem(url: URL(fileURLWithPath: path))
+            .onChange(of: state.pendingFieldTraceSharePath) { _, _ in
+                presentPendingTraceShareIfReady(state)
             }
             .sheet(isPresented: $menuOpen, onDismiss: {
                 if pendingTutorial {
                     pendingTutorial = false
                     store.onboarding.openTutorial()
+                } else {
+                    presentPendingTraceShareIfReady(store.controller?.state ?? UiState())
                 }
             }) {
                 MenuView(
@@ -113,6 +113,8 @@ struct StationSheet: View {
                             if pendingClearPosition {
                                 pendingClearPosition = false
                                 store.controller?.requestClearPosition()
+                            } else {
+                                presentPendingTraceShareIfReady(store.controller?.state ?? UiState())
                             }
                         }) {
                             FixLocationSheet(
@@ -141,6 +143,8 @@ struct StationSheet: View {
                             if pendingFixSheet {
                                 pendingFixSheet = false
                                 store.controller?.openFixSheet()
+                            } else {
+                                presentPendingTraceShareIfReady(store.controller?.state ?? UiState())
                             }
                         }) { dialog in
                             dialogView(dialog, lang: state.lang)
@@ -152,6 +156,16 @@ struct StationSheet: View {
                         }
                 }
             )
+    }
+
+    private func presentPendingTraceShareIfReady(_ state: UiState) {
+        guard !menuOpen, !state.fixSheetOpen, shownDialog == nil,
+              let path = state.pendingFieldTraceSharePath,
+              FileManager.default.fileExists(atPath: path) else {
+            return
+        }
+        store.controller?.consumeFieldTraceShare()
+        shareItem = ShareTraceItem(url: URL(fileURLWithPath: path))
     }
 
     /// At most one dialog at a time; a confirmation the user asked for wins over a prompt the app raised.

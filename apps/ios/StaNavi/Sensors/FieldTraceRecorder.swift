@@ -454,7 +454,7 @@ final class FieldTraceRecorder: FieldTraceRecording {
         let mirror = Mirror(reflecting: systemInfo.machine)
         let id = mirror.children.reduce(into: "") { acc, element in
             guard let value = element.value as? Int8, value != 0 else { return }
-            acc.append(Character(UnicodeScalar(UInt8(value))))
+            acc.append(Character(UnicodeScalar(UInt8(bitPattern: value))))
         }
         return id.isEmpty ? "iOS" : id
     }

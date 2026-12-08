@@ -1258,7 +1258,6 @@ fun FieldTraceHudPill(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
     val reducedMotion = remember(context) {
         try {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
@@ -1328,10 +1327,7 @@ fun FieldTraceHudPill(
                 .testTag("fieldTrace.markButton")
                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 .clip(RoundedCornerShape(SnRadius.md))
-                .clickable(role = Role.Button) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onMark()
-                }
+                .clickable(role = Role.Button, onClick = onMark)
                 .padding(horizontal = SnSpace.s2, vertical = SnSpace.s1),
             contentAlignment = Alignment.Center,
         ) {
@@ -1347,6 +1343,7 @@ fun FieldTraceHudPill(
                     style = SnText.caption.copy(fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
                     color = SnColor.brandInk,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

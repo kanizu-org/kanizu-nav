@@ -199,14 +199,14 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         magneticHeading: Double,
         headingAccuracy: Double
     ) -> (headingDeg: Double, accuracyDeg: Double, isTrue: Bool) {
-        guard headingAccuracy >= 0 else {
+        guard headingAccuracy.isFinite, headingAccuracy >= 0 else {
             return (0.0, 180.0, false)
         }
         let acc = min(max(headingAccuracy, 5.0), 180.0)
-        if trueHeading >= 0 {
+        if trueHeading.isFinite && trueHeading >= 0 {
             return (trueHeading, acc, true)
         }
-        if magneticHeading >= 0 {
+        if magneticHeading.isFinite && magneticHeading >= 0 {
             return (magneticHeading, acc, false)
         }
         return (0.0, 180.0, false)

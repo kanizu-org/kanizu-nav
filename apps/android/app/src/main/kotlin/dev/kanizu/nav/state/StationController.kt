@@ -774,6 +774,14 @@ class StationController(
         _state.update { if (it.pendingFieldTraceSharePath != null) it.copy(pendingFieldTraceSharePath = null) else it }
     }
 
+    /** Refreshes `lastFieldTracePath` from the shared recorder after a previous controller flushes on station switch. */
+    fun syncLastFieldTracePath() {
+        val path = fieldTraceRecorder?.lastFinishedPath ?: return
+        if (state.value.lastFieldTracePath != path) {
+            _state.update { it.copy(lastFieldTracePath = path) }
+        }
+    }
+
     private fun maybeRecordEngineSnapshot(force: Boolean) {
         if (!state.value.fieldTraceRecording) return
         val recorder = fieldTraceRecorder ?: return

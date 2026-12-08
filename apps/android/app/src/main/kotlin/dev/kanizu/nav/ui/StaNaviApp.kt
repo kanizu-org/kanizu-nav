@@ -2,6 +2,7 @@ package dev.kanizu.nav.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -297,6 +298,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             onStop = { controller?.setFieldTraceRecording(false) },
                             onSnapshotPoll = { controller?.pollFieldTraceSnapshot() },
                             onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
                     Spacer(Modifier.weight(1f))
@@ -728,6 +730,7 @@ private fun shareFieldTrace(context: Context, file: File) {
         type = "application/x-ndjson"
         putExtra(Intent.EXTRA_STREAM, uri)
         putExtra(Intent.EXTRA_SUBJECT, file.name)
+        clipData = ClipData.newRawUri(file.name, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     val chooser = Intent.createChooser(send, file.name).apply {

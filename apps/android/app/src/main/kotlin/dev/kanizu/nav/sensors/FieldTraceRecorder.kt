@@ -261,13 +261,15 @@ class FieldTraceRecorder(
         synchronized(lock) {
             if (!isRecording) return
             val stepsBatch = sample.stepsBatch?.takeIf { it.isNotEmpty() }
+            val validAccel = sample.accelG?.takeIf { it.size == 3 && it.all(Double::isFinite) }
+            val validGyro = sample.gyroRadS?.takeIf { it.size == 3 && it.all(Double::isFinite) }
             val hasAny = sample.headingDeg?.isFinite() == true ||
                 sample.headingAccuracyDeg?.isFinite() == true ||
                 sample.magFieldUt?.isFinite() == true ||
                 sample.magAccuracy != null ||
                 sample.baroKpa?.isFinite() == true ||
-                sample.accelG != null ||
-                sample.gyroRadS != null ||
+                validAccel != null ||
+                validGyro != null ||
                 stepsBatch != null
             if (!hasAny) return
 
@@ -284,8 +286,8 @@ class FieldTraceRecorder(
                 putFiniteDouble("mag_field_ut", sample.magFieldUt)
                 sample.magAccuracy?.let { put("mag_accuracy", it) }
                 putFiniteDouble("baro_kpa", sample.baroKpa)
-                putFiniteVec3("accel_g", sample.accelG)
-                putFiniteVec3("gyro_rad_s", sample.gyroRadS)
+                putFiniteVec3("accel_g", validAccel)
+                putFiniteVec3("gyro_rad_s", validGyro)
                 if (stepsBatch != null) {
                     put("steps_batch", stepsBatch)
                 }
