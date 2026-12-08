@@ -435,3 +435,379 @@ fn a_radio_relocalisation_clears_the_divergence_cap() {
     }
     panic!("radio never moved the lock to B1F: {:?}", engine.estimate());
 }
+
+/// Authored connector exit bearings (`end_bearing_deg` for `from → to`,
+/// `start_bearing_deg` for `to → from`) immediately re-lock gyro yaw on the
+/// very first step leaving an elevator — before any 8 m corridor alignment run.
+#[test]
+fn connector_exit_bearing_relocks_gyro_yaw_on_first_step() {
+    use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, LEVEL_1F, LEVEL_2F, NOW_MS};
+    use knz_position::baro::pressure_at_height;
+    use knz_position::types::{BaroSample, PdrStep};
+    use serde_json::json;
+
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, -4.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_1F, "elevator");
+    g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+    // Short 4 m corridor east on 2F (below the 8 m corridor-alignment threshold).
+    g.node(4, 4.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0 }));
+    g.edge(
+        2,
+        3,
+        json!({
+            "connector": "elevator",
+            "step_free": true,
+            "asset_id": "ev-bearing",
+            "start_bearing_deg": 180.0,
+            "end_bearing_deg": 90.0
+        }),
+    );
+    g.edge(3, 4, json!({ "width_m": 3.0 }));
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-exit-yaw",
+            "name": { "ja": "模擬出口方位", "en": "Simulated Exit Bearing" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [
+                { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/0.glb" },
+                { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": LEVEL_2F.1, "glb_path": "3d/1.glb" }
+            ],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic exit-bearing yaw lock fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+
+    // Calibrate barometer at 1F and seed gyro with a +35° offset error:
+    // true map heading = yaw_rel + 0°, but initial mag seeds bias = +35°.
+    let p_1f = 1_013.25_f32;
+    let p_2f = pressure_at_height(p_1f, (LEVEL_2F.1 - LEVEL_1F.1) as f32);
+    for k in 0..10 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 200, pressure_hpa: p_1f });
+    }
+    engine.pin_node(&mask, sim::node(&pkg, 2), 2_000);
+    // One gyro step at 1F with magnetometer biased +35° (and vetoed thereafter by steel).
+    engine.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 2_200,
+            step_length_m: 0.5,
+            heading_deg: 35.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(0.0),
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    let offset_before = engine.heading_filter().offset_deg();
+    assert!((offset_before - 35.0).abs() < 2.0, "expected ~+35° initial gyro offset, got {offset_before}");
+
+    // Ride elevator up to 2F (smooth ramp + plateau).
+    let mut t = 2_400;
+    for k in 1..=20 {
+        let u = k as f32 / 20.0;
+        let p = p_1f + (p_2f - p_1f) * u;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p });
+        t += 200;
+    }
+    for _ in 0..30 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_2f });
+        t += 200;
+    }
+    assert_eq!(engine.estimate().unwrap().level_id, LEVEL_2F.0, "elevator must commit 2F");
+
+    // Take ONE single step out of the elevator facing East (true yaw_rel = 90°),
+    // with magnetometer vetoed (120 µT steel) so only the authored exit bearing can correct yaw!
+    engine.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: t + 200,
+            step_length_m: 0.7,
+            heading_deg: 125.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(90.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_after_up = engine.heading_filter().offset_deg();
+    assert!(
+        offset_after_up.abs() < 12.0,
+        "1st exit step with end_bearing_deg=90° must pull +35° offset close to 0°, got {offset_after_up}"
+    );
+
+    // Now test reversed traversal (2F → 1F, exiting at `from` with start_bearing_deg = 180°):
+    // re-introduce a -30° offset error via pose reset + biased seed, ride back down, step South.
+    let mut engine_down = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    for k in 0..10 {
+        engine_down.on_barometer(&mask, BaroSample { timestamp_ms: k * 200, pressure_hpa: p_2f });
+    }
+    engine_down.pin_node(&mask, sim::node(&pkg, 3), 2_000);
+    engine_down.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 2_200,
+            step_length_m: 0.5,
+            heading_deg: 150.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(180.0),
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    let offset_before_down = engine_down.heading_filter().offset_deg();
+    assert!((offset_before_down + 30.0).abs() < 2.0, "expected ~-30° initial offset, got {offset_before_down}");
+    let mut td = 2_400;
+    for k in 1..=20 {
+        let u = k as f32 / 20.0;
+        let p = p_2f + (p_1f - p_2f) * u;
+        engine_down.on_barometer(&mask, BaroSample { timestamp_ms: td, pressure_hpa: p });
+        td += 200;
+    }
+    for _ in 0..30 {
+        engine_down.on_barometer(&mask, BaroSample { timestamp_ms: td, pressure_hpa: p_1f });
+        td += 200;
+    }
+    assert_eq!(engine_down.estimate().unwrap().level_id, LEVEL_1F.0, "elevator down must commit 1F");
+    engine_down.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: td + 200,
+            step_length_m: 0.7,
+            heading_deg: 150.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(180.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_after_down = engine_down.heading_filter().offset_deg();
+    assert!(
+        offset_after_down.abs() < 12.0,
+        "1st exit step on reversed ride with start_bearing_deg=180° must pull -30° offset close to 0°, got {offset_after_down}"
+    );
+
+    // S1 regression: when the exit step runs BEFORE barometer floor-lock commits,
+    // the later barometer commit must not re-arm `pending_exit_bearing_deg` and
+    // apply the exit bearing a second time on a subsequent step in a turned direction.
+    let mut engine_early = PositionEngine::new(pkg.clone(), EngineConfig { floor_switch_ticks: 3, ..EngineConfig::default() });
+    for k in 0..10 {
+        engine_early.on_barometer(&mask, BaroSample { timestamp_ms: k * 200, pressure_hpa: p_1f });
+    }
+    engine_early.pin_node(&mask, sim::node(&pkg, 2), 2_000);
+    engine_early.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 2_200,
+            step_length_m: 0.5,
+            heading_deg: 35.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(0.0),
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    // Slowly ascend to 2F (avoiding fast-wave quarantine so `baro_confirmed` stays false
+    // and `floor_switch_ticks = 3` holds `locked == 1F` until 3 settled baro updates).
+    let mut te = 2_400;
+    for k in 1..=90 {
+        let p = p_1f + (p_2f - p_1f) * (k as f32 / 90.0);
+        engine_early.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p });
+        te += 200;
+    }
+    assert_eq!(engine_early.estimate().unwrap().level_id, LEVEL_1F.0, "floor lock must still be 1F before 3 settled ticks");
+    // Step out of the elevator facing East (90°): applies exit bearing once before floor lock commits.
+    engine_early.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: te + 200,
+            step_length_m: 0.7,
+            heading_deg: 125.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(90.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_once = engine_early.heading_filter().offset_deg();
+    assert!(offset_once.abs() < 12.0, "early exit step must apply exit bearing: {offset_once}");
+    // Now feed barometer plateau ticks so floor lock commits 2F later.
+    te += 400;
+    for _ in 0..25 {
+        engine_early.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p_2f });
+        te += 200;
+    }
+    assert_eq!(engine_early.estimate().unwrap().level_id, LEVEL_2F.0);
+    // User turns North (0°) and takes a step: if exit bearing (90°) had been re-armed
+    // on commit, it would pull offset toward +90° (or shift it sharply away from `offset_once`).
+    engine_early.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: te + 200,
+            step_length_m: 0.7,
+            heading_deg: 0.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(0.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_after_turn = engine_early.heading_filter().offset_deg();
+    assert!(
+        (offset_after_turn - offset_once).abs() < 10.0,
+        "barometer commit after early exit step must not re-apply exit bearing: before={offset_once}, after={offset_after_turn}"
+    );
+}
+
+/// Regression for terminal elevator plateau: while the rider waits in-cab at
+/// the committed destination landing for >= 3 s (multiple `on_barometer` ticks),
+/// `pending_exit_bearing_deg` must NOT be wiped before the first step out.
+/// The 2F landing opens into a perpendicular N/S T-concourse so generic flat
+/// corridor alignment cannot match `end_bearing_deg = 90°` or mask a wipe.
+#[test]
+fn terminal_elevator_plateau_preserves_authored_exit_bearing() {
+    use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, LEVEL_1F, LEVEL_2F, NOW_MS};
+    use knz_position::baro::pressure_at_height;
+    use knz_position::types::{BaroSample, PdrStep};
+    use serde_json::json;
+
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, -4.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_1F, "elevator");
+    g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+    // Perpendicular N/S T-concourse on 2F (bearings 0° and 180°, neither is East 90°).
+    g.node(4, 0.0, 4.0, LEVEL_2F, "walk");
+    g.node(5, 0.0, -4.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0 }));
+    g.edge(
+        2,
+        3,
+        json!({
+            "connector": "elevator",
+            "step_free": true,
+            "asset_id": "ev-plateau",
+            "start_bearing_deg": 180.0,
+            "end_bearing_deg": 90.0
+        }),
+    );
+    g.edge(3, 4, json!({ "width_m": 3.0 }));
+    g.edge(3, 5, json!({ "width_m": 3.0 }));
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-elev-plateau-exit",
+            "name": { "ja": "模擬待機出口方位", "en": "Simulated Plateau Exit Bearing" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [
+                { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/0.glb" },
+                { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": LEVEL_2F.1, "glb_path": "3d/1.glb" }
+            ],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic terminal elevator plateau fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+
+    let p_1f = 1_013.25_f32;
+    let p_2f = pressure_at_height(p_1f, (LEVEL_2F.1 - LEVEL_1F.1) as f32);
+    for k in 0..10 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 200, pressure_hpa: p_1f });
+    }
+    engine.pin_node(&mask, sim::node(&pkg, 2), 2_000);
+    // Seed gyro with +35° bias error (true map heading = yaw_rel + 0°).
+    engine.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 2_200,
+            step_length_m: 0.5,
+            heading_deg: 35.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(0.0),
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    assert!((engine.heading_filter().offset_deg() - 35.0).abs() < 2.0);
+
+    // Ride elevator up to 2F and wait until 2F commits.
+    let mut t = 2_400;
+    for k in 1..=20 {
+        let p = p_1f + (p_2f - p_1f) * (k as f32 / 20.0);
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p });
+        t += 200;
+    }
+    let mut committed = false;
+    for _ in 0..30 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_2f });
+        t += 200;
+        if engine.estimate().unwrap().level_id == LEVEL_2F.0 {
+            committed = true;
+            break;
+        }
+    }
+    assert!(committed, "elevator must commit 2F");
+
+    // Hold a 4-second barometer plateau AFTER commit while still parked in-cab (`in_cab == true`)
+    // so `on_barometer` runs `track_connector_edge()` multiple times before doors open.
+    for _ in 0..20 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_2f });
+        t += 200;
+    }
+
+    // First step out facing East (`yaw_rel = 90°`) with mag vetoed (120 µT).
+    // Because the 2F concourse edges are N (0°) and S (180°), ONLY a preserved
+    // `pending_exit_bearing_deg = Some(90.0)` can pull the +35° bias close to 0°.
+    engine.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: t + 200,
+            step_length_m: 0.7,
+            heading_deg: 125.0,
+            heading_accuracy_deg: 25.0,
+            heading_true: true,
+            yaw_rel_deg: Some(90.0),
+            pose_changed: false,
+            mag_field_ut: Some(120.0),
+        },
+    );
+    let offset_after = engine.heading_filter().offset_deg();
+    assert!(
+        offset_after.abs() < 12.0,
+        "4 s terminal plateau must preserve authored end_bearing_deg=90° for 1st exit step, got offset {offset_after}"
+    );
+}

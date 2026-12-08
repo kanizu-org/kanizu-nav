@@ -8,7 +8,7 @@
 //! the HMM. The platform owns the radios (CoreBluetooth, `WifiRttManager`,
 //! `CLLocationManager`); this module only decodes what they report.
 
-use knz_core::package::levels::LevelIdx;
+use knz_core::package::levels::{LevelIdx, Levels};
 use knz_core::package::LoadedPackage;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -511,7 +511,89 @@ pub struct AppleIndoorFix {
     pub course_deg: Option<f32>,
 }
 
-/// Maps `CLFloor.level` onto the manifest's `ordinal`.
+/// True when a level `short_name` marks a mezzanine (`M`, `MZ`, `MEZ`, `M1F`,
+/// `M2F`, `MB1F`, `B1M`, `1MF`, `2M`, fractional `1.5F`, Japanese `中2F`, …)
+/// without false positives on ordinary labels like `Main`, `Mall`, `Metro`, `GM`.
+#[inline(never)]
+fn is_mezzanine(short_name: &str) -> bool {
+    let s = short_name.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('中') {
+        return true;
+    }
+    let b = s.as_bytes();
+    for i in 1..b.len().saturating_sub(1) {
+        if b[i] == b'.' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit() {
+            return true;
+        }
+    }
+    let up = |c: u8| c.to_ascii_uppercase();
+    if up(b[0]) == b'M'
+        && (b.len() == 1
+            || b[1].is_ascii_digit()
+            || (b.len() >= 3 && up(b[1]) == b'B' && b[2].is_ascii_digit())
+            || (b.len() == 2 && up(b[1]) == b'Z')
+            || (b.len() >= 3 && up(b[1]) == b'E' && up(b[2]) == b'Z'))
+    {
+        return true;
+    }
+    let body = if b.len() >= 2 && up(b[b.len() - 1]) == b'F' { &b[..b.len() - 1] } else { b };
+    body.len() >= 2 && up(body[body.len() - 1]) == b'M' && body[body.len() - 2].is_ascii_digit()
+}
+
+/// Resolves a `CLFloor.level` (`0` = ground, `±k` = standard non-mezzanine
+/// storey above/below ground) to the package's canonical level. Counts only
+/// distinct mezzanine-only ordinals strictly between `0` and each candidate so
+/// mezzanines never shift upper/lower storeys by `±1` while genuine missing-
+/// storey ordinal gaps still return `None`.
+#[inline(never)]
+pub(crate) fn resolve_floor_level(levels: &Levels, floor_level: i32) -> Option<LevelIdx> {
+    let all = levels.all();
+    for (i, l) in all.iter().enumerate() {
+        if !l.in_manifest || is_mezzanine(&l.short_name) {
+            continue;
+        }
+        let ord = l.ordinal;
+        let mut mezz_shift = 0i32;
+        if ord != 0 {
+            for (j, m) in all.iter().enumerate() {
+                if !m.in_manifest || !is_mezzanine(&m.short_name) {
+                    continue;
+                }
+                let mo = m.ordinal;
+                let between = if ord > 0 { mo > 0 && mo < ord } else { mo < 0 && mo > ord };
+                if !between {
+                    continue;
+                }
+                let mut skip = false;
+                for (k, other) in all.iter().enumerate() {
+                    if other.in_manifest && other.ordinal == mo && (!is_mezzanine(&other.short_name) || k < j) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if !skip {
+                    mezz_shift += 1;
+                }
+            }
+        }
+        let effective = if ord > 0 {
+            ord - mezz_shift
+        } else if ord < 0 {
+            ord + mezz_shift
+        } else {
+            0
+        };
+        if effective == floor_level {
+            return Some(levels.canonical(i as LevelIdx));
+        }
+    }
+    None
+}
+
+/// Maps `CLFloor.level` onto the manifest's storeys (skipping mezzanines).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleIndoorProvider;
 
@@ -526,10 +608,7 @@ impl PositioningProvider for AppleIndoorProvider {
         if !fix.horizontal_accuracy_m.is_finite() || fix.horizontal_accuracy_m < 0.0 {
             return None;
         }
-        let level = fix.floor_level.and_then(|ordinal| {
-            let levels = pkg.levels();
-            levels.all().iter().enumerate().find(|(_, l)| l.in_manifest && l.ordinal == ordinal).map(|(i, _)| levels.canonical(i as LevelIdx))
-        });
+        let level = fix.floor_level.and_then(|fl| resolve_floor_level(pkg.levels(), fl));
         Some(RadioObservation {
             timestamp_ms: fix.timestamp_ms,
             lon: fix.lon,

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use super::l10n::CompactL10n;
-use super::manifest::{Floor, MANIFEST_ENTRY};
+use super::manifest::{ElevationSource, Floor, MANIFEST_ENTRY};
 use crate::error::PackageError;
 
 pub type LevelIdx = u16;
@@ -39,9 +39,19 @@ pub struct Level {
     pub ordinal: i32,
     /// Datum-relative elevation, as authored.
     pub z_m: f64,
+    #[serde(skip_serializing_if = "ElevationSource::is_unknown")]
+    pub elevation_source: ElevationSource,
     pub group: GroupIdx,
     /// False for levels referenced by the graph but absent from `manifest.floors`.
     pub in_manifest: bool,
+}
+
+impl Level {
+    /// True when the manifest declares this level's elevation as `"estimated"`.
+    #[inline]
+    pub fn elevation_is_estimated(&self) -> bool {
+        self.elevation_source == ElevationSource::Estimated
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +112,7 @@ impl Levels {
                 building_id: floor.building_id.clone(),
                 ordinal: floor.ordinal,
                 z_m: floor.z_m,
+                elevation_source: floor.elevation_source,
                 group,
                 in_manifest: true,
             });
@@ -126,6 +137,7 @@ impl Levels {
             short_name,
             ordinal: 0,
             z_m,
+            elevation_source: ElevationSource::Unknown,
             group,
             in_manifest: false,
         });
@@ -195,6 +207,7 @@ mod tests {
             name: CompactL10n::same(&format!("{i}F")),
             building_id: None,
             z_m: i as f64,
+            elevation_source: ElevationSource::Unknown,
             display_order: None,
             external_codes: Default::default(),
             glb_path: format!("3d/{i}.glb"),

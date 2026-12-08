@@ -56,6 +56,9 @@ const FARE_GATE_CROSS_PENALTY: f32 = 0.7;
 const FARE_GATE_CHUTE_PENALTY: f32 = 3.0;
 /// States this far below the best one (log) do not source a [`Hmm::reach`] flood.
 const REACH_SOURCE_LOG: f32 = 6.0;
+/// Von-Mises concentration (`1 / σ²`, `σ ≈ 40°`) weighting escalator travel
+/// bearing against the traveller's current heading during vertical branching.
+const ESCALATOR_BEARING_KAPPA: f32 = 2.0;
 
 fn hyp_order(a: &Hyp, b: &Hyp) -> Ordering {
     b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t)).then_with(|| a.in_cab.cmp(&b.in_cab))
@@ -258,12 +261,31 @@ impl Ctx<'_> {
 
     /// Horizontal tangent bearing of `edge` (from `from` toward `to`) at `t`,
     /// in degrees clockwise from north. `None` for vertical/degenerate edges.
+    #[inline(never)]
     pub fn edge_bearing_deg(&self, edge: EdgeIdx, t: f32) -> Option<f32> {
         let e = self.graph.edge(edge);
         let (a, b) = (self.graph.node_xyz(e.from), self.graph.node_xyz(e.to));
         let via = self.graph.edge_via_xyz(edge);
         let [dx, dy] = if via.is_empty() { [b[0] - a[0], b[1] - a[1]] } else { eval_polyline(a, via, b, t).1 };
         (dx.hypot(dy) > 1e-3).then(|| dx.atan2(dy).to_degrees().rem_euclid(360.0))
+    }
+
+    /// Compass travel bearing (degrees CW from north) when traversing `edge`
+    /// forward (`from → to`) or reversed (`to → from`). Prefers authored
+    /// `end_bearing_deg` / `start_bearing_deg` (per [`Edge::exit_bearing_deg`]),
+    /// falling back to the opposite authored end flipped 180° and then the
+    /// edge's horizontal tangent.
+    #[inline(never)]
+    pub fn travel_bearing_deg(&self, edge: EdgeIdx, forward: bool) -> Option<f32> {
+        let e = self.graph.edge(edge);
+        if let Some(b) = e.exit_bearing_deg(!forward) {
+            return Some(b);
+        }
+        if let Some(b) = e.exit_bearing_deg(forward) {
+            return Some((b + 180.0).rem_euclid(360.0));
+        }
+        let b = self.edge_bearing_deg(edge, if forward { 0.0 } else { 1.0 })?;
+        Some(if forward { b } else { (b + 180.0).rem_euclid(360.0) })
     }
 
     /// The node at the nearer end of `edge`.
@@ -441,6 +463,8 @@ pub struct Hmm {
     step_dir: [f32; 2],
     /// How trustworthy the heading is (0 = unknown, 1 = confident).
     step_heading_weight: f32,
+    /// Latest known traveller compass heading (degrees CW from north).
+    heading_deg: Option<f32>,
     /// The fare gate the active route crosses next; walking it costs nothing.
     expected_gate: Option<EdgeIdx>,
 }
@@ -459,6 +483,15 @@ impl Hmm {
         self.expected_gate = edge;
     }
 
+    /// Sets the traveller's latest known compass heading (degrees CW from north)
+    /// used to weight escalator banks during vertical branching.
+    pub fn set_heading(&mut self, heading_deg: Option<f32>) {
+        self.heading_deg = heading_deg.filter(|h| h.is_finite()).map(|h| h.rem_euclid(360.0));
+        if self.heading_deg.is_some() && self.step_heading_weight <= 0.0 {
+            self.step_heading_weight = 1.0;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.hyps.is_empty()
     }
@@ -466,6 +499,8 @@ impl Hmm {
     pub fn clear(&mut self) {
         self.hyps.clear();
         self.expected_gate = None;
+        self.heading_deg = None;
+        self.step_heading_weight = 0.0;
     }
 
     /// Replaces the beam with states on `nodes`, each `(node, log weight)`.
@@ -608,6 +643,7 @@ impl Hmm {
         let heading_var = sigma_theta * sigma_theta + 0.08 * 0.08;
         self.step_dir = [sin_t, cos_t];
         self.step_heading_weight = heading_weight;
+        self.heading_deg = (heading_weight > 0.0 && heading_deg.is_finite()).then(|| heading_deg.rem_euclid(360.0));
 
         let mut next = std::mem::take(&mut self.next);
         let mut cand = std::mem::take(&mut self.cand);
@@ -819,7 +855,7 @@ impl Hmm {
                         let forward = ctx.graph.edge(edge).from == node;
                         cont.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw: h.logw, in_cab: true });
                         if frac >= 1.0 {
-                            chain(ctx, other, Some(edge), z_obs, h.logw - 0.5, self.config.branch_gate_m, false, 1, &mut cont);
+                            chain(ctx, other, Some(edge), z_obs, h.logw - 0.5, self.config.branch_gate_m, false, None, 1, &mut cont);
                         }
                     }
                 }
@@ -890,12 +926,13 @@ impl Hmm {
         self.flood(ctx, cfg.branch_radius_m, |h| (z_obs - ctx.pos(h.edge, h.t)[2]).abs() > cfg.branch_gate_m);
 
         let inv = 0.5 / (cfg.branch_sigma_m * cfg.branch_sigma_m);
+        let heading = self.heading_deg.filter(|_| self.step_heading_weight > 0.0).map(|h| (h, self.step_heading_weight));
         let mut born = std::mem::take(&mut self.next);
         born.clear();
         for &node in &self.touched {
             let (d, source) = (self.dist[node as usize], self.source[node as usize]);
             let base = self.hyps[source as usize].logw - d * d * inv - cfg.branch_penalty;
-            chain(ctx, node, None, z_obs, base, cfg.branch_gate_m, allow_climb, 0, &mut born);
+            chain(ctx, node, None, z_obs, base, cfg.branch_gate_m, allow_climb, heading, 0, &mut born);
         }
         self.hyps.append(&mut born);
         self.next = born;
@@ -954,13 +991,14 @@ impl Hmm {
                 ((p[0] - xy[0]).powi(2) + (p[1] - xy[1]).powi(2), node)
             })
             .collect();
+        let heading = self.heading_deg.filter(|_| self.step_heading_weight > 0.0).map(|h| (h, self.step_heading_weight));
         let mut used = 0usize;
         // Nearest first. Selection, not a sort: few feet are ever taken.
         while used < max_connectors {
             let Some(i) = (0..feet.len()).min_by(|&a, &b| feet[a].0.total_cmp(&feet[b].0).then_with(|| feet[a].1.cmp(&feet[b].1))) else { break };
             let (d2, node) = feet.swap_remove(i);
             let start = born.len();
-            chain(ctx, node, None, z_obs, top - d2 * inv - penalty, gate_m, allow_climb, 0, &mut born);
+            chain(ctx, node, None, z_obs, top - d2 * inv - penalty, gate_m, allow_climb, heading, 0, &mut born);
             // Only connectors whose far end is at the observed height: not a
             // shaft's intermediate stops, not the middle of a longer flight.
             // The state stands on that far end, the landing: a barometer
@@ -1395,12 +1433,47 @@ fn add_slot3(table: &mut [(GroupIdx, f32, f32); MAX_GROUPS], len: &mut usize, g:
 
 /// States entering vertical connectors at `node` toward `z_obs`, following
 /// a shaft or flight onward while the barometer is still further away.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, gate_m: f32, allow_climb: bool, depth: u8, out: &mut Vec<Hyp>) {
+fn chain(
+    ctx: Ctx,
+    node: NodeIdx,
+    came: Option<EdgeIdx>,
+    z_obs: f32,
+    logw: f32,
+    gate_m: f32,
+    allow_climb: bool,
+    heading: Option<(f32, f32)>,
+    depth: u8,
+    out: &mut Vec<Hyp>,
+) {
     let zn = ctx.graph.node_xyz(node)[2];
     let want = z_obs - zn;
     if want.abs() <= gate_m || depth > 3 {
         return;
+    }
+    let esc_pen_raw = |edge: EdgeIdx, forward: bool| -> Option<f32> {
+        let (h_deg, w) = heading?;
+        let b = ctx.travel_bearing_deg(edge, forward)?;
+        Some(w * ESCALATOR_BEARING_KAPPA * (1.0 - (h_deg - b).to_radians().cos()))
+    };
+    // Make escalator heading penalties relative to the best-aligned passable
+    // escalator departing `node` so heading strictly separates competing
+    // escalator banks without penalizing escalators against stairs/elevators.
+    let mut min_esc_pen = f32::INFINITY;
+    if heading.is_some() {
+        for &(edge, other) in ctx.topo.incident(node) {
+            let e = ctx.graph.edge(edge);
+            if Some(edge) == came || !ctx.topo.motion(edge).vertical() || e.connector != Some(ConnectorKind::Escalator) || !ctx.gate.can_enter(ctx.graph, edge, node) {
+                continue;
+            }
+            if (ctx.graph.node_xyz(other)[2] - zn) * want <= 0.0 {
+                continue;
+            }
+            if let Some(p) = esc_pen_raw(edge, e.from == node) {
+                min_esc_pen = min_esc_pen.min(p);
+            }
+        }
     }
     for &(edge, other) in ctx.topo.incident(node) {
         let motion = ctx.topo.motion(edge);
@@ -1412,11 +1485,20 @@ fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, 
             continue;
         }
         let frac = (want / (zo - zn)).clamp(0.0, 1.0);
-        let forward = ctx.graph.edge(edge).from == node;
-        let in_cab = ctx.graph.edge(edge).connector == Some(ConnectorKind::Elevator);
-        out.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw, in_cab });
+        let e = ctx.graph.edge(edge);
+        let forward = e.from == node;
+        let in_cab = e.connector == Some(ConnectorKind::Elevator);
+        let esc_pen = if e.connector == Some(ConnectorKind::Escalator) && min_esc_pen.is_finite() {
+            esc_pen_raw(edge, forward).map_or(0.0, |p| (p - min_esc_pen).max(0.0))
+        } else {
+            0.0
+        };
+        let hyp_logw = logw - esc_pen;
+        out.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw: hyp_logw, in_cab });
         if frac >= 1.0 {
-            chain(ctx, other, Some(edge), z_obs, logw - 0.5, gate_m, allow_climb, depth + 1, out);
+            // Apply heading disambiguation only on the first flight so
+            // switchback multi-flight escalators are never penalized on flight 2+.
+            chain(ctx, other, Some(edge), z_obs, hyp_logw - 0.5, gate_m, allow_climb, None, depth + 1, out);
         }
     }
 }
@@ -1483,5 +1565,188 @@ mod tests {
         hmm.step_dir = [dx / dx.hypot(dy), dy / dx.hypot(dy)];
         let penalty_0 = hmm.gate_penalty(ctx, fare_gate_edge, e.from, e.to);
         assert!((penalty_0 - FARE_GATE_CROSS_PENALTY).abs() < 0.01, "0° (cos≈1) must have no chute: got {penalty_0}");
+    }
+
+    #[test]
+    fn escalator_branch_disambiguates_banks_using_authored_bearings() {
+        use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, LEVEL_1F, LEVEL_2F, NOW_MS};
+        use serde_json::json;
+
+        let mut g = GraphAuthor::new();
+        // Shared concourse hub on 1F branching to three co-located up-escalators
+        // whose authored travel bearings point East (90°), North (0°), and West (270°).
+        g.node(1, 0.0, 0.0, LEVEL_1F, "landing");
+        g.node(2, 10.0, 0.0, LEVEL_1F, "walk");
+        g.node(10, 0.0, 0.0, LEVEL_2F, "landing");
+        g.node(11, 0.0, 0.0, LEVEL_2F, "landing");
+        g.node(12, 0.0, 0.0, LEVEL_2F, "landing");
+        g.edge(1, 2, json!({ "width_m": 4.0 }));
+        g.edge(1, 10, json!({ "connector": "escalator", "step_free": false, "one_way": true, "reversible": true, "asset_id": "esc-e", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
+        g.edge(1, 11, json!({ "connector": "escalator", "step_free": false, "one_way": true, "reversible": true, "asset_id": "esc-n", "start_bearing_deg": 180.0, "end_bearing_deg": 0.0 }));
+        g.edge(1, 12, json!({ "connector": "escalator", "step_free": false, "one_way": true, "reversible": true, "asset_id": "esc-w", "start_bearing_deg": 90.0, "end_bearing_deg": 270.0 }));
+
+        let fixture = Fixture {
+            manifest: json!({
+                "schema_version": "1.1",
+                "station_id": "sim-esc-bearings",
+                "name": { "ja": "模擬エスカレータ方位", "en": "Simulated Escalator Bearings" },
+                "generated_at": rfc3339(NOW_MS),
+                "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+                "frame": "station-local-tp",
+                "floors": [
+                    { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/0.glb" },
+                    { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": LEVEL_2F.1, "glb_path": "3d/1.glb" }
+                ],
+                "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+                "credits": ["Synthetic escalator bearing fixture"],
+            }),
+            graph: g.graph("1.1"),
+            pois: json!({ "schema_version": "1.1", "pois": [] }),
+            blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1))],
+            texts: Vec::new(),
+            align_store: true,
+            write_checksums: true,
+            write_content_hash: true,
+        };
+        let pkg = sim::load(&fixture);
+        let graph = pkg.graph();
+        let topo = Topology::build(graph, pkg.levels());
+        let mask = GraphOverlayMask::new(graph);
+        let mut gate = EdgeGate::default();
+        gate.sync(graph, &mask);
+        let ctx = Ctx { graph, topo: &topo, gate: &gate };
+
+        let edge_to = |to_id: u32| -> EdgeIdx {
+            let to = graph.node_index(to_id).unwrap();
+            (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).to == to).unwrap()
+        };
+        let (esc_e, esc_n, esc_w) = (edge_to(10), edge_to(11), edge_to(12));
+        let start = graph.node_index(1).unwrap();
+        let z_mid = (LEVEL_1F.1 + LEVEL_2F.1) as f32 * 0.5;
+
+        // Heading East (90°): East bank > North bank > West bank, and West is still non-zero (finite).
+        let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(Some(90.0));
+        hmm.altitude(ctx, z_mid, 1.2, true);
+        let w = |hmm: &Hmm, edge: EdgeIdx| hmm.hypotheses().iter().find(|h| h.edge == edge).map(|h| h.logw).expect("hypothesis kept");
+        let (we, wn, ww) = (w(&hmm, esc_e), w(&hmm, esc_n), w(&hmm, esc_w));
+        assert!(we > wn + 1.5, "aligned East ({we}) must outrank perpendicular North ({wn})");
+        assert!(wn > ww + 1.5, "perpendicular North ({wn}) must outrank opposite West ({ww})");
+        assert!(ww.is_finite(), "opposite bank must stay penalized, not zeroed");
+
+        // Heading West (270°): West bank immediately outranks East bank.
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(Some(270.0));
+        hmm.altitude(ctx, z_mid, 1.2, true);
+        let (we2, ww2) = (w(&hmm, esc_e), w(&hmm, esc_w));
+        assert!(ww2 > we2 + 3.0, "West heading must favor West bank ({ww2}) over East ({we2})");
+
+        // Missing heading: all three equidistant banks receive equal weight.
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(None);
+        hmm.altitude(ctx, z_mid, 1.2, true);
+        let (we0, wn0, ww0) = (w(&hmm, esc_e), w(&hmm, esc_n), w(&hmm, esc_w));
+        assert!((we0 - wn0).abs() < 1e-4 && (we0 - ww0).abs() < 1e-4, "unknown heading must not bias banks: {we0}, {wn0}, {ww0}");
+
+        // Reversed traversal (to -> from) reads start_bearing_deg (270° on esc_e).
+        assert_eq!(ctx.travel_bearing_deg(esc_e, true), Some(90.0));
+        assert_eq!(ctx.travel_bearing_deg(esc_e, false), Some(270.0));
+    }
+
+    #[test]
+    fn switchback_multi_flight_escalator_does_not_penalize_second_flight_or_side_approach() {
+        use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
+        use serde_json::json;
+
+        let lvl_1f = ("level-1f", 0.0);
+        let lvl_m2 = ("level-m2f", 4.0);
+        let lvl_2f = ("level-2f", 8.0);
+
+        let mut g = GraphAuthor::new();
+        g.node(1, 0.0, 0.0, lvl_1f, "landing");
+        g.node(2, 10.0, 0.0, lvl_1f, "walk");
+        // 2-flight switchback escalator: 1 -> 10 (East 90°) then 10 -> 20 (West 270°),
+        // alongside a competing straight-ahead 2nd flight 10 -> 22 (East 90°) so
+        // recursive `heading = None` is exercised directly (not just `min_esc_pen`).
+        g.node(10, 0.0, 0.0, lvl_m2, "landing");
+        g.node(20, 0.0, 0.0, lvl_2f, "landing");
+        g.node(22, 0.0, 0.0, lvl_2f, "landing");
+        // Co-located 2-segment elevator shaft: 1 -> 11 -> 21.
+        g.node(11, 0.0, 0.0, lvl_m2, "elevator");
+        g.node(21, 0.0, 0.0, lvl_2f, "elevator");
+        g.edge(1, 2, json!({ "width_m": 4.0 }));
+        g.edge(1, 10, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f1", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
+        g.edge(10, 20, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2-west", "start_bearing_deg": 90.0, "end_bearing_deg": 270.0 }));
+        g.edge(10, 22, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2-east", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
+        g.edge(1, 11, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s1" }));
+        g.edge(11, 21, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s2" }));
+
+        let fixture = Fixture {
+            manifest: json!({
+                "schema_version": "1.1",
+                "station_id": "sim-switchback-esc",
+                "name": { "ja": "模擬折返エスカレータ", "en": "Simulated Switchback Escalator" },
+                "generated_at": rfc3339(NOW_MS),
+                "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+                "frame": "station-local-tp",
+                "floors": [
+                    { "level_id": lvl_1f.0, "ordinal": 0, "short_name": "1F",  "name": { "ja": "1F",  "en": "1F"  }, "z_m": lvl_1f.1, "glb_path": "3d/0.glb" },
+                    { "level_id": lvl_m2.0, "ordinal": 1, "short_name": "M2F", "name": { "ja": "M2F", "en": "M2F" }, "z_m": lvl_m2.1, "glb_path": "3d/1.glb" },
+                    { "level_id": lvl_2f.0, "ordinal": 2, "short_name": "2F",  "name": { "ja": "2F",  "en": "2F"  }, "z_m": lvl_2f.1, "glb_path": "3d/2.glb" }
+                ],
+                "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+                "credits": ["Synthetic switchback escalator fixture"],
+            }),
+            graph: g.graph("1.1"),
+            pois: json!({ "schema_version": "1.1", "pois": [] }),
+            blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1)), ("3d/2.glb".into(), fake_glb(64, 2))],
+            texts: Vec::new(),
+            align_store: true,
+            write_checksums: true,
+            write_content_hash: true,
+        };
+        let pkg = sim::load(&fixture);
+        let graph = pkg.graph();
+        let topo = Topology::build(graph, pkg.levels());
+        let mask = GraphOverlayMask::new(graph);
+        let mut gate = EdgeGate::default();
+        gate.sync(graph, &mask);
+        let ctx = Ctx { graph, topo: &topo, gate: &gate };
+
+        let edge_to = |to_id: u32| -> EdgeIdx {
+            let to = graph.node_index(to_id).unwrap();
+            (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).to == to).unwrap()
+        };
+        let (esc_f2_west, esc_f2_east, ev_s2) = (edge_to(20), edge_to(22), edge_to(21));
+        let start = graph.node_index(1).unwrap();
+        let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+
+        // Case 1: Boarding East (90°) onto flight 1; node 10 branches to both a
+        // reversed West (270°) switchback flight and a straight East (90°) flight.
+        // Because recursion passes `heading = None`, the reversed switchback flight
+        // must match both the straight flight and the 2-segment elevator equally.
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(Some(90.0));
+        hmm.altitude(ctx, 6.5, 1.2, true);
+        let w_esc2_w = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_west).map(|h| h.logw).expect("switchback flight 2 kept");
+        let w_esc2_e = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_east).map(|h| h.logw).expect("straight flight 2 kept");
+        let w_ev2 = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept");
+        assert!(
+            (w_esc2_w - w_esc2_e).abs() < 1e-4 && (w_esc2_w - w_ev2).abs() < 1e-4,
+            "reversed flight 2 ({w_esc2_w}) must match straight flight 2 ({w_esc2_e}) and elevator ({w_ev2})"
+        );
+
+        // Case 2: Approaching from the side (North 0°) with a single escalator at node 1.
+        // Relative penalty (esc_pen - min_esc_pen == 0) must not penalize the escalator against the elevator.
+        hmm.reset_exact_at_node(ctx, start);
+        hmm.set_heading(Some(0.0));
+        hmm.altitude(ctx, 6.5, 1.2, true);
+        let w_esc2_side = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_west).map(|h| h.logw).expect("flight 2 kept on side approach");
+        let w_ev2_side = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept on side approach");
+        assert!(
+            (w_esc2_side - w_ev2_side).abs() < 1e-4,
+            "single escalator approached sideways ({w_esc2_side}) must not lose to elevator ({w_ev2_side})"
+        );
     }
 }

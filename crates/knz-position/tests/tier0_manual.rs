@@ -255,3 +255,88 @@ fn scrub_progress_moves_monotonically_without_stalling_or_jumping_across_short_e
         prev_xyz = Some(est.xyz);
     }
 }
+
+#[test]
+fn quick_picks_falls_back_per_kind_and_deduplicates_by_storey() {
+    use knz_position::engine::QuickPickKind;
+
+    let mut g = GraphAuthor::new();
+    let lvl_b2 = ("level-b2f", -11.0);
+    let lvl_b1 = ("level-b1f", -5.5);
+    let lvl_1f = ("level-1f", 0.0);
+    // Multiple platform nodes on B2F and B1F, and gate nodes on 1F.
+    for i in 0..5u64 {
+        g.node(10 + i, i as f64 * 10.0, 0.0, lvl_b2, "platform");
+        if i > 0 {
+            g.edge(9 + i, 10 + i, json!({}));
+        }
+    }
+    for i in 0..3u64 {
+        g.node(20 + i, i as f64 * 10.0, 0.0, lvl_b1, "platform");
+        if i > 0 {
+            g.edge(19 + i, 20 + i, json!({}));
+        }
+    }
+    g.node(30, 0.0, 0.0, lvl_1f, "gate");
+    g.node(31, 10.0, 0.0, lvl_1f, "gate");
+    g.edge(30, 31, json!({}));
+
+    let build = |pois: serde_json::Value| {
+        let fixture = Fixture {
+            manifest: json!({
+                "schema_version": "1.1",
+                "station_id": "sim-quick-pick-fallback",
+                "name": { "ja": "模擬クイック選択", "en": "Simulated Quick Pick" },
+                "generated_at": rfc3339(NOW_MS),
+                "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+                "frame": "station-local-tp",
+                "floors": [
+                    { "level_id": lvl_b2.0, "ordinal": -2, "short_name": "B2F", "name": { "ja": "地下2階", "en": "B2F" }, "z_m": lvl_b2.1, "glb_path": "3d/0.glb" },
+                    { "level_id": lvl_b1.0, "ordinal": -1, "short_name": "B1F", "name": { "ja": "地下1階", "en": "B1F" }, "z_m": lvl_b1.1, "glb_path": "3d/1.glb" },
+                    { "level_id": lvl_1f.0, "ordinal":  0, "short_name": "1F",  "name": { "ja": "1階", "en": "1F" },  "z_m": lvl_1f.1, "glb_path": "3d/2.glb" }
+                ],
+                "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+                "credits": ["Synthetic quick-pick fallback fixture"],
+            }),
+            graph: g.graph("1.1"),
+            pois: json!({ "schema_version": "1.1", "pois": pois }),
+            blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1)), ("3d/2.glb".into(), fake_glb(64, 2))],
+            texts: Vec::new(),
+            align_store: true,
+            write_checksums: true,
+            write_content_hash: true,
+        };
+        let pkg = sim::load(&fixture);
+        let mask = GraphOverlayMask::new(pkg.graph());
+        let engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+        (pkg, mask, engine)
+    };
+
+    // Case 1: Only Gate POI exported (zero Platform POIs) → still returns deduplicated Platform picks per storey.
+    let gate_poi = g.poi("poi-gate-north", json!({ "ja": "北改札", "en": "North Gate" }), "gate", lvl_1f, (0.0, 0.0), 30);
+    let (_, mask, mut engine) = build(json!([gate_poi]));
+    let picks = engine.quick_picks();
+    let gates: Vec<_> = picks.iter().filter(|p| p.kind == QuickPickKind::Gate).collect();
+    let platforms: Vec<_> = picks.iter().filter(|p| p.kind == QuickPickKind::Platform).collect();
+    assert_eq!(gates.len(), 1, "expected only the Gate POI, got {gates:?}");
+    assert_eq!(gates[0].poi_id.as_deref(), Some("poi-gate-north"));
+    assert_eq!(platforms.len(), 2, "expected 1 deduplicated platform pick per storey (B2F & B1F), not 8 raw nodes: {platforms:?}");
+    assert!(platforms.iter().all(|p| p.poi_id.is_none()));
+    assert!(platforms.iter().any(|p| p.level_id == lvl_b2.0));
+    assert!(platforms.iter().any(|p| p.level_id == lvl_b1.0));
+    // Picking a fallback platform node cold-starts cleanly on that storey.
+    let est = engine.quick_pick(&mask, None, Some(platforms[0].node_id), 1_000).unwrap();
+    assert_eq!(est.level_id, platforms[0].level_id);
+
+    // Case 2: Only Platform POI exported (zero Gate POIs) → falls back to deduplicated Gate node.
+    let plat_poi = g.poi("poi-plat-1", json!({ "ja": "1番線", "en": "Platform 1" }), "platform", lvl_b2, (0.0, 0.0), 10);
+    let (_, _, engine2) = build(json!([plat_poi]));
+    let picks2 = engine2.quick_picks();
+    let gates2: Vec<_> = picks2.iter().filter(|p| p.kind == QuickPickKind::Gate).collect();
+    let platforms2: Vec<_> = picks2.iter().filter(|p| p.kind == QuickPickKind::Platform).collect();
+    assert_eq!(platforms2.len(), 1);
+    assert_eq!(platforms2[0].poi_id.as_deref(), Some("poi-plat-1"));
+    assert_eq!(gates2.len(), 1, "expected 1 deduplicated fallback gate on 1F, got {gates2:?}");
+    assert_eq!(gates2[0].poi_id, None);
+    assert_eq!(gates2[0].level_id, lvl_1f.0);
+}
