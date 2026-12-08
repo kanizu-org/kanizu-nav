@@ -141,6 +141,18 @@ const OPAQUE: f32 = 0.995;
 const HIDDEN: f32 = 0.01;
 /// The halo floats this far above the walking surface, under the ribbon.
 const HALO_LIFT_M: f32 = 0.2;
+/// Stack recession of the background streetscape in daylight: muted, its
+/// greens and waters keeping a little colour.
+pub const GROUND_RECEDE_LIGHT: f32 = 0.3;
+/// The same on a dark canvas: veiled further towards the dark slate so the
+/// daylight-baked streets sit under the backdrop without glare.
+pub const GROUND_RECEDE_DARK: f32 = 0.45;
+/// Fraction of the outdoor margin outside the station's `slab_bounds` where
+/// soft radial distance haze begins dissolving into the backdrop (`0.65..1.0`).
+pub const OUTDOOR_HAZE_INNER_RATIO: f32 = 0.65;
+/// Minimum `building_rise` below which surrounding LOD1 buildings sit flush in
+/// the 2D underlay and skip 3D rising draws.
+const BUILDING_RISE_EPS: f32 = 0.001;
 /// Alpha multiplier applied to stale/degraded GPU accuracy halos.
 const STALE_HALO_ALPHA_SCALE: f32 = 0.65;
 
@@ -305,6 +317,16 @@ pub struct FrameSnapshot {
     pub ghost: Vec<DrawItem>,
     /// Alpha-blended glass on opaque floors.
     pub glass: Vec<DrawItem>,
+    /// Rising translucent LOD1 surrounding neighbor buildings: depth prepass,
+    /// then `Equal`-depth frosted architectural blend. Never in PiP or picking.
+    pub buildings: Vec<DrawItem>,
+    /// `0..=1` rising extrusion factor for [`buildings`](Self::buildings).
+    pub building_rise: f32,
+    /// Outdoor radial distance haze box `[center_x, center_z, inner_hx, inner_hz]`.
+    pub haze_box: [f32; 4],
+    /// Outdoor radial distance haze outer half-extents `[outer_hx, outer_hz]`;
+    /// `[0.0, 0.0]` disables outer haze.
+    pub haze_outer_half: [f32; 2],
     pub props: Vec<PropDraw>,
     pub route: Option<RouteFrame>,
     pub highlight: Option<Highlight>,
@@ -335,6 +357,10 @@ impl Default for FrameSnapshot {
             clip_y: f32::INFINITY,
             ghost: Vec::new(),
             glass: Vec::new(),
+            buildings: Vec::new(),
+            building_rise: 0.0,
+            haze_box: [0.0; 4],
+            haze_outer_half: [0.0; 2],
             props: Vec::new(),
             route: None,
             highlight: None,
@@ -348,12 +374,17 @@ impl Default for FrameSnapshot {
 impl FrameSnapshot {
     /// Indexed draws the frame issues for massing.
     pub fn draw_item_count(&self) -> usize {
-        self.opaque.len() + self.opaque_clipped.len() + self.ghost.len() + self.glass.len()
+        self.opaque.len() + self.opaque_clipped.len() + self.ghost.len() + self.glass.len() + self.buildings.len()
     }
 
     pub fn triangle_count(&self) -> usize {
         let tris = |items: &[DrawItem]| items.iter().map(|d| d.index_count as usize / 3).sum::<usize>();
-        tris(&self.opaque) + tris(&self.opaque_clipped) + tris(&self.ghost) + tris(&self.glass) + self.route.as_ref().map_or(0, |r| r.mesh.triangle_count())
+        tris(&self.opaque)
+            + tris(&self.opaque_clipped)
+            + tris(&self.ghost)
+            + tris(&self.glass)
+            + tris(&self.buildings)
+            + self.route.as_ref().map_or(0, |r| r.mesh.triangle_count())
     }
 }
 
@@ -1295,6 +1326,26 @@ impl Scene {
         moving
     }
 
+    /// Where and how the background streetscape draws: the street-level
+    /// storey's explode offset, the fade of the storeys at and above it, and
+    /// its recession. `None` while the active storey is below street level, in
+    /// every cutaway: the ground would bury the basement the traveller chose.
+    fn ground_look(&self) -> Option<(f32, f32, f32)> {
+        let floors = &self.assets.floors;
+        let base = if self.theme.dark_remap > 0.5 { GROUND_RECEDE_DARK } else { GROUND_RECEDE_LIGHT };
+        // A basement-only station has no street storey: every storey is below ground.
+        let street = self.assets.street_floor()?;
+        let ordinal = floors[street].ordinal;
+        // Below street level the streetscape would bury the active basement,
+        // whatever else the cutaway shows.
+        if floors.get(self.active).is_some_and(|f| f.ordinal < ordinal) {
+            return None;
+        }
+        // It fades in with the storeys at and above the street.
+        let fade = floors.iter().zip(&self.fades).filter(|(f, _)| f.ordinal >= ordinal).map(|(_, fade)| fade.cur).fold(0.0, f32::max);
+        Some((self.floor_offset(street), fade, base.max(self.recedes.get(street).map_or(0.0, |r| r.cur))))
+    }
+
     fn floor_offset(&self, floor: usize) -> f32 {
         self.assets.floors[floor].y * (self.explode.cur - 1.0)
     }
@@ -1475,6 +1526,8 @@ impl Scene {
         out.clip_y = f32::INFINITY;
         out.ghost.clear();
         out.glass.clear();
+        out.buildings.clear();
+        out.building_rise = tilt_blend.building_rise;
         let (opaque, opaque_clipped, ghost, glass) = (&mut out.opaque, &mut out.opaque_clipped, &mut out.ghost, &mut out.glass);
         // `look`: whether the chunk is railway context, and its slab's exploded `y` (or `NO_SLAB`).
         let mut emit =
@@ -1540,6 +1593,51 @@ impl Scene {
                 emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, (!is_floor_mesh, slab_y), &|_| look);
             }
         }
+        // The streetscape, at street level and receded, culled chunk by chunk,
+        // and the rising translucent LOD1 surrounding buildings anchored to the
+        // same street-level offset and basement-safety rule.
+        let ground_look = self.ground_look();
+        if !plan_only_view && mesh_alpha > HIDDEN {
+            if let Some((y_offset, fade, recede)) = ground_look {
+                // Tilting out of 2D it fades in with the storeys, never popping in opaque.
+                let opacity = mesh_alpha * fade;
+                let explode = Mat4::explode_y(1.0, y_offset);
+                let lift = vec3(0.0, y_offset, 0.0);
+                for mesh in assets.ground_meshes.clone() {
+                    let chunk = &assets.meshes[mesh as usize];
+                    let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
+                    emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (opacity, recede));
+                }
+                if out.building_rise > BUILDING_RISE_EPS && opacity > HIDDEN {
+                    for mesh in assets.building_meshes.clone() {
+                        let chunk = &assets.meshes[mesh as usize];
+                        let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
+                        if !frustum.intersects(&bounds) {
+                            continue;
+                        }
+                        let model = explode * chunk.model;
+                        let normal_matrix = model.normal_matrix();
+                        for group in &chunk.groups {
+                            out.buildings.push(DrawItem {
+                                mesh,
+                                first_index: group.start,
+                                index_count: group.count,
+                                model,
+                                normal_matrix,
+                                opacity,
+                                highlight_feature: NO_HIGHLIGHT,
+                                recede: 0.0,
+                                rail: false,
+                                slab_y: NO_SLAB,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let (haze_box, haze_outer_half) = if ground_look.is_some() { assets.outdoor_haze_extents() } else { ([0.0; 4], [0.0; 2]) };
+        out.haze_box = haze_box;
+        out.haze_outer_half = haze_outer_half;
         // Circulation: true-scale storey cabs/rings translate with their slab (no vertical stretch),
         // multi-storey flights & glass hoistways stretch with `k` (keeping `explode_y(k, 0)` once
         // `tau > 0.05`), and upward-leaving flights from `active_y` into a hidden upper storey

@@ -759,3 +759,164 @@ fn fs_lit_clip_cuts_upward_connector_at_head_height_and_caps_route_with_arrowhea
     let discarded = differing(&clipped_px, &unclipped_px, 6);
     assert!(discarded > 40, "expected fs_lit_clip to discard upper connector pixels above +1.8 m, diff={discarded}");
 }
+
+fn grounded() -> StationOptions {
+    StationOptions { ground: true, ..StationOptions::v1_2() }
+}
+
+/// Pixels inside `[x0, x1) × [y0, y1)` that differ by more than `threshold`.
+fn differing_in(a: &[u8], b: &[u8], [x0, y0, x1, y1]: [u32; 4], threshold: u8) -> usize {
+    (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| !near(pixel(a, x, y), pixel(b, x, y), threshold)).count()
+}
+
+#[test]
+fn the_background_plan_paints_under_the_station_and_recedes_off_street_level() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    let Some(mut plain) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let area = (W * H) as usize;
+    let (rgba, stats, frame) = bench.shoot(&mut bench.scene(ViewMode::Plan2d, 0.0));
+    let (base, base_stats, _) = plain.shoot(&mut plain.scene(ViewMode::Plan2d, 0.0));
+    assert!(frame.opaque.is_empty(), "plan view draws the background plan, not the streetscape");
+    // The underlay's fills and outlines are two more draws.
+    assert_eq!(stats.draw_calls, base_stats.draw_calls + 2);
+    // Around the station the open parcel replaces the backdrop...
+    let parcel = 0xf3f1ec;
+    assert!(ink(&rgba, parcel) * 50 > area, "open parcel covers {} pixels", ink(&rgba, parcel));
+    assert_eq!(ink(&base, parcel), 0);
+    // ...and under it nothing changes: the shell and the storey paint over the streets.
+    let centre = [W / 2 - 80, H / 2 - 40, W / 2 + 80, H / 2 + 40];
+    assert_eq!(differing_in(&rgba, &base, centre, 0), 0);
+
+    // Below street level the background keeps 45% of its colour, blended into
+    // the backdrop. The alabaster parcel sits a hair off the backdrop, so the
+    // sidewalk carries the check.
+    let sidewalk = 0xedeae4;
+    assert!(ink(&rgba, sidewalk) * 50 > area, "sidewalk covers {} pixels", ink(&rgba, sidewalk));
+    let (receded, _, _) = bench.shoot(&mut bench.scene(ViewMode::Plan2d, -6.0));
+    let backdrop = Theme::STA_NAVI.backdrop;
+    let faded = knz_scene::palette::Srgb(sidewalk).linear();
+    let faded: [u8; 3] =
+        std::array::from_fn(|i| knz_scene::palette::linear_to_srgb(backdrop[i] + (faded[i] - backdrop[i]) * knz_scene::plan::CONTEXT_RECEDED_CLARITY));
+    // Exact matches: the receded deck lands a step from the full sidewalk.
+    let exact = |rgba: &[u8], rgb: u32| count(rgba, |p| p == srgb(rgb));
+    assert!(exact(&receded, sidewalk) * 1000 < area, "only antialiased edges match the full sidewalk");
+    assert!(count(&receded, |p| near(p, faded, 1)) * 50 > area, "receded sidewalk {faded:?}");
+    assert!(exact(&receded, parcel) * 1000 < area, "the parcel recedes too");
+
+    // Dark: the twilight indigo-slate parcel, shared with Kanizu.
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark, _, _) = bench.shoot(&mut scene);
+    let mut scene = plain.scene(ViewMode::Plan2d, 0.0);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark_base, _, _) = plain.shoot(&mut scene);
+    assert!(ink(&dark, 0x1e2430) * 50 > area);
+    assert_eq!(ink(&dark_base, 0x1e2430), 0);
+}
+
+#[test]
+fn the_streetscape_renders_in_3d_and_never_over_a_lone_basement() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    let Some(mut plain) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let area = (W * H) as usize;
+    let (rgba, stats, frame) = bench.shoot(&mut bench.scene(ViewMode::Oblique3d, 0.0));
+    let (base, base_stats, _) = plain.shoot(&mut plain.scene(ViewMode::Oblique3d, 0.0));
+    let ground = bench.assets.ground_meshes.clone();
+    let drawn = frame.opaque.iter().filter(|d| ground.contains(&d.mesh)).count();
+    assert!(drawn > 0 && stats.draw_calls as usize >= base_stats.draw_calls as usize + drawn);
+    assert!(differing(&rgba, &base, 8) * 10 > area, "the streets show around the station");
+    // Dark: drawn, and no daylight glare left on the streets.
+    let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark, _, _) = bench.shoot(&mut scene);
+    assert!(count(&dark, |p| p.iter().all(|&c| c > 200)) * 200 < area, "a dark frame without bright streets");
+    // B1F with the storeys above cut away: exactly the frame without background maps.
+    let (lone, _, frame) = bench.shoot(&mut bench.scene(ViewMode::Oblique3d, -6.0));
+    let (lone_base, _, _) = plain.shoot(&mut plain.scene(ViewMode::Oblique3d, -6.0));
+    assert!(!frame.opaque.iter().any(|d| ground.contains(&d.mesh)));
+    assert!(frame.buildings.is_empty());
+    assert_eq!(differing(&lone, &lone_base, 0), 0);
+}
+
+#[test]
+fn rising_lod1_buildings_emerge_in_light_and_dark_with_radial_distance_haze() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    // Build a matching grounded package whose context plan has no `height_m` (2D footprints only).
+    let mut no_height_fixture = knz_scene::testkit::synthetic_station(&grounded());
+    {
+        let (_, bytes) = no_height_fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+        let text = String::from_utf8(bytes.clone()).expect("utf8").replace("\"height_m\"", "\"ignored_height_m\"");
+        *bytes = text.into_bytes();
+    }
+    let no_height_pkg =
+        std::sync::Arc::new(knz_core::LoadedPackage::from_vec(no_height_fixture.build(), &knz_core::OpenOptions::default()).expect("open heightless"));
+    let no_height_assets = std::sync::Arc::new(SceneAssets::from_package(&no_height_pkg, &SceneOptions::default()).expect("assets"));
+    assert!(no_height_assets.building_meshes.is_empty());
+    let mut no_height_renderer = Renderer::new(&bench.gpu, FORMAT, RendererOptions::default());
+    no_height_renderer.upload(&bench.gpu, &no_height_assets);
+    let no_height_target = Offscreen::new(&bench.gpu, W, H, FORMAT, no_height_renderer.options().sample_count);
+
+    let shoot_no_height = |gpu: &Gpu, scene: &mut Scene, renderer: &mut Renderer| {
+        let frame = scene.snapshot();
+        let (rgba, stats) = gpu.validated(|| render_to_rgba(gpu, renderer, &frame, &no_height_target)).expect("no validation error").expect("readback");
+        (rgba, stats, frame)
+    };
+    let make_no_height_scene = |mode: ViewMode, theme: Theme| {
+        let mut s = Scene::new(no_height_assets.clone(), W, H);
+        s.set_theme(theme);
+        s.set_mode(mode);
+        s.set_active_floor(no_height_assets.floor_at(0.0).unwrap());
+        s.frame_station();
+        s.settle();
+        s
+    };
+
+    // 1. Pure 2D: buildings sit flush (building_rise == 0, 0 building draws), matching 2D-only bundle.
+    let (flat_with, _, flat_frame) = bench.shoot(&mut bench.scene(ViewMode::Plan2d, 0.0));
+    let (flat_without, _, _) = shoot_no_height(&bench.gpu, &mut make_no_height_scene(ViewMode::Plan2d, Theme::STA_NAVI), &mut no_height_renderer);
+    assert_eq!(flat_frame.building_rise, 0.0);
+    assert!(flat_frame.buildings.is_empty());
+    assert_eq!(differing(&flat_with, &flat_without, 0), 0, "pure 2D must match 2D-only footprints pixel for pixel");
+
+    // 2. Settled 3D Light & Dark: buildings rise to full height (prepass + color draws) and visibly render.
+    for theme in [Theme::STA_NAVI, Theme::STA_NAVI_DARK] {
+        let mut s_with = bench.scene(ViewMode::Oblique3d, 0.0);
+        s_with.set_theme(theme);
+        let (px_with, stats_with, frame_with) = bench.shoot(&mut s_with);
+        let (px_without, stats_without, _) = shoot_no_height(&bench.gpu, &mut make_no_height_scene(ViewMode::Oblique3d, theme), &mut no_height_renderer);
+        assert_eq!(frame_with.building_rise, 1.0);
+        assert!(!frame_with.buildings.is_empty());
+        assert!(
+            stats_with.draw_calls >= stats_without.draw_calls + (frame_with.buildings.len() as u32) * 2,
+            "expected prepass + color draw per building chunk: with={}, without={}, chunks={}",
+            stats_with.draw_calls,
+            stats_without.draw_calls,
+            frame_with.buildings.len()
+        );
+        let changed = differing(&px_with, &px_without, 4);
+        assert!(changed > 400, "{theme:?}: rising buildings should visibly shade pixels (changed={changed})");
+
+        // Mid-tilt (`building_rise` in (0, 1)): differs from both heightless and full-height 3D.
+        let mut mid_frame = frame_with.clone();
+        mid_frame.building_rise = 0.45;
+        let (px_mid, _) =
+            bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &mid_frame, &bench.target)).expect("no validation error").expect("readback");
+        assert!(differing(&px_mid, &px_with, 4) > 100, "{theme:?}: mid-rise height should differ from full height");
+        assert!(differing(&px_mid, &px_without, 4) > 100, "{theme:?}: mid-rise height should differ from flat ground");
+    }
+
+    // 3. Soft radial distance haze: fades outer streetscape toward backdrop while leaving indoor station untouched.
+    let mut s_haze = bench.scene(ViewMode::Oblique3d, 0.0);
+    let (hazy, _, hazy_frame) = bench.shoot(&mut s_haze);
+    assert!(hazy_frame.haze_outer_half[0] > 0.0 && hazy_frame.haze_outer_half[1] > 0.0);
+    let mut crisp_frame = hazy_frame.clone();
+    crisp_frame.haze_outer_half = [0.0, 0.0];
+    let (crisp, _) =
+        bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &crisp_frame, &bench.target)).expect("no validation error").expect("readback");
+    // Outer margin changes smoothly toward backdrop...
+    let outer_diff = differing(&hazy, &crisp, 4);
+    assert!(outer_diff > 500, "radial distance haze must dissolve outer streetscape margin (diff={outer_diff})");
+    // ...while the indoor station core stays 100% crisp and untouched.
+    let centre = [W / 2 - 60, H / 2 - 30, W / 2 + 60, H / 2 + 30];
+    assert_eq!(differing_in(&hazy, &crisp, centre, 0), 0, "radial haze must never affect indoor station massing");
+}

@@ -36,6 +36,9 @@ use poi::{LockerBays, PoiTable};
 pub use zip::ArchiveSource;
 use zip::{ArchiveIndex, Data, Method, ZipLimits};
 
+/// Where a bundle packs its 2D background plan when `entries` does not name it.
+pub const CONTEXT_PLAN_ENTRY: &str = "context/plan.geojson";
+
 /// Portals farther than this from any node on their level stay unbound.
 const PORTAL_SNAP_RADIUS_M: f32 = 50.0;
 
@@ -424,6 +427,7 @@ impl LoadedPackage {
         meshes.extend(manifest.entries.circulation_glb.as_deref());
         meshes.extend(manifest.entries.circulation_fallback_glb.as_deref());
         meshes.extend(manifest.entries.context_glb.as_deref());
+        meshes.extend(manifest.entries.context_ground_glb.as_deref());
         for path in meshes {
             match archive.get(path) {
                 None => warnings.push(format!("mesh missing from archive: {path}")),
@@ -614,6 +618,20 @@ impl LoadedPackage {
 
     pub fn context_glb(&self) -> Option<Result<GlbSlice<'_>, PackageError>> {
         self.manifest.entries.context_glb.as_deref().map(|path| self.glb(path))
+    }
+
+    /// The background streetscape GLB (`entries.context_ground_glb`), if declared.
+    pub fn context_ground_glb(&self) -> Option<Result<GlbSlice<'_>, PackageError>> {
+        self.manifest.entries.context_ground_glb.as_deref().map(|path| self.glb(path))
+    }
+
+    /// Where the 2D background plan is: `entries.context_plan_geojson`, else
+    /// [`CONTEXT_PLAN_ENTRY`] when the archive carries it; `None` without one.
+    pub fn context_plan_path(&self) -> Option<&str> {
+        match self.manifest.entries.context_plan_geojson.as_deref() {
+            Some(path) => self.archive.get(path).is_some().then_some(path),
+            None => self.archive.get(CONTEXT_PLAN_ENTRY).is_some().then_some(CONTEXT_PLAN_ENTRY),
+        }
     }
 
     /// Bytes of any STORE entry (`.pmtiles`, `.png`, …): zero-copy in

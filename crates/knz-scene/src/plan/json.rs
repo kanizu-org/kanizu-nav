@@ -37,6 +37,14 @@ pub struct FeatureRef<'a> {
     pub kanizu_area: Option<Cow<'a, str>>,
     /// `properties.ordinal`, which footprints and levels carry.
     pub ordinal: Option<f64>,
+    /// `properties.surface_kind` of a background-plan surface, else its alias `kind`.
+    pub kind: Option<Cow<'a, str>>,
+    /// `properties.elevation_m` of a background-plan surface.
+    pub elevation_m: Option<f64>,
+    /// `properties.base_z_m` of a background-plan neighbour building (metres relative to anchor datum).
+    pub base_z_m: Option<f64>,
+    /// `properties.height_m` of a background-plan neighbour building (metres).
+    pub height_m: Option<f64>,
     /// The `geometry` object's bytes, unparsed; `None` for `null` or none.
     pub geometry: Option<&'a [u8]>,
 }
@@ -353,6 +361,11 @@ impl FeatureStreamScanner {
     /// Feeds the next chunk of UTF-8 JSON bytes, invoking `each` for every
     /// complete feature discovered in this chunk.
     pub fn feed<E: From<JsonError>>(&mut self, chunk: &[u8], mut each: impl FnMut(FeatureRef<'_>) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        self.feed_dyn(chunk, &mut each)
+    }
+
+    #[inline(never)]
+    fn feed_dyn<E: From<JsonError>>(&mut self, chunk: &[u8], each: &mut dyn FnMut(FeatureRef<'_>) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
         let mut i = 0usize;
         while i < chunk.len() {
             let b = chunk[i];
@@ -560,6 +573,8 @@ impl FeatureStreamScanner {
 
 fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
     let mut out = FeatureRef::default();
+    // `kind` is only an alias: `surface_kind` wins wherever it sits.
+    let mut alias = None;
     if c.peek() != Some(b'{') {
         return c.fail("expected feature object");
     }
@@ -596,10 +611,35 @@ fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
                 out.ordinal = Some(c.number()?);
                 Ok(())
             }
+            b"surface_kind" => {
+                if let Some(kind) = c.optional_string()? {
+                    out.kind = Some(kind);
+                }
+                Ok(())
+            }
+            b"kind" => {
+                if let Some(kind) = c.optional_string()? {
+                    alias = Some(kind);
+                }
+                Ok(())
+            }
+            b"elevation_m" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
+                out.elevation_m = Some(c.number()?);
+                Ok(())
+            }
+            b"base_z_m" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
+                out.base_z_m = Some(c.number()?);
+                Ok(())
+            }
+            b"height_m" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
+                out.height_m = Some(c.number()?);
+                Ok(())
+            }
             _ => c.skip(),
         }),
         _ => c.skip(),
     })?;
+    out.kind = out.kind.or(alias);
     Ok(out)
 }
 
@@ -691,6 +731,17 @@ mod tests {
             Ok::<(), JsonError>(())
         })?;
         Ok(out)
+    }
+
+    #[test]
+    fn surface_kind_wins_over_its_kind_alias_in_any_order() {
+        let json = r#"{"type":"FeatureCollection","features":[
+            {"properties":{"kind":"green","surface_kind":"water"}},
+            {"properties":{"surface_kind":"water","kind":"green"}},
+            {"properties":{"kind":"green"}},
+            {"properties":{"kind":"green","surface_kind":null}}]}"#;
+        let kinds: Vec<_> = scan(json).unwrap().into_iter().map(|f| f.kind.map(|k| k.into_owned())).collect();
+        assert_eq!(kinds, [Some("water".into()), Some("water".into()), Some("green".into()), Some("green".into())]);
     }
 
     #[test]
@@ -824,5 +875,21 @@ mod tests {
             let res = stream.feed(non_obj.as_bytes(), |_| -> Result<()> { Ok(()) });
             assert!(res.is_err(), "stream scanner should reject {non_obj}");
         }
+    }
+
+    #[test]
+    fn parses_building_base_z_and_height_in_any_order() {
+        let json = r#"{"type":"FeatureCollection","features":[
+            {"properties":{"surface_kind":"neighbor_building","base_z_m":-3.25,"height_m":42.5}},
+            {"properties":{"height_m":18,"kind":"neighbor_building","base_z_m":null}},
+            {"properties":{"surface_kind":"neighbor_building","base_z_m":"bad","height_m":false}},
+            {"properties":{"surface_kind":"neighbor_building"}}
+        ]}"#;
+        let feats = scan(json).expect("scans");
+        assert_eq!(feats.len(), 4);
+        assert_eq!((feats[0].kind.as_deref(), feats[0].base_z_m, feats[0].height_m), (Some("neighbor_building"), Some(-3.25), Some(42.5)));
+        assert_eq!((feats[1].kind.as_deref(), feats[1].base_z_m, feats[1].height_m), (Some("neighbor_building"), None, Some(18.0)));
+        assert_eq!((feats[2].kind.as_deref(), feats[2].base_z_m, feats[2].height_m), (Some("neighbor_building"), None, None));
+        assert_eq!((feats[3].kind.as_deref(), feats[3].base_z_m, feats[3].height_m), (Some("neighbor_building"), None, None));
     }
 }

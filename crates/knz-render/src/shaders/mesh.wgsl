@@ -44,6 +44,11 @@ struct Globals {
     pip_cut_plane: vec4<f32>,
     // xyz = cutback plane origin in world space, w = section-cut edge highlight width in metres.
     pip_cut_origin: vec4<f32>,
+    // xy = outdoor haze centre (cx, cz), zw = station indoor half-extents (inner_hx, inner_hz).
+    haze_box: vec4<f32>,
+    // xy = outdoor ground half-extents (outer_hx, outer_hz; <= 0 disables),
+    // z = inner fade ratio (~0.65), w = LOD1 building rise factor (0..1).
+    haze_params: vec4<f32>,
 };
 
 struct Draw {
@@ -51,7 +56,8 @@ struct Draw {
     normal: mat4x4<f32>,
     // x = opacity, y = stepped stack recession r (0 on the active storey; +2 on railway context),
     // z = highlighted feature id (or a value no id reaches), w = exploded world y of the storey's
-    // walking surface (far below everything for geometry of no single storey).
+    // walking surface (far below everything for geometry of no single storey: context with
+    // no storey, +2 and far below, is the background streetscape).
     params: vec4<f32>,
 };
 
@@ -63,6 +69,7 @@ const CLASS_GLASS: u32 = 2u;
 const CLASS_METAL: u32 = 3u;
 const CLASS_AO: u32 = 4u;
 const CLASS_EDGE: u32 = 5u;
+const BUILDING_MAX_HEIGHT_M: f32 = 400.0;
 
 struct VertexIn {
     @location(0) position: vec4<f32>,
@@ -116,6 +123,18 @@ fn vs_mesh(in: VertexIn) -> Varyings {
     return finish(world, normal, in, world.y - draw.params.w);
 }
 
+// Rising LOD1 surrounding neighbor buildings: `in.position.xyz` is the base
+// footprint position at `base_z_m` and `in.position.w` encodes `extrude_dy / 400.0`.
+// `world_y = base_y + extrude_dy * building_rise + ground_y_offset` with zero CPU updates.
+@vertex
+fn vs_building(in: VertexIn) -> Varyings {
+    let base_world = (draw.model * vec4<f32>(in.position.xyz, 1.0)).xyz;
+    let extrude_dy = max(in.position.w, 0.0) * BUILDING_MAX_HEIGHT_M;
+    let world = vec3<f32>(base_world.x, base_world.y + extrude_dy * globals.haze_params.w, base_world.z);
+    let normal = (draw.normal * vec4<f32>(in.normal.xyz, 0.0)).xyz;
+    return finish(world, normal, in, in.color.r);
+}
+
 fn place_prop(local: vec3<f32>, inst: InstanceIn) -> vec3<f32> {
     let s = sin(inst.place.w);
     let c = cos(inst.place.w);
@@ -162,6 +181,21 @@ fn dark_remap(albedo: vec3<f32>, is_paper: bool) -> vec3<f32> {
     return mix(remapped, albedo, keep);
 }
 
+// The background streetscape on a dark canvas: Kanizu bakes it for daylight,
+// so its luminance is compressed gently into the twilight indigo-slate band
+// (#222936 to #364257) and its own hue kept only as a faint tint: no green or
+// water accent glares.
+const STREET_DARK_LO: vec3<f32> = vec3<f32>(0.0160, 0.0222, 0.0369); // #222936
+const STREET_DARK_HI: vec3<f32> = vec3<f32>(0.0369, 0.0545, 0.0953); // #364257
+
+fn street_dark(albedo: vec3<f32>) -> vec3<f32> {
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let y = dot(albedo, luma);
+    let base = mix(STREET_DARK_LO, STREET_DARK_HI, smoothstep(0.05, 0.9, y));
+    let hue = albedo * (dot(base, luma) / max(y, 1e-4));
+    return mix(base, hue, 0.25);
+}
+
 // Stepped stack recession, mirroring `knz_scene::recede`. A storey `s` ranks
 // below the active one recedes by r = clamp(1 - 0.62^s, 0, 0.82): its chroma
 // drains towards its own luminance and the lit colour veils towards cool
@@ -193,6 +227,23 @@ fn recede_albedo(albedo: vec3<f32>, r: f32, rail: bool, keep: f32) -> vec3<f32> 
 fn veil(color: vec3<f32>, r: f32, keep: f32) -> vec3<f32> {
     let slate = mix(VEIL_LIGHT, VEIL_DARK, globals.pin_destination.w);
     return mix(color, slate, r * mix(0.75, 0.35, keep));
+}
+
+// Soft radial distance haze outside the station's indoor `slab_bounds` AABB:
+// 0.0 across the indoor station and immediate apron, smoothstepping to 1.0 at
+// the outer outdoor-ground boundary so streetscape, buildings, and tracks
+// dissolve seamlessly into the backdrop with no rectangular cutoff.
+fn outdoor_haze(world_xz: vec2<f32>) -> f32 {
+    let outer_half = globals.haze_params.xy;
+    if (outer_half.x <= 0.0 || outer_half.y <= 0.0) {
+        return 0.0;
+    }
+    let inner_half = globals.haze_box.zw;
+    let rel = abs(world_xz - globals.haze_box.xy);
+    let margin = max(outer_half - inner_half, vec2<f32>(1.0, 1.0));
+    let norm = max(rel - inner_half, vec2<f32>(0.0, 0.0)) / margin;
+    let r = length(norm);
+    return smoothstep(globals.haze_params.z, 1.0, r);
 }
 
 // The sides and underside of a storey's slab, `h` below its walking surface
@@ -233,19 +284,26 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
     let selected = abs(f32(in.feature.x) - draw.params.z) < 0.5;
     var albedo = in.color.rgb;
     let scheme = globals.pin_destination.w;
+    let rail = draw.params.y > 1.5;
+    // Context of no storey (no slab under it) is the background streetscape.
+    let street = rail && draw.params.w < -1.0e5;
     if (scheme > 0.0) {
-        albedo = mix(albedo, dark_remap(albedo, material == CLASS_PAPER), scheme);
+        let dark = select(dark_remap(albedo, material == CLASS_PAPER), street_dark(albedo), street);
+        albedo = mix(albedo, dark, scheme);
     }
     if (selected) {
         albedo = mix(albedo, globals.highlight.rgb, globals.highlight.w);
     }
-    let rail = draw.params.y > 1.5;
     let r = clamp(draw.params.y - select(0.0, 2.0, rail), 0.0, 1.0);
     let keep = accent_keep(albedo, r, rail);
     albedo = recede_albedo(albedo, r, rail, keep);
     if (material == CLASS_EDGE) {
         // Wall-top hairlines stay crisp whatever the light does, and recede with their storey.
-        return vec4<f32>(display(veil(albedo, r, keep)), in.opacity);
+        var edge_col = veil(albedo, r, keep);
+        if (rail) {
+            edge_col = mix(edge_col, globals.backdrop.rgb, outdoor_haze(in.world_pos.xz));
+        }
+        return vec4<f32>(display(edge_col), in.opacity);
     }
     if (material == CLASS_PAPER && !selected) {
         // In plan, wall tops are inked in so walls read as drawn lines.
@@ -277,6 +335,9 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
     }
     if (selected) {
         color = mix(color, globals.highlight.rgb, 0.10);
+    }
+    if (rail) {
+        color = mix(color, globals.backdrop.rgb, outdoor_haze(in.world_pos.xz));
     }
     return vec4<f32>(display(color), alpha);
 }
@@ -317,8 +378,56 @@ fn fs_lit_pip(in: Varyings) -> @location(0) vec4<f32> {
     return shade_fragment(in);
 }
 
-// Depth prepass of the ghost layer: colour writes are masked off.
+// Depth prepass of the ghost and rising-building layers: colour writes are masked off.
 @fragment
 fn fs_depth_only(in: Varyings) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+// Apple Maps Light & Dark frosted translucent LOD1 architectural palette (linear RGB).
+const BLDG_LIGHT_ROOF: vec3<f32> = vec3<f32>(0.8632, 0.8388, 0.7913);    // #EFECE6 sunlit warm alabaster
+const BLDG_LIGHT_FACADE: vec3<f32> = vec3<f32>(0.7084, 0.6795, 0.6240);  // #DBD7CF cool warm-stone
+const BLDG_LIGHT_RIM: vec3<f32> = vec3<f32>(0.9560, 0.9387, 0.9047);     // #FAF8F4 crisp roof-top rim
+const BLDG_DARK_ROOF: vec3<f32> = vec3<f32>(0.0685, 0.1022, 0.1878);     // #4A5A78 luminous twilight slate-indigo
+const BLDG_DARK_FACADE: vec3<f32> = vec3<f32>(0.0296, 0.0437, 0.0844);   // #303B52 deep twilight slate
+const BLDG_DARK_RIM: vec3<f32> = vec3<f32>(0.1559, 0.2232, 0.3813);      // #6E82A6 cool moonlight rim
+const BLDG_DARK_BASE_AO: vec3<f32> = vec3<f32>(0.0103, 0.0144, 0.0262);  // #1A202D ground-contact darkening
+
+// Frosted translucent rising LOD1 neighbor buildings, rendered at `Equal` depth
+// after `building_prepass` (`fs_depth_only`) so overlapping skyscrapers never
+// double-blend. Completely free of `discard`.
+@fragment
+fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
+    let len = length(in.normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / len, len > 1e-5);
+    let scheme = globals.pin_destination.w;
+    let is_roof = max(in.color.g, smoothstep(0.65, 0.95, n.y));
+    let h_t = clamp(in.h_rel, 0.0, 1.0);
+
+    // Directional key + slight orthogonal separation so N/S/E/W facades read as crisp facets.
+    let sun_len = length(globals.sun_dir.xyz);
+    let key_dir = select(vec3<f32>(0.45, 0.78, 0.43), globals.sun_dir.xyz / sun_len, sun_len > 1e-5);
+    let horiz_key = normalize(vec2<f32>(key_dir.x, key_dir.z) + vec2<f32>(1e-4, 0.0));
+    let facade_key = dot(vec2<f32>(n.x, n.z), horiz_key) * 0.5 + 0.5;
+    let facet = clamp(facade_key * 0.72 + abs(n.x) * 0.14 + 0.14, 0.0, 1.0);
+
+    // Light mode: warm-alabaster roof, faceted stone walls, crisp roofline rim, ~0.88x base AO.
+    let light_wall = mix(BLDG_LIGHT_FACADE * 0.90, BLDG_LIGHT_ROOF, facet * 0.55);
+    let light_ao = mix(0.88, 1.0, smoothstep(0.0, 0.32, h_t));
+    let light_rim = smoothstep(0.84, 1.0, h_t) * (1.0 - is_roof) * 0.38 + is_roof * 0.18;
+    let light_col = mix(mix(light_wall * light_ao, BLDG_LIGHT_ROOF, is_roof), BLDG_LIGHT_RIM, light_rim);
+
+    // Dark mode: twilight slate-indigo roof, moonlight-faceted deep slate walls, cool rim, #1A202D base AO.
+    let dark_wall = mix(BLDG_DARK_FACADE * 0.88, BLDG_DARK_ROOF, facet * 0.52);
+    let dark_wall_ao = mix(BLDG_DARK_BASE_AO, dark_wall, smoothstep(0.0, 0.35, h_t));
+    let dark_rim = smoothstep(0.84, 1.0, h_t) * (1.0 - is_roof) * 0.36 + is_roof * 0.16;
+    let dark_col = mix(mix(dark_wall_ao, BLDG_DARK_ROOF, is_roof), BLDG_DARK_RIM, dark_rim);
+
+    var color = mix(light_col, dark_col, scheme);
+    let base_alpha = mix(0.32, 0.36, scheme);
+    let rise_fade = smoothstep(0.0, 0.15, globals.haze_params.w);
+    let haze = outdoor_haze(in.world_pos.xz);
+    color = mix(color, globals.backdrop.rgb, haze * 0.75);
+    let alpha = base_alpha * in.opacity * rise_fade * (1.0 - haze);
+    return vec4<f32>(display(color), alpha);
 }

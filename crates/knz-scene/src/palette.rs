@@ -222,6 +222,77 @@ pub struct PlanPalette {
     pub detail_line: Srgb,
     /// Doors and openings.
     pub opening_line: Srgb,
+    /// The outdoor background plan around the station (`context/plan.geojson`).
+    pub context: ContextPalette,
+}
+
+/// The outdoor surfaces of the 2D background plan: a muted figure-ground
+/// that sits under the indoor storeys without competing with the route or
+/// the labels. One fill per Kanizu `OutdoorSurfaceKind`, and the three
+/// hairlines that edge decks, subway hatches and neighbouring buildings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextPalette {
+    pub open_parcel: Srgb,
+    pub green: Srgb,
+    pub water: Srgb,
+    pub carriageway: Srgb,
+    pub intersection: Srgb,
+    pub shared_road: Srgb,
+    pub island: Srgb,
+    pub sidewalk: Srgb,
+    pub plaza: Srgb,
+    pub pedestrian_deck: Srgb,
+    pub crosswalk: Srgb,
+    pub subway_hatch: Srgb,
+    pub neighbor_building: Srgb,
+    /// A deck's parapet.
+    pub deck_line: Srgb,
+    pub hatch_line: Srgb,
+    pub building_line: Srgb,
+}
+
+impl ContextPalette {
+    /// Daylight: a warm alabaster sheet, white carriageways, soft green and
+    /// clear water.
+    pub const LIGHT: Self = Self {
+        open_parcel: Srgb(0xf3f1ec),
+        green: Srgb(0xcbe6ba),
+        water: Srgb(0x9ad4f3),
+        carriageway: Srgb(0xffffff),
+        intersection: Srgb(0xfafafa),
+        shared_road: Srgb(0xf4f3ef),
+        island: Srgb(0xeae7e1),
+        sidewalk: Srgb(0xedeae4),
+        plaza: Srgb(0xefece6),
+        pedestrian_deck: Srgb(0xe8e4dc),
+        crosswalk: Srgb(0xd5d2ca),
+        subway_hatch: Srgb(0xd8eaec),
+        neighbor_building: Srgb(0xe5e1da),
+        deck_line: Srgb(0xccc6bc),
+        hatch_line: Srgb(0x4a9ba4),
+        building_line: Srgb(0xcfcac0),
+    };
+
+    /// Twilight: indigo-slate, carriageways darkest and pedestrian surfaces
+    /// stepping up toward the decks. Shared with Kanizu byte for byte.
+    pub const DARK: Self = Self {
+        open_parcel: Srgb(0x1e2430),
+        green: Srgb(0x1b4a45),
+        water: Srgb(0x163352),
+        carriageway: Srgb(0x222936),
+        intersection: Srgb(0x1d232f),
+        shared_road: Srgb(0x27303f),
+        island: Srgb(0x2c3647),
+        sidewalk: Srgb(0x313c4f),
+        plaza: Srgb(0x364257),
+        pedestrian_deck: Srgb(0x3a475e),
+        crosswalk: Srgb(0x62708a),
+        subway_hatch: Srgb(0x264552),
+        neighbor_building: Srgb(0x2d384c),
+        deck_line: Srgb(0x5a6b88),
+        hatch_line: Srgb(0x4fb3bd),
+        building_line: Srgb(0x4e5e7a),
+    };
 }
 
 impl PlanPalette {
@@ -245,6 +316,7 @@ impl PlanPalette {
         area_line: Srgb(0x657678),
         detail_line: Srgb(0x999999),
         opening_line: Srgb(0x197982),
+        context: ContextPalette::LIGHT,
     };
 
     /// Kanizu's dark plan: the same tonal relationships on a dark sheet.
@@ -268,6 +340,7 @@ impl PlanPalette {
         area_line: Srgb(0x7f8c88),
         detail_line: Srgb(0x7f8c88),
         opening_line: Srgb(0x4fb3bd),
+        context: ContextPalette::DARK,
     };
 }
 

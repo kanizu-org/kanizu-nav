@@ -44,6 +44,11 @@ pub const MESH_FADE_END: f32 = 0.25;
 pub const PLAN_FADE_START: f32 = 0.25;
 pub const PLAN_FADE_END: f32 = 0.65;
 
+/// Normalised tilt band `[BUILDING_RISE_START, BUILDING_RISE_END]` over which
+/// surrounding LOD1 buildings rise from flush (`0`) to full height (`1`).
+pub const BUILDING_RISE_START: f32 = 0.15;
+pub const BUILDING_RISE_END: f32 = 0.95;
+
 /// Cubic Hermite smoothstep on `[edge0, edge1]`.
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -131,6 +136,19 @@ pub fn mesh_alpha(tau: f32) -> f32 {
     smoothstep(MESH_FADE_START, MESH_FADE_END, tau)
 }
 
+/// Rising height factor `building_rise(τ) ∈ [0, 1]` for surrounding LOD1
+/// buildings.
+///
+/// Stays completely flush (`0.0`) through [`BUILDING_RISE_START`] so footprints
+/// remain flat in pure 2D and early tilt, then rises with cubic ease-out
+/// `1 - (1 - smoothstep(0.15, 0.95, τ))^3` to full height (`1.0`).
+#[inline]
+pub fn building_rise(tau: f32) -> f32 {
+    let t = smoothstep(BUILDING_RISE_START, BUILDING_RISE_END, tau);
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
+
 /// Whether multi-storey circulation should use the exploded Y-scale matrix
 /// `Mat4::explode_y(k, 0.0)` rather than a single-floor translation (Arena 1
 /// Mandatory Fix #4).
@@ -172,6 +190,8 @@ pub struct TiltBlend {
     pub plan_alpha: f32,
     /// Opacity multiplier of 3D floor massing (`0..=1`).
     pub mesh_alpha: f32,
+    /// Rising height factor (`0..=1`) of surrounding LOD1 buildings.
+    pub building_rise: f32,
     /// True when multi-storey circulation uses `explode_y(k, 0.0)`.
     pub explode_circulation: bool,
 }
@@ -186,7 +206,14 @@ impl TiltBlend {
     /// Evaluates every tilt-blend curve from normalised tilt `τ ∈ [0, 1]`.
     pub fn from_tau(tau: f32, reduced_motion: bool) -> Self {
         let tau = effective_tau(tau, reduced_motion);
-        Self { tau, lens: lens(tau), plan_alpha: plan_alpha(tau), mesh_alpha: mesh_alpha(tau), explode_circulation: use_exploded_circulation(tau) }
+        Self {
+            tau,
+            lens: lens(tau),
+            plan_alpha: plan_alpha(tau),
+            mesh_alpha: mesh_alpha(tau),
+            building_rise: building_rise(tau),
+            explode_circulation: use_exploded_circulation(tau),
+        }
     }
 }
 
@@ -283,5 +310,27 @@ mod tests {
         assert!(should_snap_to_2d(7.9_f32.to_radians()));
         assert!(!should_snap_to_2d(8.0_f32.to_radians()));
         assert!(!should_snap_to_2d(TILT_3D));
+    }
+
+    #[test]
+    fn building_rise_is_flush_in_2d_monotonic_and_snaps_under_reduced_motion() {
+        assert_eq!(TiltBlend::from_tau(0.0, false).building_rise, 0.0);
+        assert_eq!(TiltBlend::from_tau(BUILDING_RISE_START, false).building_rise, 0.0);
+        assert_eq!(TiltBlend::from_tau(BUILDING_RISE_END, false).building_rise, 1.0);
+        assert_eq!(TiltBlend::from_tau(1.0, false).building_rise, 1.0);
+        let mid = TiltBlend::from_tau(0.55, false).building_rise;
+        // At t = 0.5, cubic ease-out 1 - (1 - 0.5)^3 = 0.875.
+        assert!((mid - 0.875).abs() < 1e-5, "mid building_rise = {mid}");
+
+        let mut prev = 0.0f32;
+        for step in 0..=100 {
+            let tau = step as f32 / 100.0;
+            let r = TiltBlend::from_tau(tau, false).building_rise;
+            assert!(r >= prev - 1e-6 && (0.0..=1.0).contains(&r), "tau={tau}, r={r}, prev={prev}");
+            prev = r;
+
+            let reduced = TiltBlend::from_tau(tau, true).building_rise;
+            assert!(reduced == 0.0 || reduced == 1.0, "reduced_motion must snap building_rise: {reduced}");
+        }
     }
 }

@@ -506,9 +506,40 @@ pub struct Entries {
     /// [`Manifest::asset_catalog_version`].
     pub prop_instances: Option<String>,
     pub context_glb: Option<String>,
+    /// Kanizu `--ground` export: the outdoor streetscape around the station,
+    /// one glTF node per spatial chunk, in the package frame.
+    pub context_ground_glb: Option<String>,
+    /// Kanizu `--ground` export: the outdoor surfaces as an RFC 7946
+    /// `FeatureCollection` for the 2D background plan.
+    pub context_plan_geojson: Option<String>,
     pub network_graph: String,
     pub poi_index: String,
     pub icon_atlas: Option<String>,
+}
+
+/// `manifest.context_ground`: how the background streetscape is chunked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextGround {
+    pub glb: String,
+    /// The ground never joins a storey's slab mask or slab bounds.
+    #[serde(default = "default_true")]
+    pub slab_mask_excluded: bool,
+    #[serde(default)]
+    pub chunk_size_m: f64,
+    #[serde(default)]
+    pub chunks: Vec<GroundChunk>,
+}
+
+/// One spatial chunk of [`ContextGround`]: its glTF node and package-frame bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundChunk {
+    pub node: String,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// v1.2 GLB vertex and index encoding metadata. Every member is optional.
@@ -590,6 +621,9 @@ pub struct Manifest {
     /// north. `None` when absent, non-finite or beyond `±90°`; `-0.0` reads as `0.0`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnetic_declination_deg: Option<f32>,
+    /// Chunking of the background streetscape; `None` before a `--ground` export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_ground: Option<ContextGround>,
 }
 
 #[derive(Deserialize)]
@@ -618,6 +652,8 @@ struct RawManifest {
     buildings: Vec<RawBuilding>,
     #[serde(default, alias = "declination_deg")]
     magnetic_declination_deg: Option<f64>,
+    #[serde(default)]
+    context_ground: Option<ContextGround>,
 }
 
 #[derive(Deserialize)]
@@ -693,6 +729,8 @@ struct RawEntries {
     circulation_fallback_glb: Option<String>,
     prop_instances: Option<String>,
     context_glb: Option<String>,
+    context_ground_glb: Option<String>,
+    context_plan_geojson: Option<String>,
     network_graph: String,
     poi_index: String,
     icon_atlas: Option<String>,
@@ -719,6 +757,23 @@ fn is_catalog_version(s: &str) -> bool {
     let digits = b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
     let Some(name) = b.len().checked_sub(digits + 2).map(|n| &b[..n]) else { return false };
     digits > 0 && b[name.len()..].starts_with(b"-v") && !name.is_empty() && name.iter().all(|&c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+/// A relative archive member path: not empty, not absolute, no backslash, no
+/// drive prefix, and no empty, `.` or `..` segment.
+pub(crate) fn is_safe_entry_path(path: &str) -> bool {
+    !path.is_empty() && !path.contains(['\\', ':']) && path.split('/').all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+/// `manifest.context_ground`, checked: its GLB stays inside the archive and
+/// a negative chunk size reads as unknown (`0`).
+fn context_ground(ground: Option<ContextGround>) -> Result<Option<ContextGround>, PackageError> {
+    let Some(mut ground) = ground else { return Ok(None) };
+    if !is_safe_entry_path(&ground.glb) {
+        return Err(PackageError::schema(MANIFEST_ENTRY, "context_ground.glb: must be a relative archive path"));
+    }
+    ground.chunk_size_m = ground.chunk_size_m.max(0.0);
+    Ok(Some(ground))
 }
 
 fn check_lon_lat(field: &str, lon: f64, lat: f64) -> Result<(), PackageError> {
@@ -799,6 +854,11 @@ impl Manifest {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("entries.{field}: must not be empty")));
             }
         }
+        for (field, path) in [("context_ground_glb", &raw.entries.context_ground_glb), ("context_plan_geojson", &raw.entries.context_plan_geojson)] {
+            if path.as_deref().is_some_and(|p| !is_safe_entry_path(p)) {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("entries.{field}: must be a relative archive path")));
+            }
+        }
         match (&raw.entries.prop_instances, &raw.asset_catalog_version) {
             (Some(_), None) => return fail("asset_catalog_version: required when entries.prop_instances is present"),
             (_, Some(version)) if !is_catalog_version(version) => return fail("asset_catalog_version: must match ^[a-z0-9-]+-v[0-9]+$"),
@@ -858,6 +918,8 @@ impl Manifest {
                 circulation_fallback_glb: raw.entries.circulation_fallback_glb,
                 prop_instances: raw.entries.prop_instances,
                 context_glb: raw.entries.context_glb,
+                context_ground_glb: raw.entries.context_ground_glb,
+                context_plan_geojson: raw.entries.context_plan_geojson,
                 network_graph: raw.entries.network_graph,
                 poi_index: raw.entries.poi_index,
                 icon_atlas: raw.entries.icon_atlas,
@@ -870,6 +932,7 @@ impl Manifest {
             conventions: raw.conventions,
             buildings,
             magnetic_declination_deg: raw.magnetic_declination_deg.filter(|d| d.is_finite() && d.abs() <= 90.0).map(|d| d as f32 + 0.0),
+            context_ground: context_ground(raw.context_ground)?,
         })
     }
 }
@@ -898,6 +961,8 @@ impl Manifest {
                 &e.circulation_fallback_glb,
                 &e.prop_instances,
                 &e.context_glb,
+                &e.context_ground_glb,
+                &e.context_plan_geojson,
                 &e.icon_atlas,
             ]
             .into_iter()
@@ -1033,5 +1098,69 @@ mod declination_tests {
             let zero = manifest(&format!(r#","{key}":-0.0"#)).unwrap().magnetic_declination_deg.unwrap();
             assert!(zero == 0.0 && zero.is_sign_positive(), "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod background_map_tests {
+    use super::*;
+
+    fn manifest(entries: &str, extra: &str) -> Result<Manifest, PackageError> {
+        let json = format!(
+            r#"{{"schema_version":"1.0","station_id":"s","anchor":{{"lon":0.0,"lat":0.0,"elev_m":0.0}},
+               "floors":[{{"level_id":"l","ordinal":0,"short_name":"1F","z_m":0.0,"glb_path":"f.glb"}}],
+               "entries":{{"network_graph":"g.json","poi_index":"p.json"{entries}}}{extra}}}"#
+        );
+        Manifest::parse(json.as_bytes())
+    }
+
+    #[test]
+    fn older_bundles_parse_without_background_maps() {
+        let m = manifest("", "").unwrap();
+        assert_eq!((m.entries.context_ground_glb, m.entries.context_plan_geojson, m.context_ground), (None, None, None));
+    }
+
+    #[test]
+    fn ground_entries_and_chunks_parse() {
+        let m = manifest(
+            r#","context_ground_glb":"3d/context_ground.glb","context_plan_geojson":"context/plan.geojson""#,
+            r#","context_ground":{"glb":"3d/context_ground.glb","chunk_size_m":100,"chunks":[
+                {"node":"ground_0_0","min":[-100,-1,-100],"max":[0,2,0]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.entries.context_ground_glb.as_deref(), Some("3d/context_ground.glb"));
+        assert_eq!(m.entries.context_plan_geojson.as_deref(), Some("context/plan.geojson"));
+        let ground = m.context_ground.clone().expect("context_ground");
+        assert!(ground.slab_mask_excluded, "defaults to excluded");
+        assert_eq!(ground.chunk_size_m, 100.0);
+        assert_eq!(ground.chunks, vec![GroundChunk { node: "ground_0_0".into(), min: [-100.0, -1.0, -100.0], max: [0.0, 2.0, 0.0] }]);
+        assert!(m.referenced_paths().contains(&"3d/context_ground.glb") && m.referenced_paths().contains(&"context/plan.geojson"));
+    }
+
+    #[test]
+    fn a_ground_block_is_typed_and_its_glb_stays_in_the_archive() {
+        assert_eq!(manifest("", r#","context_ground":null"#).unwrap().context_ground, None);
+        for extra in [
+            r#","context_ground":{"chunks":[]}"#,
+            r#","context_ground":7"#,
+            r#","context_ground":{"glb":"g.glb","chunks":[{"node":"a","min":[0,0],"max":[1,1,1]}]}"#,
+        ] {
+            assert!(matches!(manifest("", extra), Err(PackageError::Schema { .. })), "{extra}");
+        }
+        assert!(matches!(manifest("", r#","context_ground":{"glb":"../x.glb"}"#), Err(PackageError::Schema { .. })));
+        let explicit = manifest("", r#","context_ground":{"glb":"3d/g.glb","slab_mask_excluded":false,"chunk_size_m":-5}"#).unwrap().context_ground.unwrap();
+        assert!(!explicit.slab_mask_excluded);
+        assert_eq!(explicit.chunk_size_m, 0.0);
+    }
+
+    #[test]
+    fn background_entry_paths_must_stay_inside_the_archive() {
+        for bad in ["", "/etc/g.glb", "../g.glb", "3d/../../g.glb", "3d//g.glb", "./g.glb", "c:/g.glb", "3d\\g.glb"] {
+            for key in ["context_ground_glb", "context_plan_geojson"] {
+                let entries = format!(r#","{key}":{}"#, serde_json::to_string(bad).unwrap());
+                assert!(matches!(manifest(&entries, ""), Err(PackageError::Schema { .. })), "{key} = {bad:?}");
+            }
+        }
+        assert!(is_safe_entry_path("context/plan.geojson") && is_safe_entry_path("3d/context_ground.glb"));
     }
 }

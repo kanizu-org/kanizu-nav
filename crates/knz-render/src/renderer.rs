@@ -10,7 +10,7 @@ use knz_scene::pip::{PipCacheKey, PIP_MIN_REDRAW_INTERVAL_S};
 use knz_scene::plan::{FloorPlan, PlanSegment, PlanVertex, INK_SLOTS, PLAN_SEGMENT_STRIDE, PLAN_VERTEX_STRIDE};
 use knz_scene::props::{PropCatalog, PropInstances, INSTANCE_STRIDE};
 use knz_scene::route::{screen_clamped_width_m, RibbonVertex, RIBBON_CHEVRON_RATIO, RIBBON_VERTEX_STRIDE};
-use knz_scene::scene::{DrawItem, FrameSnapshot, RouteFrame, NO_HIGHLIGHT, NO_SLAB, SLAB_THICKNESS_M};
+use knz_scene::scene::{DrawItem, FrameSnapshot, RouteFrame, NO_HIGHLIGHT, NO_SLAB, OUTDOOR_HAZE_INNER_RATIO, SLAB_THICKNESS_M};
 use knz_scene::SceneAssets;
 
 use crate::gpu::{Gpu, RenderError};
@@ -26,7 +26,7 @@ pub const SHADERS: [(&str, &str); 4] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 352;
+const GLOBALS_BYTES: u64 = 384;
 const DRAW_BYTES: u64 = 144;
 const PIP_QUAD_BYTES: u64 = 64;
 /// Length of the maneuver arrowhead along the ribbon, in ribbon widths.
@@ -226,6 +226,8 @@ struct Pipelines {
     ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
+    building_prepass: wgpu::RenderPipeline,
+    building_color: wgpu::RenderPipeline,
     route_offfloor: wgpu::RenderPipeline,
     route_xray: wgpu::RenderPipeline,
     route_visible: wgpu::RenderPipeline,
@@ -308,6 +310,9 @@ struct PlanBuffers {
     segments: wgpu::Buffer,
     segment_count: u32,
     detail_segment_start: u32,
+    /// Leading fill indices and segments that are the background underlay.
+    underlay_indices: u32,
+    underlay_segments: u32,
     bytes: u64,
 }
 
@@ -333,6 +338,8 @@ impl PlanBuffers {
             segments: buffer("knz plan segments", PlanSegment::as_bytes(&plan.segments), wgpu::BufferUsages::VERTEX),
             segment_count: plan.segments.len() as u32,
             detail_segment_start: plan.detail_segment_start.min(plan.segments.len() as u32),
+            underlay_indices: plan.underlay_indices.min(plan.indices.len() as u32),
+            underlay_segments: plan.underlay_segments.min(plan.segments.len() as u32),
             bytes,
         })
     }
@@ -498,9 +505,15 @@ impl PropsUpload {
 struct PlanDrawSlot {
     /// `None` = `Renderer::plan_shell`, `Some(i)` = `Renderer::plans[i]`.
     floor: Option<usize>,
+    /// The shell's background underlay rather than the shell itself.
+    underlay: bool,
     y: f32,
     highlight: f32,
 }
+
+/// How far under the active storey the background underlay is drawn, so a
+/// mid-tilt depth prepass never lets a street win over a venue fill.
+const UNDERLAY_DROP_M: f32 = 0.05;
 
 pub struct Renderer {
     options: RendererOptions,
@@ -892,6 +905,16 @@ impl Renderer {
             ghost_prepass: lit("knz ghost prepass", "vs_mesh", ("fs_depth_only", None, wgpu::ColorWrites::empty()), &mesh_buffers, (Less, true, 0, 0.0)),
             ghost_color: lit("knz ghost colour", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0)),
             glass: lit("knz glass", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Less, false, 0, 0.0)),
+            // 2b. Rising LOD1 neighbor buildings: depth prepass (`Less`) then `Equal`-depth
+            //     frosted translucent blend so overlapping towers never double-blend.
+            building_prepass: lit(
+                "knz building prepass",
+                "vs_building",
+                ("fs_depth_only", None, wgpu::ColorWrites::empty()),
+                &mesh_buffers,
+                (Less, true, 0, 0.0),
+            ),
+            building_color: lit("knz building colour", "vs_building", ("fs_building", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0)),
             // 3. Route ribbon: where it is hidden (depth Greater) as a tint,
             //    then where it is in view, biased towards the camera.
             // 3a. Single floor: the stretches on other storeys as a faint tint, under everything after it.
@@ -1253,6 +1276,8 @@ impl Renderer {
         halo_frame: Option<knz_scene::HaloFrame>,
         cut_plane: [f32; 4],
         cut_origin: [f32; 4],
+        haze_box: [f32; 4],
+        haze_params: [f32; 4],
     ) -> bool {
         let sun = light.sun_direction();
         let eye = camera.eye;
@@ -1313,6 +1338,8 @@ impl Renderer {
             halo_tint,
             cut_plane,
             cut_origin,
+            haze_box,
+            haze_params,
         ] {
             floats(out, &block);
         }
@@ -1338,6 +1365,8 @@ impl Renderer {
             frame.halo,
             [0.0, 0.0, 0.0, 1.0e6],
             [0.0; 4],
+            frame.haze_box,
+            [frame.haze_outer_half[0], frame.haze_outer_half[1], OUTDOOR_HAZE_INNER_RATIO, frame.building_rise.clamp(0.0, 1.0)],
         );
         let mut pip_halo = false;
         if include_pip {
@@ -1358,6 +1387,8 @@ impl Renderer {
                 frame.pip.halo,
                 frame.pip.cut_plane,
                 frame.pip.cut_origin,
+                [0.0; 4],
+                [0.0; 4],
             );
         }
         gpu.queue.write_buffer(&self.globals, 0, &self.scratch);
@@ -1532,21 +1563,26 @@ impl Renderer {
             self.write_pip_quad(gpu, frame);
         }
 
-        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][props][plan][pip opaque][pip cutback][pip glass].
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings][props][plan][pip opaque][pip cutback][pip glass].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
-        let lists: [&[DrawItem]; 4] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass];
+        let lists: [&[DrawItem]; 5] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass, &frame.buildings];
         let pip_lists: [&[DrawItem]; 3] = if should_render_pip { [&frame.pip.opaque, &frame.pip.opaque_cutback, &frame.pip.glass] } else { [&[], &[], &[]] };
         // The plans this frame draws that are on the GPU, shell first.
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
-            if plan.draw_shell && self.plan_shell.is_some() {
-                self.plan_draws.push(PlanDrawSlot { floor: None, y: plan.shell_y, highlight: -8.0 });
+            if plan.draw_shell {
+                if let Some(shell) = &self.plan_shell {
+                    if shell.underlay_indices > 0 || shell.underlay_segments > 0 {
+                        self.plan_draws.push(PlanDrawSlot { floor: None, underlay: true, y: plan.shell_y - UNDERLAY_DROP_M, highlight: -8.0 });
+                    }
+                    self.plan_draws.push(PlanDrawSlot { floor: None, underlay: false, y: plan.shell_y, highlight: -8.0 });
+                }
             }
             for draw in &plan.floors {
                 if self.plans.get(draw.floor).and_then(Option::as_ref).is_some() {
                     let highlight = if draw.highlight_unit == knz_scene::plan::NO_UNIT { -8.0 } else { f32::from(draw.highlight_unit) };
-                    self.plan_draws.push(PlanDrawSlot { floor: Some(draw.floor), y: draw.y, highlight });
+                    self.plan_draws.push(PlanDrawSlot { floor: Some(draw.floor), underlay: false, y: draw.y, highlight });
                 }
             }
         }
@@ -1594,12 +1630,13 @@ impl Renderer {
             FrameStats { pip_rendered: should_render_pip, pip_cached_hit, pip_deferred: pip_cached_hit && pip_key_changed, ..FrameStats::default() };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
-        let (opaque, opaque_clipped, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len());
+        let (opaque, opaque_clipped, ghost, glass, buildings) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len(), lists[4].len());
         let opaque_base = 0;
         let opaque_clipped_base = opaque;
         let ghost_base = opaque_clipped_base + opaque_clipped;
         let glass_base = ghost_base + ghost;
-        let prop_base = glass_base + glass;
+        let buildings_base = glass_base + glass;
+        let prop_base = buildings_base + buildings;
         let plan_base = prop_base + prop_draws;
         let pip_opaque_base = plan_base + self.plan_draws.len();
         let pip_cutback_base = pip_opaque_base + pip_lists[0].len();
@@ -1693,32 +1730,52 @@ impl Renderer {
                 Some(floor) => self.plans.get(floor).and_then(Option::as_ref),
             };
             let overview_lod = frame.camera.metres_per_point() > PLAN_DETAIL_LOD_MPP;
+            // Fill indices and outline segments of one slot: the underlay's
+            // lead the shell's buffers, and every other slot skips them.
+            let ranges = |entry: PlanDrawSlot, plan: &PlanBuffers| -> (Range<u32>, Range<u32>) {
+                let seg_count = if overview_lod && plan.segment_count > PLAN_DETAIL_LOD_MIN_SEGMENTS { plan.detail_segment_start } else { plan.segment_count };
+                if entry.underlay {
+                    (0..plan.underlay_indices, 0..plan.underlay_segments.min(seg_count))
+                } else {
+                    (plan.underlay_indices..plan.index_count, plan.underlay_segments.min(seg_count)..seg_count)
+                }
+            };
+            // The underlay is painted whole, fills then outlines, before any other
+            // plan's fills, so no street line is ever drawn over the station.
             let draw_plan_pass = |pass: &mut wgpu::RenderPass<'_>, fill_pipe: &wgpu::RenderPipeline, seg_pipe: &wgpu::RenderPipeline| -> (u32, u64) {
                 let (mut draws, mut triangles) = (0u32, 0u64);
                 pass.set_bind_group(2, &self.inks_bind, &[]);
-                pass.set_pipeline(fill_pipe);
-                for (k, &entry) in self.plan_draws.iter().enumerate() {
-                    let Some(plan) = plan_of(entry).filter(|p| p.index_count > 0) else { continue };
-                    pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
-                    pass.set_vertex_buffer(0, plan.vertices.slice(..));
-                    pass.set_index_buffer(plan.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    draw_indexed(pass, 0..plan.index_count, 1);
-                    draws += 1;
-                    triangles += u64::from(plan.index_count / 3);
-                }
-                pass.set_pipeline(seg_pipe);
-                for (k, &entry) in self.plan_draws.iter().enumerate() {
-                    let Some(plan) = plan_of(entry) else { continue };
-                    let seg_count =
-                        if overview_lod && plan.segment_count > PLAN_DETAIL_LOD_MIN_SEGMENTS { plan.detail_segment_start } else { plan.segment_count };
-                    if seg_count == 0 {
-                        continue;
+                for underlay in [true, false] {
+                    pass.set_pipeline(fill_pipe);
+                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay) {
+                        let Some(plan) = plan_of(entry) else { continue };
+                        let (fills, _) = ranges(entry, plan);
+                        if fills.is_empty() {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
+                        pass.set_vertex_buffer(0, plan.vertices.slice(..));
+                        pass.set_index_buffer(plan.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        triangles += u64::from((fills.end - fills.start) / 3);
+                        draw_indexed(pass, fills, 1);
+                        draws += 1;
                     }
-                    pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
-                    pass.set_vertex_buffer(0, plan.segments.slice(..));
-                    pass.draw(0..6, 0..seg_count);
-                    draws += 1;
-                    triangles += 2 * u64::from(seg_count);
+                    pass.set_pipeline(seg_pipe);
+                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay) {
+                        let Some(plan) = plan_of(entry) else { continue };
+                        let (_, segments) = ranges(entry, plan);
+                        if segments.is_empty() {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
+                        // A slice instead of `first_instance`, which WebGL2 lacks.
+                        let count = segments.end - segments.start;
+                        let stride = PLAN_SEGMENT_STRIDE as u64;
+                        pass.set_vertex_buffer(0, plan.segments.slice(u64::from(segments.start) * stride..u64::from(segments.end) * stride));
+                        pass.draw(0..6, 0..count);
+                        draws += 1;
+                        triangles += 2 * u64::from(count);
+                    }
                 }
                 (draws, triangles)
             };
@@ -1774,6 +1831,12 @@ impl Renderer {
             if glass > 0 {
                 pass.set_pipeline(&self.pipelines.glass);
                 count(self.draw_items(&mut pass, lists[3], glass_base));
+            }
+            if buildings > 0 {
+                pass.set_pipeline(&self.pipelines.building_prepass);
+                count(self.draw_items(&mut pass, lists[4], buildings_base));
+                pass.set_pipeline(&self.pipelines.building_color);
+                count(self.draw_items(&mut pass, lists[4], buildings_base));
             }
             if pip_active && self.pip_has_rendered {
                 if let Some(pip_target) = &self.pip_target {
