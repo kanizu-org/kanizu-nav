@@ -9,6 +9,7 @@ import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.PositionResult
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.Verify
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -231,7 +232,8 @@ class ExtremeNavigationMatrixTest {
 
                 // 2. Paid/unpaid fare-zone integrity (zero `unpaid -> paid -> unpaid` shortcutting),
                 // gated strictly on packages that declare fare zones and excluding faregate/platform POIs.
-                val hasFareZones = pois.any { !it.fareZoneId.isNullOrBlank() } || infoJson["fare_zones"] != null
+                val hasFareZones = pois.any { !it.fareZoneId.isNullOrBlank() } ||
+                    (infoJson["fare_zones"] as? JsonArray)?.isNotEmpty() == true
                 val unpaidPois = pois.filter {
                     !it.hidden &&
                         it.fareZoneId.isNullOrBlank() &&
