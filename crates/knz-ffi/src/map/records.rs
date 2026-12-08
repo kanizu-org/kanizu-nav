@@ -263,7 +263,7 @@ impl KnzFrameOut {
             },
             surface_status: match frame.status {
                 FrameStatus::Presented => KNZ_SURFACE_PRESENTED,
-                FrameStatus::Skipped => KNZ_SURFACE_SKIPPED,
+                FrameStatus::Skipped | FrameStatus::Unchanged => KNZ_SURFACE_SKIPPED,
                 FrameStatus::SurfaceLost => KNZ_SURFACE_LOST,
             },
             visible_labels,

@@ -62,6 +62,7 @@ pub mod recede;
 pub mod route;
 pub mod scene;
 pub mod theme;
+pub mod thermal;
 pub mod transition;
 
 #[cfg(feature = "testkit")]
@@ -82,4 +83,5 @@ pub use scene::{
     CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, OffRouteTether, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition,
 };
 pub use theme::{ColorScheme, Theme};
+pub use thermal::{ThermalTier, NATIVE_SCALE_CAP};
 pub use transition::{InsetAnchors, InsetCamera, PassThroughRing, PipSpec, TransitionDirection, TransitionFloorReadiness, TransitionKey, TransitionPlan};

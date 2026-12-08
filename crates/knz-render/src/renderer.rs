@@ -94,6 +94,14 @@ impl Default for RendererOptions {
     }
 }
 
+impl RendererOptions {
+    /// Picks fixed MSAA sample count (`1` or `4`) for `gpu` once at creation time
+    /// (never toggled at runtime).
+    pub fn for_gpu(gpu: &Gpu) -> Self {
+        Self { sample_count: gpu.recommended_sample_count() }
+    }
+}
+
 /// What [`Renderer::upload`] put on the GPU.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct UploadStats {
@@ -1506,6 +1514,7 @@ impl Renderer {
         // Decide whether the offscreen PiP pass (Pass 1) should run and whether Pass 2 composites it.
         let pip_active = frame.pip.active && frame.pip.ready && frame.pip.target_px[0] > 0 && frame.pip.target_px[1] > 0;
         let mut pip_key_changed = false;
+        let mut pip_frozen_skip = false;
         let should_render_pip = if pip_active {
             let [pw, ph] = frame.pip.target_px;
             let sample_count = self.options.sample_count.max(1);
@@ -1515,10 +1524,18 @@ impl Renderer {
                 self.last_pip_key = None;
             }
             pip_key_changed = self.last_pip_key != Some(frame.pip.cache_key);
-            let now_s = f64::from(frame.pip.clock_s);
-            let elapsed_s =
-                if self.last_pip_render_time_s < 0.0 || now_s < self.last_pip_render_time_s { f64::INFINITY } else { now_s - self.last_pip_render_time_s };
-            !self.pip_has_rendered || (pip_key_changed && elapsed_s >= f64::from(PIP_MIN_REDRAW_INTERVAL_S))
+            if frame.pip.frozen && self.pip_has_rendered && self.last_pip_key.is_some_and(|prev| prev.transition_index == frame.pip.cache_key.transition_index)
+            {
+                // Critical thermal tier: keep the static preview snapshot for this transition.
+                pip_frozen_skip = true;
+                false
+            } else {
+                let min_interval_s = f64::from(frame.pip.min_redraw_interval_s.max(PIP_MIN_REDRAW_INTERVAL_S));
+                let now_s = f64::from(frame.pip.clock_s);
+                let elapsed_s =
+                    if self.last_pip_render_time_s < 0.0 || now_s < self.last_pip_render_time_s { f64::INFINITY } else { now_s - self.last_pip_render_time_s };
+                !self.pip_has_rendered || (pip_key_changed && elapsed_s >= min_interval_s)
+            }
         } else {
             false
         };
@@ -1590,8 +1607,12 @@ impl Renderer {
         gpu.queue.write_buffer(&self.draws, 0, &self.scratch);
 
         let pip_cached_hit = pip_active && !should_render_pip && self.pip_has_rendered;
-        let mut stats =
-            FrameStats { pip_rendered: should_render_pip, pip_cached_hit, pip_deferred: pip_cached_hit && pip_key_changed, ..FrameStats::default() };
+        let mut stats = FrameStats {
+            pip_rendered: should_render_pip,
+            pip_cached_hit,
+            pip_deferred: pip_cached_hit && pip_key_changed && !pip_frozen_skip,
+            ..FrameStats::default()
+        };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
         let (opaque, opaque_clipped, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len());

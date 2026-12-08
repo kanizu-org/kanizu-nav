@@ -33,6 +33,7 @@ use crate::plan::PlanFrame;
 use crate::props::CatalogId;
 use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
 use crate::theme::{LightRig, Theme};
+use crate::thermal::ThermalTier;
 use crate::transition::{self, TransitionPlan};
 
 /// Which storeys the 3D view shows around the active one.
@@ -496,6 +497,7 @@ pub struct Scene {
     /// paces label fades and the PiP's 30 Hz redraw cap.
     label_clock_s: f64,
     reduced_motion: bool,
+    thermal_tier: ThermalTier,
     markers: Vec<Marker>,
     result_set: ResultSet,
     /// The last halo set, kept while it fades out.
@@ -578,6 +580,7 @@ impl Scene {
             time_s: 0.0,
             label_clock_s: 0.0,
             reduced_motion: false,
+            thermal_tier: ThermalTier::Nominal,
             markers: Vec::new(),
             result_set: ResultSet::default(),
             halo: None,
@@ -848,6 +851,32 @@ impl Scene {
 
     pub fn reduced_motion(&self) -> bool {
         self.reduced_motion
+    }
+
+    /// Sets the OS thermal ladder tier (never toggles MSAA; governs chevrons,
+    /// PiP cadence, and non-essential animations).
+    pub fn set_thermal_tier(&mut self, tier: ThermalTier) {
+        self.thermal_tier = tier;
+        if tier.pause_non_essential_animations() {
+            self.halo_alpha.cur = self.halo_alpha.goal;
+            for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
+                *load_i = if ready { 1.0 } else { 0.0 };
+            }
+        }
+    }
+
+    pub fn thermal_tier(&self) -> ThermalTier {
+        self.thermal_tier
+    }
+
+    /// True while floor fades, recession, explode spread, halo alpha, or progressive
+    /// 3D load ease are still animating (independent of camera follow glide).
+    pub fn has_non_camera_animation(&self) -> bool {
+        self.explode.cur != self.explode.goal
+            || self.halo_alpha.cur != self.halo_alpha.goal
+            || self.fades.iter().any(|f| f.cur != f.goal)
+            || self.recedes.iter().any(|r| r.cur != r.goal)
+            || self.floor_load_i.iter().zip(&self.floor_3d_ready).any(|(&load_i, &ready)| ready && load_i < 1.0)
     }
 
     /// Adopts a new size, density and padding. The view itself stays put:
@@ -1247,9 +1276,10 @@ impl Scene {
         }
     }
 
-    /// True while the route chevrons flow: a route is set and motion is not reduced.
+    /// True while the route chevrons flow: a route is set, motion is not reduced,
+    /// and the thermal ladder has not paused chevron flow (`Serious` / `Critical`).
     pub fn route_flows(&self) -> bool {
-        self.route.is_some() && !self.reduced_motion
+        self.route.is_some() && !self.reduced_motion && !self.thermal_tier.pause_chevrons()
     }
 
     /// Advances time. Returns true while anything is still animating. Under
@@ -1261,12 +1291,26 @@ impl Scene {
             self.settle();
             return false;
         }
-        self.time_s += f64::from(dt);
+        if !self.thermal_tier.pause_chevrons() {
+            self.time_s += f64::from(dt);
+        }
         let before_mode = self.camera.mode();
         let mut moving = self.camera.tick(dt);
         if self.camera.mode() != before_mode {
             self.apply_visibility_goals();
             moving = true;
+        }
+        if self.thermal_tier.pause_non_essential_animations() {
+            // Critical thermal survival: snap non-essential fades/halo/load eases immediately.
+            self.explode.cur = self.explode.goal;
+            self.halo_alpha.cur = self.halo_alpha.goal;
+            for fade in self.fades.iter_mut().chain(&mut self.recedes) {
+                fade.cur = fade.goal;
+            }
+            for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
+                *load_i = if ready { 1.0 } else { 0.0 };
+            }
+            return moving;
         }
         let approach = |fade: &mut Fade, rate: f32, eps: f32| -> bool {
             if fade.cur == fade.goal {
@@ -1828,6 +1872,8 @@ impl Scene {
     #[inline(never)]
     fn fill_pip_into(&mut self, out: &mut PipFrame) {
         out.clock_s = self.label_clock_s as f32;
+        out.min_redraw_interval_s = self.thermal_tier.pip_min_redraw_interval_s();
+        out.frozen = self.thermal_tier.pip_frozen();
         if !self.pip_config.is_valid_active() {
             out.reset_inactive();
             return;

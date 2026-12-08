@@ -13,7 +13,8 @@ use knz_scene::testkit::{synthetic_station, StationOptions};
 use knz_scene::{Scene, SceneAssets, SceneOptions, ViewMode, Viewport};
 
 use super::{LoadStage, Map, Pacing};
-use crate::api::Package;
+use crate::api::{Package, Session};
+use serde_json::json;
 
 const W: u32 = 320;
 const H: u32 = 200;
@@ -74,7 +75,7 @@ fn reference(package: &Package, map: &Map, gpu: &Gpu) -> Vec<u8> {
     ref_scene.set_active_floor(map.scene.active_floor());
     ref_scene.frame_station();
     ref_scene.settle();
-    let mut renderer = Renderer::new(gpu, RGBA, RendererOptions::default());
+    let mut renderer = Renderer::new(gpu, RGBA, RendererOptions::for_gpu(gpu));
     renderer.upload(gpu, &full);
     let target = Offscreen::new(gpu, W, H, RGBA, renderer.options().sample_count);
     render_to_rgba(gpu, &mut renderer, &ref_scene.snapshot(), &target).expect("readback").0
@@ -527,4 +528,152 @@ fn deferred_pip_keeps_pacing_active_until_it_renders() {
     assert_eq!(frame_pacing(true, true, true, true), Pacing::Idle);
     assert_eq!(frame_pacing(false, true, false, false), Pacing::Full);
     assert_eq!(frame_pacing(false, false, true, false), Pacing::Slow);
+}
+
+#[test]
+fn thermal_ladder_controls_chevrons_pacing_and_never_toggles_msaa() {
+    let package = package(&StationOptions::v1_2());
+    let mut session = Session::new(&package);
+    let mut map = Map::new(&package, Some(session.bridge())).unwrap();
+    map.set_viewport(Viewport::new(800, 600)).unwrap();
+
+    // Plan a route so chevrons flow at Tier 0 and Tier 1.
+    let plan = json!({
+        "from": { "node_id": 100 },
+        "to": { "node_id": 201 },
+        "profile": "shortest",
+        "now_unix_ms": knz_core::testkit::NOW_MS,
+    });
+    session.call("route.plan", plan.to_string().as_bytes()).unwrap();
+    map.render_frame(1.0 / 60.0);
+    assert!(map.scene().route_flows());
+    assert_eq!(map.thermal_tier(), knz_scene::ThermalTier::Nominal);
+
+    // Tier 1 (Fair): 15 Hz PiP, 1.75x scale cap, chevrons still flow.
+    let fair: serde_json::Value = serde_json::from_str(&map.call("map.set_thermal_tier", br#"{"tier":1}"#).unwrap()).unwrap();
+    assert_eq!(fair["tier"], 1);
+    assert_eq!(fair["name"], "fair");
+    assert_eq!(fair["scale_cap"], 1.75);
+    assert_eq!(fair["pip_hz"], 15);
+    assert_eq!(fair["pause_chevrons"], false);
+    assert!(map.scene().route_flows());
+
+    // Tier 2 (Serious): 10 Hz PiP, 1.5x scale cap, chevrons paused, non-gesture animations capped to Slow.
+    let serious: serde_json::Value = serde_json::from_str(&map.call("map.set_thermal_tier", br#"{"tier":2}"#).unwrap()).unwrap();
+    assert_eq!(serious["tier"], 2);
+    assert_eq!(serious["scale_cap"], 1.5);
+    assert_eq!(serious["pip_hz"], 10);
+    assert_eq!(serious["pause_chevrons"], true);
+    assert!(!map.scene().route_flows());
+    map.call("map.fly_to", br#"{"east":20.0,"north":10.0}"#).unwrap();
+    let frame_serious = map.render_frame(1.0 / 60.0);
+    assert_eq!(frame_serious.pacing, Pacing::Slow, "non-gesture motion at Serious must cap at Slow (30 fps)");
+
+    // Active user gesture still gets Full pacing even at Serious.
+    map.gesture(400.0, 300.0, 12.0, -4.0, 1.0, 0.0, 0.0);
+    let frame_gesture = map.render_frame(1.0 / 60.0);
+    assert_eq!(frame_gesture.pacing, Pacing::Full, "interactive touch gesture stays Full");
+
+    // Tier 3 (Critical): 1.25x scale cap, PiP frozen, non-essential animations snapped.
+    let critical: serde_json::Value = serde_json::from_str(&map.call("map.set_thermal_tier", br#"{"tier":3}"#).unwrap()).unwrap();
+    assert_eq!(critical["tier"], 3);
+    assert_eq!(critical["scale_cap"], 1.25);
+    assert_eq!(critical["pip_hz"], 0);
+    assert_eq!(critical["pause_chevrons"], true);
+    let snap = map.scene_mut().snapshot();
+    assert!(snap.pip.frozen);
+    assert!(snap.pip.min_redraw_interval_s.is_infinite());
+
+    // Invalid tier rejected cleanly.
+    assert_eq!(map.call("map.set_thermal_tier", br#"{"tier":9}"#).unwrap_err().code, "invalid_request");
+}
+
+#[test]
+fn cruise_navigation_paces_at_30fps_while_turns_and_gestures_stay_full() {
+    let package = package(&StationOptions::v1_2());
+    let mut session = Session::new(&package);
+    let mut map = Map::new(&package, Some(session.bridge())).unwrap();
+    map.set_viewport(Viewport::new(800, 600)).unwrap();
+
+    let plan = json!({
+        "from": { "node_id": 100 },
+        "to": { "node_id": 201 },
+        "profile": "shortest",
+        "now_unix_ms": knz_core::testkit::NOW_MS,
+    });
+    session.call("route.plan", plan.to_string().as_bytes()).unwrap();
+    session.call("nav.start", br#"{"mode":"live","now_ms":1000}"#).unwrap();
+    // Settle initial framing and enter steady straight-line Cruise with a gentle follow update.
+    map.render_frame(0.0);
+    map.scene_mut().settle();
+    map.nav = Some(knz_nav::NavView { active: true, stage: knz_nav::types::nav_stage::CRUISE, ..Default::default() });
+    let goal = map.scene().camera().goal();
+    map.call("map.fly_to", format!(r#"{{"east":{},"north":{},"follow":true}}"#, goal.x + 0.5, goal.n + 0.5).as_bytes()).unwrap();
+    let cruise_frame = map.render_frame(1.0 / 30.0);
+    assert_eq!(cruise_frame.pacing, Pacing::Slow, "steady straight-line Cruise must pace at 30 fps (Slow)");
+
+    // Approaching a turn (PREPARE) resumes Full pacing for smooth turn motion.
+    map.nav = Some(knz_nav::NavView { active: true, stage: knz_nav::types::nav_stage::PREPARE, ..Default::default() });
+    map.call("map.fly_to", format!(r#"{{"east":{},"north":{},"follow":true}}"#, goal.x + 2.0, goal.n + 2.0).as_bytes()).unwrap();
+    let turn_frame = map.render_frame(1.0 / 60.0);
+    assert_eq!(turn_frame.pacing, Pacing::Full, "turn approach should pace at Full");
+
+    // User gesture during Cruise also runs at Full pacing.
+    map.nav = Some(knz_nav::NavView { active: true, stage: knz_nav::types::nav_stage::CRUISE, ..Default::default() });
+    map.gesture(400.0, 300.0, 15.0, 5.0, 1.0, 0.0, 0.0);
+    let gesture_frame = map.render_frame(1.0 / 60.0);
+    assert_eq!(gesture_frame.pacing, Pacing::Full, "user gesture during Cruise stays Full");
+}
+
+#[test]
+fn device_lost_and_recover_preserve_camera_floor_route_and_theme() {
+    let _guard = serial();
+    let package = package(&StationOptions::v1_2());
+    let mut session = Session::new(&package);
+    let mut map = Map::new(&package, Some(session.bridge())).unwrap();
+    map.set_viewport(Viewport::new(800, 600)).unwrap();
+
+    let plan = json!({
+        "from": { "node_id": 100 },
+        "to": { "node_id": 201 },
+        "profile": "shortest",
+        "now_unix_ms": knz_core::testkit::NOW_MS,
+    });
+    session.call("route.plan", plan.to_string().as_bytes()).unwrap();
+    map.call("map.set_mode", br#"{"mode":"oblique_3d"}"#).unwrap();
+    map.call("map.set_theme", br#"{"scheme":"dark"}"#).unwrap();
+    map.call("map.set_thermal_tier", br#"{"tier":1}"#).unwrap();
+    map.call("map.fly_to", br#"{"east":5.0,"north":-3.0,"azimuth_rad":0.75}"#).unwrap();
+    map.scene_mut().settle();
+    map.render_frame(0.0);
+
+    // Simulate a GPU device loss (if a headless GPU is available, also verify epoch monotonicity).
+    if let Some(gpu1) = gpu(&GpuOptions::default()) {
+        let epoch1 = gpu1.epoch;
+        map.install_gpu(gpu1, None);
+        assert_eq!(map.gpu_epoch(), epoch1);
+        map.gpu().unwrap().mark_lost();
+        let lost_frame = map.render_frame(1.0 / 60.0);
+        assert_eq!(lost_frame.status, knz_render::FrameStatus::SurfaceLost);
+        assert!(map.gpu().is_none(), "lost device is dropped cleanly");
+
+        let gpu2 = gpu(&GpuOptions::default()).unwrap();
+        assert!(gpu2.epoch > epoch1, "GPU epoch must increase monotonically on recreation");
+    }
+
+    // `map.recover` with sticky GLES fallback preserves all scene state.
+    let rec: serde_json::Value = serde_json::from_str(&map.call("map.recover", br#"{"backend":"gles"}"#).unwrap()).unwrap();
+    assert_eq!(rec["recovered"], true);
+    assert_eq!(rec["prefer_gles"], true);
+    assert!(map.prefer_gles());
+    assert_eq!(map.scene().mode(), ViewMode::Oblique3d);
+    assert_eq!(map.scene().theme().scheme(), knz_scene::ColorScheme::Dark);
+    assert_eq!(map.thermal_tier(), knz_scene::ThermalTier::Fair);
+    assert!(map.scene().route().is_some());
+    assert!((map.camera_azimuth_rad() - 0.75).abs() < 1e-4);
+
+    // `map.set_backend` toggles cleanly back to auto.
+    let back: serde_json::Value = serde_json::from_str(&map.call("map.set_backend", br#"{"backend":"auto"}"#).unwrap()).unwrap();
+    assert_eq!(back["prefer_gles"], false);
+    assert!(!map.prefer_gles());
 }

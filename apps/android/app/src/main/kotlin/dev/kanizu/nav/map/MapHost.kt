@@ -1,7 +1,10 @@
 package dev.kanizu.nav.map
 
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
@@ -41,11 +44,16 @@ class MapHost : SurfaceHolder.Callback {
 
     @Volatile private var map: KnzMap? = null
     @Volatile private var paused = false
+    @Volatile private var thermalTier = ThermalLadder.TIER_NOMINAL
+    @Volatile private var appliedFrameRate = -1f
 
     // UI thread
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var surface: Surface? = null
     private var widthPx = 0
     private var heightPx = 0
+    private var viewWidthPx = 0
+    private var viewHeightPx = 0
     private var attached = false
     /** The map last framed on its first attach: a map shows the whole station when it first appears. */
     private var framed: KnzMap? = null
@@ -59,7 +67,15 @@ class MapHost : SurfaceHolder.Callback {
     private var sentPip: String? = null
     /** The map's reply to [sentPip], handed back when the same payload comes again. */
     private var lastPipReply: String? = null
+    private var sentThermalTier = -1
     var density = 1f
+    /** Sticky Vulkan -> GLES fallback preferences, set by [dev.kanizu.nav.StationViewModel]. */
+    var backendPrefs: GpuBackendPrefs? = null
+    /** Called on the UI thread when the thermal ladder updates the native render scale cap (`<= 2.0x`). */
+    var onRenderScaleCapChanged: (Float) -> Unit = {}
+
+    val renderScaleCap: Float
+        get() = ThermalLadder.scaleCapForTier(thermalTier)
 
     // Render thread
     private lateinit var choreographer: Choreographer
@@ -108,9 +124,65 @@ class MapHost : SurfaceHolder.Callback {
         sentPip = null
         lastPipReply = null
         sendPip()
+        sentThermalTier = -1
+        sendThermalTier()
         attached = false
+        appliedFrameRate = -1f
         _frames.value = null
         handler.post { labelFader.reset() }
+        surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+        requestRender()
+    }
+
+    /** Updates the native view size in physical display pixels so scaled backing stores keep exact dp coordinates. UI thread. */
+    fun setViewSizePx(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val changed = viewWidthPx != width || viewHeightPx != height
+        viewWidthPx = width
+        viewHeightPx = height
+        if (changed && attached && widthPx > 0 && heightPx > 0) {
+            updateViewport()
+        }
+    }
+
+    /**
+     * Applies OS thermal ladder tier (`0..=3`, never toggles MSAA at runtime) and updates
+     * the Gem #8 native backing-store scale cap (`2.0x` -> `1.75x` -> `1.5x` -> `1.25x`).
+     */
+    fun setThermalTier(tier: Int) {
+        val clamped = tier.coerceIn(ThermalLadder.TIER_NOMINAL, ThermalLadder.TIER_CRITICAL)
+        if (clamped == thermalTier && sentThermalTier == clamped) return
+        thermalTier = clamped
+        val apply = {
+            sendThermalTier()
+            onRenderScaleCapChanged(ThermalLadder.scaleCapForTier(clamped))
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            apply()
+        } else {
+            mainHandler.post(apply)
+        }
+    }
+
+    private fun sendThermalTier() {
+        val m = map ?: return
+        val tier = thermalTier
+        if (tier == sentThermalTier) return
+        runCatching { m.call("map.set_thermal_tier", """{"tier":$tier}""") }
+            .onSuccess {
+                sentThermalTier = tier
+                requestRender()
+            }
+            .onFailure { Log.w(TAG, "set_thermal_tier", it) }
+    }
+
+    /** Clears sticky Vulkan -> GLES fallback and re-attaches on auto backend. UI thread. */
+    fun resetGpuBackendFallback() {
+        backendPrefs?.resetFallback()
+        val m = map ?: return
+        runCatching { m.call("map.recover", """{"backend":"auto"}""") }
+        attached = false
+        appliedFrameRate = -1f
         surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
         requestRender()
     }
@@ -223,6 +295,7 @@ class MapHost : SurfaceHolder.Callback {
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         surface = holder.surface
+        appliedFrameRate = -1f
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -241,29 +314,76 @@ class MapHost : SurfaceHolder.Callback {
         // Before returning: Android frees the window as soon as this callback is done.
         map?.detach()
         attached = false
+        appliedFrameRate = -1f
         surface = null
     }
 
     private fun attach(surface: Surface) {
         if (!paddingKnown) return
         val m = map ?: return
+        appliedFrameRate = -1f
+        if (backendPrefs?.preferGles == true) {
+            runCatching { m.call("map.set_backend", """{"backend":"gles"}""") }
+        }
         try {
-            m.attach(surface, viewport())
-            attached = true
-            // Before the station is framed: framing keeps clear of the controls.
-            sendObstacles()
-            if (framed !== m) {
-                framed = m
-                runCatching { m.call("map.frame_station", "") }
-            }
-            Log.i(TAG, "attached ${widthPx}x$heightPx @ $density")
+            attachAndConfigure(m, surface)
         } catch (e: KnzException) {
+            if (backendPrefs?.recordAttachFailure(e.code) == true) {
+                Log.w(TAG, "Vulkan attach failed (${e.code}); persisting sticky GLES fallback and retrying", e)
+                runCatching { m.call("map.recover", """{"backend":"gles"}""") }
+                try {
+                    attachAndConfigure(m, surface)
+                    return
+                } catch (retryErr: KnzException) {
+                    Log.e(TAG, "GLES fallback attach failed", retryErr)
+                    onError(retryErr, m)
+                    return
+                }
+            }
             Log.e(TAG, "attach failed", e)
             onError(e, m)
         }
     }
 
-    private fun viewport() = Viewport(widthPx, heightPx, density, padding[0], padding[1], padding[2], padding[3])
+    private fun attachAndConfigure(m: KnzMap, surface: Surface) {
+        val vp = viewport()
+        m.attach(surface, vp)
+        attached = true
+        // Before the station is framed: framing keeps clear of the controls.
+        sendObstacles()
+        sendThermalTier()
+        if (framed !== m) {
+            framed = m
+            runCatching { m.call("map.frame_station", "") }
+        }
+        Log.i(TAG, "attached ${vp.widthPx}x${vp.heightPx} @ ${vp.scale} (native=$density, cap=$renderScaleCap)")
+    }
+
+    private fun effectiveScale(): Float {
+        val native = density.coerceAtLeast(0.5f)
+        if (viewWidthPx > 0 && widthPx > 0) {
+            return ((widthPx.toFloat() / viewWidthPx.toFloat()) * native).coerceIn(0.5f, native)
+        }
+        return native.coerceAtMost(renderScaleCap)
+    }
+
+    private fun viewport() = Viewport(widthPx, heightPx, effectiveScale(), padding[0], padding[1], padding[2], padding[3])
+
+    private fun applySurfaceFrameRate(pacing: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val targetHz = when (pacing) {
+            MapFrame.PACING_SLOW -> 30f
+            MapFrame.PACING_FULL -> 60f
+            else -> 0f
+        }
+        if (targetHz == appliedFrameRate) return
+        val s = surface ?: return
+        if (!s.isValid) return
+        runCatching {
+            s.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            appliedFrameRate = targetHz
+        }
+    }
 
     // ── Render thread ────────────────────────────────────────────────────
 
@@ -288,24 +408,42 @@ class MapHost : SurfaceHolder.Callback {
             }
         } ?: return
         if (frame != _frames.value) _frames.value = frame
+        if (frame.surfaceStatus == MapFrame.SURFACE_PRESENTED) {
+            backendPrefs?.recordPresented()
+        }
         when {
             frame.surfaceStatus == MapFrame.SURFACE_LOST -> {
-                // The window went away under the swapchain: attach it again on the UI thread.
-                Handler(android.os.Looper.getMainLooper()).post {
-                    map?.detach()
+                // The device or window went away under the swapchain: recover and attach again on the UI thread.
+                mainHandler.post {
+                    val tripGles = backendPrefs?.recordSurfaceLost(SystemClock.elapsedRealtime()) == true
+                    if (tripGles) {
+                        Log.w(TAG, "Repeated SURFACE_LOST; switching to sticky GLES fallback")
+                        runCatching { map?.call("map.recover", """{"backend":"gles"}""") }
+                    } else {
+                        runCatching { map?.call("map.recover", "") }
+                    }
                     attached = false
-                    surface?.takeIf { it.isValid }?.let { attach(it) }
+                    appliedFrameRate = -1f
+                    surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
                     requestRender()
                 }
             }
             // A label fading in or out runs at the full rate too.
-            frame.pacing == MapFrame.PACING_FULL || labelFader.isFading -> schedule()
+            frame.pacing == MapFrame.PACING_FULL || labelFader.isFading -> {
+                applySurfaceFrameRate(MapFrame.PACING_FULL)
+                schedule()
+            }
             frame.pacing == MapFrame.PACING_SLOW -> {
+                applySurfaceFrameRate(MapFrame.PACING_SLOW)
                 scheduled = true
-                choreographer.postFrameCallbackDelayed(frameCallback, SLOW_FRAME_DELAY_MS)
+                val delayMs = if (thermalTier >= ThermalLadder.TIER_CRITICAL) CRITICAL_FRAME_DELAY_MS else SLOW_FRAME_DELAY_MS
+                choreographer.postFrameCallbackDelayed(frameCallback, delayMs)
             }
             // Idle: nothing moves. The next requestRender starts the clock afresh.
-            else -> lastFrameNanos = 0L
+            else -> {
+                applySurfaceFrameRate(MapFrame.PACING_IDLE)
+                lastFrameNanos = 0L
+            }
         }
     }
 
@@ -313,7 +451,9 @@ class MapHost : SurfaceHolder.Callback {
         private const val TAG = "KnzMapHost"
         /** Room for every label a busy view shows; the library keeps the most important first. */
         const val MAX_LABELS = 96
-        /** About every other vsync at 60 Hz: the 30 fps KNZ_PACING_SLOW asks for. */
-        private const val SLOW_FRAME_DELAY_MS = 17L
+        /** ~30 fps delay on 60/120 Hz panels for KNZ_PACING_SLOW (Cruise / chevrons). */
+        private const val SLOW_FRAME_DELAY_MS = 28L
+        /** ~20-25 fps survival delay at Critical thermal tier. */
+        private const val CRITICAL_FRAME_DELAY_MS = 40L
     }
 }

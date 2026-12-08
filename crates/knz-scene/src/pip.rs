@@ -261,8 +261,14 @@ pub struct PipFrame {
     /// Cache key for Pass 1 redraw skipping & 30 Hz rate cap.
     pub cache_key: PipCacheKey,
     /// Seconds since the scene was created, advancing on every `tick` (reduced motion
-    /// included, unlike `FrameSnapshot::time_s`): the clock the 30 Hz rate cap reads.
+    /// included, unlike `FrameSnapshot::time_s`): the clock the PiP redraw cap reads.
     pub clock_s: f32,
+    /// Minimum elapsed seconds between consecutive Pass 1 offscreen PiP redraws
+    /// (30 Hz Nominal, 15 Hz Fair, 10 Hz Serious; infinity when frozen at Critical).
+    pub min_redraw_interval_s: f32,
+    /// True at Critical thermal tier: freeze PiP to its static preview snapshot after
+    /// the active transition's first Pass 1 render.
+    pub frozen: bool,
     /// Narrow-FOV cutaway camera snapshot for Pass 1.
     pub camera: CameraSnapshot,
     /// Camera-side cutback plane `[nx, 0.0, nz, cut_y_min]` for `fs_lit_pip`.
@@ -294,6 +300,8 @@ impl Default for PipFrame {
             viewport_pt: [1.0, 1.0],
             cache_key: PipCacheKey::default(),
             clock_s: 0.0,
+            min_redraw_interval_s: PIP_MIN_REDRAW_INTERVAL_S,
+            frozen: false,
             camera: CameraSnapshot::default(),
             cut_plane: [0.0, 0.0, 0.0, 1.0e6],
             cut_origin: [0.0; 4],

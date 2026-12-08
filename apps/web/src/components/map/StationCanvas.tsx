@@ -346,7 +346,7 @@ export function StationCanvas() {
     };
     watchDpr();
 
-    const onVisibility = () => knzRuntime.setSuspended(document.hidden);
+    const onVisibility = () => knzRuntime.handleVisibilityChange(document.hidden);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('sn:sheet-settle', syncLayout);
 
