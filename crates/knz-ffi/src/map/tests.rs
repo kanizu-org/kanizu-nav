@@ -758,4 +758,5 @@ fn ensure_floor_plan_ready_defers_gpu_upload_while_suspended_and_uploads_on_resu
     let expected_mask = map.plan_meta_mask();
     assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), expected_mask, "all floor plans resident after resume");
     assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell plan resident after resume");
+    assert!(map.plan_store.floors.is_empty(), "deferred CPU plan_store cleared after Stage 1 completes");
 }

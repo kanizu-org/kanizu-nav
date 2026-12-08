@@ -482,6 +482,8 @@ class MapHost : SurfaceHolder.Callback {
         m?.setSuspended(false)
         if (needsAttach) {
             currentSurface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+        } else if (gate.isAttached && widthPx > 0 && heightPx > 0) {
+            updateViewport()
         }
         requestRender()
     }

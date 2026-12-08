@@ -144,10 +144,16 @@ final class MapHost {
         // GPU work drains BEFORE these notifications return and iOS revokes Metal access.
         let handleLifecycle: @Sendable (Bool) -> Void = { [weak self] suspend in
             if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.setSuspended(suspend) }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.setSuspended(suspend)
+                }
             } else {
                 DispatchQueue.main.sync {
-                    MainActor.assumeIsolated { self?.setSuspended(suspend) }
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.setSuspended(suspend)
+                    }
                 }
             }
         }

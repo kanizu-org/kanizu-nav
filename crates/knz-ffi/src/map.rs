@@ -1258,6 +1258,7 @@ impl Map {
             WorkerMsg::PlanReady { floor, meta, pick2d, slab, upload } => {
                 self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
                 self.scene.refresh_camera_bounds();
+                let _ = self.plan_store.take_floor(floor);
                 if let (Some(renderer), Some(upload)) = (&mut self.renderer, upload) {
                     renderer.install_plan_upload(floor, upload);
                 }
@@ -1266,6 +1267,7 @@ impl Map {
                 }
             }
             WorkerMsg::Stage1Done => {
+                self.plan_store = PlanStore::default();
                 for f in 0..self.scene.assets().floors.len() {
                     self.mark_floor_plan_scanned(f);
                 }
@@ -1698,39 +1700,46 @@ impl Map {
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
         self.dirty |= !suspended;
-        if !suspended {
-            self.presented_on_surface = false;
-        }
-        // The mesh worker first: once it is parked, the wait below covers everything it submitted.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(worker) = &self.worker {
-            worker.gate.set_suspended(suspended);
-        }
-        if let Some(gpu) = &self.gpu {
-            self.presenter.set_suspended(gpu, suspended);
-        }
-        if !suspended {
-            // Flush any active-floor 2D plan deferred while suspended.
-            #[cfg(any(target_arch = "wasm32", test))]
-            let stepper_active = self.stepper.is_some();
-            #[cfg(not(any(target_arch = "wasm32", test)))]
-            let stepper_active = false;
+        if suspended {
+            // The mesh worker first: once it is parked, the wait below covers everything it submitted.
             #[cfg(not(target_arch = "wasm32"))]
-            let worker_active = self.worker.is_some();
-            #[cfg(target_arch = "wasm32")]
-            let worker_active = false;
-            if !stepper_active && self.gpu.is_some() && self.renderer.is_some() {
-                let active = self.scene.active_floor();
-                if !worker_active {
-                    self.ensure_floor_plan_ready(active);
-                } else if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-                    if !renderer.has_plan(active) {
-                        if let Some(plan) = self.plan_store.take_floor(active) {
-                            renderer.install_plan(gpu, active, plan);
-                        }
+            if let Some(worker) = &self.worker {
+                worker.gate.set_suspended(true);
+            }
+            if let Some(gpu) = &self.gpu {
+                self.presenter.set_suspended(gpu, true);
+            }
+            return;
+        }
+        self.presented_on_surface = false;
+        if let Some(gpu) = &self.gpu {
+            self.presenter.set_suspended(gpu, false);
+        }
+        // Flush any active-floor 2D plan deferred while suspended BEFORE unparking the mesh worker
+        // so there are zero concurrent queue submissions on resume.
+        #[cfg(any(target_arch = "wasm32", test))]
+        let stepper_active = self.stepper.is_some();
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        let stepper_active = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let worker_active = self.worker.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let worker_active = false;
+        if !stepper_active && self.gpu.is_some() && self.renderer.is_some() {
+            let active = self.scene.active_floor();
+            if !worker_active {
+                self.ensure_floor_plan_ready(active);
+            } else if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                if !renderer.has_plan(active) {
+                    if let Some(plan) = self.plan_store.take_floor(active) {
+                        renderer.install_plan(gpu, active, plan);
                     }
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &self.worker {
+            worker.gate.set_suspended(false);
         }
     }
 
