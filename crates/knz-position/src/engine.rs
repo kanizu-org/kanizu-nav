@@ -1651,17 +1651,20 @@ impl PositionEngine {
 
     #[inline]
     fn track_connector_edge(&mut self) {
+        let c = ctx(&self.pkg, &self.topo, &self.gate);
         if let Some(top) = self.hmm.hypotheses().first() {
             if self.pkg.graph().edge(top.edge).connector.is_some() && (top.in_cab || self.topo.motion(top.edge).vertical()) {
-                if self.last_connector_edge != Some(top.edge) {
-                    self.exit_bearing_applied = false;
-                    self.pending_exit_bearing_deg = None;
+                // Keep `pending_exit_bearing_deg` intact while parked in-cab at the
+                // committed floor's arrival landing waiting for doors to open.
+                let parked_on_locked = self.locked.is_some() && c.settled_group_hyp(top) == self.locked;
+                if !parked_on_locked {
+                    if self.last_connector_edge != Some(top.edge) {
+                        self.exit_bearing_applied = false;
+                        self.pending_exit_bearing_deg = None;
+                    }
+                    self.last_connector_edge = Some(top.edge);
                 }
-                self.last_connector_edge = Some(top.edge);
-            } else if !top.in_cab
-                && self.topo.motion(top.edge) == Motion::Flat
-                && self.locked.is_some_and(|g| g == ctx(&self.pkg, &self.topo, &self.gate).group(top.edge, top.t))
-            {
+            } else if !top.in_cab && self.topo.motion(top.edge) == Motion::Flat && self.locked.is_some_and(|g| g == c.group(top.edge, top.t)) {
                 // Abandoned climb: leading hypothesis returned to flat floor on the locked storey.
                 self.last_connector_edge = None;
                 self.exit_bearing_applied = false;

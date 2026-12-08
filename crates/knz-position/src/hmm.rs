@@ -1464,7 +1464,7 @@ fn chain(
     if heading.is_some() {
         for &(edge, other) in ctx.topo.incident(node) {
             let e = ctx.graph.edge(edge);
-            if Some(edge) == came || e.connector != Some(ConnectorKind::Escalator) || !ctx.gate.can_enter(ctx.graph, edge, node) {
+            if Some(edge) == came || !ctx.topo.motion(edge).vertical() || e.connector != Some(ConnectorKind::Escalator) || !ctx.gate.can_enter(ctx.graph, edge, node) {
                 continue;
             }
             if (ctx.graph.node_xyz(other)[2] - zn) * want <= 0.0 {
@@ -1666,15 +1666,19 @@ mod tests {
         let mut g = GraphAuthor::new();
         g.node(1, 0.0, 0.0, lvl_1f, "landing");
         g.node(2, 10.0, 0.0, lvl_1f, "walk");
-        // 2-flight switchback escalator: 1 -> 10 (East 90°) then 10 -> 20 (West 270°).
+        // 2-flight switchback escalator: 1 -> 10 (East 90°) then 10 -> 20 (West 270°),
+        // alongside a competing straight-ahead 2nd flight 10 -> 22 (East 90°) so
+        // recursive `heading = None` is exercised directly (not just `min_esc_pen`).
         g.node(10, 0.0, 0.0, lvl_m2, "landing");
         g.node(20, 0.0, 0.0, lvl_2f, "landing");
+        g.node(22, 0.0, 0.0, lvl_2f, "landing");
         // Co-located 2-segment elevator shaft: 1 -> 11 -> 21.
         g.node(11, 0.0, 0.0, lvl_m2, "elevator");
         g.node(21, 0.0, 0.0, lvl_2f, "elevator");
         g.edge(1, 2, json!({ "width_m": 4.0 }));
         g.edge(1, 10, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f1", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
-        g.edge(10, 20, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2", "start_bearing_deg": 90.0, "end_bearing_deg": 270.0 }));
+        g.edge(10, 20, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2-west", "start_bearing_deg": 90.0, "end_bearing_deg": 270.0 }));
+        g.edge(10, 22, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-f2-east", "start_bearing_deg": 270.0, "end_bearing_deg": 90.0 }));
         g.edge(1, 11, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s1" }));
         g.edge(11, 21, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-s2" }));
 
@@ -1714,25 +1718,31 @@ mod tests {
             let to = graph.node_index(to_id).unwrap();
             (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).to == to).unwrap()
         };
-        let (esc_f2, ev_s2) = (edge_to(20), edge_to(21));
+        let (esc_f2_west, esc_f2_east, ev_s2) = (edge_to(20), edge_to(22), edge_to(21));
         let start = graph.node_index(1).unwrap();
         let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
 
-        // Case 1: Boarding East (90°) onto flight 1; flight 2 reverses West (270°).
-        // Flight 2 must NOT receive a recursive heading penalty vs the 2-segment elevator.
+        // Case 1: Boarding East (90°) onto flight 1; node 10 branches to both a
+        // reversed West (270°) switchback flight and a straight East (90°) flight.
+        // Because recursion passes `heading = None`, the reversed switchback flight
+        // must match both the straight flight and the 2-segment elevator equally.
         hmm.reset_exact_at_node(ctx, start);
         hmm.set_heading(Some(90.0));
         hmm.altitude(ctx, 6.5, 1.2, true);
-        let w_esc2 = hmm.hypotheses().iter().find(|h| h.edge == esc_f2).map(|h| h.logw).expect("flight 2 kept");
+        let w_esc2_w = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_west).map(|h| h.logw).expect("switchback flight 2 kept");
+        let w_esc2_e = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_east).map(|h| h.logw).expect("straight flight 2 kept");
         let w_ev2 = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept");
-        assert!((w_esc2 - w_ev2).abs() < 1e-4, "reversed flight 2 ({w_esc2}) must match elevator ({w_ev2}), not be recursively penalized");
+        assert!(
+            (w_esc2_w - w_esc2_e).abs() < 1e-4 && (w_esc2_w - w_ev2).abs() < 1e-4,
+            "reversed flight 2 ({w_esc2_w}) must match straight flight 2 ({w_esc2_e}) and elevator ({w_ev2})"
+        );
 
         // Case 2: Approaching from the side (North 0°) with a single escalator at node 1.
         // Relative penalty (esc_pen - min_esc_pen == 0) must not penalize the escalator against the elevator.
         hmm.reset_exact_at_node(ctx, start);
         hmm.set_heading(Some(0.0));
         hmm.altitude(ctx, 6.5, 1.2, true);
-        let w_esc2_side = hmm.hypotheses().iter().find(|h| h.edge == esc_f2).map(|h| h.logw).expect("flight 2 kept on side approach");
+        let w_esc2_side = hmm.hypotheses().iter().find(|h| h.edge == esc_f2_west).map(|h| h.logw).expect("flight 2 kept on side approach");
         let w_ev2_side = hmm.hypotheses().iter().find(|h| h.edge == ev_s2).map(|h| h.logw).expect("elevator seg 2 kept on side approach");
         assert!(
             (w_esc2_side - w_ev2_side).abs() < 1e-4,
