@@ -765,4 +765,57 @@ class LiveSensorCollectorTest {
             ),
         )
     }
+
+    @Test
+    fun `elevator impulse detector triggers on smooth pulse and rejects walking footsteps`() {
+        // 1) Smooth 0.6 m/s^2 x 0.8 s elevator start pulse at 50 Hz triggers exactly once.
+        val detector = ElevatorImpulseDetector()
+        var triggers = 0
+        for (k in 0..50) {
+            val ts = k * 20L
+            val accel = if (ts <= 800L) 0.6 else 0.0
+            if (detector.update(ts, accel)) triggers++
+        }
+        assertEquals("Smooth 0.6 m/s^2 x 0.8 s elevator pulse must trigger once", 1, triggers)
+
+        // Cooldown suppresses re-triggering within 1 500 ms, then allows deceleration stop pulse.
+        var stopTriggers = 0
+        for (k in 51..250) {
+            val ts = k * 20L
+            val accel = if (ts in 3_000L..3_800L) -0.6 else 0.0
+            if (detector.update(ts, accel)) stopTriggers++
+        }
+        assertEquals("Deceleration stop pulse after cooldown must trigger once", 1, stopTriggers)
+
+        // 2) Rhythmic 2 Hz walking footsteps (+/-3 m/s^2, 150 ms peaks) MUST NOT trigger.
+        val walkNoStep = ElevatorImpulseDetector()
+        val walkWithStep = ElevatorImpulseDetector()
+        var falseNoStep = 0
+        var falseWithStep = 0
+        for (k in 0..300) {
+            val ts = k * 20L
+            val phaseMs = ts % 500L
+            val accel = when {
+                phaseMs < 150L -> 3.0
+                phaseMs < 300L -> -3.0
+                else -> 0.0
+            }
+            if (phaseMs == 0L) walkWithStep.noteStep(ts)
+            if (walkNoStep.update(ts, accel)) falseNoStep++
+            if (walkWithStep.update(ts, accel)) falseWithStep++
+        }
+        assertEquals("Rhythmic 2 Hz +/-3 m/s^2 walking peaks must not trigger", 0, falseNoStep)
+        assertEquals("Stepping must suppress elevator impulse detection", 0, falseWithStep)
+
+        // 3) Active stepping suppresses even sustained smooth vertical acceleration within 1 000 ms.
+        val steppingDetector = ElevatorImpulseDetector()
+        steppingDetector.noteStep(500L)
+        var suppressed = 0
+        for (k in 0..60) {
+            val ts = 500L + k * 20L
+            if (ts % 500L == 0L) steppingDetector.noteStep(ts)
+            if (steppingDetector.update(ts, 0.7)) suppressed++
+        }
+        assertEquals("Recent walking steps within 1 000 ms must suppress impulse", 0, suppressed)
+    }
 }

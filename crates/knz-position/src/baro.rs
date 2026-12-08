@@ -74,7 +74,7 @@ pub struct BaroConfig {
     pub plateau_ms: i64,
     /// …whose samples stay within this spread.
     pub plateau_spread_hpa: f32,
-    /// Faster than any lift a station uses (~3.8 m/s).
+    /// Faster than any lift a station uses (~2.5 m/s, 30 Pa/s).
     pub max_vertical_rate_hpa_s: f32,
     /// How long the pressure must hold steady near the calm level to be back on it.
     pub calm_return_ms: i64,
@@ -96,10 +96,10 @@ impl Default for BaroConfig {
             min_transition_hpa: 0.25,
             fast_window_ms: 1_500,
             return_fraction: 0.6,
-            max_spike_ms: 4_500,
+            max_spike_ms: 7_500,
             plateau_ms: 1_500,
             plateau_spread_hpa: 0.12,
-            max_vertical_rate_hpa_s: 0.45,
+            max_vertical_rate_hpa_s: 0.30,
             calm_return_ms: 500,
             long_plateau_ms: 3_000,
             max_gap_ms: 10_000,
@@ -204,6 +204,10 @@ pub struct BarometerFilter {
     /// 3-sample ring for noise-immune fast-front derivative estimation.
     last3: [f32; 3],
     last3_len: u8,
+    /// Fixed 5-slot ring of recent positive inter-sample intervals (`dt_ms`, zero alloc).
+    dt_ring: [i64; 5],
+    dt_head: u8,
+    dt_len: u8,
     spikes_rejected: u32,
     scratch: Vec<(f32, f32)>,
 }
@@ -234,24 +238,46 @@ impl BarometerFilter {
         self.spikes_rejected
     }
 
+    /// Median positive inter-sample interval (`ms`) over the last 5 samples,
+    /// defaulting to `200 ms` when fewer than 2 intervals have been observed.
+    #[inline(never)]
+    pub fn median_dt_ms(&self) -> i64 {
+        let n = self.dt_len as usize;
+        if n < 2 {
+            return 200;
+        }
+        let mut buf = [0i64; 5];
+        buf[..n].copy_from_slice(&self.dt_ring[..n]);
+        median_i64(&mut buf[..n])
+    }
+
     /// Time-weighted median of the samples at most `max_age_ms` older than
     /// `now_ms`, quarantined ones included: the best guess at "the pressure
     /// here, now" for calibrating against a sign the traveller just scanned.
     /// `None` when the barometer has been silent for longer than that.
     pub fn recent_hpa(&mut self, now_ms: i64, max_age_ms: i64) -> Option<f32> {
         self.scratch.clear();
-        let recent = |s: &&Sample| s.t <= now_ms && now_ms.saturating_sub(s.t) <= max_age_ms;
-        self.scratch.extend(self.window.iter().filter(recent).map(|s| (s.hpa, s.weight)));
+        for s in &self.window {
+            if s.t <= now_ms && now_ms.saturating_sub(s.t) <= max_age_ms {
+                self.scratch.push((s.hpa, s.weight));
+            }
+        }
         if let Some(q) = &self.quarantine {
-            self.scratch.extend(q.samples.iter().filter(recent).map(|s| (s.hpa, s.weight)));
+            for s in &q.samples {
+                if s.t <= now_ms && now_ms.saturating_sub(s.t) <= max_age_ms {
+                    self.scratch.push((s.hpa, s.weight));
+                }
+            }
         }
         weighted_median(&mut self.scratch)
     }
 
-    /// Fast barometer channel: 1.5 s time-weighted median over all plausible
-    /// samples (quarantined ones included), reusing the filter's scratch buffer.
+    /// Fast barometer channel: adaptive time-weighted median over all plausible
+    /// samples (quarantined ones included), widening to `min(2 * median_dt_ms, 4 s)`
+    /// on sparse (~1.3 s) cadences so 2–3 samples are smoothed.
     pub fn fast_hpa(&mut self, now_ms: i64) -> Option<f32> {
-        self.recent_hpa(now_ms, self.config.fast_window_ms)
+        let eff_fast_window_ms = self.config.fast_window_ms.max(self.median_dt_ms().saturating_mul(2).min(4_000));
+        self.recent_hpa(now_ms, eff_fast_window_ms)
     }
 
     /// Inspects an active quarantine without mutating filter state.
@@ -345,10 +371,23 @@ impl BarometerFilter {
             out.out_of_order = true;
             return out;
         }
-        if self.last_ms.is_some_and(|last| timestamp_ms.saturating_sub(last) > self.config.max_gap_ms) {
+        let prev_ms = self.last_ms;
+        let prev_raw_hpa = (self.last3_len > 0).then_some(self.last3[2]);
+        let mut gap_reset = false;
+        if prev_ms.is_some_and(|last| timestamp_ms.saturating_sub(last) > self.config.max_gap_ms) {
             self.window.clear();
             self.quarantine = None;
             self.median = None;
+            gap_reset = true;
+        } else if let Some(last) = prev_ms {
+            let dt = timestamp_ms.saturating_sub(last);
+            if dt > 0 {
+                if let Some(slot) = self.dt_ring.get_mut(self.dt_head as usize) {
+                    *slot = dt;
+                }
+                self.dt_head = if self.dt_head >= 4 { 0 } else { self.dt_head + 1 };
+                self.dt_len = self.dt_len.saturating_add(1).min(5);
+            }
         }
         let sample = Sample::new(timestamp_ms, hpa, self.last_ms);
         self.last_ms = Some(timestamp_ms);
@@ -365,13 +404,20 @@ impl BarometerFilter {
         };
         let deviation = hpa - median;
         let cfg = self.config;
+        // Single-interval aliased jump detector for sparse (~1.3 s) iOS CMAltimeter
+        // callbacks where a piston pulse can alias below `max_vertical_rate_hpa_s`.
+        let aliased_jump = match (gap_reset, prev_ms, prev_raw_hpa) {
+            (false, Some(pt), Some(pp)) => timestamp_ms.saturating_sub(pt) >= 800 && (hpa - pp).abs() > 0.35,
+            _ => false,
+        };
         // Moving faster than a person can change height, since the previous
         // sample, over the last second, or from the pre-quarantine baseline?
-        let jump = self.quarantine.as_ref().is_some_and(|q| {
-            queue_rate_exceeds(&q.samples, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s, false)
-                || (timestamp_ms.saturating_sub(q.base_t) <= 1_500
-                    && rate_exceeds_span(q.base_t, q.base_hpa, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s))
-        });
+        let jump = aliased_jump
+            || self.quarantine.as_ref().is_some_and(|q| {
+                queue_rate_exceeds(&q.samples, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s, false)
+                    || (timestamp_ms.saturating_sub(q.base_t) <= 1_500
+                        && rate_exceeds_span(q.base_t, q.base_hpa, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s))
+            });
 
         let open_gate = if self.quarantine.is_none() && queue_rate_exceeds(&self.window, timestamp_ms, smooth_hpa, 0.5, cfg.fast_front_rate_hpa_s, true) {
             cfg.fast_spike_gate_hpa.min(cfg.spike_gate_hpa)
@@ -382,7 +428,7 @@ impl BarometerFilter {
         match &mut self.quarantine {
             None if deviation.abs() <= open_gate => self.admit(sample),
             None => {
-                let violent = queue_rate_exceeds(&self.window, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s, false);
+                let violent = aliased_jump || queue_rate_exceeds(&self.window, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s, false);
                 // Opened by a jump, the newest admitted samples may already
                 // sit on its edge: the median is the calm level.
                 let calm_hpa = if violent { median } else { hpa };
@@ -498,7 +544,9 @@ impl BarometerFilter {
 
     fn recompute(&mut self) {
         self.scratch.clear();
-        self.scratch.extend(self.window.iter().map(|s| (s.hpa, s.weight)));
+        for s in &self.window {
+            self.scratch.push((s.hpa, s.weight));
+        }
         self.median = weighted_median(&mut self.scratch).or(self.median);
     }
 }
@@ -547,6 +595,27 @@ fn rate_exceeds_span(t0: i64, p0: f32, t1: i64, p1: f32, min_dt_s: f32, max_rate
 #[inline]
 fn median3(a: f32, b: f32, c: f32) -> f32 {
     a.max(b).min(a.min(b).max(c))
+}
+
+/// Compact in-place median of a small non-empty `i64` slice (zero alloc).
+#[inline(never)]
+pub(crate) fn median_i64(buf: &mut [i64]) -> i64 {
+    let n = buf.len();
+    for i in 1..n {
+        let v = buf[i];
+        let mut j = i;
+        while j > 0 && v < buf[j - 1] {
+            buf[j] = buf[j - 1];
+            j -= 1;
+        }
+        buf[j] = v;
+    }
+    let mid = n / 2;
+    if n % 2 == 1 {
+        buf[mid]
+    } else {
+        buf[mid - 1] + (buf[mid] - buf[mid - 1]) / 2
+    }
 }
 
 /// Median of `(value, weight)` pairs: the value at which half the total
@@ -691,8 +760,28 @@ mod tests {
         let outs = run(&mut f, 10_000, 25_000, |t| if t < 15_000 { 1_010.0 + (target - 1_010.0) * (t - 10_000) as f32 / 5_000.0 } else { target });
         let confirmed = outs.iter().position(|o| o.transition_confirmed).expect("ride confirmed");
         let at = outs[confirmed].timestamp_ms;
-        assert!((15_000..19_000).contains(&at), "confirmed at {at} ms");
+        assert!((15_000..21_000).contains(&at), "confirmed at {at} ms");
         assert!((outs.last().unwrap().filtered_hpa - target).abs() < 0.02);
+    }
+
+    #[test]
+    fn sparse_cadence_aliased_jump_marks_violent_and_widens_fast_window() {
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        assert_eq!(f.median_dt_ms(), 200, "defaults to 200 ms with < 2 intervals");
+        // Establish 1.3 s cadence (~iOS CMAltimeter).
+        for k in 0..5i64 {
+            f.push(k * 1_300, 1_010.0);
+        }
+        assert_eq!(f.median_dt_ms(), 1_300);
+        // Single-callback +0.38 hPa aliased jump over 1.3 s (~0.29 hPa/s < 0.30 rate cap, > 0.35 jump cap).
+        let out = f.push(5 * 1_300, 1_010.38);
+        assert!(out.quarantined);
+        let peek = f.quarantine_peek(5 * 1_300).expect("active quarantine");
+        assert!(peek.violent, "aliased 1.3 s single-interval jump > 0.35 hPa must be flagged violent: {peek:?}");
+        // Adaptive fast_window_ms (`2 * 1300 = 2600 ms`) still includes the calm samples before the jump,
+        // so `fast_hpa` is smoothed across multiple samples rather than tracking a single noisy sample.
+        let fast = f.fast_hpa(5 * 1_300).expect("fast_hpa available");
+        assert!((fast - 1_010.0).abs() < 0.25, "fast_hpa should smooth across 2-3 samples at 1.3 s cadence: {fast}");
     }
 
     #[test]

@@ -696,3 +696,243 @@ fn g_stopped_exits_cleanly_without_in_cab() {
     }
     assert_eq!(engine.estimate().unwrap().vertical.mode, VerticalMode::Level, "classifier must exit Stopped/Arrived back to Level while walking");
 }
+
+/// PR-P4c Layer 1–4 adversarial test: standing on a narrow platform right beside
+/// an elevator (`4 m` portal reach) while iOS `CMAltimeter` delivers `1.3 s` + jitter
+/// samples through 20 biphasic 5.7–10 s subway tunnel piston waves (`+0.55 hPa` nose
+/// -> `-0.40 hPa` wake -> return, NO `elevator_impulse`).
+/// Asserts `0` false floor flips and `floor_locked == true` on the platform floor
+/// throughout, plus Layer 4 hard platform lock rejecting wrong-floor radio bleed on
+/// an isolated platform node even across a barometer pause.
+#[test]
+fn ios_cadence_20_biphasic_piston_waves_zero_false_flips() {
+    let pkg = sim::load(&sim::synthetic_4stop_express());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let platform_beside_ev = sim::node(&pkg, corridor_a(B2F, 4)); // NodeKind::Platform, 4 m from EV_MAIN
+    let b2f_group = sim::group_of(&pkg, platform_beside_ev);
+    let base_hpa = pressure_at_height(1_008.0, pkg.graph().node_xyz(platform_beside_ev)[2]);
+
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.scan_anchor(&mask, &format!("node:{}", corridor_a(B2F, 4)), 0, Some(base_hpa)).unwrap();
+
+    // Deterministic 1.3 s + jitter iOS CMAltimeter intervals (including 1.8–2.1 s stalls).
+    let dts = [1_250i64, 1_350, 1_150, 1_550, 1_300, 1_850, 1_200, 1_450, 1_300, 2_050];
+    let mut t = 0i64;
+    let mut dt_idx = 0usize;
+    let mut next_dt = || {
+        let d = dts[dt_idx % dts.len()];
+        dt_idx += 1;
+        d
+    };
+
+    // Establish steady 1.3 s baseline (5 samples).
+    for _ in 0..5 {
+        t += next_dt();
+        let est = engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: base_hpa }).unwrap();
+        assert_eq!(est.level_id, LEVEL_B2F.0);
+        assert!(est.floor_locked);
+    }
+
+    // 20 biphasic 5.7–10.0 s tunnel piston waves (+0.55 hPa nose -> -0.40 hPa wake -> return).
+    // No `note_elevator_impulse` is called.
+    let mut false_flips = 0u32;
+    for wave_idx in 0..20i64 {
+        let wave_start = t + 1_500;
+        let total_dur = 5_700 + (wave_idx % 5) * 1_075; // 5.7 s .. 10.0 s
+        let nose_dur = (total_dur * 55) / 100;
+        let wave_end = wave_start + total_dur;
+        let quiet_end = wave_end + 4_500;
+
+        while t < quiet_end {
+            t += next_dt();
+            let offset_hpa = if t < wave_start || t > wave_end {
+                0.0
+            } else if t < wave_start + nose_dur {
+                let u = (t - wave_start) as f32 / nose_dur as f32;
+                0.55 * (std::f32::consts::PI * u).sin()
+            } else {
+                let u = (t - (wave_start + nose_dur)) as f32 / (total_dur - nose_dur) as f32;
+                -0.40 * (std::f32::consts::PI * u).sin()
+            };
+            let est = engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: base_hpa + offset_hpa }).unwrap();
+            if est.level_id != LEVEL_B2F.0 || engine.locked_floor() != Some(b2f_group) {
+                false_flips += 1;
+            }
+            assert!(
+                est.floor_locked && est.level_id == LEVEL_B2F.0,
+                "wave {wave_idx} t={t}: false floor flip / lock break: lvl={} locked={} vert={:?} baro={:?}",
+                est.level_id,
+                est.floor_locked,
+                est.vertical.mode,
+                est.baro
+            );
+        }
+    }
+    assert_eq!(false_flips, 0, "20 biphasic 5.7-10 s piston waves at iOS cadence must cause 0 false floor flips");
+
+    // Layer 4 Hard Platform Lock: on an isolated platform node (> 8 m from any connector),
+    // wrong-floor radio bleed must be rejected as WrongFloor even after > 6 s baro silence.
+    let isolated_platform = sim::node(&pkg, corridor_a(B2F, 1));
+    engine.scan_anchor(&mask, &format!("node:{}", corridor_a(B2F, 1)), t + 1_000, Some(base_hpa)).unwrap();
+    let p_xyz = pkg.graph().node_xyz(isolated_platform);
+    let [lon, lat] = to_lon_lat(&pkg, p_xyz[0], p_xyz[1]);
+    let radio_t = t + 9_000; // 8 s baro silence (> BARO_STALE_MS = 6 s)
+    for k in 0..6i64 {
+        let out = engine
+            .on_radio(
+                &mask,
+                &RadioObservation {
+                    timestamp_ms: radio_t + k * 500,
+                    lon,
+                    lat,
+                    level_id: Some(LEVEL_B1F.0.into()),
+                    floor_level: None,
+                    heading_deg: None,
+                    accuracy_m: 2.0,
+                    source: RadioSource::BleBeacon,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.radio.unwrap().verdict, RadioVerdict::WrongFloor, "isolated platform must veto wrong-floor radio fix {k}");
+        assert_eq!(out.level_id, LEVEL_B2F.0);
+        assert!(out.floor_locked);
+    }
+}
+
+/// PR-P4c iOS 1.3 s + jitter cadence real elevator ride (`1F -> 2F`) with IMU
+/// `note_elevator_impulse` corroboration on start/stop: asserts `estimate_vz` stays
+/// non-zero during the ride and destination `2F` locks cleanly.
+#[test]
+fn ios_cadence_elevator_ride_with_imu_impulse_locks_cleanly() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let ev_1f = sim::node(&pkg, landing(F1, EV_MAIN));
+    let ev_2f = sim::node(&pkg, landing(F2, EV_MAIN));
+    let f2_group = sim::group_of(&pkg, ev_2f);
+    let z_1f = pkg.graph().node_xyz(ev_1f)[2];
+    let z_2f = pkg.graph().node_xyz(ev_2f)[2];
+    let p_1f = pressure_at_height(1_008.0, z_1f);
+    let p_2f = pressure_at_height(1_008.0, z_2f);
+
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.scan_anchor(&mask, &format!("node:{}", landing(F1, EV_MAIN)), 0, Some(p_1f)).unwrap();
+
+    // Establish 1.3 s + jitter iOS cadence on 1F.
+    let baseline_dts = [1_300i64, 1_250, 1_400, 1_300, 1_350];
+    let mut t = 0i64;
+    for &dt in &baseline_dts {
+        t += dt;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+    }
+
+    // Elevator starts moving up (`1F -> 2F`, 5.5 m over 5.0 s): IMU impulse on start.
+    let ride_start = t + 200;
+    let ride_dur = 5_000i64;
+    engine.note_elevator_impulse(ride_start + 500);
+
+    // Sparse iOS callbacks including a 2.1 s jitter gap mid-ride.
+    let ride_dts = [1_200i64, 1_350, 2_100, 1_300, 1_350, 1_300, 1_250];
+    let mut max_vz = 0.0f32;
+    let mut noted_stop_impulse = false;
+    for &dt in &ride_dts {
+        t += dt;
+        let u = ((t - ride_start) as f32 / ride_dur as f32).clamp(0.0, 1.0);
+        if !noted_stop_impulse && u >= 0.95 {
+            engine.note_elevator_impulse(t);
+            noted_stop_impulse = true;
+        }
+        let z = z_1f + (z_2f - z_1f) * u;
+        let p = pressure_at_height(1_008.0, z);
+        let est = engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p }).unwrap();
+        if u > 0.2 && u < 1.0 {
+            max_vz = max_vz.max(est.vertical.vz_mps);
+        }
+    }
+    // Step out onto 2F corridor (`EV_MAIN (60, 10) -> corridor_a(F2, 6) (60, 0)`, heading 180°).
+    for _ in 0..4 {
+        t += 650;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 180.0, 15.0));
+        if t % 1_300 < 650 {
+            engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_2f });
+        }
+    }
+    t += 1_300;
+    let final_est = engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_2f }).unwrap();
+
+    assert!(max_vz > 0.35, "estimate_vz must stay non-zero during 1.3 s + 2.1 s jitter ride, max_vz={max_vz}");
+    assert_eq!(engine.locked_floor(), Some(f2_group), "destination 2F must lock cleanly after IMU-corroborated ride");
+    assert_eq!(final_est.level_id, LEVEL_2F.0);
+    assert!(final_est.floor_locked);
+}
+
+/// PR-P4c estimated-height gate widening: synthetic package with `elevation_source: "estimated"`
+/// (`1F = 0.0 m`, `2F = 4.5 m`) where the user climbs an escalator/elevator with real barometric
+/// `Δz = 6.3 m` (`1.8 m` discrepancy vs `4.5 m` modeled). Asserts floor transition confirms
+/// and locks cleanly onto `2F`.
+#[test]
+fn estimated_height_4_5m_modeled_vs_6_3m_real_climb_confirms_floor() {
+    let pkg = sim::load(&sim::synthetic_estimated_height_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let f2_group = sim::group_of(&pkg, sim::node(&pkg, corridor_b(F2, 3)));
+    let p_1f = pressure_at_height(1_008.0, 0.0);
+    let p_real_2f = pressure_at_height(1_008.0, 6.3); // 6.3 m real vs 4.5 m modeled (+1.8 m error!)
+
+    // Part A: Escalator climb (`1F -> 2F`) with 6.3 m real barometric rise.
+    let mut esc_engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    esc_engine.scan_anchor(&mask, &format!("node:{}", landing(F1, ESC_1F_2F_UP)), 0, Some(p_1f)).unwrap();
+    let mut t = 0i64;
+    for _ in 0..20 {
+        t += 100;
+        esc_engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+    }
+    // Ride standing escalator for 16 s (`6.3 m` real rise at `~0.39 m/s`), then plateau and walk off.
+    for k in 1..=160 {
+        t += 100;
+        let u = k as f32 / 160.0;
+        let p = pressure_at_height(1_008.0, 6.3 * u);
+        esc_engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p });
+    }
+    for _ in 0..30 {
+        t += 100;
+        esc_engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_real_2f });
+    }
+    for _ in 0..6 {
+        t += 500;
+        esc_engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 15.0)); // North onto corridor B on 2F
+        esc_engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_real_2f });
+    }
+    let esc_est = esc_engine.estimate().unwrap();
+    assert_eq!(esc_engine.locked_floor(), Some(f2_group), "estimated-height escalator climb (4.5 m modeled vs 6.3 m real) must lock 2F: {esc_est:?}");
+    assert_eq!(esc_est.level_id, LEVEL_2F.0);
+    assert!(esc_est.floor_locked);
+
+    // Part B: Elevator ride (`1F -> 2F`) with 6.3 m real barometric rise + IMU impulse.
+    let mut ev_engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    ev_engine.scan_anchor(&mask, &format!("node:{}", landing(F1, EV_MAIN)), 0, Some(p_1f)).unwrap();
+    let mut te = 0i64;
+    for _ in 0..20 {
+        te += 100;
+        ev_engine.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p_1f });
+    }
+    ev_engine.note_elevator_impulse(te + 300);
+    for k in 1..=50 {
+        te += 100;
+        let u = k as f32 / 50.0;
+        let p = pressure_at_height(1_008.0, 6.3 * u);
+        ev_engine.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p });
+    }
+    ev_engine.note_elevator_impulse(te);
+    for _ in 0..30 {
+        te += 100;
+        ev_engine.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p_real_2f });
+    }
+    for _ in 0..6 {
+        te += 500;
+        ev_engine.on_step(&mask, PdrStep::simple(te, 0.7, 0.0, 15.0));
+        ev_engine.on_barometer(&mask, BaroSample { timestamp_ms: te, pressure_hpa: p_real_2f });
+    }
+    let ev_est = ev_engine.estimate().unwrap();
+    assert_eq!(ev_engine.locked_floor(), Some(f2_group), "estimated-height elevator ride (4.5 m modeled vs 6.3 m real) must lock 2F: {ev_est:?}");
+    assert_eq!(ev_est.level_id, LEVEL_2F.0);
+    assert!(ev_est.floor_locked);
+}

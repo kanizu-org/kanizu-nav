@@ -700,6 +700,76 @@ final class TripRecorderTests: XCTestCase {
         )
         XCTAssertEqual(zeroG, 0.0, accuracy: 1e-6)
     }
+
+    func testElevatorImpulseDetectorTriggersOnSmoothPulseAndRejectsWalking() {
+        // 1) Smooth 0.6 m/s^2 x 0.8 s elevator start pulse at 50 Hz triggers exactly once.
+        var detector = LiveSensorCollector.ElevatorImpulseDetector()
+        var triggers = 0
+        for k in 0...50 {
+            let ts = Int64(k * 20)
+            let accel = ts <= 800 ? 0.6 : 0.0
+            if detector.update(timestampMs: ts, verticalLinAccelMps2: accel) {
+                triggers += 1
+            }
+        }
+        XCTAssertEqual(triggers, 1, "Smooth 0.6 m/s^2 x 0.8 s elevator pulse must trigger once")
+
+        // Cooldown prevents re-triggering within 1 500 ms, then allows a deceleration stop pulse.
+        var stopTriggers = 0
+        for k in 51...250 {
+            let ts = Int64(k * 20)
+            // Wait until t = 3 000 ms (past 1 500 ms cooldown), then smooth -0.6 m/s^2 x 0.8 s stop pulse.
+            let accel = (ts >= 3_000 && ts <= 3_800) ? -0.6 : 0.0
+            if detector.update(timestampMs: ts, verticalLinAccelMps2: accel) {
+                stopTriggers += 1
+            }
+        }
+        XCTAssertEqual(stopTriggers, 1, "Deceleration stop pulse after cooldown must trigger once")
+
+        // 2) Rhythmic 2 Hz walking footsteps (+/-3 m/s^2, 150 ms peaks) MUST NOT trigger (with or without noteStep).
+        var walkNoStep = LiveSensorCollector.ElevatorImpulseDetector()
+        var walkWithStep = LiveSensorCollector.ElevatorImpulseDetector()
+        var falseTriggersNoStep = 0
+        var falseTriggersWithStep = 0
+        for k in 0...300 {
+            let ts = Int64(k * 20)
+            let phaseMs = ts % 500
+            let accel: Double
+            if phaseMs < 150 {
+                accel = 3.0
+            } else if phaseMs < 300 {
+                accel = -3.0
+            } else {
+                accel = 0.0
+            }
+            if phaseMs == 0 {
+                walkWithStep.noteStep(atMs: ts)
+            }
+            if walkNoStep.update(timestampMs: ts, verticalLinAccelMps2: accel) {
+                falseTriggersNoStep += 1
+            }
+            if walkWithStep.update(timestampMs: ts, verticalLinAccelMps2: accel) {
+                falseTriggersWithStep += 1
+            }
+        }
+        XCTAssertEqual(falseTriggersNoStep, 0, "Rhythmic 2 Hz +/-3 m/s^2 walking peaks must not trigger")
+        XCTAssertEqual(falseTriggersWithStep, 0, "Stepping must suppress elevator impulse detection")
+
+        // 3) Sustained gentle acceleration during active stepping is suppressed by the 1 000 ms quiet window.
+        var steppingDetector = LiveSensorCollector.ElevatorImpulseDetector()
+        steppingDetector.noteStep(atMs: 500)
+        var suppressed = 0
+        for k in 0...60 {
+            let ts = Int64(500 + k * 20)
+            if ts % 500 == 0 {
+                steppingDetector.noteStep(atMs: ts)
+            }
+            if steppingDetector.update(timestampMs: ts, verticalLinAccelMps2: 0.7) {
+                suppressed += 1
+            }
+        }
+        XCTAssertEqual(suppressed, 0, "Recent walking steps within 1 000 ms must suppress impulse")
+    }
 }
 
 private final class FlushReceiver: SensorCollectorDelegate {

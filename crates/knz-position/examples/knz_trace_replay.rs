@@ -34,6 +34,89 @@ const GATE1_FLOOR_ACC_MIN_PCT: f64 = 99.0;
 const GATE3_CE75_MAX_M: f64 = 2.0;
 const GATE4_TRANSITION_MAX_S: f64 = 3.0;
 const TRANSITION_LOOKAHEAD_MS: i64 = 30_000;
+const GRAVITY_MPS2: f64 = 9.80665;
+
+/// Host-only mirror of mobile 50 Hz `ElevatorImpulseDetector` for v2 trace replay
+/// (`imu_chunks` element `[7]` = upward-positive `lin_az_g`).
+#[derive(Debug, Default)]
+struct ReplayElevatorImpulseDetector {
+    filtered_mps2: f64,
+    last_ts_ms: Option<i64>,
+    sustained_since_ms: Option<i64>,
+    sustained_sign: i8,
+    last_step_ms: Option<i64>,
+    last_trigger_ms: Option<i64>,
+}
+
+impl ReplayElevatorImpulseDetector {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn note_step(&mut self, ts_ms: i64) {
+        self.last_step_ms = Some(self.last_step_ms.map_or(ts_ms, |p| p.max(ts_ms)));
+        self.sustained_since_ms = None;
+        self.sustained_sign = 0;
+    }
+
+    fn update(&mut self, ts_ms: i64, vertical_mps2: f64) -> bool {
+        if !vertical_mps2.is_finite() {
+            self.sustained_since_ms = None;
+            self.sustained_sign = 0;
+            return false;
+        }
+        let dt_ms = match self.last_ts_ms {
+            None => {
+                self.last_ts_ms = Some(ts_ms);
+                self.filtered_mps2 = 0.0;
+                return false;
+            }
+            Some(prev) => {
+                let d = ts_ms - prev;
+                if d <= 0 {
+                    return false;
+                }
+                if d > 250 {
+                    self.last_ts_ms = Some(ts_ms);
+                    self.filtered_mps2 = 0.0;
+                    self.sustained_since_ms = None;
+                    self.sustained_sign = 0;
+                    return false;
+                }
+                d
+            }
+        };
+        self.last_ts_ms = Some(ts_ms);
+        let alpha = dt_ms as f64 / (250.0 + dt_ms as f64);
+        self.filtered_mps2 += alpha * (vertical_mps2 - self.filtered_mps2);
+
+        let step_quiet = self.last_step_ms.is_none_or(|s| ts_ms - s >= 1_000);
+        let in_cooldown = self.last_trigger_ms.is_some_and(|t| ts_ms - t < 1_500);
+        let mag = self.filtered_mps2.abs();
+        let sign = if self.filtered_mps2 >= 0.0 { 1i8 } else { -1i8 };
+        if step_quiet && !in_cooldown && (0.30..=2.50).contains(&mag) {
+            if self.sustained_sign == sign {
+                if let Some(since) = self.sustained_since_ms {
+                    if ts_ms - since >= 400 {
+                        self.last_trigger_ms = Some(ts_ms);
+                        self.sustained_since_ms = None;
+                        self.sustained_sign = 0;
+                        return true;
+                    }
+                } else {
+                    self.sustained_since_ms = Some(ts_ms);
+                }
+            } else {
+                self.sustained_sign = sign;
+                self.sustained_since_ms = Some(ts_ms);
+            }
+        } else {
+            self.sustained_since_ms = None;
+            self.sustained_sign = 0;
+        }
+        false
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -387,6 +470,8 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
     let mut gt_checkpoints: Vec<GtCheckpoint> = Vec::new();
     let mut last_v1_baro_kpa: Option<f64> = None;
     let mut last_v1_baro_elapsed: i64 = -10_000;
+    let mut impulse_detector = ReplayElevatorImpulseDetector::default();
+    let mut last_imu_ts_ms: Option<i64> = None;
 
     for rec in &records {
         match rec.kind.as_str() {
@@ -475,6 +560,8 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
                     }
                     "clear" => {
                         engine.reset();
+                        impulse_detector.reset();
+                        last_imu_ts_ms = None;
                         tl.last_engine_ts = None;
                     }
                     _ => {}
@@ -482,9 +569,6 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
             }
             "raw_sensors" => {
                 meta.raw_sensor_events += 1;
-                if let Some(chunks) = rec.raw.get("imu_chunks").and_then(Value::as_array) {
-                    meta.imu_chunks_seen += chunks.len();
-                }
 
                 enum SensorInput {
                     Baro(BaroSample),
@@ -519,6 +603,7 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
                 if let Some(steps) = rec.raw.get("steps_batch").and_then(Value::as_array) {
                     for s in steps {
                         if let Ok(step) = serde_json::from_value::<PdrStep>(s.clone()) {
+                            impulse_detector.note_step(step.timestamp_ms);
                             inputs.push((step.timestamp_ms, 1, SensorInput::Step(step)));
                         }
                     }
@@ -533,6 +618,37 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
 
                 // Stable chronological order within the flush batch (baro -> steps -> radio on ties).
                 inputs.sort_by_key(|(ts, rank, _)| (*ts, *rank));
+
+                // Detect sustained vertical elevator acceleration impulses from v2 50 Hz `imu_chunks`
+                // (`[dt_ms, ax_g, ay_g, az_g, gx, gy, gz, lin_az_g]`) BEFORE feeding baro samples.
+                if let Some(chunks) = rec.raw.get("imu_chunks").and_then(Value::as_array) {
+                    meta.imu_chunks_seen += chunks.len();
+                    let total_dt_ms: f64 = chunks
+                        .iter()
+                        .filter_map(|c| c.as_array().and_then(|a| a.first()).and_then(Value::as_f64))
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                        .sum();
+                    let batch_end_ts = inputs.last().map(|(ts, _, _)| *ts).unwrap_or_else(|| effective_ts(rec, tl.last_engine_ts));
+                    let mut chunk_ts = last_imu_ts_ms
+                        .filter(|&prev| batch_end_ts.saturating_sub(prev) <= 2_000 && prev <= batch_end_ts)
+                        .unwrap_or_else(|| batch_end_ts.saturating_sub(total_dt_ms.round() as i64));
+                    for chunk in chunks {
+                        let Some(arr) = chunk.as_array() else { continue };
+                        let dt_ms = arr.first().and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(20.0);
+                        let step_dt = dt_ms.round() as i64;
+                        if step_dt > 0 {
+                            chunk_ts = chunk_ts.saturating_add(step_dt);
+                        } else if last_imu_ts_ms.is_some() {
+                            chunk_ts = chunk_ts.saturating_add(20);
+                        }
+                        if let Some(lin_az_g) = arr.get(7).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                            if impulse_detector.update(chunk_ts, lin_az_g * GRAVITY_MPS2) {
+                                engine.note_elevator_impulse(chunk_ts);
+                            }
+                        }
+                    }
+                    last_imu_ts_ms = Some(chunk_ts);
+                }
                 for (_, _, input) in inputs {
                     let est = match input {
                         SensorInput::Baro(b) => {
