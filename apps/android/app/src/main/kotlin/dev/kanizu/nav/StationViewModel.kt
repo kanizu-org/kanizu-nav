@@ -257,6 +257,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 onCancelSpeech = guidanceSpeaker::cancel,
                 onHaptic = guidanceHaptics::pulse,
                 isHeadphonesConnected = ::isHeadphonesConnected,
+                isScreenReaderActive = { GuidanceSpeaker.isScreenReaderActive(getApplication()) },
                 sensorCollector = sensorCollector,
                 tripRecorder = tripRecorder,
                 mySpotsStore = mySpotsStore,
@@ -387,12 +388,19 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             prefs.edit().putBoolean(KEY_TRIP_RECORDING_ENABLED, enabled).apply()
         }
 
+        override fun getShowDemoControls(): Boolean = prefs.getBoolean(KEY_SHOW_DEMO_CONTROLS, false)
+
+        override fun setShowDemoControls(enabled: Boolean) {
+            prefs.edit().putBoolean(KEY_SHOW_DEMO_CONTROLS, enabled).apply()
+        }
+
         private companion object {
             const val KEY_VOICE_PREF = "voice_pref"
             const val KEY_HAPTICS_ENABLED = "haptics_enabled"
             const val KEY_PREPARE_HAPTICS = "prepare_haptics"
             const val KEY_LIVE_SENSORS_ENABLED = "live_sensors_enabled"
             const val KEY_TRIP_RECORDING_ENABLED = "trip_recording_enabled"
+            const val KEY_SHOW_DEMO_CONTROLS = "show_demo_controls"
         }
     }
 
@@ -421,6 +429,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             sensorCollector: SensorCollecting,
             tripRecorder: TripRecording,
             mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
+            isScreenReaderActive: () -> Boolean = { false },
         ): StationController {
             val selfRef = AtomicReference<StationController?>(null)
             fun isInstalled(): Boolean {
@@ -469,6 +478,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 sensorCollector = gatedSensors,
                 tripRecorder = gatedRecorder,
                 mySpotsStore = mySpotsStore,
+                isScreenReaderActive = isScreenReaderActive,
             ).also { selfRef.set(it) }
         }
     }

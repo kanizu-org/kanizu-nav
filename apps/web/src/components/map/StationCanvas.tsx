@@ -555,18 +555,20 @@ export function StationCanvas() {
 
     const initRoute = initActive.route;
     const initTotal = initRoute.cumulative[initRoute.cumulative.length - 1] ?? 0;
+    const startProgress = Math.min(initTotal, Math.max(0, navState.restoreProgressM ?? 0));
+    navState.restoreProgressM = null;
     navState.route = initRoute;
     navState.total = initTotal;
     Object.assign(navState, {
       active: true,
-      progress: 0,
+      progress: startProgress,
       hasHeading: false,
       placed: false,
       easeTarget: null,
       nudgeX: 0,
       nudgeY: 0,
     });
-    pointAt(initRoute, 0, navState);
+    pointAt(initRoute, startProgress, navState);
     navState.placed = true;
 
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
@@ -580,7 +582,7 @@ export function StationCanvas() {
       demoSpeed: initState.demoSpeed,
       nowMs: nextNavNowMs(),
     });
-    const scrubbed0 = knzRuntime.scrubPosition({ progress_m: 0 });
+    const scrubbed0 = knzRuntime.scrubPosition({ progress_m: startProgress });
     let initialNav = scrubbed0?.nav ?? started?.nav ?? null;
     if (!initState.playing && initialNav && initialNav.phase.kind !== 'arrived') {
       const paused = knzRuntime.navPause(nextNavNowMs());
@@ -596,7 +598,7 @@ export function StationCanvas() {
     const estLevel0 = scrubbed0?.estimate?.level_id;
     const startLevel =
       (estLevel0 ? station.levelAlias[estLevel0] ?? estLevel0 : null) ??
-      levelAtProgress(initRoute, 0, initState.viewMode, zOf);
+      levelAtProgress(initRoute, startProgress, initState.viewMode, zOf);
     if (startLevel && startLevel !== initState.activeLevel) {
       initState.setActiveLevel(startLevel);
     }

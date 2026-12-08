@@ -185,6 +185,12 @@ final class StationStore {
             isHeadphonesConnected: {
                 GuidanceSpeaker.isHeadphonesConnected()
             },
+            isScreenReaderActive: { [weak speaker = self.guidanceSpeaker] in
+                MainActor.assumeIsolated { speaker?.isVoiceOverRunning ?? false }
+            },
+            onAnnounce: { [weak speaker = self.guidanceSpeaker] text, lang, priority in
+                MainActor.assumeIsolated { speaker?.announce(text, lang: lang, priority: priority) }
+            },
             sessionQueue: sessionQueue,
             sensorCollector: sensorCollector,
             tripRecorder: tripRecorder,

@@ -22,10 +22,11 @@ import {
   type SaveSpotResult,
 } from './mySpots.ts';
 import { pickL10n } from '../i18n/lang.ts';
-import { formatStr } from '../i18n/strings.ts';
+import { formatStr, STR } from '../i18n/strings.ts';
 
 export const ARRIVAL_EXIT_SPAN_M = 64;
 export const ARRIVAL_EXIT_DURATION_MS = 800;
+export const ROUTE_ENDED_UNDO_DURATION_MS = 5000;
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -94,6 +95,41 @@ export interface NavEndpointsSnapshot {
   routeTo: RouteEndpoint | null;
   fromMapPin: MapPin | null;
   toMapPin: MapPin | null;
+}
+
+export interface ToastAction {
+  label: string;
+  onAction: () => void;
+}
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  action?: ToastAction;
+  durationMs?: number;
+}
+
+export interface EndedNavSnapshot {
+  routeFrom: RouteEndpoint;
+  routeTo: RouteEndpoint | null;
+  fromMapPin: MapPin | null;
+  toMapPin: MapPin | null;
+  preNavEndpoints: NavEndpointsSnapshot | null;
+  activeNavRoute: ActiveRoute | null;
+  profile: RouteProfile;
+  stepIndex: number;
+  playing: boolean;
+  follow: boolean;
+  manualPeek: boolean;
+  headingUp: boolean;
+  navOverview: boolean;
+  navOptionsOpen: boolean;
+  activeLevel: string;
+  viewMode: ViewMode;
+  preRouteViewMode: ViewMode | null;
+  routeViewModeOverridden: boolean;
+  hereNodeId: number;
+  progressM: number;
 }
 
 export interface RerouteNote {
@@ -167,7 +203,11 @@ export interface AppState {
   playing: boolean;
   /** Automatically begin Demo Walk when tapping Start (default true in demo/dev mode). */
   autoDemoWalk: boolean;
+  /** Opt-in debug toggle: show demo playback scrubber & step controls inside the nav sheet (OFF by default). */
+  showDemoControls: boolean;
   demoSpeed: DemoWalkSpeed;
+  /** Snapshot captured when `endNav()` ends an active trip so the 5 s Undo toast can restore it cleanly. */
+  endedNavSnapshot: EndedNavSnapshot | null;
   follow: boolean;
   /** True while the user manually inspects another floor during active nav (`ManualPeek`). */
   manualPeek: boolean;
@@ -223,7 +263,7 @@ export interface AppState {
   /** Informational alert (e.g. a package that failed to open); null when nothing to report. */
   alertDialog: { title: string; body: string } | null;
   /** Floating bottom toast pill (auto-dismissing, aria-live="polite"). */
-  toastMessage: { id: number; text: string } | null;
+  toastMessage: ToastMessage | null;
   voicePref: VoicePreference;
   termsAccepted: boolean;
   tutorialSeen: boolean;
@@ -255,7 +295,7 @@ export interface AppState {
   clearPosition(): void;
   showAlert(title: string, body: string): void;
   dismissAlert(): void;
-  showToast(text: string): void;
+  showToast(text: string, opts?: { action?: ToastAction; durationMs?: number }): void;
   clearToast(id: number): void;
   applyPositionEstimate(est: RustPositionEstimate | null): void;
   confirmFloor(levelId: string): void;
@@ -296,10 +336,12 @@ export interface AppState {
   setAllowStairsPreview(v: boolean): void;
   startNav(): void;
   endNav(): void;
+  undoEndNav(): void;
   finishArrivalNav(opts?: { openDetails?: boolean }): void;
   setStep(i: number): void;
   setPlaying(p: boolean): void;
   setAutoDemoWalk(v: boolean): void;
+  setShowDemoControls(v: boolean): void;
   setDemoSpeed(speed: DemoWalkSpeed): void;
   setFollow(f: boolean): void;
   peekFloor(levelId: string): void;
@@ -442,7 +484,9 @@ export const useApp = create<AppState>((set, get) => ({
   stepIndex: 0,
   playing: false,
   autoDemoWalk: true,
+  showDemoControls: persisted<boolean>('showDemoControls', false),
   demoSpeed: 1,
+  endedNavSnapshot: null,
   follow: true,
   manualPeek: false,
   previewFloors: [],
@@ -541,12 +585,24 @@ export const useApp = create<AppState>((set, get) => ({
   },
   showAlert: (title, body) => set({ alertDialog: { title, body } }),
   dismissAlert: () => set({ alertDialog: null }),
-  showToast: (text) =>
+  showToast: (text, opts) =>
     set((s) => ({
-      toastMessage: { id: (s.toastMessage?.id ?? 0) + 1, text },
+      toastMessage: {
+        id: (s.toastMessage?.id ?? 0) + 1,
+        text,
+        action: opts?.action,
+        durationMs: opts?.durationMs,
+      },
     })),
   clearToast: (id) =>
-    set((s) => (s.toastMessage?.id === id ? { toastMessage: null } : {})),
+    set((s) =>
+      s.toastMessage?.id === id
+        ? {
+            toastMessage: null,
+            endedNavSnapshot: s.toastMessage.action ? null : s.endedNavSnapshot,
+          }
+        : {},
+    ),
   applyPositionEstimate: (est) => {
     if (!est) return;
     set((s) => ({
@@ -1153,7 +1209,18 @@ export const useApp = create<AppState>((set, get) => ({
   back() {
     const s = get();
     if (s.mapPick) return s.cancelMapPick();
-    if (s.mode === 'nav') return s.endNav();
+    if (s.mode === 'nav') {
+      // Non-destructive step-down: never end an active route on Back/Escape.
+      if (s.navOptionsOpen) {
+        set({ navOptionsOpen: false });
+        return;
+      }
+      if (s.navOverview) {
+        s.setNavOverview(false);
+        return;
+      }
+      return;
+    }
     if (s.mode === 'search' && s.pick) return set({ mode: 'route', pick: null, detent: 'half', query: '' });
     if (s.mode === 'route') {
       return s.selectedPoiId || s.selectedMapPoint
@@ -1179,6 +1246,7 @@ export const useApp = create<AppState>((set, get) => ({
       mapPick: null,
       preNavEndpoints: null,
       activeNavRoute: null,
+      endedNavSnapshot: null,
       stepIndex: 0,
       playing: false,
       rerouteNote: null,
@@ -1198,6 +1266,7 @@ export const useApp = create<AppState>((set, get) => ({
       toMapPin: null,
       preNavEndpoints: null,
       activeNavRoute: null,
+      endedNavSnapshot: null,
       mapPick: null,
       mode: s.selectedPoiId || s.selectedMapPoint ? 'detail' : 'home',
       detent: s.selectedPoiId || s.selectedMapPoint ? 'half' : 'peek',
@@ -1242,6 +1311,7 @@ export const useApp = create<AppState>((set, get) => ({
     cancelPendingOffRoute();
     resetCueDispatcher();
     initVoicePref(() => get().voicePref);
+    navState.restoreProgressM = null;
     const s = get();
     set({
       mode: 'nav',
@@ -1258,6 +1328,7 @@ export const useApp = create<AppState>((set, get) => ({
       mapPick: null,
       opsOpen: false,
       activeNavRoute: null,
+      endedNavSnapshot: null,
       navSessionId: s.navSessionId + 1,
       preNavEndpoints: {
         routeFrom: s.routeFrom,
@@ -1276,6 +1347,31 @@ export const useApp = create<AppState>((set, get) => ({
     cancelPendingOffRoute();
     resetCueDispatcher();
     const s = get();
+    const wasNavigating = s.mode === 'nav';
+    const snapshot: EndedNavSnapshot | null = wasNavigating
+      ? {
+          routeFrom: s.routeFrom,
+          routeTo: s.routeTo,
+          fromMapPin: s.fromMapPin,
+          toMapPin: s.toMapPin,
+          preNavEndpoints: s.preNavEndpoints,
+          activeNavRoute: s.activeNavRoute,
+          profile: s.profile,
+          stepIndex: s.stepIndex,
+          playing: s.playing,
+          follow: s.follow,
+          manualPeek: s.manualPeek,
+          headingUp: s.headingUp,
+          navOverview: s.navOverview,
+          navOptionsOpen: s.navOptionsOpen,
+          activeLevel: s.activeLevel,
+          viewMode: s.viewMode,
+          preRouteViewMode: s.preRouteViewMode,
+          routeViewModeOverridden: s.routeViewModeOverridden,
+          hereNodeId: s.hereNodeId,
+          progressM: curNav?.progress_m ?? navState.progress,
+        }
+      : null;
     if (knzRuntime.hasSession() && curNav != null) {
       knzRuntime.navEnd(nextNavNowMs());
     }
@@ -1289,6 +1385,7 @@ export const useApp = create<AppState>((set, get) => ({
       ...(s.preNavEndpoints ?? {}),
       preNavEndpoints: null,
       activeNavRoute: null,
+      endedNavSnapshot: snapshot,
       mode: 'route',
       detent: 'half',
       playing: false,
@@ -1303,6 +1400,72 @@ export const useApp = create<AppState>((set, get) => ({
       hereNodeId: s.baseHereNodeId,
       viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
     });
+    if (snapshot) {
+      get().showToast(STR.routeEnded[s.lang], {
+        durationMs: ROUTE_ENDED_UNDO_DURATION_MS,
+        action: {
+          label: STR.undo[s.lang],
+          onAction: () => get().undoEndNav(),
+        },
+      });
+    }
+  },
+  undoEndNav: () => {
+    const s = get();
+    const snap = s.endedNavSnapshot;
+    if (!snap) return;
+    cancelPendingOffRoute();
+    resetCueDispatcher();
+    initVoicePref(() => get().voicePref);
+    navState.easeTarget = null;
+    navState.progress = snap.progressM;
+    navState.restoreProgressM = snap.progressM;
+    if (snap.activeNavRoute) {
+      navState.route = snap.activeNavRoute.route;
+      navState.total = snap.activeNavRoute.route.cumulative[snap.activeNavRoute.route.cumulative.length - 1] ?? 0;
+      pointAt(snap.activeNavRoute.route, snap.progressM, navState);
+      navState.placed = true;
+    }
+    if (knzRuntime.hasSession()) {
+      const started = knzRuntime.navStart({
+        mode: 'live',
+        locale: s.lang,
+        voice: resolveVoiceMode(s.voicePref),
+        profile: snap.profile,
+        demoSpeed: s.demoSpeed,
+        nowMs: nextNavNowMs(),
+      });
+      const scrubbed = snap.progressM > 0 ? knzRuntime.scrubPosition({ progress_m: snap.progressM }) : null;
+      const latestNav = scrubbed?.nav ?? started?.nav ?? null;
+      if (latestNav) setRustNavState(latestNav);
+    }
+    set({
+      routeFrom: snap.routeFrom,
+      routeTo: snap.routeTo,
+      fromMapPin: snap.fromMapPin,
+      toMapPin: snap.toMapPin,
+      preNavEndpoints: snap.preNavEndpoints,
+      activeNavRoute: snap.activeNavRoute,
+      endedNavSnapshot: null,
+      toastMessage: null,
+      profile: snap.profile,
+      mode: 'nav',
+      detent: 'peek',
+      stepIndex: snap.stepIndex,
+      playing: snap.playing,
+      follow: snap.follow,
+      manualPeek: snap.manualPeek,
+      headingUp: snap.headingUp,
+      navOverview: snap.navOverview,
+      navOptionsOpen: snap.navOptionsOpen,
+      activeLevel: snap.activeLevel,
+      viewMode: snap.viewMode,
+      preRouteViewMode: snap.preRouteViewMode,
+      routeViewModeOverridden: snap.routeViewModeOverridden,
+      hereNodeId: snap.hereNodeId,
+      navSessionId: s.navSessionId + 1,
+    });
+    emitNavProgress();
   },
   finishArrivalNav: (opts) => {
     cancelPendingOffRoute();
@@ -1341,6 +1504,7 @@ export const useApp = create<AppState>((set, get) => ({
       toMapPin: null,
       preNavEndpoints: null,
       activeNavRoute: null,
+      endedNavSnapshot: null,
       mapPick: null,
       selectedPoiId: openDetails && destPoi ? destPoi.id : null,
       selectedMapPoint: null,
@@ -1394,6 +1558,10 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
   setAutoDemoWalk: (autoDemoWalk) => set({ autoDemoWalk }),
+  setShowDemoControls: (showDemoControls) => {
+    persist('showDemoControls', showDemoControls);
+    set({ showDemoControls });
+  },
   setDemoSpeed: (demoSpeed) => {
     set({ demoSpeed });
     if (get().mode === 'nav' && knzRuntime.hasSession()) {
@@ -1735,6 +1903,7 @@ export const useApp = create<AppState>((set, get) => ({
       toMapPin: null,
       preNavEndpoints: null,
       activeNavRoute: null,
+      endedNavSnapshot: null,
       allowStairsPreview: false,
       category: null,
       resultQuery: null,

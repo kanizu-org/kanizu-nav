@@ -67,12 +67,14 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.FloorGroup
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.TransitionState
+import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.CutawayMode
 import dev.kanizu.nav.state.FloorGroupKey
@@ -82,8 +84,10 @@ import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RailFloor
 import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
+import dev.kanizu.nav.state.ScreenReaderCue
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.state.Toast
+import dev.kanizu.nav.state.ToastAction
 import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -1141,21 +1145,86 @@ fun LoadingPill(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** A short-lived message pill, also read out by TalkBack. */
+/**
+ * Visually-hidden live-region announcer for turn-by-turn guidance cues when TalkBack is active
+ * and Android TTS is suppressed, ensuring every turn prompt is spoken once with zero TTS collision.
+ */
 @Composable
-fun ToastPill(toast: Toast, lang: Lang, onDone: (Int) -> Unit, modifier: Modifier = Modifier) {
+fun ScreenReaderCueAnnouncer(cue: ScreenReaderCue?, modifier: Modifier = Modifier) {
+    if (cue == null || cue.text.isBlank()) return
+    val mode = if (cue.priority == AnnouncePriority.ASSERTIVE) LiveRegionMode.Assertive else LiveRegionMode.Polite
+    Box(
+        modifier
+            .size(1.dp)
+            .testTag("nav.cue.announcer")
+            .semantics {
+                liveRegion = mode
+                contentDescription = cue.text
+            },
+    )
+}
+
+/** A short-lived message pill, also read out by TalkBack, with an optional action chip (e.g. 5 s Undo). */
+@Composable
+fun ToastPill(
+    toast: Toast,
+    lang: Lang,
+    onDone: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    onAction: ((ToastAction) -> Unit)? = null,
+) {
     LaunchedEffect(toast.id) {
-        delay(2200)
+        delay(toast.durationMs)
         onDone(toast.id)
     }
-    Text(
-        toast.text.get(lang),
-        style = SnText.callout,
-        color = SnColor.onAccent,
-        modifier = modifier
-            .clip(CircleShape)
-            .background(SnColor.ink.copy(alpha = 0.88f))
-            .padding(horizontal = SnSpace.s4, vertical = 10.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite },
-    )
+    val actionLabel = toast.actionLabel
+    val action = toast.action
+    if (actionLabel != null && action != null && onAction != null) {
+        Row(
+            modifier = modifier
+                .clip(CircleShape)
+                .background(SnColor.ink.copy(alpha = 0.90f))
+                .padding(start = SnSpace.s4, end = SnSpace.s2, top = 6.dp, bottom = 6.dp)
+                .testTag("toast.pill")
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Text(
+                toast.text.get(lang),
+                style = SnText.callout,
+                color = SnColor.onAccent,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Text(
+                actionLabel.get(lang),
+                style = SnText.callout.copy(fontWeight = FontWeight.Bold),
+                color = SnColor.onAccent,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(SnColor.onAccent.copy(alpha = 0.18f))
+                    .clickable(role = Role.Button) {
+                        onAction(action)
+                        onDone(toast.id)
+                    }
+                    .padding(horizontal = SnSpace.s3, vertical = 6.dp)
+                    .testTag("toast.action"),
+            )
+        }
+    } else {
+        Text(
+            toast.text.get(lang),
+            style = SnText.callout,
+            color = SnColor.onAccent,
+            modifier = modifier
+                .clip(CircleShape)
+                .background(SnColor.ink.copy(alpha = 0.88f))
+                .padding(horizontal = SnSpace.s4, vertical = 10.dp)
+                .testTag("toast.pill")
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
 }

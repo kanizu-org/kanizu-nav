@@ -293,4 +293,51 @@ class CueDispatcherTest {
         controller.endNav()
         assertTrue("endNav cancels speech", cancels > cancelsBeforeEnd)
     }
+
+    @Test
+    fun screen_reader_mode_emits_exactly_one_announcement_per_cue_and_zero_tts() {
+        val d = CueDispatcher()
+        val urgentKinds = listOf("act", "off_route", "wrong_floor", "wrong_way", "wrong_stop", "arrived")
+        val politeKinds = listOf("prepare", "imminent", "route_updated")
+        var seq = 500L
+        val cues = urgentKinds.map { kind ->
+            makeCue(seq++, kind = kind, voiceLevel = "alerts")
+        } + politeKinds.map { kind ->
+            makeCue(seq++, kind = kind, voiceLevel = "full")
+        }
+
+        val actions = d.dispatch(
+            cues = cues,
+            progressM = 0.0,
+            voicePref = VoicePreference.AUTO,
+            isHeadphones = false,
+            screenReaderActive = true,
+        )
+
+        assertEquals(cues.size, actions.size)
+        assertEquals("0 TTS calls under screen reader", 0, actions.count { it.speak })
+        assertEquals("1 announcement per cue under screen reader", cues.size, actions.count { it.announce != null })
+        for (i in urgentKinds.indices) {
+            assertEquals(AnnouncePriority.ASSERTIVE, actions[i].announce)
+        }
+        for (i in politeKinds.indices) {
+            assertEquals(AnnouncePriority.POLITE, actions[urgentKinds.size + i].announce)
+        }
+
+        // Duplicate dispatch produces 0 additional announcements.
+        val dup = d.dispatch(cues, 0.0, VoicePreference.AUTO, isHeadphones = false, screenReaderActive = true)
+        assertTrue(dup.isEmpty())
+
+        // Explicit mute (OFF) produces 0 TTS and 0 announcements.
+        val muted = CueDispatcher().dispatch(
+            listOf(makeCue(600L, kind = "act")),
+            0.0,
+            VoicePreference.OFF,
+            isHeadphones = false,
+            screenReaderActive = true,
+        )
+        assertEquals(1, muted.size)
+        assertFalse(muted[0].speak)
+        assertEquals(null, muted[0].announce)
+    }
 }

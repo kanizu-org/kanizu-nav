@@ -337,6 +337,9 @@ struct MapControls: View {
                 .buttonStyle(.plain)
                 .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
                 .accessibilityLabel(Str.northUp.get(lang))
+                .accessibilityShowsLargeContentViewer {
+                    Label(Str.northUp.get(lang), systemImage: "location.north.fill")
+                }
                 .accessibilityIdentifier("map.compass")
                 .reportRect { onObstacle("compass", $0) }
             }
@@ -356,6 +359,9 @@ struct MapControls: View {
             .buttonStyle(.plain)
             .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
             .accessibilityLabel((is3D ? Str.view2d : Str.view3d).get(lang))
+            .accessibilityShowsLargeContentViewer {
+                Text(is3D ? "2D" : "3D")
+            }
             .accessibilityIdentifier("map.mode")
             .reportRect { onObstacle("mode", $0) }
             if is3D {
@@ -365,6 +371,9 @@ struct MapControls: View {
             if showRecenter {
                 IconButton(systemName: "location.north.line.fill", label: Str.recenter.get(lang), action: onRecenter)
                     .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                    .accessibilityShowsLargeContentViewer {
+                        Label(Str.recenter.get(lang), systemImage: "location.north.line.fill")
+                    }
                     .accessibilityIdentifier("map.recenter")
                     .reportRect { onObstacle("recenter", $0) }
             } else {
@@ -375,6 +384,9 @@ struct MapControls: View {
                     action: onLocate
                 )
                 .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                .accessibilityShowsLargeContentViewer {
+                    Label(Str.locate.get(lang), systemImage: "location.fill")
+                }
                 .accessibilityIdentifier("map.locate")
                 .reportRect { onObstacle("locate", $0) }
             }
@@ -419,6 +431,9 @@ private struct LayersControl: View {
             .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
             .accessibilityLabel(Str.floorLayers.get(lang))
             .accessibilityValue(stack ? "\(Str.allFloors.get(lang)), \(String(format: "%.1f", drawn))×" : Str.singleFloor.get(lang))
+            .accessibilityShowsLargeContentViewer {
+                Label(Str.floorLayers.get(lang), systemImage: "square.3.layers.3d")
+            }
             .accessibilityIdentifier("map.layers")
             .popover(isPresented: $open, attachmentAnchor: .rect(.bounds), arrowEdge: .trailing) {
                 VStack(alignment: .leading, spacing: SnSpace.s2) {
@@ -590,6 +605,9 @@ struct FloorRail: View {
         }
         .material(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
         .accessibilityLabel("\(Str.floor.get(lang)) \(current.shortName) · \(Str.expandFloors.get(lang))")
+        .accessibilityShowsLargeContentViewer {
+            Text("\(Str.floor.get(lang)) \(current.shortName)")
+        }
         .accessibilityIdentifier("floor.chip")
     }
 
@@ -739,6 +757,9 @@ struct FloorRail: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Str.allFloorsOpen.get(lang))
+                .accessibilityShowsLargeContentViewer {
+                    Label(Str.allFloorsOpen.get(lang), systemImage: "square.grid.2x2")
+                }
                 .accessibilityIdentifier("floor.all")
             } else {
                 ForEach(rail, id: \.index) { entry in
@@ -848,6 +869,9 @@ private struct CountBadge: View {
             .background(SnColor.dest, in: Capsule())
             .overlay(Capsule().stroke(SnColor.surface, lineWidth: 1.5))
             .offset(x: 3, y: -3)
+            .accessibilityShowsLargeContentViewer {
+                Text("\(count)")
+            }
     }
 }
 
@@ -904,6 +928,13 @@ private struct FloorButton: View {
         .accessibilityLabel("\(Str.floor.get(lang)) \(name)")
         .accessibilityValue([isHere ? Str.youAreHere.get(lang) : nil, onRoute ? Str.onRoute.get(lang) : nil, stacked ? Str.stackedFloors.get(lang) : nil, count > 0 ? "\(count)" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityShowsLargeContentViewer {
+            if count > 0 {
+                Text("\(name) (\(count))")
+            } else {
+                Text(name)
+            }
+        }
         .accessibilityIdentifier("floor.\(name)")
     }
 }
@@ -1099,24 +1130,54 @@ struct ErrorBanner: View {
     }
 }
 
-/// A short-lived message pill, also read out by VoiceOver.
+/// A short-lived message pill, also read out by VoiceOver, with an optional action chip (e.g. 5 s Undo).
 struct ToastPill: View {
     let toast: Toast
     let lang: Lang
     let onDone: () -> Void
+    var onAction: ((ToastAction) -> Void)? = nil
 
     var body: some View {
-        Text(toast.text.get(lang))
-            .font(SnText.callout)
-            .foregroundStyle(SnColor.onAccent)
-            .padding(.horizontal, SnSpace.s4)
-            .padding(.vertical, 10)
-            .background(SnColor.ink.opacity(0.88), in: Capsule())
-            .accessibilityIdentifier("toast")
-            .task(id: toast.id) {
-                AccessibilityNotification.Announcement(toast.text.get(lang)).post()
-                try? await Task.sleep(for: .milliseconds(2200))
-                if !Task.isCancelled { onDone() }
+        Group {
+            if let actionLabel = toast.actionLabel, let action = toast.action, let onAction {
+                HStack(spacing: SnSpace.s2) {
+                    Text(toast.text.get(lang))
+                        .font(SnText.callout)
+                        .foregroundStyle(SnColor.onAccent)
+                        .lineLimit(2)
+                    Button {
+                        onAction(action)
+                        onDone()
+                    } label: {
+                        Text(actionLabel.get(lang))
+                            .font(SnText.callout.weight(.bold))
+                            .foregroundStyle(SnColor.onAccent)
+                            .lineLimit(1)
+                            .padding(.horizontal, SnSpace.s3)
+                            .padding(.vertical, 6)
+                            .background(SnColor.onAccent.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("toast.action")
+                }
+                .padding(.leading, SnSpace.s4)
+                .padding(.trailing, SnSpace.s2)
+                .padding(.vertical, 6)
+                .background(SnColor.ink.opacity(0.90), in: Capsule())
+            } else {
+                Text(toast.text.get(lang))
+                    .font(SnText.callout)
+                    .foregroundStyle(SnColor.onAccent)
+                    .padding(.horizontal, SnSpace.s4)
+                    .padding(.vertical, 10)
+                    .background(SnColor.ink.opacity(0.88), in: Capsule())
             }
+        }
+        .accessibilityIdentifier("toast")
+        .task(id: toast.id) {
+            AccessibilityNotification.Announcement(toast.text.get(lang)).post()
+            try? await Task.sleep(for: .milliseconds(toast.durationMs))
+            if !Task.isCancelled { onDone() }
+        }
     }
 }

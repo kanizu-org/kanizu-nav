@@ -26,7 +26,7 @@ import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
 import { formatStr, pickL10n, useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
-import { getRustNavState, subscribeRustNavState } from '../../state/nav.ts';
+import { getCueAnnouncement, getRustNavState, subscribeCueAnnouncement, subscribeRustNavState } from '../../state/nav.ts';
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import type { RustNavGlyph, RustTransitionState } from '../../wasm/types.ts';
 import { useStoreHeroSrc } from '../sheets/useStoreHero.ts';
@@ -379,7 +379,9 @@ export function NavBanner() {
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
   const routeTo = useApp((s) => s.routeTo);
+  const voicePref = useApp((s) => s.voicePref);
   const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
+  const cueAnnouncement = useSyncExternalStore(subscribeCueAnnouncement, getCueAnnouncement, () => null);
   if (!active) return null;
 
   const currentStep = active.route.steps[Math.min(stepIndex, active.route.steps.length - 1)];
@@ -429,14 +431,31 @@ export function NavBanner() {
           })
         : null;
     // Dedicated polite live region: omits `countdown_m` so screen readers never chatter on distance ticks.
-    const liveAnnouncement = [banner.primary.text, wrongStopAnnouncement, promptAnnouncement]
-      .filter(Boolean)
-      .join(' · ');
+    // Suppressed while active voice TTS is enabled or an explicit cue announcement is active to prevent double-speaking.
+    const liveAnnouncement =
+      voicePref === 'off' && !cueAnnouncement
+        ? [banner.primary.text, wrongStopAnnouncement, promptAnnouncement].filter(Boolean).join(' · ')
+        : '';
 
     return (
       <div className="sn-banner" data-tone={tone}>
-        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-          {liveAnnouncement}
+        <div
+          className="sr-only"
+          role="alert"
+          aria-live="assertive"
+          aria-atomic="true"
+          data-testid="nav-cue-announcer-assertive"
+        >
+          {cueAnnouncement?.priority === 'assertive' ? cueAnnouncement.text : ''}
+        </div>
+        <div
+          className="sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-testid="nav-cue-announcer-polite"
+        >
+          {cueAnnouncement?.priority === 'polite' ? cueAnnouncement.text : liveAnnouncement}
         </div>
         <div className="sn-banner__glyph" aria-hidden="true">
           <NavGlyphIcon glyph={banner.glyph} size={34} />

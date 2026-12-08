@@ -2,11 +2,14 @@ package dev.kanizu.nav.guidance
 
 import dev.kanizu.nav.core.NavCue
 
+enum class AnnouncePriority { POLITE, ASSERTIVE }
+
 data class CueAction(
     val speak: Boolean,
     val text: String,
     val lang: String,
     val haptic: String?,
+    val announce: AnnouncePriority? = null,
 )
 
 enum class VoicePreference { OFF, ALERTS, FULL, AUTO }
@@ -22,8 +25,13 @@ class CueDispatcher {
         voicePref: VoicePreference,
         isHeadphones: Boolean,
         prepareTick: Boolean = false,
+        screenReaderActive: Boolean = false,
     ): List<CueAction> {
-        val effectiveMode = resolveVoiceMode(voicePref, isHeadphones)
+        val effectiveMode = if (screenReaderActive && voicePref == VoicePreference.AUTO) {
+            "full"
+        } else {
+            resolveVoiceMode(voicePref, isHeadphones)
+        }
         val actions = mutableListOf<CueAction>()
         for (cue in cues) {
             if (!seen.add(cue.cueSeq)) continue
@@ -37,17 +45,33 @@ class CueDispatcher {
             }
 
             val hasContent = shouldSpeak && cue.spoken != null
+            val speak = hasContent && !screenReaderActive
+            val announce = if (hasContent && screenReaderActive) announcePriority(cue.kind) else null
             actions.add(CueAction(
-                speak = hasContent,
+                speak = speak,
                 text = cue.spoken?.text ?: "",
                 lang = cue.spoken?.lang ?: "ja",
                 haptic = resolveEffectiveHaptic(cue, prepareTick),
+                announce = announce,
             ))
         }
         return actions
     }
 
     companion object {
+        private val ASSERTIVE_CUE_KINDS = setOf(
+            "act",
+            "off_route",
+            "wrong_floor",
+            "wrong_way",
+            "wrong_stop",
+            "arrived",
+            "step_free_blocked",
+        )
+
+        fun announcePriority(cueKind: String): AnnouncePriority =
+            if (cueKind in ASSERTIVE_CUE_KINDS) AnnouncePriority.ASSERTIVE else AnnouncePriority.POLITE
+
         fun resolveVoiceMode(
             pref: VoicePreference,
             isHeadphones: Boolean,

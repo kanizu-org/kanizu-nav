@@ -1,4 +1,6 @@
+import Accessibility
 import AVFoundation
+import SwiftUI
 import UIKit
 
 @MainActor
@@ -18,7 +20,10 @@ final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func speak(_ text: String, lang: String) {
-        if isVoiceOverRunning { return }
+        if isVoiceOverRunning {
+            announce(text, lang: lang, priority: .assertive)
+            return
+        }
         guard let voice = Self.resolveVoice(for: lang) else { return }
 
         configureAudioSession()
@@ -34,6 +39,18 @@ final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
             synthesizer.stopSpeaking(at: .immediate)
         }
         synthesizer.speak(utterance)
+    }
+
+    /// Posts a VoiceOver accessibility announcement with priority instead of AVSpeechSynthesizer TTS.
+    func announce(_ text: String, lang: String, priority: AnnouncePriority) {
+        guard !text.isEmpty else { return }
+        var attributed = AttributedString(text)
+        if priority == .assertive {
+            attributed.accessibilitySpeechAnnouncementPriority = .high
+        } else {
+            attributed.accessibilitySpeechAnnouncementPriority = .default
+        }
+        AccessibilityNotification.Announcement(attributed).post()
     }
 
     func cancel() {
@@ -126,7 +143,7 @@ final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
             try AVAudioSession.sharedInstance().setCategory(
                 .playback,
                 mode: .voicePrompt,
-                options: [.duckOthers, .mixWithOthers]
+                options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers]
             )
             try AVAudioSession.sharedInstance().setActive(true)
             audioSessionConfigured = true
