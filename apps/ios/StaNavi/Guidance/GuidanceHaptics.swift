@@ -43,6 +43,7 @@ final class GuidanceHaptics {
     private let supportsCoreHaptics: Bool
     private var engine: CHHapticEngine?
     private var engineRunning = false
+    private var pendingFallbackItems: [DispatchWorkItem] = []
 
     var enabled = true
     var fingerDown = false
@@ -57,11 +58,11 @@ final class GuidanceHaptics {
         impactMedium.prepare()
         impactHeavy.prepare()
         notificationGenerator.prepare()
-        startEngineIfNeeded()
     }
 
     func pulse(_ hapticKind: String?) {
         guard enabled, !fingerDown, let hapticKind, let spec = Self.patternSpec(for: hapticKind) else { return }
+        cancelPendingFallback()
         if supportsCoreHaptics, playCoreHaptics(spec) {
             return
         }
@@ -218,7 +219,7 @@ final class GuidanceHaptics {
     }
 
     private func startEngineIfNeeded() {
-        guard supportsCoreHaptics else { return }
+        guard supportsCoreHaptics, enabled, !fingerDown else { return }
         if engine == nil {
             guard let created = try? CHHapticEngine() else { return }
             created.isAutoShutdownEnabled = true
@@ -231,7 +232,7 @@ final class GuidanceHaptics {
                 Task { @MainActor in
                     guard let self else { return }
                     self.engineRunning = false
-                    self.startEngineIfNeeded()
+                    self.engine = nil
                 }
             }
             engine = created
@@ -248,28 +249,58 @@ final class GuidanceHaptics {
     private func playCoreHaptics(_ spec: HapticPatternSpec) -> Bool {
         startEngineIfNeeded()
         guard let engine, engineRunning else { return false }
+        let pattern: CHHapticPattern
         do {
-            let pattern = try Self.buildCHPattern(from: spec)
+            pattern = try Self.buildCHPattern(from: spec)
+        } catch {
+            return false
+        }
+        do {
             let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
             return true
         } catch {
-            engineRunning = false
-            return false
+            // Retry once in case `stoppedHandler` raced ahead of its MainActor update.
+            do {
+                try engine.start()
+                engineRunning = true
+                let retryPlayer = try engine.makePlayer(with: pattern)
+                try retryPlayer.start(atTime: CHHapticTimeImmediate)
+                return true
+            } catch {
+                engineRunning = false
+                return false
+            }
         }
     }
 
+    private func cancelPendingFallback() {
+        for item in pendingFallbackItems {
+            item.cancel()
+        }
+        pendingFallbackItems.removeAll()
+    }
+
     private func playFallback(_ steps: [HapticFallbackStep]) {
+        cancelPendingFallback()
         for step in steps {
             if step.delay <= 0 {
                 triggerFallbackStep(step)
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + step.delay) { [weak self] in
+                weak var workItem: DispatchWorkItem?
+                let item = DispatchWorkItem { [weak self] in
                     MainActor.assumeIsolated {
-                        guard let self, self.enabled, !self.fingerDown else { return }
+                        guard let self else { return }
+                        if let current = workItem {
+                            self.pendingFallbackItems.removeAll { $0 === current }
+                        }
+                        guard self.enabled, !self.fingerDown else { return }
                         self.triggerFallbackStep(step)
                     }
                 }
+                workItem = item
+                pendingFallbackItems.append(item)
+                DispatchQueue.main.asyncAfter(deadline: .now() + step.delay, execute: item)
             }
         }
     }

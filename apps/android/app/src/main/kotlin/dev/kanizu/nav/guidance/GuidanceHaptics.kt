@@ -103,6 +103,7 @@ class GuidanceHaptics(context: Context) {
             else -> null
         }
 
+        @Suppress("InlinedApi")
         internal fun requiredPrimitivesFor(
             hapticKind: String,
             sdkInt: Int = Build.VERSION.SDK_INT,
@@ -123,6 +124,7 @@ class GuidanceHaptics(context: Context) {
             }
         }
 
+        @Suppress("InlinedApi")
         internal fun planEffect(
             hapticKind: String,
             hasAmplitudeControl: Boolean,
@@ -225,6 +227,7 @@ class GuidanceHaptics(context: Context) {
             else -> null
         }
 
+        @Suppress("InlinedApi")
         internal fun vibrationUsageFor(hapticKind: String): Int = when (hapticKind) {
             "warning", "step_free_blocked", "off_route", "wrong_floor" -> VibrationAttributes.USAGE_ALARM
             else -> VibrationAttributes.USAGE_COMMUNICATION_REQUEST

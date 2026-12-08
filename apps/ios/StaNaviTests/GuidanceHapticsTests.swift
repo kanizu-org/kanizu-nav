@@ -103,6 +103,9 @@ final class GuidanceHapticsTests: XCTestCase {
         haptics.fingerDown = true
         haptics.pulse("turn_right")
         haptics.fingerDown = false
+        // Rapid consecutive Left -> Right taps cancel prior pending fallback items cleanly.
+        haptics.pulse("turn_left")
+        haptics.pulse("turn_right")
         haptics.pulse(nil)
         haptics.pulse("unknown")
     }

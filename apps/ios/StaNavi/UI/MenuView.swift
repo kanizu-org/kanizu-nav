@@ -120,7 +120,8 @@ struct MenuView: View {
                                     Label(Str.testTurnLeft.get(lang), systemImage: "arrow.turn.up.left")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .buttonStyle(SnButtonStyle(kind: .soft, small: true))
+                                .buttonStyle(SnButtonStyle(kind: .soft))
+                                .accessibilityLabel("\(Str.feelTurnPatterns.get(lang)): \(Str.testTurnLeft.get(lang))")
                                 .accessibilityIdentifier("menu.haptics.testLeft")
                                 Button {
                                     controller?.previewHaptic("turn_right")
@@ -128,7 +129,8 @@ struct MenuView: View {
                                     Label(Str.testTurnRight.get(lang), systemImage: "arrow.turn.up.right")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .buttonStyle(SnButtonStyle(kind: .soft, small: true))
+                                .buttonStyle(SnButtonStyle(kind: .soft))
+                                .accessibilityLabel("\(Str.feelTurnPatterns.get(lang)): \(Str.testTurnRight.get(lang))")
                                 .accessibilityIdentifier("menu.haptics.testRight")
                             }
                         }
