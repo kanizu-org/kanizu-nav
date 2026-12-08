@@ -672,7 +672,7 @@
     "filterAccessibleNative": {
       "targets": ["android", "ios"],
       "symbols": { "android": "filterAccessible", "ios": "filterAccessible" },
-      "ja": "多目的",
+      "ja": "バリアフリー",
       "en": "Accessible",
       "zh-Hant": "無障礙",
       "zh-Hans": "无障碍",

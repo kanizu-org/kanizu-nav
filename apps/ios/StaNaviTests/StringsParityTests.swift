@@ -62,6 +62,10 @@ final class StringsParityTests: XCTestCase {
         XCTAssertEqual(Str.stepFree.get(.zhHans), "无台阶")
         XCTAssertEqual(Str.stepFree.get(.ko), "계단 없음")
 
+        // Post-2021 MLIT barrier-free label (never deprecated "多目的").
+        XCTAssertEqual(Str.filterAccessible.get(.ja), "バリアフリー")
+        XCTAssertEqual(Str.filterAccessible.get(.en), "Accessible")
+
         // Preserve exact English labels asserted by MainFlowUITests.
         XCTAssertEqual(Str.view2d.get(.en), "Switch to 2D")
         XCTAssertEqual(Str.view3d.get(.en), "Switch to 3D")

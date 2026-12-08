@@ -26,7 +26,7 @@ enum Str {
     static let noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters", zhHant: "沒有符合篩選條件的設施", zhHans: "没有符合筛选条件的设施", ko: "조건에 맞는 시설이 없습니다")
     static let resetFilters = L10n("条件をリセット", "Reset filters", zhHant: "重設篩選條件", zhHans: "重置筛选条件", ko: "필터 초기화")
     static let sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates", zhHant: "免出驗票閘門即可抵達", zhHans: "无需经过检票闸机", ko: "개찰구를 통과하지 않고 이동 가능")
-    static let filterAccessible = L10n("多目的", "Accessible", zhHant: "無障礙", zhHans: "无障碍", ko: "배리어프리")
+    static let filterAccessible = L10n("バリアフリー", "Accessible", zhHant: "無障礙", zhHans: "无障碍", ko: "배리어프리")
     static let pickOnMap = L10n("地図上で選択", "Pick on map", zhHant: "在地圖上選擇", zhHans: "在地图上选择", ko: "지도에서 선택")
     static let undo = L10n("元に戻す", "Undo", zhHant: "復原", zhHans: "撤销", ko: "실행 취소")
     static let done = L10n("完了", "Done", zhHant: "完成", zhHans: "完成", ko: "완료")

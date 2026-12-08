@@ -37,7 +37,7 @@ export function CategoryIcon({ category, size = 18 }: { category: CategoryId; si
 
 /** The most specific pictogram for one place. */
 export function poiPicto(poi: Poi): PictoName {
-  if (poi.category === 'restroom' && poi.restroom?.accessible && poi.restroom.ostomate) return 'toilet-accessible';
+  if (poi.category === 'restroom' && poi.restroom?.accessible) return 'toilet-accessible';
   if (poi.category === 'locker' && poi.counter) return 'luggage-counter';
   if (poi.category === 'gate' && poi.icOnly) return 'gate-ic';
   if (poi.category === 'info' && /ticket/i.test(poi.name.en)) return 'tickets';
@@ -67,7 +67,7 @@ export function poiTileStyle(poi: Poi, opts: { line?: Line | null; blocked?: boo
   if (opts.blocked) return { tone: 'danger', variant: 'filled' };
   if (poi.category === 'platform') return { tone: 'line', variant: 'filled', color: opts.line?.color };
   if (poi.category === 'exit') return { tone: 'exit', variant: 'filled' };
-  if (poi.category === 'elevator' || (poi.category === 'restroom' && poi.restroom?.accessible && poi.restroom.ostomate)) return { tone: 'stepfree', variant: 'filled' };
+  if (poi.category === 'elevator' || (poi.category === 'restroom' && poi.restroom?.accessible)) return { tone: 'stepfree', variant: 'filled' };
   if (opts.surface === 'list') return { tone: 'ink', variant: 'soft' };
   return { tone: 'ink', variant: SECONDARY.has(poi.category) ? 'outlined' : 'filled' };
 }
