@@ -15,6 +15,8 @@ final class StationStore {
     let onboarding: OnboardingCoordinator
     /// Downsampled sidecar hero photos of the station on show; emptied on every station or sidecar swap.
     let heroPhotos = HeroPhotoCache()
+    /// Pre-rendered haloed map label bitmaps; cleared on backgrounding and OS memory warnings.
+    let labelBitmapCache = LabelBitmapCache()
 
     private(set) var controller: StationController?
     private(set) var catalog: [LabelInfo] = []
@@ -101,6 +103,10 @@ final class StationStore {
         mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
         mapHost.onPointerDownChanged = { [weak self] down in self?.guidanceHaptics.fingerDown = down }
         mapHost.onAzimuthDelta = { [weak self] dAz in self?.controller?.onGestureAzimuthDelta(Double(dAz)) }
+        mapHost.onMemoryTrim = { [weak self] _ in
+            self?.heroPhotos.clear()
+            self?.labelBitmapCache.clear()
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let entries = await Self.listPackages(removingStaleTemporaries: true)
@@ -385,6 +391,8 @@ final class StationStore {
             do {
                 let s = try Knz.Session(package)
                 session = s
+                // Overlap wgpu::Instance initialization off the main thread with package setup.
+                _ = try? s.call("session.prewarm_gpu", "")
                 let m = try Knz.Map(package: package, session: s)
                 map = m
                 let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))

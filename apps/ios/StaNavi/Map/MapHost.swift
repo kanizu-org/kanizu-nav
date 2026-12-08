@@ -84,6 +84,8 @@ final class MapHost {
     var onPointerDownChanged: (Bool) -> Void = { _ in }
     /// Incremental azimuth delta (radians) from two-finger twist gestures.
     var onAzimuthDelta: (CGFloat) -> Void = { _ in }
+    /// Called on the main actor after `map.trim_memory` (`"background"` or `"critical"`) so host caches can shed memory too.
+    var onMemoryTrim: (String) -> Void = { _ in }
     /// The demo walk's clock: while set, called on every display-link frame before it is drawn, with
     /// the walk time to move on by (see `WalkPacer`), and the display link keeps running.
     var frameClock: ((Double) -> Void)? {
@@ -172,12 +174,35 @@ final class MapHost {
                 }
             }
         }
+        let handleMemoryTrim: @Sendable (String, Bool) -> Void = { [weak self] level, alsoSuspend in
+            let apply: @Sendable () -> Void = { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if alsoSuspend {
+                        self.setSuspended(true)
+                    }
+                    self.trimMemory(level)
+                    self.onMemoryTrim(level)
+                }
+            }
+            if Thread.isMainThread {
+                apply()
+            } else if alsoSuspend {
+                DispatchQueue.main.sync(execute: apply)
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
+        }
         observers.add(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { _ in
             handleLifecycle(true)
         })
-        // Idempotent backstop alongside willResignActiveNotification.
+        // Idempotent quiesce backstop + offscreen GPU target release on background entry.
         observers.add(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in
-            handleLifecycle(true)
+            handleMemoryTrim("background", true)
+        })
+        // Critical OS memory pressure: release offscreen targets and evict non-active 3D floors.
+        observers.add(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { _ in
+            handleMemoryTrim("critical", false)
         })
         observers.add(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in
             handleLifecycle(false)
@@ -434,6 +459,13 @@ final class MapHost {
         sheetSettleWork = nil
         sheetTop = CGFloat(settled)
         updateViewport()
+    }
+
+    /// Releases offscreen GPU targets (`"background"`) or also evicts non-active 3D floor meshes
+    /// (`"critical"`) via `map.trim_memory`. Best-effort; safe when no map is attached.
+    func trimMemory(_ level: String) {
+        guard let map, !map.isClosed else { return }
+        _ = try? map.call("map.trim_memory", "{\"level\":\"\(level)\"}")
     }
 
     private func setSuspended(_ suspend: Bool) {

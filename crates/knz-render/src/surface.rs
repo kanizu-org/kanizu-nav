@@ -182,6 +182,18 @@ impl SurfacePresenter {
         }
     }
 
+    /// Drops transient MSAA/depth sample buffers while suspended (when no
+    /// active render pass references them). Recreated lazily on the next
+    /// presented frame after resume. Returns `true` if buffers were released.
+    pub fn release_transient(&mut self) -> bool {
+        if self.suspended && self.samples.is_some() {
+            self.samples = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Lets go of the surface: waits for the GPU, then destroys the
     /// swapchain and the sample buffers. Safe to call with nothing attached.
     /// The host's window may be released as soon as this returns.

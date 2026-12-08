@@ -124,6 +124,11 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
 /*
  * Methods (payload → result), all JSON:
  *   "session.fence"            —                                   → {package_generation, overlay_revision}
+ *   "session.prewarm_gpu"      {backend?: "auto" | "gles"}         → {started, backend}  spawns a one-shot
+ *                                                                    background thread (at most once per backend)
+ *                                                                    to pre-initialize the wgpu instance off the
+ *                                                                    main thread (native `render` builds; added
+ *                                                                    without an ABI bump)
  *   "package.commit_staged"    —                                   → {committed, fence}; on commit the fence moves to
  *                                                                    the new package, the active guidance ends, the
  *                                                                    position is forgotten, the traveller's own blocks
@@ -651,6 +656,18 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.set_backend"        {backend: "auto" | "gles"}            → {prefer_gles, gpu_epoch}
  *                            Selects preferred GPU backend before attach (sticky Android Vulkan->GLES fallback).
  *                            Added without an ABI bump.
+ *   "map.set_pipeline_cache_dir" {dir}                             → {configured, dir}
+ *                            Configures the native directory used to persist Vulkan VkPipelineCache blobs
+ *                            keyed by shader/layout fingerprint + adapter vendor/device ID with atomic
+ *                            tmp + fsync + rename writes. Added without an ABI bump.
+ *   "map.trim_memory"        {level: "background" | "critical"}    → {evicted_floors, freed_bytes, released_offscreen}
+ *                            "background" releases offscreen PiP targets and transient MSAA/depth buffers
+ *                            when suspended; "critical" additionally evicts non-active resident 3D floor
+ *                            meshes in LRU order, re-decoding from mmap on demand if revisited. Added
+ *                            without an ABI bump.
+ *   "map.prewarm_gpu"        {backend?: "auto" | "gles"}           → {started, backend}
+ *                            Spawns a one-shot background thread (at most once per backend) to initialize
+ *                            the wgpu instance off the main thread. Added without an ABI bump.
  * view is {active_floor, level_id, mode, cutaway, cutaway_mode, explode, explode_requested, explode_max,
  * reduced_motion, azimuth_rad, tilt_rad, span_m}; cutaway is "single_floor" | "cutaway" | "ghost" | "route_stack";
  * cutaway_mode is "single_floor" | "stack" | "stack_ghost" | "route_stack";

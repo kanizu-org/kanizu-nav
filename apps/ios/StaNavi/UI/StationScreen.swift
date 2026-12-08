@@ -43,7 +43,13 @@ struct StationScreen: View {
             )
             .ignoresSafeArea()
 
-            MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang, relocatedSeq: state.relocatedSeq)
+            MapOverlay(
+                frames: store.mapHost.frames,
+                catalog: store.catalog,
+                lang: lang,
+                relocatedSeq: state.relocatedSeq,
+                externalBitmapCache: store.labelBitmapCache
+            )
                 .ignoresSafeArea()
 
             MarkerLayer(

@@ -49,6 +49,7 @@ fun MapOverlay(
     lang: Lang,
     modifier: Modifier = Modifier,
     relocatedSeq: Int = 0,
+    bitmapCache: LabelBitmapCache = remember { LabelBitmapCache() },
 ) {
     val densityObj = LocalDensity.current
     val context = LocalContext.current
@@ -57,7 +58,6 @@ fun MapOverlay(
     val darkTheme = isSystemInDarkTheme()
     val themeKey = if (darkTheme) 1 else 0
     val dprKey = (densityObj.density * 100f).roundToInt()
-    val bitmapCache = remember { LabelBitmapCache() }
     val reducedMotion = remember(context) {
         try {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f

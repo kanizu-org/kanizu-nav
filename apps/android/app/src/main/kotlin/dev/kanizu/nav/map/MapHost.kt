@@ -1,5 +1,6 @@
 package dev.kanizu.nav.map
 
+import android.content.ComponentCallbacks2
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -74,6 +75,22 @@ internal fun slowFrameDelayMs(thermalTier: Int): Long = when (thermalTier.coerce
     ThermalLadder.TIER_NOMINAL -> 28L
     ThermalLadder.TIER_FAIR -> 45L
     else -> 62L
+}
+
+/**
+ * Maps an Android `ComponentCallbacks2.TRIM_MEMORY_*` level to `map.trim_memory`'s
+ * `"background"` or `"critical"` level (or `null` when no GPU trim is warranted).
+ */
+@Suppress("DEPRECATION")
+internal fun trimMemoryLevelFor(androidLevel: Int): String? = when (androidLevel) {
+    ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+    ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+    ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+    -> "critical"
+    ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+    ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+    -> "background"
+    else -> null
 }
 
 /**
@@ -485,6 +502,17 @@ class MapHost : SurfaceHolder.Callback {
     fun onPause() {
         val m = gate.beginPause(cancelScheduled = ::cancelPendingFrames) { map }
         m?.setSuspended(true)
+    }
+
+    /**
+     * Releases offscreen GPU targets (`"background"`) or also evicts non-active 3D floor meshes
+     * (`"critical"`) via `map.trim_memory`. Best-effort; safe when no map is attached. UI thread.
+     */
+    fun trimMemory(level: String) {
+        val m = synchronized(lock) { map } ?: return
+        if (m.isClosed) return
+        runCatching { m.call("map.trim_memory", """{"level":"$level"}""") }
+            .onFailure { Log.w(TAG, "trim_memory($level)", it) }
     }
 
     fun onResume() {

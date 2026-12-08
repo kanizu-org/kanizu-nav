@@ -22,8 +22,10 @@ import dev.kanizu.nav.guidance.GuidanceHaptics
 import dev.kanizu.nav.guidance.GuidanceSpeaker
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.map.GpuBackendPrefs
+import dev.kanizu.nav.map.LabelBitmapCache
 import dev.kanizu.nav.map.MapHost
 import dev.kanizu.nav.map.ThermalMonitor
+import dev.kanizu.nav.map.trimMemoryLevelFor
 import dev.kanizu.nav.sensors.EngineSnapshotSample
 import dev.kanizu.nav.sensors.FieldTraceRawSink
 import dev.kanizu.nav.sensors.FieldTraceRecorder
@@ -57,6 +59,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -77,6 +81,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Downsampled sidecar hero photos of the station on show; emptied on every station or sidecar swap. */
     val heroPhotos = HeroPhotoCache()
+
+    /** Pre-rendered haloed map label bitmaps; cleared on backgrounding and OS memory trims. */
+    val labelBitmapCache = LabelBitmapCache()
 
     private class Loaded(
         val entry: PackageEntry,
@@ -193,6 +200,28 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     fun onHostPause() {
         mapHost.onPause()
         thermalMonitor.stop()
+    }
+
+    /** Sheds transient bitmap caches and offscreen GPU targets when the activity stops. */
+    fun onHostStop() {
+        heroPhotos.clear()
+        labelBitmapCache.clear()
+        mapHost.trimMemory("background")
+    }
+
+    /** Responds to OS memory-trim callbacks (`TRIM_MEMORY_RUNNING_CRITICAL`, `TRIM_MEMORY_UI_HIDDEN`, etc.). */
+    fun onHostTrimMemory(level: Int) {
+        val trimLevel = trimMemoryLevelFor(level) ?: return
+        heroPhotos.clear()
+        labelBitmapCache.clear()
+        mapHost.trimMemory(trimLevel)
+    }
+
+    /** Responds to legacy `onLowMemory()` callbacks with critical GPU and bitmap eviction. */
+    fun onHostLowMemory() {
+        heroPhotos.clear()
+        labelBitmapCache.clear()
+        mapHost.trimMemory("critical")
     }
 
     /** The user read the load failure; a station still on show carries on. */
@@ -337,8 +366,20 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         var map: KnzMap? = null
         try {
             session = KnzSession(pkg)
+            // Overlap wgpu::Instance initialization off the main thread with package metadata setup,
+            // honoring sticky GLES fallback so we never dlopen Vulkan when pinned to GLES.
+            val prewarmBackend = if (gpuBackendPrefs.preferGles) "gles" else "auto"
+            runCatching { session.call("session.prewarm_gpu", """{"backend":"$prewarmBackend"}""") }
             dispatcher = SessionDispatcher(session)
             map = KnzMap(pkg, session)
+            // Configure persistent Vulkan VkPipelineCache directory before surface attach.
+            val pipelineCacheDir = File(getApplication<Application>().cacheDir, PIPELINE_CACHE_DIR).absolutePath
+            runCatching {
+                map.call(
+                    "map.set_pipeline_cache_dir",
+                    buildJsonObject { put("dir", pipelineCacheDir) }.toString(),
+                )
+            }
             val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
             // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
             sideloadStore.ingestSideloadedOverlay(info.stationId, entry.title, sidecarDirs())
@@ -453,6 +494,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         tripRecorder.stop()
         fieldTraceRecorder.stop()
         guidanceSpeaker.shutdown()
+        heroPhotos.clear()
+        labelBitmapCache.clear()
         mapHost.release()
         loaded?.let {
             it.dispatcher.closeSession(it.session)
@@ -525,6 +568,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val TAG = "StationViewModel"
+        private const val PIPELINE_CACHE_DIR = "wgpu_pipeline_cache"
 
         /**
          * Builds a [StationController] whose shared host side-effects (render requests, speech,
