@@ -38,7 +38,6 @@ use knz_scene::glb::FeatureTable;
 #[cfg(not(target_arch = "wasm32"))]
 use knz_scene::labels::SlabMask;
 use knz_scene::labels::{result_pin_under, LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
-use knz_scene::mesh::MeshChunk;
 use knz_scene::route::RoutePath;
 #[cfg(not(target_arch = "wasm32"))]
 use knz_scene::{build_remaining_plans, Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, FloorPlan, Palette, Props3dDecoded};
@@ -1050,6 +1049,7 @@ impl Map {
         assets.meshes.clear();
         assets.circulation = 0..0;
         assets.context_meshes = 0..0;
+        assets.ground_meshes = 0..0;
         assets.prop_catalog = None;
         assets.props = Default::default();
         for f in &mut assets.floors {
@@ -1340,7 +1340,7 @@ impl Map {
         let circulation_pending =
             manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
         let props_pending = manifest.entries.prop_instances.is_some();
-        let context_pending = manifest.entries.context_glb.is_some();
+        let context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some();
         let stepper =
             WasmLoadStepper { shell_pending, stage1_plans, stage2_floors, circulation_pending, props_pending, context_pending, resident_floors: Vec::new() };
         self.load_stage = if stepper.shell_pending || !stepper.stage1_plans.is_empty() {
@@ -1506,7 +1506,7 @@ impl Map {
             Stage2Task::Context => {
                 let floors = self.scene.assets().floors.clone();
                 if let Some(mut decoded) = SceneAssets::decode_context_3d(&self.package, &floors, &palette)? {
-                    let slices: Vec<&[MeshChunk]> = decoded.parts.iter().map(|(_, c, _)| c.as_slice()).collect();
+                    let slices = decoded.chunk_slices();
                     let upload = gpu.validated(|| MeshBatchUpload::from_chunk_slices(&gpu, &slices))?;
                     decoded.release_geometry();
                     let range = self.scene.assets_mut().apply_context_3d(decoded);
@@ -2985,7 +2985,7 @@ fn run_native_progressive_worker(
     let mut circulation_pending =
         manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
     let mut props_pending = manifest.entries.prop_instances.is_some();
-    let mut context_pending = manifest.entries.context_glb.is_some();
+    let mut context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some();
 
     loop {
         let active = priority.active_floor.load(Ordering::Relaxed);
@@ -3073,7 +3073,7 @@ fn run_native_progressive_worker(
             Stage2Task::Context => {
                 context_pending = false;
                 if let Some(mut decoded) = SceneAssets::decode_context_3d(package, &floors, &palette)? {
-                    let slices: Vec<&[MeshChunk]> = decoded.parts.iter().map(|(_, c, _)| c.as_slice()).collect();
+                    let slices = decoded.chunk_slices();
                     let mut out = None;
                     if !upload_gated(&mut || {
                         out = Some(MeshBatchUpload::from_chunk_slices(gpu, &slices));

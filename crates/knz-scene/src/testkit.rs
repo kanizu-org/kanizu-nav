@@ -419,17 +419,21 @@ pub struct StationOptions {
     pub context: bool,
     /// Ship the IMDF a 2D plan is drawn from ([`synthetic_imdf`]).
     pub imdf: bool,
+    /// Ship the background maps of a Kanizu `--ground` export:
+    /// `3d/context_ground.glb` ([`GROUND_TILES`]) and `context/plan.geojson`
+    /// ([`context_plan_geojson`]), with `manifest.context_ground`.
+    pub ground: bool,
 }
 
 impl StationOptions {
     /// v1.2 with all three size layers: parametric circulation, instanced
     /// props, and meshopt-compressed 20-byte interleaved meshes.
     pub fn v1_2() -> Self {
-        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true }
+        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true, ground: false }
     }
 
     pub fn legacy() -> Self {
-        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false }
+        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false, ground: false }
     }
 
     fn author(&self) -> GlbAuthor {
@@ -909,6 +913,85 @@ fn context_glb(p: &Palette, options: &StationOptions) -> Vec<u8> {
     author.build()
 }
 
+/// World `y` of the background streetscape's surface: just under the 1F slab.
+pub const STREET_Y: f32 = -0.08;
+
+/// The streetscape's chunks, `[east0, north0, east1, north1]`: four tiles
+/// of 200 m by 150 m that meet under the station.
+pub const GROUND_TILES: [Rect; 4] = [[-200.0, -150.0, 0.0, 0.0], [0.0, -150.0, 200.0, 0.0], [-200.0, 0.0, 0.0, 150.0], [0.0, 0.0, 200.0, 150.0]];
+
+/// Height of the neighbouring block that stands in each tile's outer corner.
+pub const GROUND_BLOCK_H: f32 = 12.0;
+
+/// `3d/context_ground.glb`: one node per [`GROUND_TILES`] tile, a road sheet
+/// with a neighbouring block on it, colours baked as Kanizu bakes them.
+fn context_ground_glb(options: &StationOptions) -> Vec<u8> {
+    use crate::palette::Srgb;
+    let mut author = options.author();
+    let (road, green, block) = (Srgb(0xd9dadb), Srgb(0x9fc48f), Srgb(0xdeddd8));
+    for (i, [e0, n0, e1, n1]) in GROUND_TILES.into_iter().enumerate() {
+        let mut soup = TriSoup::new();
+        soup.aabb(
+            vec3(e0, STREET_Y - 0.2, -n1),
+            vec3(e1, STREET_Y, -n0),
+            road.vertex(),
+            if i == 3 { green.vertex() } else { road.vertex() },
+            MaterialClass::Matte,
+        );
+        let be = if e0 < 0.0 { e0 + 10.0 } else { e1 - 40.0 };
+        let bn = if n0 < 0.0 { n0 + 10.0 } else { n1 - 40.0 };
+        soup.aabb(vec3(be, STREET_Y, -(bn + 30.0)), vec3(be + 30.0, STREET_Y + GROUND_BLOCK_H, -bn), block.vertex(), block.vertex(), MaterialClass::Matte);
+        author.node(json!({ "kanizu": { "kind": "context_ground", "chunk": format!("ground_{i}") } }), soup);
+    }
+    author.build()
+}
+
+/// `manifest.context_ground` for [`GROUND_TILES`].
+fn context_ground_manifest() -> Value {
+    let chunks: Vec<Value> = GROUND_TILES
+        .iter()
+        .enumerate()
+        .map(|(i, &[e0, n0, e1, n1])| json!({ "node": format!("ground_{i}"), "min": [e0, STREET_Y - 0.2, -n1], "max": [e1, STREET_Y + GROUND_BLOCK_H, -n0] }))
+        .collect();
+    json!({ "glb": "3d/context_ground.glb", "slab_mask_excluded": true, "chunk_size_m": 200.0, "chunks": chunks })
+}
+
+/// Surfaces of [`context_plan_geojson`] a reader draws.
+pub const CONTEXT_PLAN_DRAWN: usize = 14;
+
+/// `context/plan.geojson`: one surface of every Kanizu `OutdoorSurfaceKind`
+/// around the station (keyed `surface_kind`, one by its alias `kind`), a
+/// plaza with a hole, a green in two parts, a deck one storey up, and the
+/// oddities a reader must survive: an unknown kind, a kind that is not a
+/// string, a feature without geometry, and a line.
+pub fn context_plan_geojson() -> Vec<u8> {
+    let geo = knz_core::testkit::Geo::default();
+    let poly = |r: Rect| geo_polygon(&geo, &corners(r), &[]);
+    let surface = |kind: Value, geometry: Value, ordinal: i32| json!({ "type": "Feature", "geometry": geometry, "properties": { "surface_kind": kind, "ordinal": ordinal, "elevation_m": f64::from(ordinal) * 6.0 } });
+    let two_greens = json!({ "type": "MultiPolygon", "coordinates": [poly([-190.0, 70.0, -120.0, 140.0])["coordinates"], poly([-100.0, 90.0, -60.0, 140.0])["coordinates"]] });
+    let features = vec![
+        surface(json!("open_parcel"), poly([-200.0, -150.0, 200.0, 150.0]), 0),
+        surface(json!("green"), two_greens, 0),
+        surface(json!("water"), poly([120.0, 80.0, 190.0, 140.0]), 0),
+        surface(json!("carriageway"), poly([-200.0, -70.0, 200.0, -55.0]), 0),
+        surface(json!("intersection"), poly([-110.0, -70.0, -95.0, -55.0]), 0),
+        surface(json!("shared_road"), poly([-200.0, 55.0, 200.0, 62.0]), 0),
+        surface(json!("island"), poly([-60.0, -64.0, -40.0, -61.0]), 0),
+        surface(json!("sidewalk"), poly([-200.0, -55.0, 200.0, -48.0]), 0),
+        surface(json!("plaza"), geo_polygon(&geo, &corners([-110.0, -48.0, -84.0, 40.0]), &[[-100.0, -20.0, -92.0, -10.0]]), 0),
+        surface(json!("crosswalk"), poly([-30.0, -70.0, -24.0, -55.0]), 0),
+        surface(json!("pedestrian_deck"), poly([82.0, -10.0, 120.0, 10.0]), 1),
+        surface(json!("subway_hatch"), poly([90.0, -40.0, 96.0, -34.0]), -1),
+        surface(json!("neighbor_building"), poly([-180.0, -140.0, -130.0, -90.0]), 0),
+        json!({ "type": "Feature", "geometry": poly([130.0, -140.0, 180.0, -90.0]), "properties": { "kind": "neighbor_building" } }),
+        surface(json!("lava_field"), poly([0.0, 100.0, 20.0, 120.0]), 0),
+        surface(json!(7), poly([30.0, 100.0, 50.0, 120.0]), 0),
+        surface(json!("green"), Value::Null, 0),
+        surface(json!("carriageway"), geo_line(&geo, &[[0.0, -62.0], [10.0, -62.0]]), 0),
+    ];
+    serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson")
+}
+
 /// `(asset id, bottom ordinal, top ordinal, start east, end east, north, half width, escalator)`.
 type Flight = (&'static str, i32, i32, f32, f32, f32, f32, bool);
 
@@ -1270,6 +1353,12 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         entries["imdf_manifest"] = json!("imdf/manifest.json");
         texts.extend(synthetic_imdf());
     }
+    if options.ground {
+        entries["context_ground_glb"] = json!("3d/context_ground.glb");
+        entries["context_plan_geojson"] = json!("context/plan.geojson");
+        blobs.push(("3d/context_ground.glb".to_owned(), context_ground_glb(options)));
+        texts.push(("context/plan.geojson".to_owned(), context_plan_geojson()));
+    }
     let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
     let mut manifest = json!({
         "schema_version": schema_version,
@@ -1294,6 +1383,9 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         blobs.push(("3d/circulation.glb".to_owned(), circulation_glb(p, options)));
     }
     manifest["entries"] = entries;
+    if options.ground {
+        manifest["context_ground"] = context_ground_manifest();
+    }
 
     Fixture {
         manifest,

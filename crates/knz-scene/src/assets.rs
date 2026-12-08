@@ -156,6 +156,11 @@ pub struct SceneAssets {
     pub floors: Vec<FloorAsset>,
     /// Context chunks of every floor together, as a range of `meshes`.
     pub context_meshes: Range<u32>,
+    /// The background streetscape (`3d/context_ground.glb`), one chunk per
+    /// spatial tile, as a range of `meshes`. Drawn at street level, culled
+    /// chunk by chunk; never part of a storey's slab, the pick index or
+    /// [`bounds`](Self::bounds).
+    pub ground_meshes: Range<u32>,
     /// Banded circulation chunks, as a range of `meshes`.
     pub circulation: Range<u32>,
     pub circulation_features: FeatureTable,
@@ -350,6 +355,7 @@ fn stream_parallel<T: Send>(
 enum Job<'a> {
     Floor(&'a str),
     Context(&'a str),
+    Ground(&'a str),
     /// Synthesised from `spec` (v1.2), plus the meshes of `glb`: the
     /// spec's fallback, or without a spec the baked v1.0 / v1.1 mesh.
     Circulation {
@@ -362,7 +368,7 @@ impl Job<'_> {
     /// The GLB (or spec) the job reads, for errors.
     fn path(&self) -> String {
         match *self {
-            Self::Floor(path) | Self::Context(path) => path,
+            Self::Floor(path) | Self::Context(path) | Self::Ground(path) => path,
             Self::Circulation { spec, glb } => glb.or(spec).unwrap_or_default(),
         }
         .to_owned()
@@ -373,7 +379,7 @@ impl Job<'_> {
         // The entry's size, from the index: nothing is read (or, out of a source, copied).
         let glb = |path: &str| pkg.archive().get(path).map_or(0, |entry| entry.compressed_size as usize);
         match *self {
-            Self::Floor(path) | Self::Context(path) => glb(path),
+            Self::Floor(path) | Self::Context(path) | Self::Ground(path) => glb(path),
             // Synthesis builds about as much as a large floor decodes to.
             Self::Circulation { spec, glb: path } => path.map_or(0, glb) + spec.map_or(0, |_| DECODE_BUDGET_BYTES / 2),
         }
@@ -428,6 +434,9 @@ fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
     if spec.is_some() || glb.is_some() {
         jobs.push(Job::Circulation { spec, glb });
     }
+    if let Some(path) = manifest.entries.context_ground_glb.as_deref() {
+        jobs.push(Job::Ground(path));
+    }
     (floors, floor_refs, jobs)
 }
 
@@ -441,6 +450,7 @@ enum Decoded {
         slab_hull: SlabHull,
     },
     Context(Vec<MeshPart>),
+    Ground(Vec<MeshChunk>),
     Circulation(Circulation),
     /// The archive does not serve the job's GLB; knz-core already warned.
     Missing(String),
@@ -461,7 +471,7 @@ struct Circulation {
 impl Decoded {
     fn release_geometry(&mut self) {
         let chunks: Box<dyn Iterator<Item = &mut MeshChunk>> = match self {
-            Self::Floor { chunks, .. } | Self::Circulation(Circulation { chunks, .. }) => Box::new(chunks.iter_mut()),
+            Self::Floor { chunks, .. } | Self::Ground(chunks) | Self::Circulation(Circulation { chunks, .. }) => Box::new(chunks.iter_mut()),
             Self::Context(parts) => Box::new(parts.iter_mut().flat_map(|p| p.chunks.iter_mut())),
             Self::Missing(_) => return,
         };
@@ -491,6 +501,9 @@ fn decode_job(pkg: &LoadedPackage, job: &Job<'_>, floor_refs: &[FloorRef], palet
             Ok(Decoded::Floor { chunks, features: glb.features, pick, slab, slab_hull: hull })
         }
         Job::Context(path) => Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Context(glb.parts))),
+        Job::Ground(path) => {
+            Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Ground(ground_chunks(glb.parts))))
+        }
         Job::Circulation { spec, glb } => {
             let mut out =
                 Circulation { chunks: Vec::new(), features: FeatureTable::default(), source: CirculationSource::None, missing: None, delegated: 0, dropped: 0 };
@@ -527,6 +540,11 @@ fn drawn_parts(parts: Vec<MeshPart>, floors: &[FloorAsset]) -> impl Iterator<Ite
         part.chunks.iter().for_each(|c| bounds.union(&c.bounds));
         (!bounds.is_empty() && !floors.is_empty()).then_some((part, bounds))
     })
+}
+
+/// The drawn chunks of the background streetscape: every node's, with geometry.
+fn ground_chunks(parts: Vec<MeshPart>) -> Vec<MeshChunk> {
+    parts.into_iter().flat_map(|p| p.chunks).filter(|c| !c.bounds.is_empty() && c.index_count() > 0).collect()
 }
 
 /// Result of single-pass Stage 2 decode for one storey's 3D floor GLB.
@@ -566,10 +584,13 @@ impl Circulation3dDecoded {
     }
 }
 
-/// Result of single-pass Stage 2 decode for per-floor context meshes (tracks).
+/// Result of single-pass Stage 2 decode for the context meshes: per-floor
+/// railway tracks and the background streetscape.
 pub struct Context3dDecoded {
     /// `(target_floor_index, chunks, bounds)` per context part.
     pub parts: Vec<(usize, Vec<MeshChunk>, Aabb)>,
+    /// Chunks of `3d/context_ground.glb`, after every part's.
+    pub ground: Vec<MeshChunk>,
     pub warnings: Vec<String>,
 }
 
@@ -580,6 +601,13 @@ impl Context3dDecoded {
                 chunk.release_geometry();
             }
         }
+        self.ground.iter_mut().for_each(MeshChunk::release_geometry);
+    }
+
+    /// Every chunk in the order [`SceneAssets::apply_context_3d`] places them,
+    /// for one batch upload.
+    pub fn chunk_slices(&self) -> Vec<&[MeshChunk]> {
+        self.parts.iter().map(|(_, chunks, _)| chunks.as_slice()).chain([self.ground.as_slice()]).collect()
     }
 }
 
@@ -764,6 +792,7 @@ impl SceneAssets {
             meshes: Vec::new(),
             floors,
             context_meshes: 0..0,
+            ground_meshes: 0..0,
             circulation: 0..0,
             circulation_features: FeatureTable::default(),
             circulation_source,
@@ -961,16 +990,32 @@ impl SceneAssets {
         Ok(Some(Circulation3dDecoded { chunks, features, source, warnings }))
     }
 
-    /// Single-pass Stage 2 decode for per-floor context meshes (railway tracks).
+    /// Single-pass Stage 2 decode for the context meshes: per-floor railway
+    /// tracks (`3d/context.glb`) and the background streetscape
+    /// (`3d/context_ground.glb`). `None` when the package has neither.
     pub fn decode_context_3d(pkg: &LoadedPackage, floors: &[FloorAsset], palette: &Palette) -> Result<Option<Context3dDecoded>, SceneError> {
-        let Some(path) = pkg.manifest().entries.context_glb.as_deref() else { return Ok(None) };
-        let Ok(slice) = pkg.glb(path) else {
-            return Ok(Some(Context3dDecoded { parts: Vec::new(), warnings: vec![format!("mesh not available: {path}")] }));
-        };
-        let glb = decode_glb(path, &slice.bytes[..slice.declared_len as usize], &DecodeOptions { banding: Banding::None, collect_pick: false, palette })?;
+        let entries = &pkg.manifest().entries;
+        if entries.context_glb.is_none() && entries.context_ground_glb.is_none() {
+            return Ok(None);
+        }
         let mut warnings = Vec::new();
+        let mut decode = |path: &str| -> Result<Option<DecodedGlb>, SceneError> {
+            let Ok(slice) = pkg.glb(path) else {
+                warnings.push(format!("mesh not available: {path}"));
+                return Ok(None);
+            };
+            decode_glb(path, &slice.bytes[..slice.declared_len as usize], &DecodeOptions { banding: Banding::None, collect_pick: false, palette }).map(Some)
+        };
+        let tracks = match entries.context_glb.as_deref() {
+            Some(path) => decode(path)?,
+            None => None,
+        };
+        let ground = match entries.context_ground_glb.as_deref() {
+            Some(path) => decode(path)?.map_or_else(Vec::new, |glb| ground_chunks(glb.parts)),
+            None => Vec::new(),
+        };
         let mut out = Vec::new();
-        for (part, bounds) in drawn_parts(glb.parts, floors) {
+        for (part, bounds) in tracks.map_or_else(Vec::new, |glb| drawn_parts(glb.parts, floors).collect()) {
             let by_ordinal = part.tag.floor_ordinal.and_then(|o| floors.iter().position(|f| f.ordinal == o));
             let target = by_ordinal.unwrap_or_else(|| {
                 warnings.push("context node has no matching floor ordinal; attached by elevation".to_owned());
@@ -978,7 +1023,7 @@ impl SceneAssets {
             });
             out.push((target, part.chunks, bounds));
         }
-        Ok(Some(Context3dDecoded { parts: out, warnings }))
+        Ok(Some(Context3dDecoded { parts: out, ground, warnings }))
     }
 
     /// Stage 2 decode for instanced props (`instances.json` + bundled catalog).
@@ -1001,8 +1046,10 @@ impl SceneAssets {
     /// unioning loaded meshes with the remaining storeys' Stage 0/1 bounds.
     fn recompute_bounds(&mut self) {
         let mut bounds = Aabb::EMPTY;
-        for m in &self.meshes {
-            bounds.union(&m.bounds);
+        for (i, m) in self.meshes.iter().enumerate() {
+            if !self.ground_meshes.contains(&(i as u32)) {
+                bounds.union(&m.bounds);
+            }
         }
         for f in &self.floors {
             if f.meshes.is_empty() && !f.bounds.is_empty() {
@@ -1075,10 +1122,12 @@ impl SceneAssets {
                 self.meshes.push(chunk);
             }
         }
-        let range = start..self.meshes.len() as u32;
-        self.context_meshes = range.clone();
+        self.context_meshes = start..self.meshes.len() as u32;
+        let ground_start = self.meshes.len() as u32;
+        self.meshes.extend(decoded.ground);
+        self.ground_meshes = ground_start..self.meshes.len() as u32;
         self.recompute_bounds();
-        range
+        start..self.meshes.len() as u32
     }
 
     /// Installs Stage 2 instanced props into `self`.
@@ -1139,6 +1188,7 @@ impl SceneAssets {
         let mut pick_parts: Vec<Vec<PickPart>> = vec![Vec::new(); floors.len()];
         let mut circulation = None;
         let mut context_parts = Vec::new();
+        let mut ground = Vec::new();
         for (i, done) in decoded.into_iter().enumerate() {
             match done.expect("every job ran") {
                 Decoded::Missing(path) => warnings.push(format!("mesh not available: {path}")),
@@ -1158,6 +1208,7 @@ impl SceneAssets {
                     pick_parts[i] = pick;
                 }
                 Decoded::Context(parts) => context_parts = parts,
+                Decoded::Ground(chunks) => ground = chunks,
                 Decoded::Circulation(c) => {
                     if let Some(path) = &c.missing {
                         warnings.push(format!("mesh not available: {path}"));
@@ -1215,8 +1266,11 @@ impl SceneAssets {
             None => (PropInstances::default(), None),
         };
 
+        // The streetscape stays out of the bounds: framing fits the station, not the city around it.
         let mut bounds = Aabb::EMPTY;
         meshes.iter().for_each(|m| bounds.union(&m.bounds));
+        let ground_meshes = meshes.len() as u32..(meshes.len() + ground.len()) as u32;
+        meshes.extend(ground);
 
         // Label sources: POIs on storeys that have a mesh, and one tag per storey.
         let floor_of_level = |level: LevelIdx| floors.iter().position(|f| f.group == levels.get(level).group);
@@ -1265,6 +1319,7 @@ impl SceneAssets {
             meshes,
             floors,
             context_meshes,
+            ground_meshes,
             circulation,
             circulation_features,
             circulation_source,
@@ -1316,6 +1371,7 @@ impl SceneAssets {
                         (jobs[i].path(), &self.context_meshes, drawn_parts(parts, &floors).flat_map(|(part, _)| part.chunks).collect())
                     }
                     Ok(Decoded::Circulation(c)) => (jobs[i].path(), &self.circulation, c.chunks),
+                    Ok(Decoded::Ground(chunks)) => (jobs[i].path(), &self.ground_meshes, chunks),
                     Ok(Decoded::Missing(path)) => (path, &empty, Vec::new()),
                     Err(error) => {
                         failed = Some(error);
@@ -1341,6 +1397,12 @@ impl SceneAssets {
         MeshStats::of(&self.meshes)
     }
 
+    /// The street-level storey: ordinal `0`, else the lowest above ground (an
+    /// elevated-only station). The background maps sit at its level.
+    pub fn street_floor(&self) -> Option<usize> {
+        street_floor(self.floors.iter().map(|f| f.ordinal))
+    }
+
     /// Index of the storey whose slab is at world `y`.
     pub fn floor_at(&self, y: f32) -> Option<usize> {
         self.floors.iter().position(|f| (f.y - y).abs() <= LEVEL_EPS)
@@ -1362,11 +1424,27 @@ impl SceneAssets {
     }
 }
 
+/// Index of the street-level ordinal among `ordinals`: `0`, else the lowest
+/// above ground. Basement-only stations have none.
+pub fn street_floor(ordinals: impl Iterator<Item = i32> + Clone) -> Option<usize> {
+    let lowest_above = ordinals.clone().enumerate().filter(|&(_, o)| o > 0).min_by_key(|&(_, o)| o).map(|(i, _)| i);
+    ordinals.clone().position(|o| o == 0).or(lowest_above)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn the_street_is_ordinal_zero_else_the_lowest_storey_above_ground() {
+        let street = |ordinals: &[i32]| street_floor(ordinals.iter().copied());
+        assert_eq!(street(&[-1, 0, 1, 2]), Some(1));
+        assert_eq!(street(&[3, 2, 1]), Some(2), "elevated only");
+        assert_eq!(street(&[-2, -1]), None, "underground only");
+        assert_eq!(street(&[]), None);
+    }
 
     fn floor(ids: &[&str]) -> FloorAsset {
         FloorAsset {

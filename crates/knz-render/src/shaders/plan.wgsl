@@ -47,7 +47,7 @@ struct Draw {
 
 // Linear RGBA of every ink, indexed by `knz_scene::plan::Ink`.
 struct Inks {
-    colors: array<vec4<f32>, 32>,
+    colors: array<vec4<f32>, 40>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -97,7 +97,7 @@ fn vs_plan_fill(in: FillIn) -> Varyings {
     var out: Varyings;
     let lift_m = (fill_order(in.ink.x) + 1.0) * PLAN_LAYER_LIFT_M;
     out.clip = on_slab(in.position, lift_m);
-    var color = inks.colors[min(in.ink.x, 31u)].rgb;
+    var color = inks.colors[min(in.ink.x, 39u)].rgb;
     if (abs(f32(in.ink.y) - draw.params.z) < 0.5) {
         color = mix(color, globals.highlight.rgb, globals.highlight.w);
     }
@@ -143,7 +143,7 @@ fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varying
     let offset = (n * side + t * select(-0.5, 0.5, at_b)) * width;
     let p = select(a, b, at_b);
     out.clip = vec4<f32>(p.xy + offset * p.w, p.zw);
-    out.color = vec4<f32>(inks.colors[min(in.ink.x, 31u)].rgb, draw.params.x);
+    out.color = vec4<f32>(inks.colors[min(in.ink.x, 39u)].rgb, draw.params.x);
     return out;
 }
 

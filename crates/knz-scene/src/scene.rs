@@ -142,6 +142,12 @@ const OPAQUE: f32 = 0.995;
 const HIDDEN: f32 = 0.01;
 /// The halo floats this far above the walking surface, under the ribbon.
 const HALO_LIFT_M: f32 = 0.2;
+/// Stack recession of the background streetscape in daylight: muted, its
+/// greens and waters keeping a little colour.
+pub const GROUND_RECEDE_LIGHT: f32 = 0.3;
+/// The same on a dark canvas: veiled further towards the dark slate so the
+/// daylight-baked streets sit under the backdrop without glare.
+pub const GROUND_RECEDE_DARK: f32 = 0.45;
 /// Alpha multiplier applied to stale/degraded GPU accuracy halos.
 const STALE_HALO_ALPHA_SCALE: f32 = 0.65;
 
@@ -1339,6 +1345,26 @@ impl Scene {
         moving
     }
 
+    /// Where and how the background streetscape draws: the street-level
+    /// storey's explode offset, the fade of the storeys at and above it, and
+    /// its recession. `None` while the active storey is below street level, in
+    /// every cutaway: the ground would bury the basement the traveller chose.
+    fn ground_look(&self) -> Option<(f32, f32, f32)> {
+        let floors = &self.assets.floors;
+        let base = if self.theme.dark_remap > 0.5 { GROUND_RECEDE_DARK } else { GROUND_RECEDE_LIGHT };
+        // A basement-only station has no street storey: every storey is below ground.
+        let street = self.assets.street_floor()?;
+        let ordinal = floors[street].ordinal;
+        // Below street level the streetscape would bury the active basement,
+        // whatever else the cutaway shows.
+        if floors.get(self.active).is_some_and(|f| f.ordinal < ordinal) {
+            return None;
+        }
+        // It fades in with the storeys at and above the street.
+        let fade = floors.iter().zip(&self.fades).filter(|(f, _)| f.ordinal >= ordinal).map(|(_, fade)| fade.cur).fold(0.0, f32::max);
+        Some((self.floor_offset(street), fade, base.max(self.recedes.get(street).map_or(0.0, |r| r.cur))))
+    }
+
     fn floor_offset(&self, floor: usize) -> f32 {
         self.assets.floors[floor].y * (self.explode.cur - 1.0)
     }
@@ -1582,6 +1608,20 @@ impl Scene {
                 let bounds = Aabb { min: chunk.bounds.min + vec3(0.0, frame.y_offset, 0.0), max: chunk.bounds.max + vec3(0.0, frame.y_offset, 0.0) };
                 let is_floor_mesh = floor.meshes.contains(&mesh);
                 emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, (!is_floor_mesh, slab_y), &|_| look);
+            }
+        }
+        // The streetscape, at street level and receded, culled chunk by chunk.
+        if !plan_only_view && mesh_alpha > HIDDEN {
+            if let Some((y_offset, fade, recede)) = self.ground_look() {
+                // Tilting out of 2D it fades in with the storeys, never popping in opaque.
+                let opacity = mesh_alpha * fade;
+                let explode = Mat4::explode_y(1.0, y_offset);
+                let lift = vec3(0.0, y_offset, 0.0);
+                for mesh in assets.ground_meshes.clone() {
+                    let chunk = &assets.meshes[mesh as usize];
+                    let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
+                    emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (opacity, recede));
+                }
             }
         }
         // Circulation: true-scale storey cabs/rings translate with their slab (no vertical stretch),
