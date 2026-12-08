@@ -138,6 +138,8 @@ export const navState = {
   nudgeY: 0,
   /** One-shot progress distance restored by `undoEndNav()` and consumed by `StationCanvas`. */
   restoreProgressM: null as number | null,
+  /** `navSessionId` already started + scrubbed in Rust by `undoEndNav()` so `StationCanvas` skips duplicate `navStart`/`scrubPosition`. */
+  restoredNavSessionId: null as number | null,
 };
 
 /** Subscribe to live guidance progress updates (~4 Hz during walking, immediate on scrub/jump). */

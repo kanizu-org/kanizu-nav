@@ -431,9 +431,9 @@ export function NavBanner() {
           })
         : null;
     // Dedicated polite live region: omits `countdown_m` so screen readers never chatter on distance ticks.
-    // Suppressed while active voice TTS is enabled or an explicit cue announcement is active to prevent double-speaking.
+    // Active when voicePref === 'off'; when voice is enabled, CueDispatcher routes speech or ARIA cue announcements.
     const liveAnnouncement =
-      voicePref === 'off' && !cueAnnouncement
+      voicePref === 'off'
         ? [banner.primary.text, wrongStopAnnouncement, promptAnnouncement].filter(Boolean).join(' · ')
         : '';
 
@@ -446,7 +446,7 @@ export function NavBanner() {
           aria-atomic="true"
           data-testid="nav-cue-announcer-assertive"
         >
-          {cueAnnouncement?.priority === 'assertive' ? cueAnnouncement.text : ''}
+          {voicePref !== 'off' && cueAnnouncement?.priority === 'assertive' ? cueAnnouncement.text : ''}
         </div>
         <div
           className="sr-only"
@@ -455,7 +455,11 @@ export function NavBanner() {
           aria-atomic="true"
           data-testid="nav-cue-announcer-polite"
         >
-          {cueAnnouncement?.priority === 'polite' ? cueAnnouncement.text : liveAnnouncement}
+          {voicePref === 'off'
+            ? liveAnnouncement
+            : cueAnnouncement?.priority === 'polite'
+              ? cueAnnouncement.text
+              : ''}
         </div>
         <div className="sn-banner__glyph" aria-hidden="true">
           <NavGlyphIcon glyph={banner.glyph} size={34} />

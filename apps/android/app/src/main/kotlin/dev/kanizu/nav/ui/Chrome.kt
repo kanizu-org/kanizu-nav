@@ -30,12 +30,14 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -1153,15 +1155,17 @@ fun LoadingPill(text: String, modifier: Modifier = Modifier) {
 fun ScreenReaderCueAnnouncer(cue: ScreenReaderCue?, modifier: Modifier = Modifier) {
     if (cue == null || cue.text.isBlank()) return
     val mode = if (cue.priority == AnnouncePriority.ASSERTIVE) LiveRegionMode.Assertive else LiveRegionMode.Polite
-    Box(
-        modifier
-            .size(1.dp)
-            .testTag("nav.cue.announcer")
-            .semantics {
-                liveRegion = mode
-                contentDescription = cue.text
-            },
-    )
+    key(cue.id) {
+        Box(
+            modifier
+                .size(1.dp)
+                .testTag("nav.cue.announcer")
+                .semantics {
+                    liveRegion = mode
+                    contentDescription = cue.text
+                },
+        )
+    }
 }
 
 /** A short-lived message pill, also read out by TalkBack, with an optional action chip (e.g. 5 s Undo). */
@@ -1198,21 +1202,26 @@ fun ToastPill(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            Text(
-                actionLabel.get(lang),
-                style = SnText.callout.copy(fontWeight = FontWeight.Bold),
-                color = SnColor.onAccent,
-                maxLines = 1,
+            Box(
                 modifier = Modifier
-                    .clip(CircleShape)
-                    .background(SnColor.onAccent.copy(alpha = 0.18f))
                     .clickable(role = Role.Button) {
                         onAction(action)
                         onDone(toast.id)
                     }
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .background(SnColor.onAccent.copy(alpha = 0.18f))
                     .padding(horizontal = SnSpace.s3, vertical = 6.dp)
                     .testTag("toast.action"),
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    actionLabel.get(lang),
+                    style = SnText.callout.copy(fontWeight = FontWeight.Bold),
+                    color = SnColor.onAccent,
+                    maxLines = 1,
+                )
+            }
         }
     } else {
         Text(

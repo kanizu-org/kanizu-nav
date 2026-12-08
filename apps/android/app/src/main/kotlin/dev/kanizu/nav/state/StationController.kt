@@ -245,6 +245,8 @@ sealed interface Phase {
         val headingUp: Boolean = true,
         /** Route origin captured at start so 5 s Undo can rebuild the trip cleanly. */
         val origin: RouteEndpoint = RouteEndpoint.CurrentLocation,
+        /** Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`. */
+        val resolvedOrigin: RouteEndpoint = origin,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -1676,6 +1678,7 @@ class StationController(
         })
         liveNav = started?.nav
 
+        val resolvedOrigin = resolveNavOrigin(phase.origin, s.here)
         _state.update {
             it.copy(
                 phase = Phase.Navigating(
@@ -1686,6 +1689,7 @@ class StationController(
                     nav = liveNav,
                     preferIndoor = phase.preferIndoor,
                     origin = phase.origin,
+                    resolvedOrigin = resolvedOrigin,
                 ),
             )
         }
@@ -2362,6 +2366,11 @@ class StationController(
             priorWalk
         }
         if (newGuidance != null) liveWalk = updatedWalk
+        val replanOrigin = if (newGuidance != null) {
+            resolveNavOrigin(RouteEndpoint.CurrentLocation, liveHere ?: state.value.here)
+        } else {
+            null
+        }
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
             val basePlan = newPlan ?: cur.plan
@@ -2374,6 +2383,7 @@ class StationController(
                     plan = updatedPlan,
                     walk = updatedWalk,
                     nav = nextNav ?: cur.nav,
+                    resolvedOrigin = replanOrigin ?: cur.resolvedOrigin,
                 ),
             )
         }
@@ -2448,26 +2458,76 @@ class StationController(
         syncResultSet()
     }
 
+    private fun resolveNavOrigin(origin: RouteEndpoint, here: Estimate?): RouteEndpoint {
+        if (origin !is RouteEndpoint.CurrentLocation) return origin
+        val levelId = here?.levelId
+        val xyz = here?.xyz
+        return if (levelId != null && xyz != null && xyz.size >= 2) {
+            RouteEndpoint.Picked(
+                PickedPoint(
+                    x = xyz[0],
+                    y = xyz[1],
+                    levelId = levelId,
+                    floorShortName = here.floorShortName,
+                ),
+            )
+        } else {
+            origin
+        }
+    }
+
     /** Restores the navigation session captured by the most recent mid-trip [endNav] (5 s Undo window). */
     fun undoEndNav() {
         val snap = endedNavSnapshot ?: return
         endedNavSnapshot = null
         resetGuidance()
         val s = state.value
-        val restoredPlan = plan(
-            origin = snap.phase.origin,
+        val replanOrigin = if (s.liveSensorsEnabled) {
+            RouteEndpoint.CurrentLocation
+        } else {
+            snap.phase.resolvedOrigin
+        }
+        val replanned = plan(
+            origin = replanOrigin,
             destination = snap.phase.destination,
             profile = snap.phase.profile,
             preferIndoor = snap.phase.preferIndoor,
             guidance = true,
-        )?.takeIf { it.isRoute && it.guidance != null } ?: snap.phase.plan
+        )
+        val restoredGuidance = replanned?.takeIf { it.isRoute }?.guidance
+        if (replanned == null || restoredGuidance == null) {
+            // Re-plan failed (e.g. an asset outage now blocks the route): abort Undo cleanly
+            // instead of entering Phase.Navigating without an active Rust route.
+            toast(if (replanned?.outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
+            return
+        }
+
+        clearSelection()
+        val restoredTotalM = restoredGuidance.totalM
+        val mustRebase = s.liveSensorsEnabled || restoredTotalM < snap.walk.totalM - 0.5
+        val restoredWalk = if (mustRebase) {
+            DemoWalk(
+                progressM = 0.0,
+                totalM = restoredTotalM,
+                playing = if (s.liveSensorsEnabled) false else snap.walk.playing,
+                speed = s.walkSpeed,
+            )
+        } else {
+            DemoWalk(
+                progressM = snap.walk.progressM.coerceIn(0.0, restoredTotalM),
+                totalM = restoredTotalM,
+                playing = snap.walk.playing,
+                speed = s.walkSpeed,
+            )
+        }
+        val restoredProgress = if (mustRebase) null else snap.progress
 
         followedLevel = null
         hudPublishAccumS = 0.0
         navTickAccumS = 0.0
-        liveWalk = snap.walk
+        liveWalk = restoredWalk
         liveHere = snap.here ?: s.here
-        liveProgress = snap.progress
+        liveProgress = restoredProgress
 
         val started = navCall("nav.start", buildJsonObject {
             put("mode", "live")
@@ -2478,20 +2538,21 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        liveNav = started?.nav ?: snap.nav
+        liveNav = started?.nav ?: if (mustRebase) null else snap.nav
 
         val restoredPhase = snap.phase.copy(
-            plan = restoredPlan,
-            walk = snap.walk,
-            progress = snap.progress,
+            plan = replanned,
+            walk = restoredWalk,
+            progress = restoredProgress,
             nav = liveNav,
+            resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
         )
         _state.update { it.copy(phase = restoredPhase, toast = null) }
         setMode(threeD = true)
         syncMarkers()
         syncResultSet()
-        scrub(snap.walk.progressM, forcePublish = true)
-        if (!snap.walk.playing && !s.liveSensorsEnabled && liveNav?.phase?.isArrived != true) {
+        scrub(restoredWalk.progressM, forcePublish = true)
+        if (!restoredWalk.playing && !s.liveSensorsEnabled && liveNav?.phase?.isArrived != true) {
             navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })?.nav?.let { paused ->
                 liveNav = paused
                 _state.update { st ->

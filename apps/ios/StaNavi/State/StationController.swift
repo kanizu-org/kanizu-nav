@@ -177,6 +177,8 @@ struct Navigation: Equatable {
     var headingUp = true
     /// Route origin captured at start so 5 s Undo can rebuild the trip cleanly.
     var origin: RouteEndpoint = .currentLocation
+    /// Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`.
+    var resolvedOrigin: RouteEndpoint = .currentLocation
 
     var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
@@ -1799,6 +1801,7 @@ final class StationController: SensorCollectorDelegate {
         ])
         liveNav = started?.nav
 
+        let resolvedOrigin = resolveNavOrigin(preview.origin, here: s.here)
         state.phase = .navigating(
             Navigation(
                 destination: preview.destination,
@@ -1807,7 +1810,8 @@ final class StationController: SensorCollectorDelegate {
                 walk: walk,
                 nav: liveNav,
                 preferIndoor: preview.preferIndoor,
-                origin: preview.origin
+                origin: preview.origin,
+                resolvedOrigin: resolvedOrigin
             )
         )
         dispatchCues(from: liveNav)
@@ -2457,6 +2461,7 @@ final class StationController: SensorCollectorDelegate {
             )
             liveWalk = updatedWalk
             cur.walk = updatedWalk
+            cur.resolvedOrigin = resolveNavOrigin(.currentLocation, here: liveHere ?? s.here)
         } else if let w = liveWalk {
             cur.walk = w
         }
@@ -2527,27 +2532,75 @@ final class StationController: SensorCollectorDelegate {
         syncResultSet()
     }
 
+    private func resolveNavOrigin(_ origin: RouteEndpoint, here: Estimate?) -> RouteEndpoint {
+        guard case .currentLocation = origin,
+              let here,
+              here.xyz.count >= 2,
+              let levelId = here.levelId else {
+            return origin
+        }
+        return .picked(
+            PickedPoint(
+                x: here.xyz[0],
+                y: here.xyz[1],
+                levelId: levelId,
+                floorShortName: here.floorShortName
+            )
+        )
+    }
+
     /// Restores the navigation session captured by the most recent mid-trip `endNav()` (5 s Undo window).
     func undoEndNav() {
         guard let snap = endedNavSnapshot else { return }
         endedNavSnapshot = nil
         resetGuidance()
         let s = state
+        let replanOrigin: RouteEndpoint = s.liveSensorsEnabled
+            ? .currentLocation
+            : snap.navigation.resolvedOrigin
         let replanned = plan(
-            from: snap.navigation.origin,
+            from: replanOrigin,
             to: snap.navigation.destination,
             profile: snap.navigation.profile,
             preferIndoor: snap.navigation.preferIndoor,
             guidance: true
         )
-        let restoredPlan = replanned.flatMap { ($0.isRoute && $0.guidance != nil) ? $0 : nil } ?? snap.navigation.plan
+        guard let restoredPlan = replanned,
+              restoredPlan.isRoute,
+              let restoredGuidance = restoredPlan.guidance else {
+            // Re-plan failed (e.g. an asset outage now blocks the route): abort Undo cleanly
+            // instead of entering `.navigating` without an active Rust route.
+            toast(replanned?.outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+            return
+        }
+
+        clearSelection()
+        let restoredTotalM = restoredGuidance.totalM
+        let mustRebase = s.liveSensorsEnabled || restoredTotalM < snap.walk.totalM - 0.5
+        let restoredWalk: DemoWalk
+        if mustRebase {
+            restoredWalk = DemoWalk(
+                progressM: 0,
+                totalM: restoredTotalM,
+                playing: s.liveSensorsEnabled ? false : snap.walk.playing,
+                speed: s.walkSpeed
+            )
+        } else {
+            restoredWalk = DemoWalk(
+                progressM: min(max(snap.walk.progressM, 0), restoredTotalM),
+                totalM: restoredTotalM,
+                playing: snap.walk.playing,
+                speed: s.walkSpeed
+            )
+        }
+        let restoredProgress: RouteProgress? = mustRebase ? nil : snap.progress
 
         followedLevel = nil
         hudPublishAccumS = 0
         navTickAccumS = 0
-        liveWalk = snap.walk
+        liveWalk = restoredWalk
         liveHere = snap.here ?? s.here
-        liveProgress = snap.progress
+        liveProgress = restoredProgress
 
         let started = navCall("nav.start", [
             "mode": "live",
@@ -2558,13 +2611,16 @@ final class StationController: SensorCollectorDelegate {
             "demo_speed": s.walkSpeed,
             "now_ms": timestamp(),
         ])
-        liveNav = started?.nav ?? snap.nav
+        liveNav = started?.nav ?? (mustRebase ? nil : snap.nav)
 
         var restored = snap.navigation
         restored.plan = restoredPlan
-        restored.walk = snap.walk
-        restored.progress = snap.progress
+        restored.walk = restoredWalk
+        restored.progress = restoredProgress
         restored.nav = liveNav
+        if mustRebase {
+            restored.resolvedOrigin = resolveNavOrigin(replanOrigin, here: liveHere)
+        }
 
         var nextState = state
         nextState.phase = .navigating(restored)
@@ -2574,8 +2630,8 @@ final class StationController: SensorCollectorDelegate {
         setMode(threeD: true)
         syncMarkers()
         syncResultSet()
-        scrub(to: snap.walk.progressM, forcePublish: true)
-        if !snap.walk.playing && !s.liveSensorsEnabled && liveNav?.phase.isArrived != true {
+        scrub(to: restoredWalk.progressM, forcePublish: true)
+        if !restoredWalk.playing && !s.liveSensorsEnabled && liveNav?.phase.isArrived != true {
             if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
                 liveNav = paused
                 if var curNav = state.phase.navigation {

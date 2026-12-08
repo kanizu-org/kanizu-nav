@@ -135,6 +135,7 @@ class FakeSession(
                 val toExit = body["to"]!!.jsonObject["poi_id"]?.jsonPrimitive?.content == "poi-exit"
                 val (distance, guidance) = if (fromAtOrigin && toExit) 0.0 to ZERO_LENGTH_GUIDANCE_JSON else 70.0 to (guidanceOverrideJson ?: GUIDANCE_JSON)
                 when {
+                    noRouteRefused -> """{"outcome":"no_route","fence":{"package_generation":1,"overlay_revision":1}}"""
                     profile == "step_free" && stepFreeRefused -> """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"""
                     else -> """{"outcome":"route","distance_m":$distance,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$guidance" else ""}}"""
                 }

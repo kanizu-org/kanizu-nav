@@ -107,9 +107,7 @@ fun StaNaviApp(vm: StationViewModel) {
         vm.refreshSensorPermissions()
         val locationOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val activityOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
-        controller?.onSensorPermissionResult(granted = locationOk && activityOk)
+        controller?.onSensorPermissionResult(granted = locationOk)
     }
     // A sidecar `.zip` of place content for the station on show (Storage Access Framework, no permission).
     val sidecarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -154,6 +152,14 @@ fun StaNaviApp(vm: StationViewModel) {
     DisposableEffect(hostView, keepAwake) {
         hostView.keepScreenOn = keepAwake
         onDispose { hostView.keepScreenOn = false }
+    }
+
+    LaunchedEffect(state.screenReaderCue?.id) {
+        val cue = state.screenReaderCue ?: return@LaunchedEffect
+        if (cue.text.isNotBlank()) {
+            @Suppress("DEPRECATION")
+            hostView.announceForAccessibility(cue.text)
+        }
     }
 
     LaunchedEffect(controller, nav?.walk?.playing == true, resumed) {
@@ -526,20 +532,18 @@ fun StaNaviApp(vm: StationViewModel) {
                     onPrepareHaptics = { controller?.setPrepareHaptics(it) },
                     onLiveSensorsEnabled = { enabled ->
                         if (enabled) {
-                            val needed = buildList {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    add(Manifest.permission.ACTIVITY_RECOGNITION)
-                                }
-                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
-                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                                ) {
+                            val locationOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                            if (!locationOk) {
+                                val needed = buildList {
                                     add(Manifest.permission.ACCESS_FINE_LOCATION)
                                     add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                        ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        add(Manifest.permission.ACTIVITY_RECOGNITION)
+                                    }
                                 }
-                            }
-                            if (needed.isNotEmpty()) {
                                 sensorPermissionLauncher.launch(needed.toTypedArray())
                             } else {
                                 controller?.setLiveSensorsEnabled(true)

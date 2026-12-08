@@ -573,29 +573,41 @@ export function StationCanvas() {
 
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     const initState = useApp.getState();
-    resetCueDispatcher();
-    const started = knzRuntime.navStart({
-      mode: 'live',
-      locale: initState.lang,
-      voice: resolveVoiceMode(initState.voicePref),
-      profile: initState.profile,
-      demoSpeed: initState.demoSpeed,
-      nowMs: nextNavNowMs(),
-    });
-    const scrubbed0 = knzRuntime.scrubPosition({ progress_m: startProgress });
-    let initialNav = scrubbed0?.nav ?? started?.nav ?? null;
-    if (!initState.playing && initialNav && initialNav.phase.kind !== 'arrived') {
-      const paused = knzRuntime.navPause(nextNavNowMs());
-      if (paused?.nav) initialNav = paused.nav;
+    const alreadyRestored = navState.restoredNavSessionId === navSessionId;
+    if (alreadyRestored) {
+      navState.restoredNavSessionId = null;
     }
-    if (initialNav) {
-      setRustNavState(initialNav);
-      if (initialNav.step_index !== initState.stepIndex) {
-        useApp.setState({ stepIndex: initialNav.step_index });
+    let estLevel0: string | null | undefined;
+    if (!alreadyRestored) {
+      resetCueDispatcher();
+      const started = knzRuntime.navStart({
+        mode: 'live',
+        locale: initState.lang,
+        voice: resolveVoiceMode(initState.voicePref),
+        profile: initState.profile,
+        demoSpeed: initState.demoSpeed,
+        nowMs: nextNavNowMs(),
+      });
+      const scrubbed0 = knzRuntime.scrubPosition({ progress_m: startProgress });
+      let initialNav = scrubbed0?.nav ?? started?.nav ?? null;
+      if (!initState.playing && initialNav && initialNav.phase.kind !== 'arrived') {
+        const paused = knzRuntime.navPause(nextNavNowMs());
+        if (paused?.nav) initialNav = paused.nav;
+      }
+      if (initialNav) {
+        setRustNavState(initialNav);
+        if (initialNav.step_index !== initState.stepIndex) {
+          useApp.setState({ stepIndex: initialNav.step_index });
+        }
+      }
+      estLevel0 = scrubbed0?.estimate?.level_id;
+    } else {
+      const existingNav = getRustNavState();
+      if (existingNav && existingNav.step_index !== initState.stepIndex) {
+        useApp.setState({ stepIndex: existingNav.step_index });
       }
     }
 
-    const estLevel0 = scrubbed0?.estimate?.level_id;
     const startLevel =
       (estLevel0 ? station.levelAlias[estLevel0] ?? estLevel0 : null) ??
       levelAtProgress(initRoute, startProgress, initState.viewMode, zOf);

@@ -29,7 +29,16 @@ class GuidanceHaptics(context: Context) {
         if (!enabled || fingerDown || hapticKind == null) return
         if (!vibrator.hasVibrator()) return
         val hasAmplitude = runCatching { vibrator.hasAmplitudeControl() }.getOrDefault(false)
-        val plan = planEffect(hapticKind, hasAmplitudeControl = hasAmplitude) ?: return
+        val predefinedSupported = if (hasAmplitude) {
+            predefinedEffectIdFor(hapticKind)?.let { isPredefinedEffectSupported(it) } ?: false
+        } else {
+            false
+        }
+        val plan = planEffect(
+            hapticKind = hapticKind,
+            hasAmplitudeControl = hasAmplitude,
+            predefinedSupported = predefinedSupported,
+        ) ?: return
         val effect = runCatching { buildEffect(plan) }.getOrElse {
             // If an OEM rejects a predefined effect, fall back to ERM-safe timing-only pulses (>= 50 ms).
             val fallback = ermFallbackTimings(hapticKind) ?: return
@@ -48,31 +57,53 @@ class GuidanceHaptics(context: Context) {
         }
     }
 
+    private fun isPredefinedEffectSupported(effectId: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return runCatching {
+                vibrator.areAllEffectsSupported(effectId) == Vibrator.VIBRATION_EFFECT_SUPPORT_YES
+            }.getOrDefault(false)
+        }
+        return true
+    }
+
     companion object {
         /** Minimum active pulse duration (ms) so budget ERM motors always spin up perceptibly. */
         const val MIN_ERM_PULSE_MS = 50L
 
-        internal fun planEffect(hapticKind: String, hasAmplitudeControl: Boolean): HapticPlan? = when (hapticKind) {
-            "tick" -> HapticPlan.Predefined(VibrationEffect.EFFECT_TICK)
-            "double" -> HapticPlan.Predefined(VibrationEffect.EFFECT_DOUBLE_CLICK)
-            "success" -> HapticPlan.Predefined(VibrationEffect.EFFECT_HEAVY_CLICK)
-            "warning" -> if (hasAmplitudeControl) {
-                HapticPlan.AmplitudeWaveform(
+        internal fun predefinedEffectIdFor(hapticKind: String): Int? = when (hapticKind) {
+            "tick" -> VibrationEffect.EFFECT_TICK
+            "double" -> VibrationEffect.EFFECT_DOUBLE_CLICK
+            "success" -> VibrationEffect.EFFECT_HEAVY_CLICK
+            else -> null
+        }
+
+        internal fun planEffect(
+            hapticKind: String,
+            hasAmplitudeControl: Boolean,
+            predefinedSupported: Boolean = hasAmplitudeControl,
+        ): HapticPlan? {
+            if (!hasAmplitudeControl) {
+                return ermFallbackTimings(hapticKind)?.let { HapticPlan.TimingWaveform(it) }
+            }
+            return when (hapticKind) {
+                "tick", "double", "success" -> {
+                    val effectId = predefinedEffectIdFor(hapticKind)!!
+                    if (predefinedSupported) {
+                        HapticPlan.Predefined(effectId)
+                    } else {
+                        HapticPlan.TimingWaveform(ermFallbackTimings(hapticKind)!!)
+                    }
+                }
+                "warning" -> HapticPlan.AmplitudeWaveform(
                     timings = longArrayOf(0, 100, 60, 100, 60, 100),
                     amplitudes = intArrayOf(0, 255, 0, 200, 0, 255),
                 )
-            } else {
-                HapticPlan.TimingWaveform(longArrayOf(0, 100, 70, 100, 70, 100))
-            }
-            "step_free_blocked" -> if (hasAmplitudeControl) {
-                HapticPlan.AmplitudeWaveform(
+                "step_free_blocked" -> HapticPlan.AmplitudeWaveform(
                     timings = longArrayOf(0, 150, 100, 150, 100, 200),
                     amplitudes = intArrayOf(0, 255, 0, 255, 0, 200),
                 )
-            } else {
-                HapticPlan.TimingWaveform(longArrayOf(0, 150, 100, 150, 100, 200))
+                else -> null
             }
-            else -> null
         }
 
         /** Timing-only fallback waveforms for budget ERM motors; every active pulse is >= [MIN_ERM_PULSE_MS]. */

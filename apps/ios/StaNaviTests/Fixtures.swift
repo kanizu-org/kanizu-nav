@@ -129,6 +129,9 @@ final class FakeSession: JSONCaller {
                 (fromObj?.double("x") == 0.0 && fromObj?.double("y") == 0.0)
             let toExit = (body?["to"] as? [String: Any])?["poi_id"] as? String == "poi-exit"
             let (distance, guidance) = (fromAtOrigin && toExit) ? (0.0, zeroLengthGuidanceJSON) : (70.0, guidanceOverrideJSON ?? guidanceJSON)
+            if noRouteRefused {
+                return #"{"outcome":"no_route","fence":{"package_generation":1,"overlay_revision":1}}"#
+            }
             if profile == "step_free" && stepFreeRefused {
                 return #"{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"#
             }

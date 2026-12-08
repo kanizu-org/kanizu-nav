@@ -1156,13 +1156,15 @@ struct ToastPill: View {
                             .padding(.horizontal, SnSpace.s3)
                             .padding(.vertical, 6)
                             .background(SnColor.onAccent.opacity(0.18), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("toast.action")
                 }
                 .padding(.leading, SnSpace.s4)
                 .padding(.trailing, SnSpace.s2)
-                .padding(.vertical, 6)
+                .padding(.vertical, 2)
                 .background(SnColor.ink.opacity(0.90), in: Capsule())
             } else {
                 Text(toast.text.get(lang))

@@ -1605,4 +1605,78 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(announcements[0].1, .polite)
         XCTAssertEqual(announcements[1].1, .assertive)
     }
+
+    func testUndoAfterShorterReplannedRouteRebasesProgressWithoutJumpOrEarlyArrival() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(50.0)
+        XCTAssertEqual(try XCTUnwrap(navigation).walk.progressM, 50.0, accuracy: 0.01)
+
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+
+        // Simulate session returning a shorter 35 m route on Undo (e.g. replanned from a closer origin).
+        session.guidanceOverrideJSON = """
+        {"cumulative_m":[0.0,35.0],
+         "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[35.0,0.0,0.0]}],
+         "steps":[
+          {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+          {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":35.0,"cumulative_m":35.0,"level_id":"level-1f"}],
+         "summary":{"distance_m":35.0,"duration_s":30.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":false}}
+        """
+
+        controller.undoEndNav()
+        let restored = try XCTUnwrap(navigation)
+        XCTAssertEqual(restored.walk.totalM, 35.0, accuracy: 0.01)
+        XCTAssertEqual(restored.walk.progressM, 0.0, accuracy: 0.01, "shorter replanned route must rebase progress to 0.0 instead of jumping to 50 m")
+        XCTAssertFalse(restored.arrived, "shorter replanned route must not falsely mark trip as arrived")
+    }
+
+    func testUndoAbortsCleanlyWhenReplanFailsAndStaysInBrowse() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        for _ in 0..<8 {
+            controller.tick(0.25)
+        }
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+
+        session.noRouteRefused = true
+        controller.undoEndNav()
+
+        XCTAssertEqual(controller.state.phase, .browse, "failed Undo re-plan must remain in browse instead of half-restoring navigation")
+        let toast = try XCTUnwrap(controller.state.toast)
+        XCTAssertEqual(toast.text, Str.noRouteGeneric)
+        XCTAssertNil(toast.action, "error toast must not keep Undo action")
+
+        // Subsequent Undo calls must be a no-op since snapshot was cleared.
+        session.noRouteRefused = false
+        controller.undoEndNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testUndoClearsPoiSelectionAndReplansFromResolvedOrigin() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(25.0)
+        XCTAssertEqual(controller.state.here?.xyz[1] ?? -1.0, 25.0, accuracy: 0.01)
+
+        controller.endNav()
+        controller.selectPoi(cafe.poiId)
+        if case .detail = controller.state.phase {
+            // expected
+        } else {
+            XCTFail("expected .detail after tapping POI during undo window")
+        }
+
+        let clearSelectionBefore = map.count("map.clear_selection")
+        controller.undoEndNav()
+
+        let restored = try XCTUnwrap(navigation)
+        XCTAssertGreaterThan(map.count("map.clear_selection"), clearSelectionBefore, "Undo must clear POI selection highlight on map")
+        let fromPayload = try XCTUnwrap(session.last("route.plan")?.object("from"))
+        XCTAssertEqual(fromPayload.double("x") ?? -1.0, 0.0, accuracy: 0.01, "Demo Walk Undo must re-plan from original resolved origin (0,0)")
+        XCTAssertEqual(fromPayload.double("y") ?? -1.0, 0.0, accuracy: 0.01, "Demo Walk Undo must re-plan from original resolved origin (0,0)")
+        XCTAssertEqual(restored.walk.progressM, 25.0, accuracy: 0.01)
+    }
 }

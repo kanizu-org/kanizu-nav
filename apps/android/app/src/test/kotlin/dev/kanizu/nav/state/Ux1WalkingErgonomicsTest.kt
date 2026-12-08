@@ -182,4 +182,120 @@ class Ux1WalkingErgonomicsTest {
         assertEquals("Turn left now", controller.state.value.screenReaderCue?.text)
         assertEquals(AnnouncePriority.ASSERTIVE, controller.state.value.screenReaderCue?.priority)
     }
+
+    @Test
+    fun undo_after_shorter_replanned_route_rebases_progress_without_jump_or_early_arrival() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(50.0)
+        val mid = controller.state.value.phase as Phase.Navigating
+        assertEquals(50.0, mid.walk.progressM, 1e-3)
+
+        controller.endNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+
+        // Simulate session returning a shorter 35 m route on Undo (e.g. replanned from a closer origin).
+        session.guidanceOverrideJson = """
+            {"cumulative_m":[0.0,35.0],
+             "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[35.0,0.0,0.0]}],
+             "steps":[
+              {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+              {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":35.0,"cumulative_m":35.0,"level_id":"level-1f"}],
+             "summary":{"distance_m":35.0,"duration_s":30.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":false}}
+        """.trimIndent()
+
+        controller.undoEndNav()
+        val restored = controller.state.value.phase as? Phase.Navigating
+        assertNotNull("Undo must restore Phase.Navigating when shorter route succeeds", restored)
+        assertEquals(35.0, restored!!.walk.totalM, 1e-3)
+        assertEquals("shorter replanned route must rebase progress to 0.0 instead of jumping to 50 m", 0.0, restored.walk.progressM, 1e-3)
+        assertFalse("shorter replanned route must not falsely mark trip as arrived", restored.arrived)
+    }
+
+    @Test
+    fun undo_aborts_cleanly_when_replan_fails_and_stays_in_browse() {
+        controller.directions(cafe)
+        controller.startNav()
+        repeat(8) { controller.tick(0.25) }
+        controller.endNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+
+        session.noRouteRefused = true
+        controller.undoEndNav()
+
+        assertEquals("failed Undo re-plan must remain in Browse instead of half-restoring Navigating", Phase.Browse, controller.state.value.phase)
+        val toast = controller.state.value.toast
+        assertNotNull("failed Undo must show an error toast", toast)
+        assertEquals(Str.noRouteGeneric, toast!!.text)
+        assertNull("error toast must not keep Undo action", toast.action)
+
+        // Subsequent Undo calls must be a no-op since snapshot was cleared.
+        session.noRouteRefused = false
+        controller.undoEndNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+    }
+
+    @Test
+    fun undo_clears_poi_selection_and_replans_from_resolved_origin() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(25.0)
+        // Travellers' `here` is now mid-route at (0, 25).
+        assertEquals(25.0, controller.state.value.here?.xyz?.get(1) ?: -1.0, 1e-3)
+
+        controller.endNav()
+        // User taps a POI during the 5 s Undo window.
+        controller.selectPoi(cafe.poiId)
+        assertTrue(controller.state.value.phase is Phase.Detail)
+
+        val clearSelectionBefore = map.count("map.clear_selection")
+        controller.undoEndNav()
+
+        val restored = controller.state.value.phase as? Phase.Navigating
+        assertNotNull("Undo must restore Navigating even after tapping a POI", restored)
+        assertTrue("Undo must clear POI selection highlight on map", map.count("map.clear_selection") > clearSelectionBefore)
+        val planFrom = session.last("route.plan")?.get("from")?.toString().orEmpty()
+        assertTrue("Demo Walk Undo must re-plan from original resolved origin (0,0), got $planFrom", planFrom.contains("\"x\":0.0") && planFrom.contains("\"y\":0.0"))
+        assertEquals(25.0, restored!!.walk.progressM, 1e-3)
+    }
+
+    @Test
+    fun screen_reader_consecutive_identical_cues_emit_distinct_monotonic_ids() {
+        screenReaderOn = true
+        controller.setVoicePref(VoicePreference.AUTO)
+        session.navStateOverrideJson = """
+            {"seq":1,"fence":{"package_generation":1,"overlay_revision":0},"mode":"live",
+             "phase":{"kind":"guiding","maneuver":1,"stage":"act"},"confidence":"high",
+             "banner":{"glyph":"turn_left","countdown_m":5,"approximate":false,"primary":{"text":"Turn left","lang":"en"},"tone":"route","anchors":[]},
+             "hud":{"remaining_m":50.0,"remaining_s":40.0,"progress":0.2,"floor_changes_left":0,"strip":[],"strip_at":0.2},
+             "cues":[
+               {"cue_seq":1,"kind":"act","haptic":"double","voice_level":"alerts","spoken":{"text":"Turn left now","lang":"en"},"timestamp_ms":1000}
+             ],
+             "step_index":1,"step_count":4,"progress_m":10.0,"locale":"en","voice":"full"}
+        """.trimIndent()
+        controller.directions(cafe)
+        controller.startNav()
+        val firstCue = controller.state.value.screenReaderCue
+        assertNotNull(firstCue)
+        assertEquals("Turn left now", firstCue!!.text)
+
+        // Second consecutive cue with the exact same text at a later maneuver (> 15 m away to bypass spatial dedup).
+        session.navStateOverrideJson = """
+            {"seq":2,"fence":{"package_generation":1,"overlay_revision":0},"mode":"live",
+             "phase":{"kind":"guiding","maneuver":2,"stage":"act"},"confidence":"high",
+             "banner":{"glyph":"turn_left","countdown_m":5,"approximate":false,"primary":{"text":"Turn left","lang":"en"},"tone":"route","anchors":[]},
+             "hud":{"remaining_m":20.0,"remaining_s":15.0,"progress":0.7,"floor_changes_left":0,"strip":[],"strip_at":0.7},
+             "cues":[
+               {"cue_seq":2,"kind":"act","haptic":"double","voice_level":"alerts","spoken":{"text":"Turn left now","lang":"en"},"timestamp_ms":5000}
+             ],
+             "step_index":2,"step_count":4,"progress_m":45.0,"locale":"en","voice":"full"}
+        """.trimIndent()
+        controller.scrubDemoProgress(45.0)
+        val secondCue = controller.state.value.screenReaderCue
+        assertNotNull(secondCue)
+        assertEquals("Turn left now", secondCue!!.text)
+        assertTrue("consecutive identical cues must get distinct monotonic ids (${firstCue.id} -> ${secondCue.id})", secondCue.id > firstCue.id)
+        assertEquals("zero TTS calls when screen reader active", 0, spoken.size)
+        assertEquals("both identical cues must invoke onAnnounce", 2, announced.size)
+    }
 }

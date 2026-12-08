@@ -12,7 +12,7 @@ import type { QuickPickItem, RustNavResponse, RustPositionEstimate, RustRouteFlo
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
-import { cancelPendingOffRoute, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
+import { cancelPendingOffRoute, clearCueAnnouncement, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 import { OnboardingController } from './onboarding.ts';
 import {
   MySpotStore,
@@ -767,7 +767,10 @@ export const useApp = create<AppState>((set, get) => ({
   setVoicePref: (v) => {
     persist('voicePref', v);
     set({ voicePref: v });
-    if (v === 'off') cancelSpeech();
+    if (v === 'off') {
+      cancelSpeech();
+      clearCueAnnouncement();
+    }
     if (get().mode === 'nav' && knzRuntime.hasSession()) {
       const res = knzRuntime.navSetOptions({ voice: resolveVoiceMode(v), nowMs: nextNavNowMs() });
       if (res?.nav) setRustNavState(res.nav);
@@ -1312,6 +1315,7 @@ export const useApp = create<AppState>((set, get) => ({
     resetCueDispatcher();
     initVoicePref(() => get().voicePref);
     navState.restoreProgressM = null;
+    navState.restoredNavSessionId = null;
     const s = get();
     set({
       mode: 'nav',
@@ -1346,6 +1350,7 @@ export const useApp = create<AppState>((set, get) => ({
     }
     cancelPendingOffRoute();
     resetCueDispatcher();
+    navState.restoredNavSessionId = null;
     const s = get();
     const wasNavigating = s.mode === 'nav';
     const snapshot: EndedNavSnapshot | null = wasNavigating
@@ -1420,6 +1425,7 @@ export const useApp = create<AppState>((set, get) => ({
     navState.easeTarget = null;
     navState.progress = snap.progressM;
     navState.restoreProgressM = snap.progressM;
+    const nextNavSessionId = s.navSessionId + 1;
     if (snap.activeNavRoute) {
       navState.route = snap.activeNavRoute.route;
       navState.total = snap.activeNavRoute.route.cumulative[snap.activeNavRoute.route.cumulative.length - 1] ?? 0;
@@ -1435,9 +1441,16 @@ export const useApp = create<AppState>((set, get) => ({
         demoSpeed: s.demoSpeed,
         nowMs: nextNavNowMs(),
       });
-      const scrubbed = snap.progressM > 0 ? knzRuntime.scrubPosition({ progress_m: snap.progressM }) : null;
-      const latestNav = scrubbed?.nav ?? started?.nav ?? null;
+      const scrubbed = knzRuntime.scrubPosition({ progress_m: snap.progressM });
+      let latestNav = scrubbed?.nav ?? started?.nav ?? null;
+      if (!snap.playing && latestNav && latestNav.phase.kind !== 'arrived') {
+        const paused = knzRuntime.navPause(nextNavNowMs());
+        if (paused?.nav) latestNav = paused.nav;
+      }
       if (latestNav) setRustNavState(latestNav);
+      navState.restoredNavSessionId = nextNavSessionId;
+    } else {
+      navState.restoredNavSessionId = null;
     }
     set({
       routeFrom: snap.routeFrom,
@@ -1463,13 +1476,14 @@ export const useApp = create<AppState>((set, get) => ({
       preRouteViewMode: snap.preRouteViewMode,
       routeViewModeOverridden: snap.routeViewModeOverridden,
       hereNodeId: snap.hereNodeId,
-      navSessionId: s.navSessionId + 1,
+      navSessionId: nextNavSessionId,
     });
     emitNavProgress();
   },
   finishArrivalNav: (opts) => {
     cancelPendingOffRoute();
     resetCueDispatcher();
+    navState.restoredNavSessionId = null;
     const s = get();
     const rustNav = getRustNavState();
     const destPoi =

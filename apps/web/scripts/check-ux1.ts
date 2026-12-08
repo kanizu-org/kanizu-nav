@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { createWakeLockController, type WakeLockDocumentLike, type WakeLockNavigatorLike, type WakeLockSentinelLike } from '../src/lib/useWakeLock.ts';
-import { navState, setRustNavState } from '../src/state/nav.ts';
+import { getCueAnnouncement, navState, publishCueAnnouncement, setRustNavState } from '../src/state/nav.ts';
 import { ROUTE_ENDED_UNDO_DURATION_MS, useApp } from '../src/state/store.ts';
 import { STR } from '../src/i18n/strings.ts';
 
@@ -78,9 +78,16 @@ import { STR } from '../src/i18n/strings.ts';
 
   // Ending again then starting a new route discards the undo snapshot.
   useApp.getState().endNav();
+  assert.equal(navState.restoredNavSessionId, null, 'endNav clears restoredNavSessionId');
   assert.ok(useApp.getState().endedNavSnapshot != null);
   useApp.getState().planRoute('poi-other');
   assert.equal(useApp.getState().endedNavSnapshot, null, 'planning a new route clears endedNavSnapshot');
+
+  // Turning voice preference OFF clears any stale cue announcement so polite banner announcements stay active.
+  publishCueAnnouncement('Turn left now', 'en', 'assertive');
+  assert.equal(getCueAnnouncement()?.text, 'Turn left now');
+  useApp.getState().setVoicePref('off');
+  assert.equal(getCueAnnouncement(), null, 'setVoicePref("off") must clear stale cueAnnouncement');
 }
 
 // 3. Screen Wake Lock controller lifecycle (acquire, release, visibility re-acquire, unsupported fallback)
