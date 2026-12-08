@@ -78,6 +78,8 @@ class LiveSensorCollector(
     private val eventClock = EventTimestampMapper()
     private val stepCoordinator = StepSourceCoordinator()
     private val zaruTracker = ZaruBiasTracker()
+    private val elevatorImpulseDetector = ElevatorImpulseDetector()
+    private var pendingElevatorImpulseMs: Long? = null
     private val rotationMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
 
@@ -116,6 +118,8 @@ class LiveSensorCollector(
         eventClock.anchor()
         stepCoordinator.reset()
         zaruTracker.reset()
+        elevatorImpulseDetector.reset()
+        pendingElevatorImpulseMs = null
         pendingImuChunks.clear()
 
         registerStepDetectorIfPermitted()
@@ -207,6 +211,8 @@ class LiveSensorCollector(
         eventClock.reset()
         stepCoordinator.reset()
         zaruTracker.reset()
+        elevatorImpulseDetector.reset()
+        pendingElevatorImpulseMs = null
         rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         hasRotationVectorAccuracy = false
@@ -346,6 +352,9 @@ class LiveSensorCollector(
                         stepCoordinator.onLinearAccelSample(ts, vertMps2)?.let { detected ->
                             emitStep(detected.timestampMs, detected.stepLengthM)
                         }
+                        if (elevatorImpulseDetector.update(ts, vertMps2)) {
+                            pendingElevatorImpulseMs = ts
+                        }
                     }
                 }
             }
@@ -376,6 +385,7 @@ class LiveSensorCollector(
     private fun emitStep(timestampMs: Long, stepLengthM: Double) {
         lastStepTsMs = timestampMs
         zaruTracker.noteStep(timestampMs)
+        elevatorImpulseDetector.noteStep(timestampMs)
         val rv = rotationVector
         val headingDeg = if (rv != null) computeClockwiseDeg(rv) else 0.0
         val headingAccDeg = if (rv != null) headingAccuracyDeg(rv, effectiveCompassStatus()) else 180.0
@@ -517,12 +527,27 @@ class LiveSensorCollector(
             )
         }
 
-        if (stepsBatch == null && baroBatch == null && radioBatch == null) return
+        val hasBatch = stepsBatch != null || baroBatch != null || radioBatch != null
+        val wallNowMs = System.currentTimeMillis()
+        val nowMs = maxOf(lastLinAccelTsMs ?: wallNowMs, wallNowMs)
+        val pendingMs = pendingElevatorImpulseMs
+        val elevatorImpulse = if (pendingMs != null && ElevatorImpulseDetector.isPendingExpired(pendingMs, nowMs)) {
+            pendingElevatorImpulseMs = null
+            false
+        } else if (pendingMs != null && hasBatch) {
+            pendingElevatorImpulseMs = null
+            true
+        } else {
+            false
+        }
+
+        if (!hasBatch) return
 
         val payload = buildJsonObject {
             if (stepsBatch != null) put("steps", stepsBatch)
             if (baroBatch != null) put("baro", baroBatch)
             if (radioBatch != null) put("radio", radioBatch)
+            if (elevatorImpulse) put("elevator_impulse", true)
         }
         pendingSteps.clear()
         pendingBaro.clear()
@@ -1083,5 +1108,108 @@ class ZaruBiasTracker {
         const val MAX_SAMPLE_GAP_MS = 250L
         const val MAX_BIAS_RAD_S = 0.02
         const val EMA_ALPHA = 0.02
+    }
+}
+
+/**
+ * Detects sustained smooth vertical acceleration pulses from elevator start/stop
+ * (`|filtered| in [0.30, 2.50] m/s²` sustained for `>= 400 ms` with no walking steps
+ * in the last `1 000 ms`, firing once per pulse with a `1 500 ms` cooldown).
+ */
+class ElevatorImpulseDetector {
+    var filteredMps2: Double = 0.0
+        private set
+
+    private var lastTimestampMs: Long? = null
+    private var sustainedSinceMs: Long? = null
+    private var sustainedSign: Int = 0
+    private var lastStepMs: Long? = null
+    private var lastTriggerMs: Long? = null
+
+    fun reset() {
+        filteredMps2 = 0.0
+        lastTimestampMs = null
+        sustainedSinceMs = null
+        sustainedSign = 0
+        lastStepMs = null
+        lastTriggerMs = null
+    }
+
+    fun noteStep(timestampMs: Long) {
+        val prev = lastStepMs
+        lastStepMs = if (prev == null) timestampMs else maxOf(prev, timestampMs)
+        sustainedSinceMs = null
+        sustainedSign = 0
+    }
+
+    fun update(timestampMs: Long, verticalLinAccelMps2: Double): Boolean {
+        if (!verticalLinAccelMps2.isFinite()) {
+            sustainedSinceMs = null
+            sustainedSign = 0
+            return false
+        }
+        val prev = lastTimestampMs
+        if (prev == null) {
+            lastTimestampMs = timestampMs
+            filteredMps2 = 0.0
+            return false
+        }
+        val dtMs = timestampMs - prev
+        if (dtMs <= 0L) return false
+        if (dtMs > MAX_SAMPLE_GAP_MS) {
+            lastTimestampMs = timestampMs
+            filteredMps2 = 0.0
+            sustainedSinceMs = null
+            sustainedSign = 0
+            return false
+        }
+        lastTimestampMs = timestampMs
+
+        val alpha = dtMs.toDouble() / (FILTER_TAU_MS + dtMs.toDouble())
+        filteredMps2 += alpha * (verticalLinAccelMps2 - filteredMps2)
+
+        val lastStep = lastStepMs
+        val stepQuiet = lastStep == null || (timestampMs - lastStep) >= STEP_QUIET_WINDOW_MS
+        val lastTrigger = lastTriggerMs
+        val inCooldown = lastTrigger != null && (timestampMs - lastTrigger) < COOLDOWN_MS
+        val mag = abs(filteredMps2)
+        val sign = if (filteredMps2 >= 0.0) 1 else -1
+
+        if (stepQuiet && !inCooldown && mag >= MIN_ACCEL_MPS2 && mag <= MAX_ACCEL_MPS2) {
+            if (sustainedSign == sign) {
+                val since = sustainedSinceMs
+                if (since != null) {
+                    if (timestampMs - since >= MIN_SUSTAINED_MS) {
+                        lastTriggerMs = timestampMs
+                        sustainedSinceMs = null
+                        sustainedSign = 0
+                        return true
+                    }
+                } else {
+                    sustainedSinceMs = timestampMs
+                }
+            } else {
+                sustainedSign = sign
+                sustainedSinceMs = timestampMs
+            }
+        } else {
+            sustainedSinceMs = null
+            sustainedSign = 0
+        }
+        return false
+    }
+
+    companion object {
+        const val FILTER_TAU_MS = 250.0
+        const val MIN_ACCEL_MPS2 = 0.30
+        const val MAX_ACCEL_MPS2 = 2.50
+        const val MIN_SUSTAINED_MS = 400L
+        const val STEP_QUIET_WINDOW_MS = 1_000L
+        const val COOLDOWN_MS = 1_500L
+        const val MAX_SAMPLE_GAP_MS = 250L
+        const val PENDING_TTL_MS = 5_000L
+
+        fun isPendingExpired(pendingMs: Long, nowMs: Long): Boolean =
+            (nowMs - pendingMs) > PENDING_TTL_MS
     }
 }

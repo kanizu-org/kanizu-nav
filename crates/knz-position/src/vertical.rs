@@ -257,10 +257,28 @@ impl VerticalClassifier {
         }
     }
 
-    /// Least-squares vertical velocity `vz` (`m/s`) over the trailing `2 s` of `ring`.
+    /// Least-squares vertical velocity `vz` (`m/s`) over an adaptive trailing
+    /// window (`clamp(3 * recent_dt_ms, 2 s, 6 s)`) of `ring` so sparse
+    /// `~1.3 s` + jitter barometers retain accurate slope estimates.
     #[inline(never)]
     pub fn estimate_vz(&self, now_ms: i64) -> f32 {
-        let cutoff = now_ms.saturating_sub(2_000);
+        let mut dts = [0i64; 5];
+        let mut dt_n = 0usize;
+        if self.ring_len >= 2 {
+            let mut t_new = self.ring[self.ring_head.wrapping_sub(1) & RING_MASK].0;
+            for k in 1..self.ring_len.min(6) {
+                let t_old = self.ring[self.ring_head.wrapping_sub(1 + k) & RING_MASK].0;
+                let dt = t_new.saturating_sub(t_old);
+                if dt > 0 {
+                    dts[dt_n] = dt;
+                    dt_n += 1;
+                }
+                t_new = t_old;
+            }
+        }
+        let recent_dt_ms = if dt_n == 0 { 200 } else { crate::baro::median_i64(&mut dts[..dt_n]) };
+        let window_ms = recent_dt_ms.saturating_mul(3).clamp(2_000, 6_000);
+        let cutoff = now_ms.saturating_sub(window_ms);
         let (mut n, mut t_min, mut t_max) = (0u32, i64::MAX, i64::MIN);
         let (mut st, mut sz, mut stt, mut stz) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for k in 0..self.ring_len {
@@ -689,5 +707,28 @@ mod tests {
             }
         }
         assert!(saw_reset, "subsequent elevator leg must reset progress below 1.0");
+    }
+
+    #[test]
+    fn estimate_vz_stays_accurate_on_sparse_jittery_cadence_with_2_2s_gap() {
+        let mut vc = VerticalClassifier::default();
+        // Simulated 1.3 s + jitter iOS CMAltimeter cadence during a 1.2 m/s climb,
+        // including a 2.2 s callback jitter gap that used to zero out the 2.0 s window.
+        let timestamps = [0i64, 1_300, 2_550, 3_900, 6_100, 7_450];
+        let true_vz = 1.2f32;
+        for &t in &timestamps {
+            let z = true_vz * (t as f32 * 1e-3);
+            vc.push_fast_z(t, z);
+            if t >= 1_300 {
+                let est = vc.estimate_vz(t);
+                assert!((est - true_vz).abs() < 0.05, "t={t}: expected vz≈{true_vz}, got {est}");
+            }
+        }
+        // Single sample or span < 500 ms still returns 0.0.
+        let mut short = VerticalClassifier::default();
+        short.push_fast_z(1_000, 0.0);
+        assert_eq!(short.estimate_vz(1_000), 0.0);
+        short.push_fast_z(1_400, 0.5);
+        assert_eq!(short.estimate_vz(1_400), 0.0);
     }
 }

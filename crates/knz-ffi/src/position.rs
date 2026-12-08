@@ -103,6 +103,8 @@ struct SensorsCall {
     steps: Vec<PdrStep>,
     #[serde(default)]
     radio: Vec<RadioObservation>,
+    #[serde(default)]
+    elevator_impulse: bool,
 }
 
 /// `{estimate}`, plus `route_progress` (as `track.update` returns it) when
@@ -140,7 +142,7 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.confirm_floor` | `{level_id, via_edge_id?, timestamp_ms, pressure_hpa?}` | `{estimate}` (1-tap arrival floor confirmation) |
 /// | `position.confirm_zone` | `{zone?: "inside"\|"outside", paid?: bool, zone_id?, timestamp_ms}` | `{estimate}` (1-tap fare-zone confirmation) |
 /// | `position.scrub` | `{step_index \| progress_m, timestamp_ms}` | `{estimate}` along the active guidance |
-/// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?, yaw_rel_deg?, pose_changed?, heading_true?}], radio?: [observation]}` | `{estimate}` after the batch |
+/// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?, yaw_rel_deg?, pose_changed?, heading_true?}], radio?: [observation], elevator_impulse?: bool}` | `{estimate}` after the batch |
 /// | `position.ble.beacons` / `position.ble.scan` | `[beacon]` / `{timestamp_ms, readings}` | `{beacons}` / `{estimate}` |
 /// | `position.rtt.access_points` / `position.rtt.scan` | `[ap]` / `{timestamp_ms, ranges}` | `{access_points}` / `{estimate}` |
 /// | `position.estimate` | — | `{estimate, stats}` |
@@ -273,6 +275,11 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
                 while j > 0 && inputs[j].0 < inputs[j - 1].0 {
                     inputs.swap(j, j - 1);
                     j -= 1;
+                }
+            }
+            if call.elevator_impulse {
+                if let Some(ts) = inputs.last().map(|(ts, _)| *ts).or_else(|| engine.estimate().map(|e| e.timestamp_ms)) {
+                    engine.note_elevator_impulse(ts);
                 }
             }
             let mut last: Option<PositionEstimate> = None;
@@ -738,11 +745,13 @@ mod tests {
         assert_eq!(indoor["estimate"]["radio"]["source"], "apple_indoor");
         assert_eq!(indoor["estimate"]["radio"]["verdict"], "accepted");
 
-        // Steps carrying mag_field_ut round-trip cleanly (including out-of-band steel anomaly).
+        // Steps carrying mag_field_ut round-trip cleanly (including out-of-band steel anomaly),
+        // and optional elevator_impulse corroboration flag is accepted cleanly.
         let after = call(
             &mut session,
             "position.sensors",
             json!({
+                "elevator_impulse": true,
                 "steps": [
                     { "timestamp_ms": 1_500, "step_length_m": 0.7, "heading_deg": 90.0, "yaw_rel_deg": 0.0, "mag_field_ut": 48.0 },
                     { "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 240.0, "yaw_rel_deg": 0.0, "mag_field_ut": 110.0 }

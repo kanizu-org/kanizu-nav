@@ -66,7 +66,7 @@ const MAX_RADIO_ACCURACY_M: f32 = 100_000.0;
 /// A pressure this old says nothing about the storey of a fix made now.
 const CALIBRATION_MAX_AGE_MS: i64 = 2_000;
 /// Barometer readings older than this stop vetoing floor switches and radio floors (`F-6`).
-const BARO_STALE_MS: i64 = 3_000;
+const BARO_STALE_MS: i64 = 6_000;
 /// Minimum dwell after a floor commit before a second switch can commit at normal threshold (`F-1`).
 const FLOOR_DWELL_MS: i64 = 8_000;
 /// Barometer silence longer than this triggers a 30 s wider-sigma re-acquire window.
@@ -362,6 +362,7 @@ pub struct PositionEngine {
     last_baro_hmm_ms: Option<i64>,
     last_fast_baro_hmm_ms: Option<i64>,
     baro_reacquire_until_ms: Option<i64>,
+    last_elevator_impulse_ms: Option<i64>,
     last_drift_ms: Option<i64>,
     locked: Option<GroupIdx>,
     last_commit_ms: Option<i64>,
@@ -441,6 +442,7 @@ impl PositionEngine {
             last_baro_hmm_ms: None,
             last_fast_baro_hmm_ms: None,
             baro_reacquire_until_ms: None,
+            last_elevator_impulse_ms: None,
             last_drift_ms: None,
             locked: None,
             last_commit_ms: None,
@@ -607,6 +609,59 @@ impl PositionEngine {
         self.vertical.pressure_events()
     }
 
+    /// Records an IMU-detected smooth sustained vertical acceleration impulse
+    /// (elevator start/stop) to corroborate sparse barometer transitions.
+    pub fn note_elevator_impulse(&mut self, timestamp_ms: i64) {
+        self.last_elevator_impulse_ms = Some(self.last_elevator_impulse_ms.map_or(timestamp_ms, |prev| prev.max(timestamp_ms)));
+    }
+
+    fn has_recent_elevator_impulse(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        self.last_elevator_impulse_ms.is_some_and(|t| t <= now_ms.saturating_add(5_000) && now_ms.saturating_sub(t) <= max_age_ms)
+    }
+
+    #[inline(never)]
+    fn group_elevation_estimated(&self, group: GroupIdx) -> bool {
+        let levels = self.pkg.levels();
+        for &l in &levels.groups()[group as usize].members {
+            if levels.get(l).elevation_is_estimated() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn storey_pair_estimated(&self, g_a: GroupIdx, g_b: GroupIdx) -> bool {
+        self.group_elevation_estimated(g_a) || self.group_elevation_estimated(g_b)
+    }
+
+    #[inline(never)]
+    fn landing_tol(&self, g_a: GroupIdx, g_b: GroupIdx, base: f32) -> f32 {
+        if self.storey_pair_estimated(g_a, g_b) {
+            2.2_f32.min(0.48 * self.topo.min_storey_gap_m).max(base)
+        } else {
+            base
+        }
+    }
+
+    /// Layer 4 hard platform lock: true when the leading HMM hypothesis sits on
+    /// a flat `NodeKind::Platform` edge on `self.locked` with no open vertical
+    /// connector within portal reach (`CONNECTOR_CORROBORATE_RADIUS_M`).
+    #[inline(never)]
+    fn on_isolated_platform(&self) -> bool {
+        let (Some(locked), Some(top)) = (self.locked, self.hmm.hypotheses().first()) else { return false };
+        if top.in_cab || self.topo.motion(top.edge) != Motion::Flat {
+            return false;
+        }
+        let graph = self.pkg.graph();
+        let e = graph.edge(top.edge);
+        let near = if top.t < 0.5 { e.from } else { e.to };
+        if self.topo.node_group[near as usize] != locked || graph.node_kind(near) != NodeKind::Platform {
+            return false;
+        }
+        let info = self.beam_vertical_info(None, 0.0);
+        info.near_elevator.is_none() && info.near_escalator.is_none() && info.near_stairs.is_none()
+    }
+
     /// Forgets the position, the floor lock, the barometer reference and the
     /// input clock (a new timeline may start from any timestamp). Sequence
     /// numbers keep counting up.
@@ -637,6 +692,7 @@ impl PositionEngine {
         self.last_baro_hmm_ms = None;
         self.last_fast_baro_hmm_ms = None;
         self.baro_reacquire_until_ms = None;
+        self.last_elevator_impulse_ms = None;
         self.locked = None;
         self.last_commit_ms = None;
         self.switch_candidate = None;
@@ -821,6 +877,7 @@ impl PositionEngine {
         self.baro_ref_provisional_since_ms = None;
         self.baro_ref_provisional_walked_m = 0.0;
         self.in_cab_plateau_since_ms = None;
+        self.last_elevator_impulse_ms = None;
         self.calibrate_baro(timestamp_ms, z, pressure_hpa, true);
         self.emit(mask, timestamp_ms, tier, None)
     }
@@ -1193,9 +1250,23 @@ impl PositionEngine {
     #[inline(never)]
     fn corroborate_vertical_landing(&self, z_target: f32) -> bool {
         let Some(top) = self.hmm.hypotheses().first() else { return false };
-        let c = ctx(&self.pkg, &self.topo, &self.gate);
-        let start_z = c.pos(top.edge, top.t)[2];
-        if (z_target - start_z).abs() < 1.5 {
+        let Some(s) = self.summary(None) else { return false };
+        // If a credible settled or leading beam mode has already traversed a
+        // real vertical connector onto a different storey matching `z_target`
+        // (e.g. walking up an escalator or riding an elevator while quarantined),
+        // topology has already corroborated the landing.
+        if let Some(locked) = self.locked {
+            let groups = self.pkg.levels().groups();
+            if (z_target - groups[locked as usize].z_m as f32).abs() >= 1.5 {
+                let cands = [s.group, s.best_settled.map_or(locked, |b| b.0), s.alt_settled.filter(|a| a.1 >= 0.05).map_or(locked, |a| a.0)];
+                for g in cands {
+                    if g != locked && (groups[g as usize].z_m as f32 - z_target).abs() <= self.landing_tol(locked, g, 0.9) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (z_target - s.xyz[2]).abs() < 1.5 {
             return false;
         }
         let graph = self.pkg.graph();
@@ -1203,13 +1274,16 @@ impl PositionEngine {
         let n_nodes = self.nearby_nodes_8m(top.edge, top.t, &mut nodes);
         for &(node, _) in &nodes[..n_nodes] {
             let zn = graph.node_xyz(node)[2];
+            let g_node = self.topo.node_group[node as usize];
             for &(edge, other) in self.topo.incident(node) {
                 let conn = graph.edge(edge).connector;
                 if !matches!(conn, Some(ConnectorKind::Elevator | ConnectorKind::Escalator)) || !self.gate.can_enter(graph, edge, node) {
                     continue;
                 }
+                let g_other = self.topo.node_group[other as usize];
+                let tol = self.landing_tol(g_node, g_other, 0.9);
                 let zo = graph.node_xyz(other)[2];
-                if (zo - zn) * (z_target - zn) > 0.0 && (zo - z_target).abs() <= 0.9 {
+                if (zo - zn) * (z_target - zn) > 0.0 && (zo - z_target).abs() <= tol {
                     return true;
                 }
                 if conn == Some(ConnectorKind::Elevator) && self.match_elevator_stop(other, 0, z_target, 0.9).is_some() {
@@ -1341,6 +1415,7 @@ impl PositionEngine {
     #[inline(never)]
     fn match_elevator_stop(&self, start_node: NodeIdx, default_edge_id: u32, z_now: f32, tol_m: f32) -> Option<StopMatch> {
         let graph = self.pkg.graph();
+        let g_ref = self.locked.unwrap_or_else(|| self.topo.node_group[start_node as usize]);
         let mut stack = [(0 as NodeIdx, 0u32); 12];
         let mut len = 1usize;
         stack[0] = (start_node, default_edge_id);
@@ -1351,16 +1426,18 @@ impl PositionEngine {
             idx += 1;
             let zu = graph.node_xyz(u)[2];
             let err = (zu - z_now).abs();
+            let g_u = self.topo.node_group[u as usize];
+            let eff_tol = self.landing_tol(g_ref, g_u, tol_m);
             let elev_deg = self
                 .topo
                 .incident(u)
                 .iter()
                 .filter(|&&(edge, _)| graph.edge(edge).connector == Some(ConnectorKind::Elevator) && !self.gate.is_blocked(edge))
                 .count();
-            if err <= tol_m && best.is_none_or(|(be, _)| err < be) {
+            if err <= eff_tol && best.is_none_or(|(be, _)| err < be) {
                 best = Some((
                     err,
-                    StopMatch { group: self.topo.node_group[u as usize], level: graph.node_level(u), z_m: zu, is_terminal: elev_deg <= 1, edge_id: eid },
+                    StopMatch { group: g_u, level: graph.node_level(u), z_m: zu, is_terminal: elev_deg <= 1, edge_id: eid },
                 ));
             }
             for &(edge, v) in self.topo.incident(u) {
@@ -1452,12 +1529,17 @@ impl PositionEngine {
         if out.quarantined && !self.hmm.is_empty() {
             if let Some(peek) = self.baro.quarantine_peek(sample.timestamp_ms) {
                 baro_violent = peek.violent;
+                let sparse_baro = self.baro.median_dt_ms() >= 800;
+                let sparse_ok = !sparse_baro
+                    || self.has_recent_elevator_impulse(sample.timestamp_ms, 15_000)
+                    || peek.age_ms >= 6_000;
                 if !self.baro_ref_provisional
                     && !peek.violent
                     && peek.monotonic
                     && peek.delta_hpa.abs() >= self.config.baro.min_transition_hpa
                     && peek.age_ms >= 2_000
                     && peek.plateau_ms >= 1_000
+                    && sparse_ok
                 {
                     if let Some((p_ref, z_ref)) = self.baro_ref {
                         let z_plat = z_ref + height_above_m(peek.plateau_hpa, p_ref);
@@ -1511,7 +1593,8 @@ impl PositionEngine {
                 // Climb edges need actual steps (`F-1`, `F-9`): a standing traveller
                 // (`steps_since_altitude == 0`) cannot climb stairs on an HVAC offset.
                 let climb_budget_m = if self.steps_since_altitude == 0 { 0.0 } else { 0.6 * self.steps_since_altitude as f32 + 0.3 };
-                self.hmm.altitude_with_climb_budget(ctx(&self.pkg, &self.topo, &self.gate), z, baro_sigma, true, climb_budget_m);
+                let allow_branch = !self.on_isolated_platform();
+                self.hmm.altitude_with_climb_budget(ctx(&self.pkg, &self.topo, &self.gate), z, baro_sigma, allow_branch, climb_budget_m);
                 self.track_connector_edge();
                 self.hmm_version = self.hmm_version.wrapping_add(1);
                 self.steps_since_altitude = 0;
@@ -1800,13 +1883,26 @@ impl PositionEngine {
         let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
         let baro_agrees = match baro_z {
             Some(z) => {
-                let locked_z = self.pkg.levels().get(self.pkg.levels().groups()[locked as usize].canonical_level).z_m as f32;
+                let locked_z = self.pkg.levels().groups()[locked as usize].z_m as f32;
                 let gap = (locked_z - cand_z).abs().max(1.0);
-                let tolerance = (0.35 * gap).clamp(1.2, 2.5);
+                let base = (0.35 * gap).clamp(1.2, 2.5);
+                let tolerance = if self.storey_pair_estimated(locked, cand_group) {
+                    2.5_f32.min(0.48 * gap.min(self.topo.min_storey_gap_m)).max(base)
+                } else {
+                    base
+                };
                 !quarantined && (z - cand_z).abs() <= tolerance
             }
             None => true,
         };
+        // Layer 4 hard platform lock: suppress uncorroborated floor switches while
+        // on an isolated platform, but never let a single lingering platform peak
+        // block a commit once settled barometer agrees with `cand_group`.
+        if !self.baro_ref_provisional && self.on_isolated_platform() && !(baro_z.is_some() && baro_agrees) {
+            self.switch_candidate = None;
+            self.suggested_group = None;
+            return;
+        }
         // Without a barometer, PDR-only stair climbs surface `suggested_group`
         // and only auto-commit after post-landing turn disambiguation (or radio).
         if baro_z.is_none() && !from_radio && !self.post_climb_turned {
@@ -1885,7 +1981,7 @@ impl PositionEngine {
         self.last_commit_ms = Some(now_ms);
         self.switch_candidate = None;
         self.divergence = None;
-        let z = self.pkg.levels().get(self.pkg.levels().groups()[group as usize].canonical_level).z_m as f32;
+        let z = self.pkg.levels().groups()[group as usize].z_m as f32;
         self.vertical.on_floor_committed(now_ms, group, z);
     }
 
@@ -1923,8 +2019,21 @@ impl PositionEngine {
                 let cfg = &self.config;
                 let (sigma, penalty, connectors) = (cfg.divergence_sigma_m, cfg.divergence_penalty, cfg.divergence_max_connectors);
                 let walked_recently = self.last_step_ms.is_some_and(|t| timestamp_ms.saturating_sub(t) <= 15_000);
-                let landing_gate = (0.25 * self.topo.min_storey_gap_m).clamp(0.8, 1.5);
+                let est_radius = 2.2_f32.min(0.48 * self.topo.min_storey_gap_m);
+                let mut target_estimated = false;
+                for l in self.pkg.levels().all() {
+                    if l.elevation_is_estimated() && (l.z_m as f32 - z_baro).abs() <= est_radius {
+                        target_estimated = true;
+                        break;
+                    }
+                }
+                let base_gate = (0.25 * self.topo.min_storey_gap_m).clamp(0.8, 1.5);
                 for (group, xyz) in origins.into_iter().flatten() {
+                    let landing_gate = if self.group_elevation_estimated(group) || target_estimated {
+                        2.2_f32.min(0.45 * self.topo.min_storey_gap_m).max(base_gate)
+                    } else {
+                        base_gate
+                    };
                     if self.hmm.reseed_vertical_filtered(c, group, [xyz[0], xyz[1]], z_baro, sigma, penalty, connectors, walked_recently, landing_gate) > 0 {
                         reseeded = true;
                         break;
@@ -2061,10 +2170,21 @@ impl PositionEngine {
         let floor_contradicted = if self.baro_ref_provisional {
             false
         } else {
-            match (obs_group, self.locked, self.baro_height(obs.timestamp_ms)) {
-                (Some(g), Some(locked), Some(z)) if g != locked => {
+            match (obs_group, self.locked) {
+                (Some(g), Some(locked)) if g != locked => {
                     let here_z = here.settled_z.unwrap_or(here.xyz[2]);
-                    here.group == locked && (z - here_z).abs() < 1.5
+                    match self.baro_height(obs.timestamp_ms) {
+                        Some(z) => {
+                            let baro_on_locked = here.group == locked && (z - here_z).abs() < 1.5;
+                            let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
+                            let baro_contradicts_locked = !quarantined && (z - here_z).abs() >= 1.5;
+                            baro_on_locked || (!baro_contradicts_locked && self.on_isolated_platform())
+                        }
+                        None => {
+                            let d_xy = (xy[0] - here.xyz[0]).hypot(xy[1] - here.xyz[1]);
+                            d_xy <= 15.0 && self.on_isolated_platform()
+                        }
+                    }
                 }
                 _ => false,
             }
@@ -2093,9 +2213,17 @@ impl PositionEngine {
                 // Across a wall or a gate line: 8 fixes over 6 s, or a second
                 // non-GNSS source with its own streak at the same spot.
                 let sustained = count >= BARRIER_RELOCALIZE_FIXES && obs.timestamp_ms.saturating_sub(since_ms) >= BARRIER_RELOCALIZE_MS;
-                let corroborated = self.streaks.iter().enumerate().any(|(i, s)| {
-                    i != src_idx && i != RadioSource::GnssOutdoor.index() && s.is_some_and(|s| s.count >= 2 && (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < agree)
-                });
+                let mut corroborated = false;
+                for (i, s) in self.streaks.iter().enumerate() {
+                    if i != src_idx && i != RadioSource::GnssOutdoor.index() {
+                        if let Some(s) = s {
+                            if s.count >= 2 && (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < agree {
+                                corroborated = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if sustained || corroborated {
                     RadioVerdict::Relocalized
                 } else {

@@ -212,6 +212,122 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         }
     }
 
+    /// Detects sustained smooth vertical acceleration pulses from elevator start/stop
+    /// (`|filtered| in [0.30, 2.50] m/s²` sustained for `>= 400 ms` with no walking steps
+    /// in the last `1 000 ms`, firing once per pulse with a `1 500 ms` cooldown).
+    struct ElevatorImpulseDetector {
+        static let filterTauMs: Double = 250.0
+        static let minAccelMps2: Double = 0.30
+        static let maxAccelMps2: Double = 2.50
+        static let minSustainedMs: Int64 = 400
+        static let stepQuietWindowMs: Int64 = 1_000
+        static let cooldownMs: Int64 = 1_500
+        static let maxSampleGapMs: Int64 = 250
+        static let pendingTtlMs: Int64 = 5_000
+
+        static func consumePending(pendingMs: inout Int64?, nowMs: Int64, hasBatch: Bool) -> Bool {
+            guard let impulseMs = pendingMs else { return false }
+            if (nowMs - impulseMs) > Self.pendingTtlMs {
+                pendingMs = nil
+                return false
+            }
+            if hasBatch {
+                pendingMs = nil
+                return true
+            }
+            return false
+        }
+
+        private(set) var filteredMps2: Double = 0.0
+        private var lastTimestampMs: Int64?
+        private var sustainedSinceMs: Int64?
+        private var sustainedSign: Int = 0
+        private var lastStepMs: Int64?
+        private var lastTriggerMs: Int64?
+
+        mutating func reset() {
+            filteredMps2 = 0.0
+            lastTimestampMs = nil
+            sustainedSinceMs = nil
+            sustainedSign = 0
+            lastStepMs = nil
+            lastTriggerMs = nil
+        }
+
+        mutating func noteStep(atMs timestampMs: Int64) {
+            if let prev = lastStepMs {
+                lastStepMs = max(prev, timestampMs)
+            } else {
+                lastStepMs = timestampMs
+            }
+            sustainedSinceMs = nil
+            sustainedSign = 0
+        }
+
+        mutating func update(timestampMs: Int64, verticalLinAccelMps2: Double) -> Bool {
+            guard verticalLinAccelMps2.isFinite else {
+                sustainedSinceMs = nil
+                sustainedSign = 0
+                return false
+            }
+            guard let prev = lastTimestampMs else {
+                lastTimestampMs = timestampMs
+                filteredMps2 = 0.0
+                return false
+            }
+            let dtMs = timestampMs - prev
+            guard dtMs > 0 else { return false }
+            if dtMs > Self.maxSampleGapMs {
+                lastTimestampMs = timestampMs
+                filteredMps2 = 0.0
+                sustainedSinceMs = nil
+                sustainedSign = 0
+                return false
+            }
+            lastTimestampMs = timestampMs
+
+            let alpha = Double(dtMs) / (Self.filterTauMs + Double(dtMs))
+            filteredMps2 += alpha * (verticalLinAccelMps2 - filteredMps2)
+
+            let stepQuiet: Bool
+            if let lastStep = lastStepMs {
+                stepQuiet = (timestampMs - lastStep) >= Self.stepQuietWindowMs
+            } else {
+                stepQuiet = true
+            }
+            let inCooldown: Bool
+            if let lastTrigger = lastTriggerMs {
+                inCooldown = (timestampMs - lastTrigger) < Self.cooldownMs
+            } else {
+                inCooldown = false
+            }
+
+            let mag = abs(filteredMps2)
+            let sign = filteredMps2 >= 0.0 ? 1 : -1
+            if stepQuiet && !inCooldown && mag >= Self.minAccelMps2 && mag <= Self.maxAccelMps2 {
+                if sustainedSign == sign {
+                    if let since = sustainedSinceMs {
+                        if (timestampMs - since) >= Self.minSustainedMs {
+                            lastTriggerMs = timestampMs
+                            sustainedSinceMs = nil
+                            sustainedSign = 0
+                            return true
+                        }
+                    } else {
+                        sustainedSinceMs = timestampMs
+                    }
+                } else {
+                    sustainedSign = sign
+                    sustainedSinceMs = timestampMs
+                }
+            } else {
+                sustainedSinceMs = nil
+                sustainedSign = 0
+            }
+            return false
+        }
+    }
+
     static let maxImuChunksPerFlush = 64
 
     private let pedometer = CMPedometer()
@@ -227,6 +343,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private var latestMotionSnapshot: MotionSnapshot?
     private var motionRing = MotionRingBuffer()
     private var zaruTracker = ZaruBiasTracker()
+    private var elevatorImpulseDetector = ElevatorImpulseDetector()
+    private var pendingElevatorImpulseMs: Int64?
     private var pendingImuChunks: [[Double]] = []
     private var lastImuTimestampS: TimeInterval?
     private var recordImuChunks = false
@@ -269,6 +387,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         latestMotionSnapshot = nil
         motionRing.removeAll()
         zaruTracker.reset()
+        elevatorImpulseDetector.reset()
+        pendingElevatorImpulseMs = nil
         pendingImuChunks.removeAll(keepingCapacity: true)
         lastImuTimestampS = nil
         recordImuChunks = (traceSink != nil)
@@ -305,6 +425,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         latestMotionSnapshot = nil
         motionRing.removeAll()
         zaruTracker.reset()
+        elevatorImpulseDetector.reset()
+        pendingElevatorImpulseMs = nil
         pendingImuChunks.removeAll()
         lastImuTimestampS = nil
         recordImuChunks = false
@@ -593,6 +715,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 self.motionLock.lock()
                 if let lastTs = stepTimestamps.last {
                     self.zaruTracker.noteStep(atMs: lastTs)
+                    self.elevatorImpulseDetector.noteStep(atMs: lastTs)
                 }
                 let fallbackSample: MotionRingSample?
                 if let snap = self.latestMotionSnapshot {
@@ -687,6 +810,9 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         let epochMs = Self.bootTimeToEpochMs(ts)
 
         motionLock.lock()
+        if elevatorImpulseDetector.update(timestampMs: epochMs, verticalLinAccelMps2: linAz * 9.80665) {
+            pendingElevatorImpulseMs = epochMs
+        }
         let driftRad = zaruTracker.update(
             timestampMs: epochMs,
             gx: rx,
@@ -869,11 +995,20 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         latestBaroKpa = nil
         latestRelAltitudeM = nil
 
+        let hasBatch = !steps.isEmpty || !baro.isEmpty || !radio.isEmpty
+        let wallNowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+
         motionLock.lock()
         let motionSnap = latestMotionSnapshot
         let zaruDriftRad = zaruTracker.cumulativeDriftRad
         let imuChunks = pendingImuChunks
         pendingImuChunks.removeAll(keepingCapacity: true)
+        let nowMs = max(motionSnap?.timestampMs ?? wallNowMs, wallNowMs)
+        let elevatorImpulse = ElevatorImpulseDetector.consumePending(
+            pendingMs: &pendingElevatorImpulseMs,
+            nowMs: nowMs,
+            hasBatch: hasBatch
+        )
         motionLock.unlock()
 
         if let sink = traceSink {
@@ -936,12 +1071,13 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
             )
         }
 
-        guard !steps.isEmpty || !baro.isEmpty || !radio.isEmpty else { return }
+        guard hasBatch else { return }
 
         var payload: [String: Any] = [:]
         if !steps.isEmpty { payload["steps"] = steps }
         if !baro.isEmpty { payload["baro"] = baro }
         if !radio.isEmpty { payload["radio"] = radio }
+        if elevatorImpulse { payload["elevator_impulse"] = true }
 
         delegate?.sensorCollector(self, didFlush: payload)
     }
