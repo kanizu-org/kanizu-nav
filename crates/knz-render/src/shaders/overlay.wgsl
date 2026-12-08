@@ -31,6 +31,10 @@ struct Globals {
     pip_cut_plane: vec4<f32>,
     // xyz = cutback plane origin in world space, w = section-cut edge highlight width.
     pip_cut_origin: vec4<f32>,
+    // xy = outdoor haze centre (cx, cz), zw = station indoor half-extents (inner_hx, inner_hz).
+    haze_box: vec4<f32>,
+    // xy = outdoor ground half-extents, z = inner fade ratio, w = LOD1 building rise factor.
+    haze_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;

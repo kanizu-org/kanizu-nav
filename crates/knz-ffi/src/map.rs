@@ -982,6 +982,8 @@ impl Map {
         assets.circulation = 0..0;
         assets.context_meshes = 0..0;
         assets.ground_meshes = 0..0;
+        assets.building_meshes = 0..0;
+        assets.outdoor_bounds = knz_scene::math::Aabb::EMPTY;
         assets.prop_catalog = None;
         assets.props = Default::default();
         for f in &mut assets.floors {
@@ -1272,7 +1274,8 @@ impl Map {
         let circulation_pending =
             manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
         let props_pending = manifest.entries.prop_instances.is_some();
-        let context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some();
+        let context_pending =
+            manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || self.package.context_plan_path().is_some();
         let stepper =
             WasmLoadStepper { shell_pending, stage1_plans, stage2_floors, circulation_pending, props_pending, context_pending, resident_floors: Vec::new() };
         self.load_stage = if stepper.shell_pending || !stepper.stage1_plans.is_empty() {
@@ -2814,7 +2817,7 @@ fn run_native_progressive_worker(
     let mut circulation_pending =
         manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
     let mut props_pending = manifest.entries.prop_instances.is_some();
-    let mut context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some();
+    let mut context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || package.context_plan_path().is_some();
 
     loop {
         let active = priority.active_floor.load(Ordering::Relaxed);

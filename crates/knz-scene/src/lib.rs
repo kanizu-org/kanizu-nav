@@ -42,6 +42,7 @@
 
 pub mod assets;
 pub mod blend;
+pub mod buildings;
 pub mod camera;
 pub mod circulation;
 pub mod connector_views;
