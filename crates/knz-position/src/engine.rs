@@ -1879,26 +1879,30 @@ impl PositionEngine {
             self.suggested_group = None;
             return;
         }
-        if self.on_isolated_platform() {
-            self.switch_candidate = None;
-            self.suggested_group = None;
-            return;
-        }
         let baro_z = self.baro_height(now_ms);
         let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
         let baro_agrees = match baro_z {
             Some(z) => {
                 let locked_z = self.pkg.levels().groups()[locked as usize].z_m as f32;
                 let gap = (locked_z - cand_z).abs().max(1.0);
+                let base = (0.35 * gap).clamp(1.2, 2.5);
                 let tolerance = if self.storey_pair_estimated(locked, cand_group) {
-                    (0.48 * gap).clamp(1.5, 2.5)
+                    2.5_f32.min(0.48 * gap.min(self.topo.min_storey_gap_m)).max(base)
                 } else {
-                    (0.35 * gap).clamp(1.2, 2.5)
+                    base
                 };
                 !quarantined && (z - cand_z).abs() <= tolerance
             }
             None => true,
         };
+        // Layer 4 hard platform lock: suppress uncorroborated floor switches while
+        // on an isolated platform, but never let a single lingering platform peak
+        // block a commit once settled barometer agrees with `cand_group`.
+        if !self.baro_ref_provisional && self.on_isolated_platform() && !(baro_z.is_some() && baro_agrees) {
+            self.switch_candidate = None;
+            self.suggested_group = None;
+            return;
+        }
         // Without a barometer, PDR-only stair climbs surface `suggested_group`
         // and only auto-commit after post-landing turn disambiguation (or radio).
         if baro_z.is_none() && !from_radio && !self.post_climb_turned {
@@ -2004,7 +2008,7 @@ impl PositionEngine {
         let mut reseeded = false;
         if timestamp_ms.saturating_sub(since) >= self.config.divergence_ms {
             divergence.diverged = true;
-            if !divergence.reseeded && !self.on_isolated_platform() {
+            if !divergence.reseeded {
                 // The traveller boarded on the locked storey: seed from its
                 // connectors nearest its states, or nearest the beam when
                 // the beam has fled it entirely (back up the flight it came
@@ -2015,18 +2019,20 @@ impl PositionEngine {
                 let cfg = &self.config;
                 let (sigma, penalty, connectors) = (cfg.divergence_sigma_m, cfg.divergence_penalty, cfg.divergence_max_connectors);
                 let walked_recently = self.last_step_ms.is_some_and(|t| timestamp_ms.saturating_sub(t) <= 15_000);
+                let est_radius = 2.2_f32.min(0.48 * self.topo.min_storey_gap_m);
                 let mut target_estimated = false;
                 for l in self.pkg.levels().all() {
-                    if l.elevation_is_estimated() && (l.z_m as f32 - z_baro).abs() <= 2.5 {
+                    if l.elevation_is_estimated() && (l.z_m as f32 - z_baro).abs() <= est_radius {
                         target_estimated = true;
                         break;
                     }
                 }
+                let base_gate = (0.25 * self.topo.min_storey_gap_m).clamp(0.8, 1.5);
                 for (group, xyz) in origins.into_iter().flatten() {
                     let landing_gate = if self.group_elevation_estimated(group) || target_estimated {
-                        (0.45 * self.topo.min_storey_gap_m).clamp(1.2, 2.2)
+                        2.2_f32.min(0.45 * self.topo.min_storey_gap_m).max(base_gate)
                     } else {
-                        (0.25 * self.topo.min_storey_gap_m).clamp(0.8, 1.5)
+                        base_gate
                     };
                     if self.hmm.reseed_vertical_filtered(c, group, [xyz[0], xyz[1]], z_baro, sigma, penalty, connectors, walked_recently, landing_gate) > 0 {
                         reseeded = true;
@@ -2166,11 +2172,19 @@ impl PositionEngine {
         } else {
             match (obs_group, self.locked) {
                 (Some(g), Some(locked)) if g != locked => {
-                    let baro_veto = self.baro_height(obs.timestamp_ms).is_some_and(|z| {
-                        let here_z = here.settled_z.unwrap_or(here.xyz[2]);
-                        here.group == locked && (z - here_z).abs() < 1.5
-                    });
-                    baro_veto || self.on_isolated_platform()
+                    let here_z = here.settled_z.unwrap_or(here.xyz[2]);
+                    match self.baro_height(obs.timestamp_ms) {
+                        Some(z) => {
+                            let baro_on_locked = here.group == locked && (z - here_z).abs() < 1.5;
+                            let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
+                            let baro_contradicts_locked = !quarantined && (z - here_z).abs() >= 1.5;
+                            baro_on_locked || (!baro_contradicts_locked && self.on_isolated_platform())
+                        }
+                        None => {
+                            let d_xy = (xy[0] - here.xyz[0]).hypot(xy[1] - here.xyz[1]);
+                            d_xy <= 15.0 && self.on_isolated_platform()
+                        }
+                    }
                 }
                 _ => false,
             }

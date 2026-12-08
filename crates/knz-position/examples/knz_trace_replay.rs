@@ -623,31 +623,34 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
                 // (`[dt_ms, ax_g, ay_g, az_g, gx, gy, gz, lin_az_g]`) BEFORE feeding baro samples.
                 if let Some(chunks) = rec.raw.get("imu_chunks").and_then(Value::as_array) {
                     meta.imu_chunks_seen += chunks.len();
-                    let total_dt_ms: f64 = chunks
-                        .iter()
-                        .filter_map(|c| c.as_array().and_then(|a| a.first()).and_then(Value::as_f64))
-                        .filter(|d| d.is_finite() && *d >= 0.0)
-                        .sum();
-                    let batch_end_ts = inputs.last().map(|(ts, _, _)| *ts).unwrap_or_else(|| effective_ts(rec, tl.last_engine_ts));
-                    let mut chunk_ts = last_imu_ts_ms
-                        .filter(|&prev| batch_end_ts.saturating_sub(prev) <= 2_000 && prev <= batch_end_ts)
-                        .unwrap_or_else(|| batch_end_ts.saturating_sub(total_dt_ms.round() as i64));
-                    for chunk in chunks {
-                        let Some(arr) = chunk.as_array() else { continue };
-                        let dt_ms = arr.first().and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(20.0);
-                        let step_dt = dt_ms.round() as i64;
-                        if step_dt > 0 {
-                            chunk_ts = chunk_ts.saturating_add(step_dt);
-                        } else if last_imu_ts_ms.is_some() {
-                            chunk_ts = chunk_ts.saturating_add(20);
-                        }
-                        if let Some(lin_az_g) = arr.get(7).and_then(Value::as_f64).filter(|v| v.is_finite()) {
-                            if impulse_detector.update(chunk_ts, lin_az_g * GRAVITY_MPS2) {
-                                engine.note_elevator_impulse(chunk_ts);
+                    if !chunks.is_empty() {
+                        let total_dt_ms: f64 = chunks
+                            .iter()
+                            .filter_map(|c| c.as_array().and_then(|a| a.first()).and_then(Value::as_f64))
+                            .filter(|d| d.is_finite() && *d >= 0.0)
+                            .sum();
+                        let rec_ts = effective_ts(rec, tl.last_engine_ts);
+                        let batch_end_ts = inputs.last().map_or(rec_ts, |(ts, _, _)| rec_ts.max(*ts));
+                        let mut chunk_ts = last_imu_ts_ms
+                            .filter(|&prev| batch_end_ts.saturating_sub(prev) <= 2_000 && prev <= batch_end_ts)
+                            .unwrap_or_else(|| batch_end_ts.saturating_sub(total_dt_ms.round() as i64));
+                        for chunk in chunks {
+                            let Some(arr) = chunk.as_array() else { continue };
+                            let dt_ms = arr.first().and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(20.0);
+                            let step_dt = dt_ms.round() as i64;
+                            if step_dt > 0 {
+                                chunk_ts = chunk_ts.saturating_add(step_dt);
+                            } else if last_imu_ts_ms.is_some() {
+                                chunk_ts = chunk_ts.saturating_add(20);
+                            }
+                            if let Some(lin_az_g) = arr.get(7).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                                if impulse_detector.update(chunk_ts, lin_az_g * GRAVITY_MPS2) {
+                                    engine.note_elevator_impulse(chunk_ts);
+                                }
                             }
                         }
+                        last_imu_ts_ms = Some(chunk_ts);
                     }
-                    last_imu_ts_ms = Some(chunk_ts);
                 }
                 for (_, _, input) in inputs {
                     let est = match input {

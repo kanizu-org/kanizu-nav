@@ -406,8 +406,15 @@ impl BarometerFilter {
         let cfg = self.config;
         // Single-interval aliased jump detector for sparse (~1.3 s) iOS CMAltimeter
         // callbacks where a piston pulse can alias below `max_vertical_rate_hpa_s`.
+        // Bounded tightly to single-callback iOS cadence (0.8–1.6 s) and >= 0.45 hPa
+        // so high-speed 2.5 m/s elevators (~0.39 hPa at 1.3 s) and 1.5 m/s elevators
+        // across 2.1 s jitter gaps (~0.38 hPa) are never falsely flagged violent.
         let aliased_jump = match (gap_reset, prev_ms, prev_raw_hpa) {
-            (false, Some(pt), Some(pp)) => timestamp_ms.saturating_sub(pt) >= 800 && (hpa - pp).abs() > 0.35,
+            (false, Some(pt), Some(pp)) => {
+                let dt_ms = timestamp_ms.saturating_sub(pt);
+                let jump_cap = (cfg.max_vertical_rate_hpa_s * 1.35).max(0.45);
+                (800..=1_600).contains(&dt_ms) && (hpa - pp).abs() > jump_cap
+            }
             _ => false,
         };
         // Moving faster than a person can change height, since the previous
@@ -773,15 +780,45 @@ mod tests {
             f.push(k * 1_300, 1_010.0);
         }
         assert_eq!(f.median_dt_ms(), 1_300);
-        // Single-callback +0.38 hPa aliased jump over 1.3 s (~0.29 hPa/s < 0.30 rate cap, > 0.35 jump cap).
-        let out = f.push(5 * 1_300, 1_010.38);
+        // Single-callback +0.50 hPa aliased piston pulse over 1.3 s (> 0.45 hPa cap) flags violent.
+        let out = f.push(5 * 1_300, 1_010.50);
         assert!(out.quarantined);
         let peek = f.quarantine_peek(5 * 1_300).expect("active quarantine");
-        assert!(peek.violent, "aliased 1.3 s single-interval jump > 0.35 hPa must be flagged violent: {peek:?}");
+        assert!(peek.violent, "aliased 1.3 s single-interval jump > 0.45 hPa must be flagged violent: {peek:?}");
         // Adaptive fast_window_ms (`2 * 1300 = 2600 ms`) still includes the calm samples before the jump,
         // so `fast_hpa` is smoothed across multiple samples rather than tracking a single noisy sample.
         let fast = f.fast_hpa(5 * 1_300).expect("fast_hpa available");
         assert!((fast - 1_010.0).abs() < 0.25, "fast_hpa should smooth across 2-3 samples at 1.3 s cadence: {fast}");
+    }
+
+    #[test]
+    fn fast_elevator_at_1_3s_and_jitter_gap_at_2_1s_stay_non_violent() {
+        // 1) Genuine 2.5 m/s high-speed elevator at 1.3 s iOS cadence (~0.388 hPa/interval <= 0.45 hPa).
+        let mut f_fast = BarometerFilter::new(BaroConfig::default());
+        for k in 0..5i64 {
+            f_fast.push(k * 1_300, 1_010.0);
+        }
+        let mut t = 4 * 1_300;
+        let mut z = 0.0f32;
+        for _ in 0..3 {
+            t += 1_300;
+            z += 2.5 * 1.3; // 3.25 m per 1.3 s interval (~0.388 hPa)
+            f_fast.push(t, pressure_at_height(1_010.0, z));
+        }
+        let peek_fast = f_fast.quarantine_peek(t).expect("2.5 m/s elevator enters quarantine");
+        assert!(!peek_fast.violent, "genuine 2.5 m/s elevator at 1.3 s cadence must stay non-violent: {peek_fast:?}");
+
+        // 2) Genuine 1.5 m/s elevator across a 2.1 s callback jitter gap (~0.376 hPa, dt=2100 ms > 1600 ms).
+        let mut f_jit = BarometerFilter::new(BaroConfig::default());
+        for k in 0..5i64 {
+            f_jit.push(k * 1_300, 1_010.0);
+        }
+        let t0 = 4 * 1_300;
+        let t1 = t0 + 2_100;
+        let p1 = pressure_at_height(1_010.0, 1.5 * 2.1); // 3.15 m (~0.376 hPa)
+        f_jit.push(t1, p1);
+        let peek_jit = f_jit.quarantine_peek(t1).expect("1.5 m/s elevator across 2.1 s gap enters quarantine");
+        assert!(!peek_jit.violent, "genuine 1.5 m/s elevator across 2.1 s jitter gap must stay non-violent: {peek_jit:?}");
     }
 
     #[test]

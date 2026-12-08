@@ -1012,7 +1012,9 @@ impl Hmm {
                 let forward = if up { z_to > z_from } else { z_to < z_from };
                 let far_z = if forward { z_to } else { z_from };
                 if (far_z - z_obs).abs() <= landing_gate_m {
-                    born[keep] = Hyp { t: if forward { 1.0 } else { 0.0 }, in_cab: false, ..born[i] };
+                    let t_end = if forward { 1.0 } else { 0.0 };
+                    let in_cab = ctx.is_intermediate_elevator_stop(born[i].edge, t_end);
+                    born[keep] = Hyp { t: t_end, in_cab, ..born[i] };
                     keep += 1;
                 }
             }

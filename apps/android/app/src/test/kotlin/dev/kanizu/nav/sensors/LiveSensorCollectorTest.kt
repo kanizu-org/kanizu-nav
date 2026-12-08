@@ -817,5 +817,9 @@ class LiveSensorCollectorTest {
             if (steppingDetector.update(ts, 0.7)) suppressed++
         }
         assertEquals("Recent walking steps within 1 000 ms must suppress impulse", 0, suppressed)
+
+        // 4) Pending impulse TTL expires after 5 000 ms.
+        assertFalse(ElevatorImpulseDetector.isPendingExpired(10_000L, 14_500L))
+        assertTrue(ElevatorImpulseDetector.isPendingExpired(10_000L, 15_500L))
     }
 }

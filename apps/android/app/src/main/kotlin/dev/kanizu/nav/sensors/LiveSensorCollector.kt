@@ -79,7 +79,7 @@ class LiveSensorCollector(
     private val stepCoordinator = StepSourceCoordinator()
     private val zaruTracker = ZaruBiasTracker()
     private val elevatorImpulseDetector = ElevatorImpulseDetector()
-    private var pendingElevatorImpulse = false
+    private var pendingElevatorImpulseMs: Long? = null
     private val rotationMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
 
@@ -119,7 +119,7 @@ class LiveSensorCollector(
         stepCoordinator.reset()
         zaruTracker.reset()
         elevatorImpulseDetector.reset()
-        pendingElevatorImpulse = false
+        pendingElevatorImpulseMs = null
         pendingImuChunks.clear()
 
         registerStepDetectorIfPermitted()
@@ -212,7 +212,7 @@ class LiveSensorCollector(
         stepCoordinator.reset()
         zaruTracker.reset()
         elevatorImpulseDetector.reset()
-        pendingElevatorImpulse = false
+        pendingElevatorImpulseMs = null
         rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
         hasRotationVectorAccuracy = false
@@ -353,7 +353,7 @@ class LiveSensorCollector(
                             emitStep(detected.timestampMs, detected.stepLengthM)
                         }
                         if (elevatorImpulseDetector.update(ts, vertMps2)) {
-                            pendingElevatorImpulse = true
+                            pendingElevatorImpulseMs = ts
                         }
                     }
                 }
@@ -527,10 +527,21 @@ class LiveSensorCollector(
             )
         }
 
-        if (stepsBatch == null && baroBatch == null && radioBatch == null) return
+        val hasBatch = stepsBatch != null || baroBatch != null || radioBatch != null
+        val wallNowMs = System.currentTimeMillis()
+        val nowMs = maxOf(lastLinAccelTsMs ?: wallNowMs, wallNowMs)
+        val pendingMs = pendingElevatorImpulseMs
+        val elevatorImpulse = if (pendingMs != null && ElevatorImpulseDetector.isPendingExpired(pendingMs, nowMs)) {
+            pendingElevatorImpulseMs = null
+            false
+        } else if (pendingMs != null && hasBatch) {
+            pendingElevatorImpulseMs = null
+            true
+        } else {
+            false
+        }
 
-        val elevatorImpulse = pendingElevatorImpulse
-        pendingElevatorImpulse = false
+        if (!hasBatch) return
 
         val payload = buildJsonObject {
             if (stepsBatch != null) put("steps", stepsBatch)
@@ -1196,5 +1207,9 @@ class ElevatorImpulseDetector {
         const val STEP_QUIET_WINDOW_MS = 1_000L
         const val COOLDOWN_MS = 1_500L
         const val MAX_SAMPLE_GAP_MS = 250L
+        const val PENDING_TTL_MS = 5_000L
+
+        fun isPendingExpired(pendingMs: Long, nowMs: Long): Boolean =
+            (nowMs - pendingMs) > PENDING_TTL_MS
     }
 }

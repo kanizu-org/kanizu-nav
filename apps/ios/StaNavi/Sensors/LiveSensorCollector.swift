@@ -223,6 +223,20 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         static let stepQuietWindowMs: Int64 = 1_000
         static let cooldownMs: Int64 = 1_500
         static let maxSampleGapMs: Int64 = 250
+        static let pendingTtlMs: Int64 = 5_000
+
+        static func consumePending(pendingMs: inout Int64?, nowMs: Int64, hasBatch: Bool) -> Bool {
+            guard let impulseMs = pendingMs else { return false }
+            if (nowMs - impulseMs) > Self.pendingTtlMs {
+                pendingMs = nil
+                return false
+            }
+            if hasBatch {
+                pendingMs = nil
+                return true
+            }
+            return false
+        }
 
         private(set) var filteredMps2: Double = 0.0
         private var lastTimestampMs: Int64?
@@ -330,7 +344,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private var motionRing = MotionRingBuffer()
     private var zaruTracker = ZaruBiasTracker()
     private var elevatorImpulseDetector = ElevatorImpulseDetector()
-    private var pendingElevatorImpulse = false
+    private var pendingElevatorImpulseMs: Int64?
     private var pendingImuChunks: [[Double]] = []
     private var lastImuTimestampS: TimeInterval?
     private var recordImuChunks = false
@@ -374,7 +388,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         motionRing.removeAll()
         zaruTracker.reset()
         elevatorImpulseDetector.reset()
-        pendingElevatorImpulse = false
+        pendingElevatorImpulseMs = nil
         pendingImuChunks.removeAll(keepingCapacity: true)
         lastImuTimestampS = nil
         recordImuChunks = (traceSink != nil)
@@ -412,7 +426,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         motionRing.removeAll()
         zaruTracker.reset()
         elevatorImpulseDetector.reset()
-        pendingElevatorImpulse = false
+        pendingElevatorImpulseMs = nil
         pendingImuChunks.removeAll()
         lastImuTimestampS = nil
         recordImuChunks = false
@@ -797,7 +811,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
         motionLock.lock()
         if elevatorImpulseDetector.update(timestampMs: epochMs, verticalLinAccelMps2: linAz * 9.80665) {
-            pendingElevatorImpulse = true
+            pendingElevatorImpulseMs = epochMs
         }
         let driftRad = zaruTracker.update(
             timestampMs: epochMs,
@@ -982,19 +996,19 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         latestRelAltitudeM = nil
 
         let hasBatch = !steps.isEmpty || !baro.isEmpty || !radio.isEmpty
+        let wallNowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
 
         motionLock.lock()
         let motionSnap = latestMotionSnapshot
         let zaruDriftRad = zaruTracker.cumulativeDriftRad
         let imuChunks = pendingImuChunks
         pendingImuChunks.removeAll(keepingCapacity: true)
-        let elevatorImpulse: Bool
-        if hasBatch {
-            elevatorImpulse = pendingElevatorImpulse
-            pendingElevatorImpulse = false
-        } else {
-            elevatorImpulse = false
-        }
+        let nowMs = max(motionSnap?.timestampMs ?? wallNowMs, wallNowMs)
+        let elevatorImpulse = ElevatorImpulseDetector.consumePending(
+            pendingMs: &pendingElevatorImpulseMs,
+            nowMs: nowMs,
+            hasBatch: hasBatch
+        )
         motionLock.unlock()
 
         if let sink = traceSink {
