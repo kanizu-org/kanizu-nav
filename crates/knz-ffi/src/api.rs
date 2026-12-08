@@ -396,7 +396,7 @@ fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk], lang: Option<Lang>) -> Val
     // Nearest first; unreachable desks walk forever and sort last. Walking
     // seconds are never negative, so their bit patterns order like the values.
     let mut desks: Vec<(u32, u32)> = pkg.pois().staff_desks().iter().map(|&i| (walks[i as usize].walk_s.to_bits(), i)).collect();
-    desks.sort_unstable();
+    knz_core::sort::shell_sort(&mut desks);
     desks
         .iter()
         .take(MAX_STAFF_POIS)

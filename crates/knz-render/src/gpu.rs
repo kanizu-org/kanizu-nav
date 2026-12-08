@@ -238,7 +238,14 @@ impl Gpu {
         let instance = Self::instance(options.backends);
         let mut adapters = pollster::block_on(instance.enumerate_adapters(options.backends));
         adapters.retain(|a| options.allow_software || a.get_info().device_type != wgpu::DeviceType::Cpu);
-        adapters.sort_by_key(|a| rank(&a.get_info()));
+        // Typically 1–4 adapters; stable insertion sort avoids a ~4.5 kB driftsort monomorphization.
+        for i in 1..adapters.len() {
+            let mut j = i;
+            while j > 0 && rank(&adapters[j].get_info()) < rank(&adapters[j - 1].get_info()) {
+                adapters.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         let mut last_error = format!("backends {:?}, software {}", options.backends, if options.allow_software { "allowed" } else { "refused" });
         let limits = if options.webgl2_limits { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
         for adapter in adapters {

@@ -7,7 +7,8 @@
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 use super::graph::{AssetIdx, EdgeIdx, Graph};
 use crate::package::levels::Levels;
@@ -107,38 +108,35 @@ impl std::fmt::Display for OverlayError {
 
 impl std::error::Error for OverlayError {}
 
-#[derive(Deserialize)]
-struct RawOverlay {
-    station_id: Option<String>,
-    generated_at: Option<String>,
-    overlay_seq: Option<u64>,
-    valid_until: Option<String>,
-    #[serde(default)]
-    outages: Vec<RawOutage>,
-    #[serde(default)]
-    directions: Vec<RawDirection>,
-    #[serde(default)]
-    congestion: Vec<RawCongestion>,
+fn json_err(msg: &str) -> OverlayError {
+    OverlayError::Json(msg.into())
 }
 
-#[derive(Deserialize)]
-struct RawOutage {
-    asset_id: String,
-    status: Option<String>,
+fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, OverlayError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(json_err(key)),
+    }
 }
 
-#[derive(Deserialize)]
-struct RawDirection {
-    asset_id: String,
-    direction: String,
+fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, OverlayError> {
+    match obj.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err(json_err(key)),
+    }
 }
 
-#[derive(Deserialize)]
-struct RawCongestion {
-    asset_id: Option<String>,
-    edge_key: Option<String>,
-    level_id: Option<String>,
-    multiplier: f64,
+fn opt_array<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a [Value], OverlayError> {
+    match obj.get(key) {
+        None => Ok(&[]),
+        Some(Value::Array(arr)) => Ok(arr.as_slice()),
+        Some(_) => Err(json_err(key)),
+    }
+}
+
+fn as_obj<'a>(v: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>, OverlayError> {
+    v.as_object().ok_or_else(|| json_err(ctx))
 }
 
 impl Overlay {
@@ -148,43 +146,56 @@ impl Overlay {
     ///   "directions": [{ "asset_id": "…", "direction": "reverse" }],
     ///   "congestion": [{ "level_id": "…", "multiplier": 1.6 }] }
     /// ```
+    #[inline(never)]
     pub fn parse(json: &[u8]) -> Result<Self, OverlayError> {
-        let raw: RawOverlay = serde_json::from_slice(json).map_err(|e| OverlayError::Json(e.to_string()))?;
+        let root: Value = serde_json::from_slice(json).map_err(|e| OverlayError::Json(e.to_string()))?;
+        let obj = as_obj(&root, "overlay")?;
         let timestamp = |field: &str, value: Option<String>| match value {
             None => Ok(None),
             Some(text) => parse_rfc3339(&text).map(Some).ok_or_else(|| OverlayError::Invalid(format!("{field}: not an RFC 3339 timestamp"))),
         };
+        let overlay_seq = match obj.get("overlay_seq") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| json_err("overlay_seq"))?),
+        };
 
         let mut overlay = Self {
-            station_id: raw.station_id,
-            generated_at_unix_ms: timestamp("generated_at", raw.generated_at)?,
-            overlay_seq: raw.overlay_seq,
-            valid_until_unix_ms: timestamp("valid_until", raw.valid_until)?,
+            station_id: opt_str(obj, "station_id")?,
+            generated_at_unix_ms: timestamp("generated_at", opt_str(obj, "generated_at")?)?,
+            overlay_seq,
+            valid_until_unix_ms: timestamp("valid_until", opt_str(obj, "valid_until")?)?,
             ..Self::default()
         };
-        for outage in raw.outages {
+        for item in opt_array(obj, "outages")? {
+            let o = as_obj(item, "outages")?;
+            let asset_id = req_str(o, "asset_id")?;
+            let status = opt_str(o, "status")?;
             // Only an explicit all-clear unblocks. An unknown status is treated
             // as an outage: wrongly avoiding a working elevator costs a detour,
             // wrongly trusting a broken one strands a wheelchair user.
-            let in_service = matches!(outage.status.as_deref(), Some("operational" | "in_service" | "ok" | "normal"));
+            let in_service = matches!(status.as_deref(), Some("operational" | "in_service" | "ok" | "normal"));
             if !in_service {
-                overlay.outages.push(outage.asset_id);
+                overlay.outages.push(asset_id);
             }
         }
-        for direction in raw.directions {
-            let flipped = match direction.direction.as_str() {
+        for item in opt_array(obj, "directions")? {
+            let o = as_obj(item, "directions")?;
+            let asset_id = req_str(o, "asset_id")?;
+            let dir = req_str(o, "direction")?;
+            let flipped = match dir.as_str() {
                 "forward" => false,
                 "reverse" => true,
                 other => return Err(OverlayError::Invalid(format!("directions: unknown direction {other:?}"))),
             };
-            overlay.directions.push((direction.asset_id, flipped));
+            overlay.directions.push((asset_id, flipped));
         }
-        for entry in raw.congestion {
-            let multiplier = entry.multiplier as f32;
+        for item in opt_array(obj, "congestion")? {
+            let o = as_obj(item, "congestion")?;
+            let multiplier = o.get("multiplier").and_then(Value::as_f64).ok_or_else(|| json_err("multiplier"))? as f32;
             if !multiplier.is_finite() || multiplier <= 0.0 {
                 return Err(OverlayError::Invalid("congestion: multiplier must be a positive number".into()));
             }
-            let target = match (entry.asset_id, entry.edge_key, entry.level_id) {
+            let target = match (opt_str(o, "asset_id")?, opt_str(o, "edge_key")?, opt_str(o, "level_id")?) {
                 (Some(asset), _, _) => CongestionTarget::Asset(asset),
                 (None, Some(key), _) => CongestionTarget::EdgeKey(key),
                 (None, None, Some(level)) => CongestionTarget::Level(level),

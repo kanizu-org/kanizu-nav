@@ -458,7 +458,7 @@ fn plan_with_detour(
                 }
             })
             .collect();
-        affected.sort_by(|a, b| b.on_preferred_route.cmp(&a.on_preferred_route).then_with(|| a.asset_id.cmp(&b.asset_id)));
+        crate::sort::insertion_sort_by(&mut affected, |a, b| b.on_preferred_route.cmp(&a.on_preferred_route).then_with(|| a.asset_id.cmp(&b.asset_id)));
         let blocking_asset_ids: Vec<String> = affected.iter().map(|a| a.asset_id.clone()).collect();
 
         if req.profile != Profile::StepFree {
@@ -560,7 +560,7 @@ fn staff_assistance(pkg: &LoadedPackage, scratch: &RouteScratch, origin: NodeIdx
             }
         })
         .collect();
-    desks.sort_by(|a, b| {
+    crate::sort::insertion_sort_by(&mut desks, |a, b| {
         b.reachable_step_free
             .cmp(&a.reachable_step_free)
             .then_with(|| a.eta_s.unwrap_or(f64::MAX).total_cmp(&b.eta_s.unwrap_or(f64::MAX)))

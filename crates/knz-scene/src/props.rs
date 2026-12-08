@@ -205,9 +205,9 @@ impl PropInstances {
                 None => batches.push(PropBatch { catalog, instances: vec![instance] }),
             }
         }
-        batches.sort_by_key(|b| b.catalog);
+        knz_core::sort::insertion_sort_by(&mut batches, |a, b| a.catalog.cmp(&b.catalog));
         for batch in &mut batches {
-            batch.instances.sort_by(|a, b| a.floor_y.total_cmp(&b.floor_y));
+            knz_core::sort::shell_sort_by(&mut batch.instances, |a, b| a.floor_y.total_cmp(&b.floor_y));
         }
         Ok(Self { asset_catalog_version: raw.asset_catalog_version, batches })
     }
