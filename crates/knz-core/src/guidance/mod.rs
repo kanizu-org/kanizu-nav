@@ -428,12 +428,20 @@ fn is_generic_destination(target: &L10n) -> bool {
     target.ja == "目的地" && target.en == "your destination"
 }
 
-fn append_detail(base: Option<L10n>, extra: L10n) -> L10n {
+fn append_detail(base: Option<L10n>, mut extra: L10n) -> L10n {
     match base {
         Some(mut b) => {
-            b.ja.push('・');
+            if b.ja.ends_with("です") || b.ja.ends_with("します") {
+                b.ja.push('。');
+            } else {
+                b.ja.push('・');
+            }
             b.ja.push_str(&extra.ja);
             b.en.push_str(" · ");
+            let bytes = extra.en.as_bytes();
+            if bytes.first().is_some_and(u8::is_ascii_uppercase) && bytes.get(1).is_some_and(u8::is_ascii_lowercase) {
+                extra.en[..1].make_ascii_lowercase();
+            }
             b.en.push_str(&extra.en);
             b
         }
@@ -571,23 +579,35 @@ impl Builder<'_> {
 
     /// Adjacent fare zones and direction across a gate group.
     fn classify_gate(&self, group: &Group) -> (Option<GateDirection>, Option<ZoneIdx>, Option<ZoneIdx>) {
-        let first_hop = self.hops[group.hops.start];
-        let last_hop = self.hops[group.hops.end - 1];
         let zone_before = self.hops[..group.hops.start]
             .iter()
             .rev()
             .map(|h| self.graph.edge(h.edge))
             .find(|e| !e.fare_gate)
             .map(|e| e.zone)
-            .or_else(|| group.hops.start.checked_sub(1).map(|i| self.graph.edge(self.hops[i].edge).zone))
-            .or_else(|| Some(self.graph.node_zone(first_hop.from)).filter(|&z| z != UNPAID_ZONE));
+            .or_else(|| {
+                let mut first_gate = group.hops.start;
+                while first_gate > 0 && self.graph.edge(self.hops[first_gate - 1].edge).fare_gate {
+                    first_gate -= 1;
+                }
+                Some(self.graph.node_zone(self.hops[first_gate].from))
+                    .filter(|&z| z != UNPAID_ZONE)
+                    .or_else(|| self.hops[first_gate..group.hops.start].iter().rev().map(|h| self.graph.edge(h.edge).zone).find(|&z| z != UNPAID_ZONE))
+            });
         let zone_after = self.hops[group.hops.end..]
             .iter()
             .map(|h| self.graph.edge(h.edge))
             .find(|e| !e.fare_gate)
             .map(|e| e.zone)
-            .or_else(|| self.hops.get(group.hops.end).map(|h| self.graph.edge(h.edge).zone))
-            .or_else(|| Some(self.graph.node_zone(last_hop.to)).filter(|&z| z != UNPAID_ZONE));
+            .or_else(|| {
+                let mut last_gate = group.hops.end - 1;
+                while last_gate + 1 < self.hops.len() && self.graph.edge(self.hops[last_gate + 1].edge).fare_gate {
+                    last_gate += 1;
+                }
+                Some(self.graph.node_zone(self.hops[last_gate].to))
+                    .filter(|&z| z != UNPAID_ZONE)
+                    .or_else(|| self.hops[group.hops.end..=last_gate].iter().map(|h| self.graph.edge(h.edge).zone).find(|&z| z != UNPAID_ZONE))
+            });
         let dir = match (zone_before, zone_after) {
             (Some(b), Some(a)) if b != UNPAID_ZONE && a != UNPAID_ZONE && b != a => Some(GateDirection::Transfer),
             (_, Some(after)) => Some(if after == UNPAID_ZONE { GateDirection::Exit } else { GateDirection::Enter }),
@@ -603,14 +623,22 @@ impl Builder<'_> {
         if paid_a == UNPAID_ZONE {
             return false;
         }
+        let mut seen_unpaid = false;
         for next_group in &groups[gi + 1..] {
             if next_group.kind == GroupKind::Gate {
-                let (dir, _, next_after) = self.classify_gate(next_group);
+                let (dir, next_before, next_after) = self.classify_gate(next_group);
+                if !seen_unpaid {
+                    if dir == Some(GateDirection::Exit) && next_before == Some(paid_a) {
+                        continue;
+                    }
+                    return false;
+                }
                 return dir == Some(GateDirection::Enter) && next_after.is_some_and(|paid_b| paid_b != UNPAID_ZONE && paid_b != paid_a);
             }
             if self.hops[next_group.hops.clone()].iter().any(|h| self.graph.edge(h.edge).zone != UNPAID_ZONE) {
                 return false;
             }
+            seen_unpaid = true;
         }
         false
     }
@@ -649,7 +677,7 @@ impl Builder<'_> {
         let edge = self.graph.edge(first_hop.edge);
         let noun = edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind));
         let to_floor = self.floor_name(to_level);
-        Some(L10n::new(format!("通過後すぐ{}（{to_floor}へ）", noun.ja), format!("Then {} to {to_floor} right past the gate", noun.en)))
+        Some(L10n::new(format!("通過後すぐ{}（{to_floor}へ）", noun.ja), format!("Take {} to {to_floor} right past the gate", noun.en)))
     }
 
     /// What the walk before `group` is heading for.
@@ -822,16 +850,16 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                 });
                 let out_of_gate = gate_direction == Some(GateDirection::Exit) && zone_before.is_some_and(|pa| b.is_out_of_gate_transfer_exit(&groups, gi, pa));
                 let base_detail = match (first_edge.ic_only, gate_direction, out_of_gate) {
-                    (true, Some(GateDirection::Transfer), _) => Some(L10n::new("ICカード専用の乗り換え改札です", "IC-card-only transfer gate")),
-                    (false, Some(GateDirection::Transfer), _) => Some(L10n::new("路線間の乗り換え改札です", "Transfer gate between lines")),
+                    (true, Some(GateDirection::Transfer), _) => Some(L10n::new("ICカード専用・乗り換え改札", "IC-card-only transfer gate")),
+                    (false, Some(GateDirection::Transfer), _) => Some(L10n::new("路線間の乗り換え改札", "Transfer gate between lines")),
                     (true, Some(GateDirection::Exit), true) => Some(L10n::new(
-                        "ICカード専用・改札外乗り換えのため一度出場します",
-                        "IC cards only · out-of-gate transfer — exit and re-enter at the next gate",
+                        "ICカード専用・改札外乗り換え（一度出場）",
+                        "IC cards only · out-of-gate transfer (exit and re-enter)",
                     )),
                     (false, Some(GateDirection::Exit), true) => {
-                        Some(L10n::new("改札外乗り換えのため一度出場します", "Out-of-gate transfer — exit here and re-enter at the next line's gate"))
+                        Some(L10n::new("改札外乗り換え（一度出場）", "Out-of-gate transfer (exit and re-enter)"))
                     }
-                    (true, _, _) => Some(L10n::new("ICカード専用改札です", "IC cards only")),
+                    (true, _, _) => Some(L10n::new("ICカード専用改札", "IC cards only")),
                     (false, Some(GateDirection::Enter), _) => Some(L10n::new("改札内へ入場", "Enter the paid area")),
                     (false, Some(GateDirection::Exit), false) => Some(L10n::new("改札外へ出場", "Exit the paid area")),
                     (false, None, _) => None,

@@ -873,3 +873,66 @@ fn ic_only_gate_surfaces_warning_on_banner_and_prepare_cue_once() {
         assert_eq!(prep_cues[0].spoken.as_ref().map(|s| s.text.as_str()), Some(expected_spoken));
     }
 }
+
+#[test]
+fn ic_only_gate_imminent_bypass_emits_alert_once_without_duplicating_after_prepare() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(5, 35.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 40.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 42.0, 0.0, LEVEL_1F, "gate");
+    g.node(4, 60.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 5, json!({}));
+    g.edge(5, 2, json!({}));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-ic", "ic_only": true, "name": { "ja": "東改札", "en": "East Gate" } }));
+    g.edge(3, 4, json!({ "fare_zone_id": "zone-a" }));
+
+    let pkg = open(&station(&g, Vec::new()));
+    let close_route = guide(&pkg, 5, 4, Profile::Fastest);
+    let far_route = guide(&pkg, 1, 4, Profile::Fastest);
+    let close_gate = close_route.steps.iter().position(|s| s.maneuver == Maneuver::PassTicketGate).expect("close gate step") as u32;
+    let far_gate = far_route.steps.iter().position(|s| s.maneuver == Maneuver::PassTicketGate).expect("far gate step") as u32;
+
+    let collect_cues = |guided: &GuidedRoute, locale: Locale| -> Vec<knz_nav::Cue> {
+        let mut trip = start(&pkg, guided.clone(), locale, NavMode::Demo);
+        let mut cues = Vec::new();
+        for tick in 1..=2_000 {
+            let state = trip.tick(&pkg, tick * 250).clone();
+            cues.extend(state.cues);
+            if matches!(state.phase, TripPhase::Arrived) {
+                return cues;
+            }
+        }
+        panic!("demo walk never arrived");
+    };
+
+    for (locale, concise, warned) in [
+        (Locale::Ja, "東改札から入場", "東改札から入場。ICカード専用改札です"),
+        (Locale::En, "Enter through East Gate", "Enter through East Gate. IC cards only"),
+        (Locale::ZhHant, "從東改札進站", "從東改札進站。僅限IC卡閘門"),
+        (Locale::ZhHans, "从東改札进站", "从東改札进站。仅限IC卡闸机"),
+        (Locale::Ko, "East Gate로 입장", "East Gate로 입장. IC카드 전용 개찰구"),
+    ] {
+        // Case 1: Starting <= 8 m (5 m) from the IC-only gate bypasses Prepare;
+        // Imminent must emit the IcOnlyGate spoken alert ONCE at VoiceLevel::Alerts.
+        let close_cues = collect_cues(&close_route, locale);
+        let close_prep: Vec<_> = close_cues.iter().filter(|c| c.kind == knz_nav::CueKind::Prepare && c.step_index == Some(close_gate)).collect();
+        let close_imm: Vec<_> = close_cues.iter().filter(|c| c.kind == knz_nav::CueKind::Imminent && c.step_index == Some(close_gate)).collect();
+        assert!(close_prep.is_empty(), "{locale:?} starting <= 8 m should bypass Prepare");
+        assert_eq!(close_imm.len(), 1, "{locale:?} must emit exactly 1 Imminent cue");
+        assert_eq!(close_imm[0].voice_level, knz_nav::VoiceLevel::Alerts);
+        assert_eq!(close_imm[0].spoken.as_ref().map(|s| s.text.as_str()), Some(warned));
+
+        // Case 2: Starting > 8 m (40 m) from the IC-only gate emits the alert at Prepare
+        // and keeps Imminent concise at VoiceLevel::Full without repeating the warning.
+        let far_cues = collect_cues(&far_route, locale);
+        let far_prep: Vec<_> = far_cues.iter().filter(|c| c.kind == knz_nav::CueKind::Prepare && c.step_index == Some(far_gate)).collect();
+        let far_imm: Vec<_> = far_cues.iter().filter(|c| c.kind == knz_nav::CueKind::Imminent && c.step_index == Some(far_gate)).collect();
+        assert_eq!(far_prep.len(), 1, "{locale:?} must emit exactly 1 Prepare cue");
+        assert_eq!(far_prep[0].voice_level, knz_nav::VoiceLevel::Alerts);
+        assert_eq!(far_prep[0].spoken.as_ref().map(|s| s.text.as_str()), Some(warned));
+        assert_eq!(far_imm.len(), 1, "{locale:?} must emit exactly 1 Imminent cue");
+        assert_eq!(far_imm[0].voice_level, knz_nav::VoiceLevel::Full);
+        assert_eq!(far_imm[0].spoken.as_ref().map(|s| s.text.as_str()), Some(concise));
+    }
+}

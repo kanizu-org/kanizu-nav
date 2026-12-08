@@ -308,7 +308,7 @@ const PHRASES: &[[&str; LOCALES]] = &[
     // GateExitDefault
     ["改札から出場", "Exit through the gate", "從驗票閘門出站", "从检票闸机出站", "개찰구로 퇴장"],
     // GateTransfer
-    ["{0}で乗り換え", "Transfer through {0}", "通過{0}轉乘", "通过{0}换乘", "{0}{0:로} 환승"],
+    ["{0}で乗り換え", "Transfer via {0}", "通過{0}轉乘", "通过{0}换乘", "{0}{0:로} 환승"],
     // GateTransferDefault
     ["乗り換え改札を通る", "Through the transfer gate", "通過轉乘閘門", "通过换乘闸机", "환승 개찰구 통과"],
     // IcOnlyGate
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(render(Phrase::GateExit, Locale::ZhHant, "南閘門", "").text, "從南閘門出站");
         assert_eq!(render(Phrase::GateExit, Locale::ZhHans, "南闸机", "").text, "从南闸机出站");
         assert_eq!(render(Phrase::GateTransfer, Locale::Ja, "連絡改札", "").text, "連絡改札で乗り換え");
-        assert_eq!(render(Phrase::GateTransfer, Locale::En, "Link Gate", "").text, "Transfer through Link Gate");
+        assert_eq!(render(Phrase::GateTransfer, Locale::En, "Link Gate", "").text, "Transfer via Link Gate");
         assert_eq!(render(Phrase::GateTransfer, Locale::ZhHant, "轉乘閘門", "").text, "通過轉乘閘門轉乘");
         assert_eq!(render(Phrase::GateTransfer, Locale::ZhHans, "换乘闸机", "").text, "通过换乘闸机换乘");
         assert_eq!(render(Phrase::IcOnlyGate, Locale::Ja, "", "").text, "ICカード専用改札です");

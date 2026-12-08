@@ -1746,6 +1746,20 @@ impl Trip {
 
     // ---- Cue emission with deduplication, expires_at_m & 3 s haptic cooldown ----
 
+    fn is_ic_only_gate_step(&self, step_idx: usize) -> bool {
+        self.route.steps.get(step_idx).is_some_and(|s| s.maneuver == Maneuver::PassTicketGate && s.ic_only)
+    }
+
+    fn append_ic_only_warning(&self, spoken: &mut BannerText) {
+        let warn = self.phrase0(Phrase::IcOnlyGate);
+        let sep = match self.options.locale {
+            Locale::Ja | Locale::ZhHant | Locale::ZhHans => "。",
+            Locale::En | Locale::Ko => ". ",
+        };
+        spoken.text.push_str(sep);
+        spoken.text.push_str(&warn.text);
+    }
+
     fn emit_maneuver_prepare(&mut self, step_idx: usize, at_m: f64, now_ms: i64) {
         if step_idx >= self.prepared_steps.len() || self.prepared_steps[step_idx] {
             return;
@@ -1754,16 +1768,10 @@ impl Trip {
             return;
         }
         self.prepared_steps[step_idx] = true;
-        let is_ic_only_gate = self.route.steps.get(step_idx).is_some_and(|s| s.maneuver == Maneuver::PassTicketGate && s.ic_only);
+        let is_ic_only_gate = self.is_ic_only_gate_step(step_idx);
         let mut spoken = self.step_spoken(step_idx);
         if is_ic_only_gate {
-            let warn = self.phrase0(Phrase::IcOnlyGate);
-            let sep = match self.options.locale {
-                Locale::Ja | Locale::ZhHant | Locale::ZhHans => "。",
-                Locale::En | Locale::Ko => ". ",
-            };
-            spoken.text.push_str(sep);
-            spoken.text.push_str(&warn.text);
+            self.append_ic_only_warning(&mut spoken);
         }
         let voice_level = if is_ic_only_gate { VoiceLevel::Alerts } else { VoiceLevel::Full };
         self.emit_cue(CueKind::Prepare, Some(step_idx as u32), None, Some(spoken), voice_level, Some(at_m + 2.0), now_ms);
@@ -1777,9 +1785,17 @@ impl Trip {
             return;
         }
         self.imminent_steps[step_idx] = true;
-        let spoken = self.step_spoken(step_idx);
+        let warn_ic_only = self.is_ic_only_gate_step(step_idx) && !self.prepared_steps.get(step_idx).copied().unwrap_or(false);
+        let mut spoken = self.step_spoken(step_idx);
+        if warn_ic_only {
+            if let Some(slot) = self.prepared_steps.get_mut(step_idx) {
+                *slot = true;
+            }
+            self.append_ic_only_warning(&mut spoken);
+        }
+        let voice_level = if warn_ic_only { VoiceLevel::Alerts } else { VoiceLevel::Full };
         let haptic = self.route.steps.get(step_idx).map_or(Haptic::Tick, |s| directional_haptic(s.maneuver, Haptic::Tick));
-        self.emit_cue(CueKind::Imminent, Some(step_idx as u32), Some(haptic), Some(spoken), VoiceLevel::Full, Some(at_m + 2.0), now_ms);
+        self.emit_cue(CueKind::Imminent, Some(step_idx as u32), Some(haptic), Some(spoken), voice_level, Some(at_m + 2.0), now_ms);
     }
 
     fn emit_transition_board(&mut self, ti: usize, step_idx: usize, at_m: f64, now_ms: i64) {

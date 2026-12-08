@@ -484,7 +484,7 @@ fn transfer_gate_between_paid_zones_classifies_named_unnamed_ic_only_and_double_
     assert_eq!(g1.gate_direction, Some(GateDirection::Transfer));
     assert!(!g1.ic_only);
     assert_eq!((g1.instruction.ja.as_str(), g1.instruction.en.as_str()), ("連絡改札を通る", "Pass through Link Gate"));
-    assert_eq!(g1.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("路線間の乗り換え改札です", "Transfer gate between lines")));
+    assert_eq!(g1.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("路線間の乗り換え改札", "Transfer gate between lines")));
     let wire = serde_json::to_value(&named).unwrap();
     let wire_gate = wire["steps"].as_array().unwrap().iter().find(|s| s["maneuver"] == "pass_ticket_gate").unwrap();
     assert_eq!(wire_gate["gate_direction"], "transfer");
@@ -495,7 +495,7 @@ fn transfer_gate_between_paid_zones_classifies_named_unnamed_ic_only_and_double_
     assert_eq!(g2.gate_direction, Some(GateDirection::Transfer));
     assert!(g2.ic_only);
     assert_eq!((g2.instruction.ja.as_str(), g2.instruction.en.as_str()), ("乗り換え改札を通る", "Pass through the transfer gate"));
-    assert_eq!(g2.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("ICカード専用の乗り換え改札です", "IC-card-only transfer gate")));
+    assert_eq!(g2.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("ICカード専用・乗り換え改札", "IC-card-only transfer gate")));
     // Preceding walk also names the unnamed transfer gate cleanly.
     assert_eq!(
         (unnamed.steps[1].instruction.ja.as_str(), unnamed.steps[1].instruction.en.as_str()),
@@ -507,6 +507,22 @@ fn transfer_gate_between_paid_zones_classifies_named_unnamed_ic_only_and_double_
     let dbl_gates: Vec<_> = dbl.steps.iter().filter(|s| s.maneuver == Maneuver::PassTicketGate).collect();
     assert_eq!(dbl_gates.len(), 2);
     assert!(dbl_gates.iter().all(|s| s.gate_direction == Some(GateDirection::Transfer)));
+
+    // 4. Boundary double-hop transfer gates: start-at (6->9), end-at (5->8), and standalone (6->8).
+    // All three must classify BOTH hops as Transfer and never emit an out-of-gate transfer hint.
+    for (from, to, label) in [(6, 9, "start-at"), (5, 8, "end-at"), (6, 8, "standalone")] {
+        let route = guide(&pkg, &request(&pkg, from, to, Profile::Fastest), &Labels::default());
+        let boundary_gates: Vec<_> = route.steps.iter().filter(|s| s.maneuver == Maneuver::PassTicketGate).collect();
+        assert_eq!(boundary_gates.len(), 2, "{label}: expected 2 gate steps");
+        for (idx, step) in boundary_gates.iter().enumerate() {
+            assert_eq!(step.gate_direction, Some(GateDirection::Transfer), "{label} gate[{idx}]");
+            assert_eq!(
+                step.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+                Some(("路線間の乗り換え改札", "Transfer gate between lines")),
+                "{label} gate[{idx}] detail must not be an out-of-gate exit hint"
+            );
+        }
+    }
 }
 
 #[test]
@@ -551,7 +567,7 @@ fn out_of_gate_transfer_hints_only_for_distinct_paid_zones_across_unpaid_concour
     assert_eq!(gates[0].gate_direction, Some(GateDirection::Exit));
     assert_eq!(
         gates[0].detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
-        Some(("改札外乗り換えのため一度出場します", "Out-of-gate transfer — exit here and re-enter at the next line's gate"))
+        Some(("改札外乗り換え（一度出場）", "Out-of-gate transfer (exit and re-enter)"))
     );
     assert_eq!(gates[1].gate_direction, Some(GateDirection::Enter));
     assert_eq!(gates[1].detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札内へ入場", "Enter the paid area")));
@@ -566,7 +582,7 @@ fn out_of_gate_transfer_hints_only_for_distinct_paid_zones_across_unpaid_concour
     assert!(ic_exit.ic_only);
     assert_eq!(
         ic_exit.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
-        Some(("ICカード専用・改札外乗り換えのため一度出場します", "IC cards only · out-of-gate transfer — exit and re-enter at the next gate",))
+        Some(("ICカード専用・改札外乗り換え（一度出場）", "IC cards only · out-of-gate transfer (exit and re-enter)"))
     );
 
     // 3. Same-zone re-entry (zone-a -> unpaid -> zone-a): MUST NOT trigger out-of-gate transfer hint.
@@ -580,6 +596,44 @@ fn out_of_gate_transfer_hints_only_for_distinct_paid_zones_across_unpaid_concour
     let terminal = guide(&pkg, &request(&pkg, 1, 4, Profile::Fastest), &Labels::default());
     let term_exit = terminal.steps.iter().find(|s| s.gate_direction == Some(GateDirection::Exit)).expect("exit gate");
     assert_eq!(term_exit.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札外へ出場", "Exit the paid area")));
+}
+
+#[test]
+fn double_hop_exit_gate_in_out_of_gate_transfer_hints_both_hops_consistently() {
+    let mut g = GraphAuthor::new();
+    // 1 --(zone-a)--> 2 ==(exit1)==> 3 ==(exit2)==> 4 --(unpaid)--> 5 ==(enter)==> 6 --(zone-b)--> 7
+    for (id, x, kind) in [
+        (1, 0.0, "walk"),
+        (2, 15.0, "gate"),
+        (3, 16.0, "gate"),
+        (4, 17.0, "gate"),
+        (5, 35.0, "gate"),
+        (6, 37.0, "gate"),
+        (7, 55.0, "walk"),
+    ] {
+        g.node(id, x, 0.0, LEVEL_1F, kind);
+    }
+    g.edge(1, 2, json!({ "fare_zone_id": "zone-a" }));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "exit-dbl-1" }));
+    g.edge(3, 4, json!({ "fare_gate": true, "asset_id": "exit-dbl-2" }));
+    g.edge(4, 5, json!({}));
+    g.edge(5, 6, json!({ "fare_gate": true, "asset_id": "enter-b" }));
+    g.edge(6, 7, json!({ "fare_zone_id": "zone-b" }));
+
+    let pkg = graph_pkg(&g);
+    let xfer = guide(&pkg, &request(&pkg, 1, 7, Profile::Fastest), &Labels::default());
+    let gates: Vec<_> = xfer.steps.iter().filter(|s| s.maneuver == Maneuver::PassTicketGate).collect();
+    assert_eq!(gates.len(), 3);
+    for (idx, exit_step) in gates[..2].iter().enumerate() {
+        assert_eq!(exit_step.gate_direction, Some(GateDirection::Exit), "exit[{idx}]");
+        assert_eq!(
+            exit_step.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
+            Some(("改札外乗り換え（一度出場）", "Out-of-gate transfer (exit and re-enter)")),
+            "both hops of a double-hop exit gate must consistently carry the out-of-gate transfer hint"
+        );
+    }
+    assert_eq!(gates[2].gate_direction, Some(GateDirection::Enter));
+    assert_eq!(gates[2].detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("改札内へ入場", "Enter the paid area")));
 }
 
 #[test]
@@ -624,7 +678,7 @@ fn post_gate_short_hop_lookahead_and_stair_riser_counts() {
     let gate_a = short_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-short")).unwrap();
     assert_eq!(
         gate_a.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
-        Some(("改札内へ入場・通過後すぐ階段（2Fへ）", "Enter the paid area · Then the stairs to 2F right past the gate"))
+        Some(("改札内へ入場・通過後すぐ階段（2Fへ）", "Enter the paid area · take the stairs to 2F right past the gate"))
     );
     let stairs_a = short_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("stairs-20")).unwrap();
     assert_eq!(stairs_a.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("約20段", "~20 steps")));
@@ -634,7 +688,7 @@ fn post_gate_short_hop_lookahead_and_stair_riser_counts() {
     let gate_b = zero_hop.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-zero")).unwrap();
     assert_eq!(
         gate_b.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
-        Some(("改札内へ入場・通過後すぐエスカレーター（2Fへ）", "Enter the paid area · Then the escalator to 2F right past the gate"))
+        Some(("改札内へ入場・通過後すぐエスカレーター（2Fへ）", "Enter the paid area · take the escalator to 2F right past the gate"))
     );
 
     // Case C: 15 m walk after gate -> NO lookahead appended.
