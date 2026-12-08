@@ -61,8 +61,6 @@ const BANK_PARALLEL_COS: f32 = 0.87;
 const FRONTAGE_MIN_OFFSET_M: f32 = 0.5;
 /// Dot-product cutoff below which a POI's `frontage_xy` opens away from the viewer.
 const FRONTAGE_BACKFACE_DOT: f32 = -0.35;
-/// POIs within this Euclidean radius (after fare-zone & frontage checks) skip the graph-detour check.
-const VISIBILITY_NEAR_ACCEPT_M: f32 = 2.0;
 /// Same-floor walking detour multiplier over straight-line Euclidean distance.
 const VISIBILITY_DETOUR_RATIO: f32 = 2.2;
 /// Additive slack (metres) on the same-floor walking detour budget.
@@ -345,16 +343,23 @@ fn is_landmark_visible(
 
     // 3. Bounded same-floor graph-detour wall-occlusion test.
     let graph = pkg.graph();
-    let anchor = poi.anchor_xy();
-    let euclid_d = (anchor[0] - viewer_xy[0]).hypot(anchor[1] - viewer_xy[1]);
+    let on_hop_edge = hop_edge.is_some_and(|edge_idx| {
+        if poi.edge == Some(edge_idx) {
+            return true;
+        }
+        let e = graph.edge(edge_idx);
+        !e.fare_gate && (poi.node == e.from || poi.node == e.to || poi.entrances.contains(&e.from) || poi.entrances.contains(&e.to))
+    });
     if poi.node == v_node
         || poi.entrances.contains(&v_node)
-        || hop_edge.is_some_and(|e| poi.edge == Some(e))
+        || on_hop_edge
         || poi.unit_id.as_deref().is_some_and(|u| graph.node_unit_id(v_node) == Some(u))
-        || euclid_d <= VISIBILITY_NEAR_ACCEPT_M
     {
         return true;
     }
+
+    let anchor = poi.anchor_xy();
+    let euclid_d = (anchor[0] - viewer_xy[0]).hypot(anchor[1] - viewer_xy[1]);
 
     let levels = pkg.levels();
     let max_walk = (euclid_d * VISIBILITY_DETOUR_RATIO + VISIBILITY_DETOUR_SLACK_M).min(VISIBILITY_MAX_WALK_M);
@@ -401,17 +406,24 @@ fn is_landmark_visible(
                 edge.connector,
                 Some(ConnectorKind::Stairs | ConnectorKind::Escalator | ConnectorKind::Elevator | ConnectorKind::Ramp)
             );
-            if edge.fare_gate || is_vertical || !levels.same_floor(v_level, graph.node_level(next)) {
+            if is_vertical || !levels.same_floor(v_level, graph.node_level(next)) {
                 continue;
             }
             let nd = d + edge.cost_m.max(0.0);
-            if nd <= max_walk {
-                let ni = next as usize;
-                if scratch.stamp[ni] != epoch || nd < scratch.best[ni] {
-                    scratch.stamp[ni] = epoch;
-                    scratch.best[ni] = nd;
-                    scratch.heap.push(Reverse((dist_key(nd), next)));
+            if nd > max_walk {
+                continue;
+            }
+            if edge.fare_gate {
+                if poi.category == PoiCategory::Gate && (next == poi.node || poi.entrances.contains(&next)) {
+                    return true;
                 }
+                continue;
+            }
+            let ni = next as usize;
+            if scratch.stamp[ni] != epoch || nd < scratch.best[ni] {
+                scratch.stamp[ni] = epoch;
+                scratch.best[ni] = nd;
+                scratch.heap.push(Reverse((dist_key(nd), next)));
             }
         }
     }

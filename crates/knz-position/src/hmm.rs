@@ -68,7 +68,7 @@ const OPEN_PLAZA_MAX_WIDTH_M: f32 = 20.0;
 /// directional preference so forward diagonal travel still outranks backward reversals).
 const OPEN_PLAZA_ANG_RELAX: f32 = 0.70;
 /// Lateral sigma cap (metres) in open plazas (`x = sigma_lat * 0.25 <= 1.0`,
-/// keeping the `atan(x) ≈ x / (1 + 0.28 x²)` approximation monotonic and accurate to 0.004 rad).
+/// keeping the `atan(x) ≈ x / (1 + 0.28 x²)` approximation monotonic with error < 0.005 rad).
 const OPEN_PLAZA_SIGMA_CAP_M: f32 = 4.0;
 
 /// Returns `(sigma_lat, plaza_scale)` for an edge's `width_m`.
@@ -674,7 +674,7 @@ impl Hmm {
                     // cos(bearing(dx, dy) - theta) = (dx * sin_t + dy * cos_t) / r.
                     let cos_dphi = ((dx * sin_t + dy * cos_t) / r).clamp(-1.0, 1.0);
                     let (sigma_lat, plaza_scale) = plaza_lateral_slack(ctx.graph.edge(edge).width_m, cfg.step_sigma_floor_m);
-                    // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.1, 1.0] (error < 0.004 rad); avoids linking libm::atanf.
+                    // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.1, 1.0] (error < 0.005 rad); avoids linking libm::atanf.
                     let x = sigma_lat * 0.25;
                     let sigma_width = x / (1.0 + 0.28 * x * x);
                     let var_phi = heading_var + sigma_width * sigma_width;

@@ -1058,3 +1058,138 @@ fn back_facing_frontage_shop_is_rejected_while_front_facing_shop_is_selected() {
 
     assert_eq!(corner_landmark(vec![back_facing, front_facing]).unwrap().0, "poi-front-shop");
 }
+
+#[test]
+fn thin_partition_wall_poi_within_1_5m_without_frontage_is_rejected() {
+    // Main route: east along y = 0 from (0, 0) to (30, 0), then north to (30, 30).
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 30.0, 30.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+
+    // Parallel corridor just 1.5 m across a thin partition wall, connected only via a > 60 m detour.
+    g.node(10, 0.0, -1.5, LEVEL_1F, "walk");
+    g.node(11, 30.0, -1.5, LEVEL_1F, "walk");
+    g.edge(1, 10, json!({}));
+    g.edge(10, 11, json!({}));
+
+    // Disconnected parallel corridor 1.5 m across the same thin partition wall.
+    g.node(20, 20.0, -1.5, LEVEL_1F, "walk");
+    g.node(21, 30.0, -1.5, LEVEL_1F, "walk");
+    g.edge(20, 21, json!({}));
+
+    // Same-zone POIs without frontage_xy located 1.5 m across the partition wall MUST be rejected.
+    let mut detour_poi = g.poi("poi-thin-detour", json!({ "ja": "壁裏案内", "en": "Detour Desk" }), "information", LEVEL_1F, (30.0, -1.5), 11);
+    detour_poi["salience"] = json!(1.0);
+    let mut disc_poi = g.poi("poi-thin-disc", json!({ "ja": "別廊下案内", "en": "Other Corridor" }), "information", LEVEL_1F, (30.0, -1.5), 21);
+    disc_poi["salience"] = json!(1.0);
+
+    let pkg_blocked = open(&station(&g, vec![detour_poi.clone(), disc_poi]));
+    let guided_blocked = guide(&pkg_blocked, 1, 3, Profile::Fastest);
+    let turn_idx = guided_blocked.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(select(&pkg_blocked, &LandmarkIndex::build(&pkg_blocked), &guided_blocked)[turn_idx], None);
+
+    // Opening a direct 1.5 m passage between node 2 and node 11 makes the same POI genuinely visible.
+    g.edge(2, 11, json!({}));
+    let pkg_open = open(&station(&g, vec![detour_poi]));
+    let guided_open = guide(&pkg_open, 1, 3, Profile::Fastest);
+    let turn_idx = guided_open.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(
+        select(&pkg_open, &LandmarkIndex::build(&pkg_open), &guided_open)[turn_idx].as_ref().map(|l| l.id.as_str()),
+        Some("poi-thin-detour")
+    );
+}
+
+#[test]
+fn unobstructed_mid_leg_poi_snapped_to_hop_endpoint_on_long_edge_is_selected() {
+    // Unsubdivided 40 m straight corridor edge 1 (0, 0) -> 2 (40, 0), plus a disconnected
+    // parallel corridor behind a wall at y = 2.5.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 40.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.node(10, 0.0, 2.5, LEVEL_1F, "walk");
+    g.node(11, 40.0, 2.5, LEVEL_1F, "walk");
+    g.edge(10, 11, json!({}));
+
+    // Unobstructed mid-leg POI at (20.5, 2.5) snapped to endpoint node 1 with poi.edge == None.
+    // Nearest route node to viewer_xy (20.5, 0.0) is node 2 (19.5 m away > max_walk 11.5 m),
+    // yet node 1 is an endpoint of the viewer's current non-gate hop_edge, so it MUST be selected.
+    let mid_shop = g.poi("poi-mid-shop", json!({ "ja": "売店", "en": "Mid Kiosk" }), "shop", LEVEL_1F, (20.5, 2.5), 1);
+    let pkg = open(&station(&g, vec![mid_shop.clone()]));
+    let loaded = pkg.pois().get(pkg.pois().index_of("poi-mid-shop").unwrap());
+    assert_eq!(loaded.edge, None, "test POI must have poi.edge == None");
+    let guided = guide(&pkg, 1, 2, Profile::Fastest);
+    let cont_idx = guided.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
+    assert_eq!(
+        select(&pkg, &LandmarkIndex::build(&pkg), &guided)[cont_idx].as_ref().map(|l| l.id.as_str()),
+        Some("poi-mid-shop")
+    );
+
+    // Back-facing frontage on the same endpoint-snapped POI is still rejected by Check 2.
+    let mut back_facing = mid_shop;
+    let (bf_lon, bf_lat) = g.geo.lon_lat(20.5, 4.5);
+    back_facing["frontage"] = json!([bf_lon, bf_lat]);
+    let pkg_back = open(&station(&g, vec![back_facing]));
+    let guided_back = guide(&pkg_back, 1, 2, Profile::Fastest);
+    let cont_back = guided_back.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
+    assert_eq!(select(&pkg_back, &LandmarkIndex::build(&pkg_back), &guided_back)[cont_back], None);
+
+    // A POI at the exact same coordinates snapped to a disconnected parallel corridor is still rejected.
+    let behind_wall = g.poi("poi-mid-behind", json!({ "ja": "壁裏売店", "en": "Hidden Shop" }), "shop", LEVEL_1F, (20.5, 2.5), 10);
+    let pkg_wall = open(&station(&g, vec![behind_wall]));
+    let guided_wall = guide(&pkg_wall, 1, 2, Profile::Fastest);
+    let cont_wall = guided_wall.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
+    assert_eq!(select(&pkg_wall, &LandmarkIndex::build(&pkg_wall), &guided_wall)[cont_wall], None);
+}
+
+#[test]
+fn gate_poi_on_opposite_side_of_fare_gate_is_visible_while_non_gate_poi_is_rejected() {
+    // Route stays in unpaid concourse (1 -> 2 -> 3). A fare gate edge (2 -> 10) opens
+    // into paid zone `zone-a` (`10 -> 11`).
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 30.0, 30.0, LEVEL_1F, "walk");
+    g.node(10, 30.0, -2.5, LEVEL_1F, "gate");
+    g.node(11, 30.0, -5.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(2, 10, json!({ "fare_gate": true, "asset_id": "gate-east" }));
+    g.edge(10, 11, json!({ "fare_zone_id": "zone-a" }));
+
+    // 1. PoiCategory::Gate snapped on the opposite side of its gate edge (node 10, paid zone-a)
+    //    IS accepted as a visible turn landmark when reachable across that gate edge within max_walk.
+    let gate_poi = g.poi("poi-east-gate", json!({ "ja": "東改札", "en": "East Gate" }), "gate", LEVEL_1F, (30.0, -2.5), 10);
+    let pkg_gate = open(&station(&g, vec![gate_poi]));
+    let node_2 = pkg_gate.graph().node_index(2).unwrap();
+    let loaded_gate = pkg_gate.pois().get(pkg_gate.pois().index_of("poi-east-gate").unwrap());
+    assert_ne!(loaded_gate.zone, pkg_gate.graph().node_zone(node_2), "gate POI must be in the opposite fare zone");
+    let guided_gate = guide(&pkg_gate, 1, 3, Profile::Fastest);
+    let turn_idx = guided_gate.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(
+        select(&pkg_gate, &LandmarkIndex::build(&pkg_gate), &guided_gate)[turn_idx].as_ref().map(|l| l.id.as_str()),
+        Some("poi-east-gate")
+    );
+
+    // 2. Non-gate POIs (Shop & Restroom) on the opposite side of that same gate edge (node 10)
+    //    are REJECTED.
+    let mut paid_shop = g.poi("poi-paid-shop", json!({ "ja": "改札内売店", "en": "Paid Shop" }), "shop", LEVEL_1F, (30.0, -2.5), 10);
+    paid_shop["salience"] = json!(1.0);
+    let mut paid_wc = g.poi("poi-paid-wc", json!({ "ja": "改札内トイレ", "en": "Paid Restroom" }), "restroom", LEVEL_1F, (30.0, -2.5), 10);
+    paid_wc["salience"] = json!(1.0);
+    let pkg_non_gate = open(&station(&g, vec![paid_shop, paid_wc]));
+    let guided_non_gate = guide(&pkg_non_gate, 1, 3, Profile::Fastest);
+    let turn_non_gate = guided_non_gate.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(select(&pkg_non_gate, &LandmarkIndex::build(&pkg_non_gate), &guided_non_gate)[turn_non_gate], None);
+
+    // 3. Check 3 must NOT expand past the gate edge into the opposite zone: a Gate POI snapped
+    //    further inside the paid zone (node 11, past edge 10 -> 11) is REJECTED.
+    let deep_gate = g.poi("poi-deep-gate", json!({ "ja": "奥改札", "en": "Far Gate" }), "gate", LEVEL_1F, (30.0, -3.5), 11);
+    let pkg_deep = open(&station(&g, vec![deep_gate]));
+    let guided_deep = guide(&pkg_deep, 1, 3, Profile::Fastest);
+    let turn_deep = guided_deep.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    assert_eq!(select(&pkg_deep, &LandmarkIndex::build(&pkg_deep), &guided_deep)[turn_deep], None);
+}
