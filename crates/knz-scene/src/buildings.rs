@@ -178,6 +178,34 @@ impl BuildingBucket {
         idx
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_cap(
+        &mut self,
+        ring: &[[f64; 2]],
+        triangles: &[u32],
+        base_y: f32,
+        extrude_dy: f32,
+        normal: [i8; 4],
+        color: [u8; 4],
+        bldg_centroid: [f32; 2],
+        flag: u16,
+        downward: bool,
+    ) {
+        let base_idx = self.vertices.len() as u32;
+        for &[x, z] in ring {
+            self.push_vertex(vec3(x as f32, base_y, z as f32), extrude_dy, normal, color, bldg_centroid, flag);
+        }
+        for tri in triangles.chunks_exact(3) {
+            let (i0, mut i1, mut i2) = (tri[0], tri[1], tri[2]);
+            let (a, b, c) = (ring[i0 as usize], ring[i1 as usize], ring[i2 as usize]);
+            let cross_y = (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]);
+            if (cross_y < 0.0) != downward {
+                std::mem::swap(&mut i1, &mut i2);
+            }
+            self.indices.extend_from_slice(&[base_idx + i0, base_idx + i1, base_idx + i2]);
+        }
+    }
+
     fn into_chunks(self) -> Vec<MeshChunk> {
         if self.indices.is_empty() || self.base_bounds.is_empty() {
             return Vec::new();
@@ -392,45 +420,24 @@ impl BuildingAccumulator {
             };
             let bucket = &mut self.buckets[idx].2;
 
-            // 1. Roof triangles (respecting courtyard holes), CCW seen from +Y, normal = +Y.
+            // 1. Roof triangles (CCW seen from +Y, normal = +Y) and host crown -Y cutaway soffit cap.
             let mut roof_normal = quantize_normal(Vec3::UP);
             roof_normal[3] = tone_jitter;
-            let roof_color = [255, 128, q_sqrt_h, q_radius];
-            let roof_base = bucket.vertices.len() as u32;
-            for &[x, z] in &self.ring {
-                bucket.push_vertex(vec3(x as f32, base_y, z as f32), height_m, roof_normal, roof_color, bldg_centroid, wall_flag);
-            }
-            for tri in self.triangles.chunks_exact(3) {
-                let (i0, mut i1, mut i2) = (tri[0], tri[1], tri[2]);
-                let (a, b, c) = (self.ring[i0 as usize], self.ring[i1 as usize], self.ring[i2 as usize]);
-                // In right-handed (x, y, z), (b - a) x (c - a) has y = (bz - az)(cx - ax) - (bx - ax)(cz - az).
-                let cross_y = (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]);
-                if cross_y < 0.0 {
-                    std::mem::swap(&mut i1, &mut i2);
-                }
-                bucket.indices.extend_from_slice(&[roof_base + i0, roof_base + i1, roof_base + i2]);
-            }
-
-            // 1b. Host building cutaway soffit cap: closes the underside at `base_y`
-            //     with outward `-Y` normal and CCW winding seen from below (`cross_y < 0`)
-            //     so `Face::Back` culling renders the cut underside cleanly from street level.
+            bucket.push_cap(&self.ring, &self.triangles, base_y, height_m, roof_normal, [255, 128, q_sqrt_h, q_radius], bldg_centroid, wall_flag, false);
             if is_host {
                 let mut soffit_normal = quantize_normal(vec3(0.0, -1.0, 0.0));
                 soffit_normal[3] = tone_jitter;
-                let soffit_color = [0, 128, q_sqrt_h, q_radius];
-                let soffit_base = bucket.vertices.len() as u32;
-                for &[x, z] in &self.ring {
-                    bucket.push_vertex(vec3(x as f32, base_y, z as f32), 0.0, soffit_normal, soffit_color, bldg_centroid, BLDG_FLAG_HOST_SOFFIT);
-                }
-                for tri in self.triangles.chunks_exact(3) {
-                    let (i0, mut i1, mut i2) = (tri[0], tri[1], tri[2]);
-                    let (a, b, c) = (self.ring[i0 as usize], self.ring[i1 as usize], self.ring[i2 as usize]);
-                    let cross_y = (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]);
-                    if cross_y > 0.0 {
-                        std::mem::swap(&mut i1, &mut i2);
-                    }
-                    bucket.indices.extend_from_slice(&[soffit_base + i0, soffit_base + i1, soffit_base + i2]);
-                }
+                bucket.push_cap(
+                    &self.ring,
+                    &self.triangles,
+                    base_y,
+                    0.0,
+                    soffit_normal,
+                    [0, 128, q_sqrt_h, q_radius],
+                    bldg_centroid,
+                    BLDG_FLAG_HOST_SOFFIT,
+                    true,
+                );
             }
 
             // 2. Vertical side walls for exterior ring (outward normals) and every courtyard hole
