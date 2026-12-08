@@ -54,6 +54,7 @@ pub mod math;
 pub mod mesh;
 pub mod meshopt;
 pub mod nav_camera;
+pub mod outdoor_props;
 pub mod palette;
 pub mod pick;
 pub mod pip;
@@ -81,7 +82,8 @@ pub use pip::{
 };
 pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
 pub use scene::{
-    CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, OffRouteTether, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition,
+    CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, OffRouteTether, OutdoorPropDraw, PickOptions, PickResult, PositionAnchor, PositionHalo,
+    Scene, UserPosition,
 };
 pub use theme::{ColorScheme, Theme};
 pub use thermal::{ThermalTier, NATIVE_SCALE_CAP};

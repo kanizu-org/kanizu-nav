@@ -22,6 +22,7 @@ use crate::label_text::{capped_em_width, FULL_LABEL_MAX_CELLS};
 use crate::labels::{tier_of, LabelKind, LabelSource, SlabHull, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
+use crate::outdoor_props::{OutdoorPropCatalog, OutdoorProps};
 use crate::palette::Palette;
 use crate::pick::{PickIndex, PickPart, PlanPick2d};
 use crate::plan::{build_storey_plan, FloorPlan, PlanSet, PlanStore};
@@ -191,6 +192,10 @@ pub struct SceneAssets {
     pub connector_views: ConnectorViews,
     pub prop_catalog: Option<PropCatalog>,
     pub props: PropInstances,
+    /// Stylized procedural catalog for outdoor streetscape props (`context/props.json`).
+    pub outdoor_prop_catalog: Option<OutdoorPropCatalog>,
+    /// Outdoor streetscape prop placements; never widens station bounds or picking.
+    pub outdoor_props: OutdoorProps,
     pub pick: PickIndex,
     pub labels: Vec<LabelSource>,
     /// Measured em-width cells of each label's name (parallel to [`Self::labels`]),
@@ -646,10 +651,35 @@ impl Context3dDecoded {
     }
 }
 
-/// Result of Stage 2 decode for instanced props.
+/// Result of Stage 2 decode for instanced props (indoor and outdoor).
 pub struct Props3dDecoded {
-    pub catalog: PropCatalog,
+    pub catalog: Option<PropCatalog>,
     pub instances: PropInstances,
+    pub outdoor_catalog: Option<OutdoorPropCatalog>,
+    pub outdoor_props: OutdoorProps,
+    pub warnings: Vec<String>,
+}
+
+fn load_outdoor_props(pkg: &LoadedPackage, floors: &[FloorAsset], warnings: &mut Vec<String>) -> (OutdoorProps, Option<OutdoorPropCatalog>) {
+    let Some(path) = pkg.context_props_path() else {
+        return (OutdoorProps::default(), None);
+    };
+    let street_y = street_floor(floors.iter().map(|f| f.ordinal)).and_then(|i| floors.get(i)).map_or(0.0, |f| f.y);
+    let bytes = match pkg.read_text_entry(path) {
+        Ok(b) => b,
+        Err(error) => {
+            warnings.push(format!("{path}: unreadable outdoor props ({error})"));
+            return (OutdoorProps::default(), None);
+        }
+    };
+    match OutdoorProps::parse(path, &bytes, street_y) {
+        Ok(props) if !props.is_empty() => (props, Some(OutdoorPropCatalog::stylized())),
+        Ok(props) => (props, None),
+        Err(error) => {
+            warnings.push(format!("{path}: invalid outdoor props ({error})"));
+            (OutdoorProps::default(), None)
+        }
+    }
 }
 
 fn floor_refs_of(floors: &[FloorAsset]) -> Vec<FloorRef> {
@@ -840,6 +870,8 @@ impl SceneAssets {
             connector_views,
             prop_catalog: None,
             props: PropInstances::default(),
+            outdoor_prop_catalog: None,
+            outdoor_props: OutdoorProps::default(),
             pick,
             labels,
             label_em_widths,
@@ -1073,19 +1105,29 @@ impl SceneAssets {
         Ok(Some(Context3dDecoded { parts: out, buildings, host_buildings, host_building_meta, ground, warnings }))
     }
 
-    /// Stage 2 decode for instanced props (`instances.json` + bundled catalog).
+    /// Stage 2 decode for instanced props (`instances.json` + `context/props.json`).
     pub fn decode_props_3d(pkg: &LoadedPackage, floors: &[FloorAsset], palette: &Palette) -> Result<Option<Props3dDecoded>, SceneError> {
         let manifest = pkg.manifest();
-        let Some(path) = manifest.entries.prop_instances.as_deref() else { return Ok(None) };
-        let Some(version) = manifest.asset_catalog_version.as_deref() else {
-            return Err(SceneError::schema("manifest.json", "asset_catalog_version: required when entries.prop_instances is present"));
+        let (catalog, instances) = match manifest.entries.prop_instances.as_deref() {
+            Some(path) => {
+                let Some(version) = manifest.asset_catalog_version.as_deref() else {
+                    return Err(SceneError::schema("manifest.json", "asset_catalog_version: required when entries.prop_instances is present"));
+                };
+                if version != CATALOG_VERSION {
+                    return Err(SceneError::UnsupportedCatalog { entry: "manifest.json".to_owned(), version: version.to_owned() });
+                }
+                let floor_refs = floor_refs_of(floors);
+                let instances = PropInstances::parse(path, &pkg.read_text_entry(path)?, &floor_refs, Some(version))?;
+                (Some(PropCatalog::stanavi_v1(palette)), instances)
+            }
+            None => (None, PropInstances::default()),
         };
-        if version != CATALOG_VERSION {
-            return Err(SceneError::UnsupportedCatalog { entry: "manifest.json".to_owned(), version: version.to_owned() });
+        let mut warnings = Vec::new();
+        let (outdoor_props, outdoor_catalog) = load_outdoor_props(pkg, floors, &mut warnings);
+        if catalog.is_none() && outdoor_catalog.is_none() && warnings.is_empty() {
+            return Ok(None);
         }
-        let floor_refs = floor_refs_of(floors);
-        let instances = PropInstances::parse(path, &pkg.read_text_entry(path)?, &floor_refs, Some(version))?;
-        Ok(Some(Props3dDecoded { catalog: PropCatalog::stanavi_v1(palette), instances }))
+        Ok(Some(Props3dDecoded { catalog, instances, outdoor_catalog, outdoor_props, warnings }))
     }
 
     /// Recomputes `self.bounds` from 3D meshes when every storey has loaded its
@@ -1197,8 +1239,11 @@ impl SceneAssets {
 
     /// Installs Stage 2 instanced props into `self`.
     pub fn apply_props_3d(&mut self, decoded: Props3dDecoded) {
-        self.prop_catalog = Some(decoded.catalog);
+        self.prop_catalog = decoded.catalog;
         self.props = decoded.instances;
+        self.outdoor_prop_catalog = decoded.outdoor_catalog;
+        self.outdoor_props = decoded.outdoor_props;
+        self.warnings.extend(decoded.warnings);
     }
 
     /// Decodes a package's 3D content. Missing meshes degrade to warnings;
@@ -1333,6 +1378,8 @@ impl SceneAssets {
             None => (PropInstances::default(), None),
         };
 
+        let (outdoor_props, outdoor_prop_catalog) = load_outdoor_props(pkg, &floors, &mut warnings);
+
         // The streetscape and surrounding/host buildings stay out of station bounds: framing fits the station, not the city around it.
         let mut bounds = Aabb::EMPTY;
         meshes.iter().for_each(|m| bounds.union(&m.bounds));
@@ -1406,6 +1453,8 @@ impl SceneAssets {
             connector_views,
             prop_catalog,
             props,
+            outdoor_prop_catalog,
+            outdoor_props,
             pick: if options.pick_index { PickIndex::from_parts(pick_parts) } else { PickIndex::default() },
             labels,
             label_em_widths,

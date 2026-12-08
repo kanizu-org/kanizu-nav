@@ -81,6 +81,12 @@ const BUILDING_MAX_RADIUS_M: f32 = 128.0;
 const BLDG_FLAG_NEIGHBOR: u32 = 0u;
 const BLDG_FLAG_HOST_CROWN: u32 = 1u;
 const BLDG_FLAG_HOST_SOFFIT: u32 = 2u;
+// Outdoor prop material roles encoded in `in.feature.x` when `draw.params.z < -12.0`.
+const OUTDOOR_ROLE_ARCH: u32 = 0u;
+const OUTDOOR_ROLE_FOLIAGE: u32 = 1u;
+const OUTDOOR_ROLE_LAMP_GLOW: u32 = 2u;
+const OUTDOOR_ROLE_SIGNAL_LENS: u32 = 3u;
+const OUTDOOR_ROLE_LAMP_POOL: u32 = 4u;
 
 struct VertexIn {
     @location(0) position: vec4<f32>,
@@ -495,9 +501,61 @@ fn shade(n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     return clamp(albedo * (raw * exposure), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn shade_outdoor_prop(in: Varyings, n: vec3<f32>) -> vec4<f32> {
+    let scheme = globals.pin_destination.w;
+    let role = in.feature.x;
+    let haze = outdoor_haze(in.world_pos.xz);
+    if (role == OUTDOOR_ROLE_LAMP_POOL) {
+        let glow = vec3<f32>(0.96, 0.62, 0.16);
+        let falloff = in.color.a * (0.35 + 0.65 * in.color.a);
+        let alpha = falloff * 0.36 * in.opacity * scheme * (1.0 - haze);
+        return vec4<f32>(display(glow), alpha);
+    }
+    let r = clamp(draw.params.y - 2.0, 0.0, 1.0);
+    let albedo = in.color.rgb;
+    var color = vec3<f32>(0.0);
+    if (role == OUTDOOR_ROLE_LAMP_GLOW) {
+        let day_col = shade(n, albedo);
+        let night_col = vec3<f32>(1.0, 0.72, 0.22);
+        color = mix(day_col, night_col, scheme);
+    } else if (role == OUTDOOR_ROLE_SIGNAL_LENS) {
+        let day_col = shade(n, albedo);
+        let night_col = albedo * 0.65;
+        color = mix(day_col, night_col, scheme);
+    } else if (role == OUTDOOR_ROLE_FOLIAGE) {
+        let up_lift = 0.88 + 0.16 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        let sun_facet = max(dot(n, globals.sun_dir.xyz), 0.0) * 0.18;
+        let day_col = clamp(shade(n, albedo) * up_lift + albedo * sun_facet, vec3<f32>(0.0), vec3<f32>(1.0));
+        let dark_albedo = vec3<f32>(albedo.r * 0.11, albedo.g * 0.21, albedo.b * 0.30);
+        let dark_col = clamp(shade(n, dark_albedo) * (1.15 + 0.25 * clamp(n.y, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+        color = veil(mix(day_col, dark_col, scheme), r * 0.28, 0.35);
+    } else {
+        let dark_albedo = mix(street_dark(albedo) * 1.35, dark_remap(albedo, false), 0.45);
+        color = shade(n, mix(albedo, dark_albedo, scheme));
+        if (in.feature.y == CLASS_METAL) {
+            let v_raw = globals.eye.xyz - in.world_pos;
+            let v_len = length(v_raw);
+            if (v_len > 1e-5) {
+                let h_raw = globals.sun_dir.xyz + v_raw / v_len;
+                let h_len = length(h_raw);
+                if (h_len > 1e-5) {
+                    let spec = pow(max(dot(n, h_raw / h_len), 0.0), 28.0) * mix(0.20, 0.14, scheme);
+                    color = clamp(color + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+            }
+        }
+        color = veil(color, r * 0.35, 0.25);
+    }
+    color = mix(color, globals.backdrop.rgb, haze);
+    return vec4<f32>(display(color), in.opacity);
+}
+
 fn shade_fragment(in: Varyings) -> vec4<f32> {
     let len = length(in.normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(len, 1e-5), len > 1e-5);
+    if (draw.params.z < -12.0) {
+        return shade_outdoor_prop(in, n);
+    }
     let material = in.feature.y;
     let selected = abs(f32(in.feature.x) - draw.params.z) < 0.5;
     var albedo = in.color.rgb;

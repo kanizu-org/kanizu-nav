@@ -6,12 +6,13 @@ use std::ops::Range;
 
 use knz_scene::math::Mat4;
 use knz_scene::mesh::{index_bytes, MeshChunk, Vertex, VERTEX_OFFSETS, VERTEX_STRIDE};
+use knz_scene::outdoor_props::{OutdoorPropKind, LAMP_GLOW_POOL_SLOT};
 use knz_scene::pip::{PipCacheKey, PIP_MIN_REDRAW_INTERVAL_S};
 use knz_scene::plan::{FloorPlan, PlanSegment, PlanVertex, INK_SLOTS, PLAN_SEGMENT_STRIDE, PLAN_VERTEX_STRIDE};
-use knz_scene::props::{PropCatalog, PropInstances, INSTANCE_STRIDE};
+use knz_scene::props::INSTANCE_STRIDE;
 use knz_scene::route::{screen_clamped_width_m, RibbonVertex, RIBBON_CHEVRON_RATIO, RIBBON_VERTEX_STRIDE};
 use knz_scene::scene::{DrawItem, FrameSnapshot, RouteFrame, NO_HIGHLIGHT, NO_SLAB, OUTDOOR_HAZE_INNER_RATIO, SLAB_THICKNESS_M};
-use knz_scene::SceneAssets;
+use knz_scene::{Props3dDecoded, SceneAssets};
 
 use crate::gpu::{Gpu, RenderError};
 
@@ -231,6 +232,7 @@ struct Pipelines {
     opaque_clipped: wgpu::RenderPipeline,
     opaque_pip: wgpu::RenderPipeline,
     props: wgpu::RenderPipeline,
+    props_blend: wgpu::RenderPipeline,
     ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
@@ -461,39 +463,64 @@ impl InstalledPages {
     }
 }
 
-/// Stage 2 instanced prop catalog & per-batch instance buffers uploaded off-frame.
+/// Stage 2 instanced prop catalogs & per-batch instance buffers (indoor and outdoor) uploaded off-frame.
 pub struct PropsUpload {
     vertex_pages: Vec<wgpu::Buffer>,
     index_pages: Vec<wgpu::Buffer>,
     prop_meshes: Vec<(MeshSlot, Mat4)>,
     prop_instances: Vec<wgpu::Buffer>,
+    outdoor_prop_meshes: Vec<(MeshSlot, Mat4)>,
+    outdoor_prop_instances: Vec<wgpu::Buffer>,
     vertex_bytes: u64,
     index_bytes: u64,
     instance_bytes: u64,
 }
 
+#[inline(never)]
+fn upload_instance_buffer(gpu: &Gpu, raw: &[[f32; 8]], scratch: &mut Vec<u8>) -> (wgpu::Buffer, u64) {
+    scratch.clear();
+    raw.iter().for_each(|r| floats(scratch, r));
+    let bytes = scratch.len() as u64;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("knz instances"),
+        size: bytes.max(INSTANCE_STRIDE as u64),
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: true,
+    });
+    buffer.slice(..).get_mapped_range_mut().slice(..scratch.len()).copy_from_slice(scratch);
+    buffer.unmap();
+    (buffer, bytes)
+}
+
 impl PropsUpload {
-    pub fn from_decoded(gpu: &Gpu, catalog: &PropCatalog, instances: &PropInstances) -> Self {
-        let batch = MeshBatchUpload::from_chunks(gpu, &catalog.meshes);
-        let prop_meshes = batch.slots.into_iter().zip(catalog.meshes.iter().map(|c| c.model)).collect();
-        let mut instance_bytes = 0u64;
+    pub fn from_decoded(gpu: &Gpu, decoded: &Props3dDecoded) -> Self {
+        let indoor_chunks: &[MeshChunk] = decoded.catalog.as_ref().map_or(&[], |c| &c.meshes);
+        let outdoor_chunks: &[MeshChunk] = decoded.outdoor_catalog.as_ref().map_or(&[], |c| &c.meshes);
+        let batch = MeshBatchUpload::from_chunk_slices(gpu, &[indoor_chunks, outdoor_chunks]);
+        let indoor_count = indoor_chunks.len();
+        let mut all_slots = batch.slots.into_iter();
+        let prop_meshes = all_slots.by_ref().take(indoor_count).zip(indoor_chunks.iter().map(|c| c.model)).collect();
+        let outdoor_prop_meshes = all_slots.zip(outdoor_chunks.iter().map(|c| c.model)).collect();
         let mut scratch = Vec::new();
-        let prop_instances = instances
+        let mut instance_bytes = 0u64;
+        let prop_instances = decoded
+            .instances
             .batches
             .iter()
             .map(|b| {
-                scratch.clear();
-                b.raw().iter().for_each(|raw| floats(&mut scratch, raw));
-                instance_bytes += scratch.len() as u64;
-                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("knz instances"),
-                    size: (scratch.len() as u64).max(INSTANCE_STRIDE as u64),
-                    usage: wgpu::BufferUsages::VERTEX,
-                    mapped_at_creation: true,
-                });
-                buffer.slice(..).get_mapped_range_mut().slice(..scratch.len()).copy_from_slice(&scratch);
-                buffer.unmap();
-                buffer
+                let (buf, bytes) = upload_instance_buffer(gpu, &b.raw(), &mut scratch);
+                instance_bytes += bytes;
+                buf
+            })
+            .collect();
+        let outdoor_prop_instances = decoded
+            .outdoor_props
+            .batches
+            .iter()
+            .map(|b| {
+                let (buf, bytes) = upload_instance_buffer(gpu, &b.raw(), &mut scratch);
+                instance_bytes += bytes;
+                buf
             })
             .collect();
         Self {
@@ -501,6 +528,8 @@ impl PropsUpload {
             index_pages: batch.index_pages,
             prop_meshes,
             prop_instances,
+            outdoor_prop_meshes,
+            outdoor_prop_instances,
             vertex_bytes: batch.vertex_bytes,
             index_bytes: batch.index_bytes,
             instance_bytes,
@@ -553,6 +582,10 @@ pub struct Renderer {
     prop_meshes: Vec<(MeshSlot, Mat4)>,
     /// Indexed like `SceneAssets::props.batches`.
     prop_instances: Vec<wgpu::Buffer>,
+    /// Indexed by `OutdoorPropKind as usize`, plus `LAMP_GLOW_POOL_SLOT`.
+    outdoor_prop_meshes: Vec<(MeshSlot, Mat4)>,
+    /// Indexed like `SceneAssets::outdoor_props.batches`.
+    outdoor_prop_instances: Vec<wgpu::Buffer>,
     /// Parallel to `SceneAssets::plans.floors`.
     plans: Vec<Option<PlanBuffers>>,
     plan_shell: Option<PlanBuffers>,
@@ -577,6 +610,8 @@ pub struct MeshUpload {
     meshes: Vec<MeshSlot>,
     prop_meshes: Vec<(MeshSlot, Mat4)>,
     prop_instances: Vec<wgpu::Buffer>,
+    outdoor_prop_meshes: Vec<(MeshSlot, Mat4)>,
+    outdoor_prop_instances: Vec<wgpu::Buffer>,
     plans: Vec<Option<PlanBuffers>>,
     plan_shell: Option<PlanBuffers>,
     stats: UploadStats,
@@ -593,7 +628,8 @@ impl MeshUpload {
     /// whose size differs from the one recorded is not written.
     pub fn stream<E>(gpu: &Gpu, assets: &SceneAssets, geometry: impl FnOnce(&mut dyn FnMut(u32, &[MeshChunk])) -> Result<(), E>) -> Result<Self, E> {
         let prop_chunks: &[MeshChunk] = assets.prop_catalog.as_ref().map_or(&[], |c| &c.meshes);
-        let chunks: Vec<&MeshChunk> = assets.meshes.iter().chain(prop_chunks).collect();
+        let outdoor_prop_chunks: &[MeshChunk] = assets.outdoor_prop_catalog.as_ref().map_or(&[], |c| &c.meshes);
+        let chunks: Vec<&MeshChunk> = assets.meshes.iter().chain(prop_chunks).chain(outdoor_prop_chunks).collect();
 
         // Plan: pack chunks into pages, each chunk at its own byte offset so
         // it is bound as a slice and drawn with `BASE_VERTEX`.
@@ -629,7 +665,11 @@ impl MeshUpload {
             write_padded(gpu, &index_pages[slot.index_page], slot.index_offset, index_bytes(&chunk.indices));
         };
         let scene_meshes = assets.meshes.len();
-        for (chunk, slot) in prop_chunks.iter().zip(&slots[scene_meshes..]) {
+        let indoor_prop_end = scene_meshes + prop_chunks.len();
+        for (chunk, slot) in prop_chunks.iter().zip(&slots[scene_meshes..indoor_prop_end]) {
+            write(chunk, slot);
+        }
+        for (chunk, slot) in outdoor_prop_chunks.iter().zip(&slots[indoor_prop_end..]) {
             write(chunk, slot);
         }
         geometry(&mut |first, batch| {
@@ -642,28 +682,30 @@ impl MeshUpload {
             gpu.queue.submit(std::iter::empty());
         })?;
 
-        let prop_meshes = slots[scene_meshes..].iter().copied().zip(prop_chunks.iter().map(|c| c.model)).collect();
+        let prop_meshes = slots[scene_meshes..indoor_prop_end].iter().copied().zip(prop_chunks.iter().map(|c| c.model)).collect();
+        let outdoor_prop_meshes = slots[indoor_prop_end..].iter().copied().zip(outdoor_prop_chunks.iter().map(|c| c.model)).collect();
         slots.truncate(scene_meshes);
 
-        let mut instance_bytes = 0u64;
         let mut scratch = Vec::new();
+        let mut instance_bytes = 0u64;
         let prop_instances: Vec<wgpu::Buffer> = assets
             .props
             .batches
             .iter()
-            .map(|batch| {
-                scratch.clear();
-                batch.raw().iter().for_each(|raw| floats(&mut scratch, raw));
-                instance_bytes += scratch.len() as u64;
-                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("knz instances"),
-                    size: (scratch.len() as u64).max(INSTANCE_STRIDE as u64),
-                    usage: wgpu::BufferUsages::VERTEX,
-                    mapped_at_creation: true,
-                });
-                buffer.slice(..).get_mapped_range_mut().slice(..scratch.len()).copy_from_slice(&scratch);
-                buffer.unmap();
-                buffer
+            .map(|b| {
+                let (buf, bytes) = upload_instance_buffer(gpu, &b.raw(), &mut scratch);
+                instance_bytes += bytes;
+                buf
+            })
+            .collect();
+        let outdoor_prop_instances: Vec<wgpu::Buffer> = assets
+            .outdoor_props
+            .batches
+            .iter()
+            .map(|b| {
+                let (buf, bytes) = upload_instance_buffer(gpu, &b.raw(), &mut scratch);
+                instance_bytes += bytes;
+                buf
             })
             .collect();
 
@@ -678,9 +720,9 @@ impl MeshUpload {
             index_bytes: index_sizes.iter().sum(),
             instance_bytes,
             plan_bytes,
-            buffers: vertex_pages.len() + index_pages.len() + prop_instances.len() + plan_buffers,
+            buffers: vertex_pages.len() + index_pages.len() + prop_instances.len() + outdoor_prop_instances.len() + plan_buffers,
         };
-        Ok(Self { vertex_pages, index_pages, meshes: slots, prop_meshes, prop_instances, plans, plan_shell, stats })
+        Ok(Self { vertex_pages, index_pages, meshes: slots, prop_meshes, prop_instances, outdoor_prop_meshes, outdoor_prop_instances, plans, plan_shell, stats })
     }
 
     pub fn stats(&self) -> UploadStats {
@@ -906,8 +948,9 @@ impl Renderer {
             opaque_clipped: lit("knz opaque clipped", "vs_mesh", ("fs_lit_clip", None, all), &mesh_buffers, (Less, true, 0, 0.0), None),
             // 1c. Pre-warmed PiP cutaway massing (`fs_lit_pip` camera-side upper-slab cutback).
             opaque_pip: lit("knz opaque pip", "vs_mesh", ("fs_lit_pip", None, all), &mesh_buffers, (Less, true, 0, 0.0), None),
-            // 4. Instanced props: one draw per catalog id.
+            // 4. Instanced props: opaque (indoor + settled outdoor) and alpha-blended (dark lamp glow pools + mid-tilt outdoor fade).
             props: lit("knz props", "vs_prop", ("fs_lit", None, all), &prop_buffers, (Less, true, 0, 0.0), None),
+            props_blend: lit("knz props blend", "vs_prop", ("fs_lit", alpha, all), &prop_buffers, (LessEqual, false, -1, -0.5), None),
             // 2. Ghost: depth prepass, then equal-depth blend, so a ghosted
             //    floor is one translucent layer however many walls overlap.
             ghost_prepass: lit("knz ghost prepass", "vs_mesh", ("fs_depth_only", None, wgpu::ColorWrites::empty()), &mesh_buffers, (Less, true, 0, 0.0), None),
@@ -1027,6 +1070,8 @@ impl Renderer {
             meshes: Vec::new(),
             prop_meshes: Vec::new(),
             prop_instances: Vec::new(),
+            outdoor_prop_meshes: Vec::new(),
+            outdoor_prop_instances: Vec::new(),
             plans: Vec::new(),
             plan_shell: None,
             route_main: None,
@@ -1102,11 +1147,23 @@ impl Renderer {
     /// Draws `meshes` from now on, in place of whatever was uploaded before.
     /// They must be on this renderer's device.
     pub fn install(&mut self, meshes: MeshUpload) -> UploadStats {
-        let MeshUpload { vertex_pages, index_pages, meshes, prop_meshes, prop_instances, plans, plan_shell, stats } = meshes;
+        let MeshUpload {
+            vertex_pages,
+            index_pages,
+            meshes,
+            prop_meshes,
+            prop_instances,
+            outdoor_prop_meshes,
+            outdoor_prop_instances,
+            plans,
+            plan_shell,
+            stats,
+        } = meshes;
         self.vertex_pages = vertex_pages.into_iter().map(Some).collect();
         self.index_pages = index_pages.into_iter().map(Some).collect();
         self.meshes = meshes.into_iter().map(Some).collect();
         (self.prop_meshes, self.prop_instances) = (prop_meshes, prop_instances);
+        (self.outdoor_prop_meshes, self.outdoor_prop_instances) = (outdoor_prop_meshes, outdoor_prop_instances);
         let has_uploaded_plans = plans.iter().any(Option::is_some) || plan_shell.is_some();
         if has_uploaded_plans || (self.plans.is_empty() && self.plan_shell.is_none()) {
             (self.plans, self.plan_shell) = (plans, plan_shell);
@@ -1253,24 +1310,28 @@ impl Renderer {
         self.last_pip_key = None;
     }
 
-    /// Installs Stage 2 instanced props independently of floor mesh uploads.
+    /// Installs Stage 2 instanced props (indoor and outdoor) independently of floor mesh uploads.
     pub fn install_props(&mut self, props: PropsUpload) {
         let v_start = self.vertex_pages.len();
         let i_start = self.index_pages.len();
-        let buf_added = props.vertex_pages.len() + props.index_pages.len() + props.prop_instances.len();
+        let buf_added = props.vertex_pages.len() + props.index_pages.len() + props.prop_instances.len() + props.outdoor_prop_instances.len();
         self.vertex_pages.extend(props.vertex_pages.into_iter().map(Some));
         self.index_pages.extend(props.index_pages.into_iter().map(Some));
-        self.prop_meshes = props
-            .prop_meshes
-            .into_iter()
-            .map(|(mut slot, model)| {
-                slot.vertex_page += v_start;
-                slot.index_page += i_start;
-                (slot, model)
-            })
-            .collect();
+        let rebase = |items: Vec<(MeshSlot, Mat4)>| -> Vec<(MeshSlot, Mat4)> {
+            items
+                .into_iter()
+                .map(|(mut slot, model)| {
+                    slot.vertex_page += v_start;
+                    slot.index_page += i_start;
+                    (slot, model)
+                })
+                .collect()
+        };
+        self.prop_meshes = rebase(props.prop_meshes);
         self.prop_instances = props.prop_instances;
-        self.upload.meshes += self.prop_meshes.len();
+        self.outdoor_prop_meshes = rebase(props.outdoor_prop_meshes);
+        self.outdoor_prop_instances = props.outdoor_prop_instances;
+        self.upload.meshes += self.prop_meshes.len() + self.outdoor_prop_meshes.len();
         self.upload.vertex_bytes += props.vertex_bytes;
         self.upload.index_bytes += props.index_bytes;
         self.upload.instance_bytes += props.instance_bytes;
@@ -1603,9 +1664,16 @@ impl Renderer {
             self.write_pip_quad(gpu, frame);
         }
 
-        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings_bg][buildings_fg][host_buildings][props][plan][pip opaque][pip cutback][pip glass].
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings_bg][buildings_fg][host_buildings][props][outdoor_props][outdoor_pools][plan][pip...].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
+        let outdoor_drawable = self.outdoor_prop_meshes.len() > LAMP_GLOW_POOL_SLOT;
+        let outdoor_prop_draws = if outdoor_drawable { frame.outdoor_props.len() } else { 0 };
+        let dark_lamp_pools = if outdoor_drawable && frame.dark_remap > 0.01 {
+            frame.outdoor_props.iter().filter(|d| d.kind == OutdoorPropKind::StreetLamp).count()
+        } else {
+            0
+        };
         let lists: [&[DrawItem]; 6] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass, &frame.buildings, &frame.host_buildings];
         let has_fg_buildings = !frame.buildings.is_empty()
             && ((frame.bldg_protect_box[2] > 0.0 && frame.bldg_protect_box[3] > 0.0) || frame.bldg_protect_params[3] > 0.0);
@@ -1629,7 +1697,7 @@ impl Renderer {
                 }
             }
         }
-        let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + self.plan_draws.len();
+        let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + outdoor_prop_draws + dark_lamp_pools + self.plan_draws.len();
         let pip_slots = pip_lists.iter().map(|l| l.len()).sum::<usize>();
         let slot_count = main_slots + pip_slots;
         self.scratch.clear();
@@ -1663,6 +1731,16 @@ impl Renderer {
         for draw in frame.props.iter().take(prop_draws) {
             let (_, model) = &self.prop_meshes[draw.catalog as usize];
             write(&mut self.scratch, model, &Mat4::IDENTITY, [1.0, recede_param(draw.recede, false), -8.0, NO_SLAB]);
+        }
+        for draw in frame.outdoor_props.iter().take(outdoor_prop_draws) {
+            let (_, model) = &self.outdoor_prop_meshes[draw.kind as usize];
+            write(&mut self.scratch, model, &Mat4::IDENTITY, [draw.opacity, recede_param(draw.recede, true), -16.0, NO_SLAB]);
+        }
+        if dark_lamp_pools > 0 {
+            let (_, pool_model) = &self.outdoor_prop_meshes[LAMP_GLOW_POOL_SLOT];
+            for draw in frame.outdoor_props.iter().take(outdoor_prop_draws).filter(|d| d.kind == OutdoorPropKind::StreetLamp) {
+                write(&mut self.scratch, pool_model, &Mat4::IDENTITY, [draw.opacity, recede_param(draw.recede, true), -16.0, NO_SLAB]);
+            }
         }
         // An outline's width in clip space: two units span the viewport.
         let [w, h] = frame.camera.viewport.map(|v| v.max(1.0));
@@ -1702,7 +1780,9 @@ impl Renderer {
         let buildings_fg_base = buildings_bg_base + buildings;
         let host_buildings_base = buildings_fg_base + fg_buildings_slots;
         let prop_base = host_buildings_base + host_buildings;
-        let plan_base = prop_base + prop_draws;
+        let outdoor_prop_base = prop_base + prop_draws;
+        let outdoor_pool_base = outdoor_prop_base + outdoor_prop_draws;
+        let plan_base = outdoor_pool_base + dark_lamp_pools;
         let pip_opaque_base = plan_base + self.plan_draws.len();
         let pip_cutback_base = pip_opaque_base + pip_lists[0].len();
         let pip_glass_base = pip_cutback_base + pip_lists[1].len();
@@ -1736,6 +1816,61 @@ impl Renderer {
                 draws += 1;
                 triangles += u64::from(mesh.index_count / 3) * u64::from(count);
                 instances += count;
+            }
+            (draws, triangles, instances)
+        };
+
+        let draw_outdoor_props = |pass: &mut wgpu::RenderPass<'_>, opaque_only: bool| -> (u32, u64, u32) {
+            let (mut draws, mut triangles, mut instances) = (0u32, 0u64, 0u32);
+            for (i, draw) in frame.outdoor_props.iter().take(outdoor_prop_draws).enumerate() {
+                let is_opaque = draw.opacity >= 0.995;
+                if is_opaque != opaque_only {
+                    continue;
+                }
+                let (mesh, _) = &self.outdoor_prop_meshes[draw.kind as usize];
+                let Some(buffer) = self.outdoor_prop_instances.get(draw.batch) else { continue };
+                let (Some(vbuf), Some(ibuf)) =
+                    (self.vertex_pages.get(mesh.vertex_page).and_then(Option::as_ref), self.index_pages.get(mesh.index_page).and_then(Option::as_ref))
+                else {
+                    continue;
+                };
+                let count = draw.instance_count;
+                pass.set_vertex_buffer(0, vbuf.slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
+                pass.set_vertex_buffer(1, buffer.slice(..u64::from(count) * INSTANCE_STRIDE as u64));
+                pass.set_index_buffer(ibuf.slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes), wgpu::IndexFormat::Uint16);
+                pass.set_bind_group(1, &self.draws_bind, &offset(outdoor_prop_base + i));
+                draw_indexed(pass, 0..mesh.index_count, count);
+                draws += 1;
+                triangles += u64::from(mesh.index_count / 3) * u64::from(count);
+                instances += count;
+            }
+            (draws, triangles, instances)
+        };
+
+        let draw_lamp_pools = |pass: &mut wgpu::RenderPass<'_>| -> (u32, u64, u32) {
+            let (mut draws, mut triangles, mut instances) = (0u32, 0u64, 0u32);
+            let (mesh, _) = &self.outdoor_prop_meshes[LAMP_GLOW_POOL_SLOT];
+            let (Some(vbuf), Some(ibuf)) =
+                (self.vertex_pages.get(mesh.vertex_page).and_then(Option::as_ref), self.index_pages.get(mesh.index_page).and_then(Option::as_ref))
+            else {
+                return (0, 0, 0);
+            };
+            let mut slot_i = 0usize;
+            for draw in frame.outdoor_props.iter().take(outdoor_prop_draws).filter(|d| d.kind == OutdoorPropKind::StreetLamp) {
+                let Some(buffer) = self.outdoor_prop_instances.get(draw.batch) else {
+                    slot_i += 1;
+                    continue;
+                };
+                let count = draw.instance_count;
+                pass.set_vertex_buffer(0, vbuf.slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
+                pass.set_vertex_buffer(1, buffer.slice(..u64::from(count) * INSTANCE_STRIDE as u64));
+                pass.set_index_buffer(ibuf.slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes), wgpu::IndexFormat::Uint16);
+                pass.set_bind_group(1, &self.draws_bind, &offset(outdoor_pool_base + slot_i));
+                draw_indexed(pass, 0..mesh.index_count, count);
+                draws += 1;
+                triangles += u64::from(mesh.index_count / 3) * u64::from(count);
+                instances += count;
+                slot_i += 1;
             }
             (draws, triangles, instances)
         };
@@ -1858,11 +1993,33 @@ impl Renderer {
                 pass.set_pipeline(&self.pipelines.opaque_clipped);
                 count(self.draw_items(&mut pass, lists[1], opaque_clipped_base));
             }
-            if prop_draws > 0 {
+            let has_opaque_outdoor = outdoor_prop_draws > 0 && frame.outdoor_props.iter().take(outdoor_prop_draws).any(|d| d.opacity >= 0.995);
+            let has_fading_outdoor = outdoor_prop_draws > 0 && frame.outdoor_props.iter().take(outdoor_prop_draws).any(|d| d.opacity < 0.995);
+            if prop_draws > 0 || has_opaque_outdoor {
                 pass.set_pipeline(&self.pipelines.props);
-                let (draws, triangles, instances) = draw_props(&mut pass);
-                count((draws, triangles));
-                stats.instances = instances;
+                if prop_draws > 0 {
+                    let (draws, triangles, instances) = draw_props(&mut pass);
+                    count((draws, triangles));
+                    stats.instances += instances;
+                }
+                if has_opaque_outdoor {
+                    let (draws, triangles, instances) = draw_outdoor_props(&mut pass, true);
+                    count((draws, triangles));
+                    stats.instances += instances;
+                }
+            }
+            if dark_lamp_pools > 0 || has_fading_outdoor {
+                pass.set_pipeline(&self.pipelines.props_blend);
+                if dark_lamp_pools > 0 {
+                    let (draws, triangles, instances) = draw_lamp_pools(&mut pass);
+                    count((draws, triangles));
+                    stats.instances += instances;
+                }
+                if has_fading_outdoor {
+                    let (draws, triangles, instances) = draw_outdoor_props(&mut pass, false);
+                    count((draws, triangles));
+                    stats.instances += instances;
+                }
             }
             if plan_blended {
                 // Mid-tilt plan cross-fade: depth prepass (`Less`, `order * 2 mm` lift) then
