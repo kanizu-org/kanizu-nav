@@ -41,10 +41,12 @@ pub struct FeatureRef<'a> {
     pub kind: Option<Cow<'a, str>>,
     /// `properties.elevation_m` of a background-plan surface.
     pub elevation_m: Option<f64>,
-    /// `properties.base_z_m` of a background-plan neighbour building (metres relative to anchor datum).
+    /// `properties.base_z_m` of a background-plan neighbour or host building (metres relative to anchor datum).
     pub base_z_m: Option<f64>,
-    /// `properties.height_m` of a background-plan neighbour building (metres).
+    /// `properties.height_m` of a background-plan neighbour or host building (metres).
     pub height_m: Option<f64>,
+    /// `properties.host_floor_max_ordinal` of an elevated `host_building` upper crown.
+    pub host_floor_max_ordinal: Option<i32>,
     /// The `geometry` object's bytes, unparsed; `None` for `null` or none.
     pub geometry: Option<&'a [u8]>,
 }
@@ -633,6 +635,13 @@ fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
             }
             b"height_m" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
                 out.height_m = Some(c.number()?);
+                Ok(())
+            }
+            b"host_floor_max_ordinal" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
+                let v = c.number()?;
+                if v.is_finite() && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX) {
+                    out.host_floor_max_ordinal = Some(v.round() as i32);
+                }
                 Ok(())
             }
             _ => c.skip(),

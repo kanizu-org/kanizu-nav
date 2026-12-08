@@ -318,11 +318,27 @@ pub struct FrameSnapshot {
     pub ghost: Vec<DrawItem>,
     /// Alpha-blended glass on opaque floors.
     pub glass: Vec<DrawItem>,
-    /// Rising translucent LOD1 surrounding neighbor buildings: depth prepass,
-    /// then `Equal`-depth frosted architectural blend. Never in PiP or picking.
+    /// Rising Apple Maps LOD1 surrounding neighbor & lateral host-wing buildings:
+    /// Slot A depth prepass + `Equal`-depth sculpted blend (before `halo`/`route`/
+    /// `ghost`/`glass`). Never in PiP or picking.
     pub buildings: Vec<DrawItem>,
+    /// Elevated `host_building` upper tower crowns: Slot B frosted crystal
+    /// vitrine (after `glass`, before `pip_quad`), explode-synchronized and
+    /// strictly hidden in 2D / `SingleFloor` / `RouteStack` / Active Nav / Basement.
+    pub host_buildings: Vec<DrawItem>,
     /// `0..=1` rising extrusion factor for [`buildings`](Self::buildings).
     pub building_rise: f32,
+    /// `0..=1` delayed rising factor for [`host_buildings`](Self::host_buildings).
+    pub host_crown_rise: f32,
+    /// Foreground sightline protector 1: `[center_x, center_z, half_x, half_z]`
+    /// of the visible station indoor AABB (locally clamped when zoomed in;
+    /// `half <= 0` disables).
+    pub bldg_protect_box: [f32; 4],
+    /// Foreground sightline parameters: `[y_target, feather_m, clearance_m, nav_corridor_r_m]`.
+    pub bldg_protect_params: [f32; 4],
+    /// Foreground sightline protector 2: `[p0_x, p0_z, p1_x, p1_z]` (camera focus
+    /// or Active Nav traveller -> +60 m ahead route corridor).
+    pub bldg_corridor: [f32; 4],
     /// Outdoor radial distance haze box `[center_x, center_z, inner_hx, inner_hz]`.
     pub haze_box: [f32; 4],
     /// Outdoor radial distance haze outer half-extents `[outer_hx, outer_hz]`;
@@ -359,7 +375,12 @@ impl Default for FrameSnapshot {
             ghost: Vec::new(),
             glass: Vec::new(),
             buildings: Vec::new(),
+            host_buildings: Vec::new(),
             building_rise: 0.0,
+            host_crown_rise: 0.0,
+            bldg_protect_box: [0.0, 0.0, -1.0, -1.0],
+            bldg_protect_params: [0.0; 4],
+            bldg_corridor: [0.0; 4],
             haze_box: [0.0; 4],
             haze_outer_half: [0.0; 2],
             props: Vec::new(),
@@ -375,7 +396,7 @@ impl Default for FrameSnapshot {
 impl FrameSnapshot {
     /// Indexed draws the frame issues for massing.
     pub fn draw_item_count(&self) -> usize {
-        self.opaque.len() + self.opaque_clipped.len() + self.ghost.len() + self.glass.len() + self.buildings.len()
+        self.opaque.len() + self.opaque_clipped.len() + self.ghost.len() + self.glass.len() + self.buildings.len() + self.host_buildings.len()
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -385,6 +406,7 @@ impl FrameSnapshot {
             + tris(&self.ghost)
             + tris(&self.glass)
             + tris(&self.buildings)
+            + tris(&self.host_buildings)
             + self.route.as_ref().map_or(0, |r| r.mesh.triangle_count())
     }
 }
@@ -1571,7 +1593,12 @@ impl Scene {
         out.ghost.clear();
         out.glass.clear();
         out.buildings.clear();
+        out.host_buildings.clear();
         out.building_rise = tilt_blend.building_rise;
+        out.host_crown_rise = tilt_blend.host_crown_rise;
+        out.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+        out.bldg_protect_params = [0.0; 4];
+        out.bldg_corridor = [0.0; 4];
         let (opaque, opaque_clipped, ghost, glass) = (&mut out.opaque, &mut out.opaque_clipped, &mut out.ghost, &mut out.glass);
         // `look`: whether the chunk is railway context, and its slab's exploded `y` (or `NO_SLAB`).
         let mut emit =
@@ -1638,9 +1665,13 @@ impl Scene {
             }
         }
         // The streetscape, at street level and receded, culled chunk by chunk,
-        // and the rising translucent LOD1 surrounding buildings anchored to the
-        // same street-level offset and basement-safety rule.
+        // the rising Apple Maps LOD1 surrounding buildings (Slot A), and the
+        // elevated `host_building` upper tower crowns (Slot B).
         let ground_look = self.ground_look();
+        let (haze_box, haze_outer_half) = if ground_look.is_some() { assets.outdoor_haze_extents() } else { ([0.0; 4], [0.0; 2]) };
+        out.haze_box = haze_box;
+        out.haze_outer_half = haze_outer_half;
+
         if !plan_only_view && mesh_alpha > HIDDEN {
             if let Some((y_offset, fade, recede)) = ground_look {
                 // Tilting out of 2D it fades in with the storeys, never popping in opaque.
@@ -1652,11 +1683,88 @@ impl Scene {
                     let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
                     emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (opacity, recede));
                 }
+
+                // Compute foreground-only sightline protectors (0 allocs, stack locals only):
+                // Protector 1: visible station indoor AABB (locally clamped when zoomed in < 130 m).
+                let mut shown_box = Aabb::EMPTY;
+                let mut y_target = f32::INFINITY;
+                for (i, floor) in assets.floors.iter().enumerate() {
+                    let ff = out.floors[i];
+                    if ff.state == FloorState::Hidden || ff.opacity <= HIDDEN {
+                        continue;
+                    }
+                    let sb = floor.slab_bounds();
+                    if !sb.is_empty() {
+                        shown_box.union(&sb);
+                    }
+                    y_target = y_target.min(floor.y + ff.y_offset);
+                }
+                if shown_box.is_empty() {
+                    if let Some(active) = assets.floors.get(self.active) {
+                        shown_box = active.slab_bounds();
+                    }
+                }
+                if !y_target.is_finite() {
+                    y_target = self.active_y() + out.floors.get(self.active).map_or(0.0, |f| f.y_offset);
+                }
+                y_target -= 0.5;
+
+                let span = camera.rig.span;
+                let target_xz = [camera.rig.x, -camera.rig.n];
+                if !shown_box.is_empty() {
+                    let win = (span * 1.45).max(95.0);
+                    let c_min_x = shown_box.min.x.max(target_xz[0] - win);
+                    let c_max_x = shown_box.max.x.min(target_xz[0] + win);
+                    let c_min_z = shown_box.min.z.max(target_xz[1] - win);
+                    let c_max_z = shown_box.max.z.min(target_xz[1] + win);
+                    let wide_t = crate::blend::smoothstep(110.0, 150.0, span);
+                    let lerp = |a: f32, b: f32| a + (b - a) * wide_t;
+                    let (min_x, max_x) = (lerp(c_min_x, shown_box.min.x), lerp(c_max_x, shown_box.max.x));
+                    let (min_z, max_z) = (lerp(c_min_z, shown_box.min.z), lerp(c_max_z, shown_box.max.z));
+                    if max_x > min_x && max_z > min_z {
+                        out.bldg_protect_box = [0.5 * (min_x + max_x), 0.5 * (min_z + max_z), 0.5 * (max_x - min_x), 0.5 * (max_z - min_z)];
+                    }
+                }
+
+                // Protector 2: Active Nav 60 m ahead corridor / Route Preview / Explore focus.
+                let feather_m = (span * 0.16).clamp(16.0, 42.0);
+                let clearance_m = if self.trip_active { (span * 0.03).clamp(4.0, 7.5) } else { (span * 0.025).clamp(2.5, 7.0) };
+                let (corr_r, corridor) = if self.trip_active {
+                    let seg = match self.route.as_ref().filter(|r| !r.points.is_empty()) {
+                        Some(route) => {
+                            let d0 = self.route_progress_m.max(0.0);
+                            let p0 = match self.halo {
+                                Some(h) => [h.enu[0], -h.enu[1]],
+                                None => route_xz_at_dist(route, d0),
+                            };
+                            let p1 = route_xz_at_dist(route, d0 + 60.0);
+                            [p0[0], p0[1], p1[0], p1[1]]
+                        }
+                        None => [target_xz[0], target_xz[1], target_xz[0], target_xz[1]],
+                    };
+                    (22.0, seg)
+                } else if let Some(route) = self.route.as_ref().filter(|r| !r.points.is_empty()) {
+                    let d0 = self.route_progress_m.max(0.0);
+                    let p0 = route_xz_at_dist(route, d0);
+                    let p1 = route_xz_at_dist(route, d0 + 60.0);
+                    (18.0, [p0[0], p0[1], p1[0], p1[1]])
+                } else {
+                    ((span * 0.14).clamp(12.0, 28.0), [target_xz[0], target_xz[1], target_xz[0], target_xz[1]])
+                };
+                out.bldg_protect_params = [y_target, feather_m, clearance_m, corr_r];
+                out.bldg_corridor = corridor;
+
+                // Slot A: grounded `neighbor_building` + lateral `host_wing` chunks.
                 if out.building_rise > BUILDING_RISE_EPS && opacity > HIDDEN {
                     for mesh in assets.building_meshes.clone() {
                         let chunk = &assets.meshes[mesh as usize];
                         let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
                         if !frustum.intersects(&bounds) {
+                            continue;
+                        }
+                        // Skip chunks wholly inside outer radial haze >= 0.98 so
+                        // hazed-out edge towers never write invisible depth holes.
+                        if chunk_min_outdoor_haze(&bounds, haze_box, haze_outer_half) >= 0.98 {
                             continue;
                         }
                         let model = explode * chunk.model;
@@ -1677,11 +1785,68 @@ impl Scene {
                         }
                     }
                 }
+
+                // Slot B: elevated `host_building` upper tower crowns.
+                // Strictly hidden in 2D, `SingleFloor`, `RouteStack`, Active Nav Follow,
+                // close-up `Stack` (`span <= 90 m`), lower-floor `Stack`, and Basement.
+                let allow_host_crowns = !self.trip_active
+                    && out.host_crown_rise > BUILDING_RISE_EPS
+                    && opacity > HIDDEN
+                    && !assets.host_building_meshes.is_empty()
+                    && matches!(self.cutaway, CutawayMode::StackGhost | CutawayMode::Stack);
+                if allow_host_crowns {
+                    let active_ordinal = assets.floors.get(self.active).map_or(0, |f| f.ordinal);
+                    let max_station_ordinal = assets.floors.iter().map(|f| f.ordinal).max().unwrap_or(0);
+                    let span_fade = match self.cutaway {
+                        CutawayMode::StackGhost => 1.0,
+                        CutawayMode::Stack => crate::blend::smoothstep(90.0, 165.0, span),
+                        _ => 0.0,
+                    };
+                    if span_fade > HIDDEN {
+                        for (idx_in_hosts, mesh) in assets.host_building_meshes.clone().enumerate() {
+                            let meta = assets
+                                .host_building_meta
+                                .get(idx_in_hosts)
+                                .copied()
+                                .unwrap_or(crate::buildings::HostBuildingMeta { host_floor_max_ordinal: None, cut_base_z_m: 0.0 });
+                            if self.cutaway == CutawayMode::Stack {
+                                let req_ord = meta.host_floor_max_ordinal.unwrap_or(max_station_ordinal);
+                                if active_ordinal < req_ord {
+                                    continue;
+                                }
+                            }
+                            let crown_opacity = opacity * span_fade;
+                            if crown_opacity <= HIDDEN {
+                                continue;
+                            }
+                            let chunk = &assets.meshes[mesh as usize];
+                            let crown_y_offset = meta.cut_base_z_m * (k - 1.0);
+                            let crown_lift = vec3(0.0, crown_y_offset, 0.0);
+                            let bounds = Aabb { min: chunk.bounds.min + crown_lift, max: chunk.bounds.max + crown_lift };
+                            if !frustum.intersects(&bounds) {
+                                continue;
+                            }
+                            let model = Mat4::explode_y(1.0, crown_y_offset) * chunk.model;
+                            let normal_matrix = model.normal_matrix();
+                            for group in &chunk.groups {
+                                out.host_buildings.push(DrawItem {
+                                    mesh,
+                                    first_index: group.start,
+                                    index_count: group.count,
+                                    model,
+                                    normal_matrix,
+                                    opacity: crown_opacity,
+                                    highlight_feature: NO_HIGHLIGHT,
+                                    recede: 1.0,
+                                    rail: false,
+                                    slab_y: out.host_crown_rise,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
-        let (haze_box, haze_outer_half) = if ground_look.is_some() { assets.outdoor_haze_extents() } else { ([0.0; 4], [0.0; 2]) };
-        out.haze_box = haze_box;
-        out.haze_outer_half = haze_outer_half;
         // Circulation: true-scale storey cabs/rings translate with their slab (no vertical stretch),
         // multi-storey flights & glass hoistways stretch with `k` (keeping `explode_y(k, 0)` once
         // `tau > 0.05`), and upward-leaving flights from `active_y` into a hidden upper storey
@@ -2396,6 +2561,48 @@ fn route_touches_floor_in(assets: &SceneAssets, route: Option<&RoutePath>, floor
         let (prev, p) = (&pair[0], &pair[1]);
         !crate::route::is_steep(Vec3::from_enu(prev.enu), Vec3::from_enu(p.enu)) && (near_floor(p.hop_floor_y[0]) || near_floor(p.hop_floor_y[1]))
     })
+}
+
+/// Interpolates world `(x, z)` along `route.points` at cumulative distance `dist_m` (zero allocations).
+fn route_xz_at_dist(route: &RoutePath, dist_m: f32) -> [f32; 2] {
+    let Some(first) = route.points.first() else { return [0.0, 0.0] };
+    if dist_m <= first.dist_m || route.points.len() == 1 {
+        return [first.enu[0], -first.enu[1]];
+    }
+    for pair in route.points.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if dist_m <= b.dist_m {
+            let span = (b.dist_m - a.dist_m).max(1e-5);
+            let t = ((dist_m - a.dist_m) / span).clamp(0.0, 1.0);
+            let e = a.enu[0] + (b.enu[0] - a.enu[0]) * t;
+            let n = a.enu[1] + (b.enu[1] - a.enu[1]) * t;
+            return [e, -n];
+        }
+    }
+    let last = route.points.last().unwrap_or(first);
+    [last.enu[0], -last.enu[1]]
+}
+
+/// Exact minimum `outdoor_haze` across all `(x, z)` points in `bounds`, mirroring `mesh.wgsl::outdoor_haze`.
+/// When `>= 0.98`, every fragment in the chunk is dissolved into the backdrop and can be skipped cleanly.
+fn chunk_min_outdoor_haze(bounds: &Aabb, haze_box: [f32; 4], haze_outer_half: [f32; 2]) -> f32 {
+    if haze_outer_half[0] <= 0.0 || haze_outer_half[1] <= 0.0 {
+        return 0.0;
+    }
+    let cx = haze_box[0];
+    let cz = haze_box[1];
+    let inner_hx = haze_box[2];
+    let inner_hz = haze_box[3];
+    let closest_x = cx.clamp(bounds.min.x, bounds.max.x);
+    let closest_z = cz.clamp(bounds.min.z, bounds.max.z);
+    let rel_x = (closest_x - cx).abs();
+    let rel_z = (closest_z - cz).abs();
+    let margin_x = (haze_outer_half[0] - inner_hx).max(1.0);
+    let margin_z = (haze_outer_half[1] - inner_hz).max(1.0);
+    let norm_x = (rel_x - inner_hx).max(0.0) / margin_x;
+    let norm_z = (rel_z - inner_hz).max(0.0) / margin_z;
+    let r = norm_x.hypot(norm_z);
+    crate::blend::smoothstep(OUTDOOR_HAZE_INNER_RATIO, 1.0, r)
 }
 
 #[cfg(test)]

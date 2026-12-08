@@ -110,10 +110,10 @@ fn uniform_blocks_match_the_sizes_the_renderer_writes() {
         let (handle, _) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some(block)).unwrap_or_else(|| panic!("no struct {block}"));
         layouter[handle].size
     };
-    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 384);
-    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 384);
+    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 432);
+    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 432);
     assert_eq!(size_of(knz_render::MESH_WGSL, "Draw"), 144);
-    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 384);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 432);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Draw"), 144);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Inks"), (knz_scene::plan::INK_SLOTS * 16) as u32);
     assert_eq!(size_of(knz_render::PIP_WGSL, "PipQuad"), 64);
