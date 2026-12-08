@@ -642,6 +642,15 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            Added without an ABI bump.
  *   "map.reset_north"        —                                     → {}   smoothly resets camera azimuth to north-up
  *                            (0.0 in 2D, AZIMUTH_3D in 3D). Added without an ABI bump.
+ *   "map.set_thermal_tier"   {tier: 0 | 1 | 2 | 3}                 → {tier, name, scale_cap, pip_hz, pause_chevrons, view}
+ *                            4-tier fixed-MSAA OS thermal ladder (0 Nominal, 1 Fair, 2 Serious, 3 Critical); never
+ *                            toggles MSAA at runtime. Added without an ABI bump.
+ *   "map.recover"            {backend?: "auto" | "gles"}           → {recovered, gpu_epoch, prefer_gles, view}
+ *                            Drops a lost GPU/swapchain while preserving camera, floor, mode, route, theme and thermal
+ *                            tier; host then re-attaches a surface. Added without an ABI bump.
+ *   "map.set_backend"        {backend: "auto" | "gles"}            → {prefer_gles, gpu_epoch}
+ *                            Selects preferred GPU backend before attach (sticky Android Vulkan->GLES fallback).
+ *                            Added without an ABI bump.
  * view is {active_floor, level_id, mode, cutaway, cutaway_mode, explode, explode_requested, explode_max,
  * reduced_motion, azimuth_rad, tilt_rad, span_m}; cutaway is "single_floor" | "cutaway" | "ghost" | "route_stack";
  * cutaway_mode is "single_floor" | "stack" | "stack_ghost" | "route_stack";

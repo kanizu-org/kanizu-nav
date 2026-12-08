@@ -43,7 +43,7 @@ use knz_scene::route::RoutePath;
 use knz_scene::{build_remaining_plans, Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, FloorPlan, Palette, Props3dDecoded};
 use knz_scene::{
     build_storey_plan, ColorScheme, ConnectorViewKind, CutawayMode, FrameSnapshot, PickOptions, PipConfig, PlanPick2d, PlanStore, PositionAnchor, Scene,
-    SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M,
+    SceneAssets, SceneOptions, Theme, ThermalTier, UserPosition, ViewMode, Viewport, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -249,6 +249,13 @@ impl From<RenderError> for ApiError {
 fn instance() -> &'static wgpu::Instance {
     static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
     INSTANCE.get_or_init(|| Gpu::instance(backends()))
+}
+
+/// Dedicated GLES-only instance used when a host requests sticky Vulkan→GLES
+/// fallback (`map.set_backend` / `map.recover` with `"gles"`).
+fn gles_instance() -> &'static wgpu::Instance {
+    static GLES_INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+    GLES_INSTANCE.get_or_init(|| Gpu::instance(wgpu::Backends::GL))
 }
 
 /// Vulkan or Metal first, GLES for the Android devices without a usable Vulkan driver.
@@ -513,6 +520,17 @@ pub struct Map {
     suspended: bool,
     /// Something changed since the last frame that reached the screen.
     dirty: bool,
+    /// True once at least one frame has been presented to the currently attached
+    /// and sized surface; enables zero-GPU-work skip (`FrameStatus::Unchanged`)
+    /// when nothing changes between ticks.
+    presented_on_surface: bool,
+    /// Remaining frames to treat as active user touch gesture so gestures stay
+    /// at full refresh rate even during Cruise or Serious thermal tier.
+    gesture_active_frames: u8,
+    /// Monotonic GPU device epoch (incremented on every device creation / recovery).
+    gpu_epoch: u64,
+    /// When true, prefer OpenGL ES over Vulkan (sticky Android Vulkan→GLES fallback).
+    prefer_gles: bool,
     /// Current progressive load phase (`Stage 0 -> Stage 1 -> Stage 2 -> Complete`).
     load_stage: LoadStage,
     /// Optional cap on simultaneously resident 3D floors (e.g., `Some(2)` on iOS Safari / low-RAM Web).
@@ -593,6 +611,10 @@ impl Map {
             unrendered: true,
             suspended: false,
             dirty: true,
+            presented_on_surface: false,
+            gesture_active_frames: 0,
+            gpu_epoch: 0,
+            prefer_gles: false,
             load_stage: LoadStage::Stage0Active2d,
             max_resident_3d_floors: None,
             selected_poi: None,
@@ -643,6 +665,21 @@ impl Map {
 
     pub fn load_stage(&self) -> LoadStage {
         self.load_stage
+    }
+
+    /// Monotonic GPU device creation epoch (`0` before first attach).
+    pub fn gpu_epoch(&self) -> u64 {
+        self.gpu_epoch
+    }
+
+    /// Active OS thermal ladder tier.
+    pub fn thermal_tier(&self) -> ThermalTier {
+        self.scene.thermal_tier()
+    }
+
+    /// Whether sticky GLES backend preference is active.
+    pub fn prefer_gles(&self) -> bool {
+        self.prefer_gles
     }
 
     /// Current camera azimuth in radians (zero JSON, zero allocation).
@@ -925,7 +962,10 @@ impl Map {
             self.resize_calls += 1;
         }
         match &self.gpu {
-            Some(gpu) => Ok(self.presenter.resize(gpu, viewport.width_px, viewport.height_px)?),
+            Some(gpu) => {
+                self.presented_on_surface = false;
+                Ok(self.presenter.resize(gpu, viewport.width_px, viewport.height_px)?)
+            }
             None => Ok(()),
         }
     }
@@ -954,10 +994,37 @@ impl Map {
         Ok(())
     }
 
+    fn install_gpu(&mut self, gpu: Gpu, on_lost: Option<Box<dyn Fn() + Send + 'static>>) {
+        // Each device reports to its own flag and error sink: one dropped on purpose
+        // must neither report its successor lost nor show its late errors under it.
+        let (lost, error) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
+        let sink = error.clone();
+        let report = move |message: String| *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+        let (flag, on_lost_report) = (lost.clone(), report.clone());
+        gpu.set_device_lost_hook(move |reason, message| {
+            flag.store(true, Ordering::Release);
+            on_lost_report(format!("device lost ({reason:?}): {message}"));
+            if let Some(cb) = &on_lost {
+                cb();
+            }
+        });
+        gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| report(e.to_string())));
+        self.gpu_epoch = gpu.epoch;
+        (self.gpu_lost, self.gpu_error) = (lost, error);
+        self.gpu = Some(gpu);
+        self.presented_on_surface = false;
+    }
+
     fn try_attach(&mut self, viewport: Viewport, create: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, ApiError>) -> Result<(), ApiError> {
-        let surface = create(instance())?;
+        let inst = if self.prefer_gles { gles_instance() } else { instance() };
+        let surface = create(inst)?;
+        if self.gpu.as_ref().is_some_and(Gpu::is_lost) {
+            self.drop_gpu();
+        }
         if self.gpu.is_none() {
-            self.gpu = Some(Gpu::for_surface(instance(), &surface, &GpuOptions { backends: backends(), ..GpuOptions::default() })?);
+            let options = if self.prefer_gles { GpuOptions::gles() } else { GpuOptions { backends: backends(), ..GpuOptions::default() } };
+            let gpu = Gpu::for_surface(inst, &surface, &options)?;
+            self.install_gpu(gpu, None);
         }
         self.finish_attach(surface, viewport)
     }
@@ -969,6 +1036,7 @@ impl Map {
         // Before the swapchain exists: attaching in the background configures nothing until the app is active again.
         self.presenter.set_suspended(gpu, self.suspended);
         let format = self.presenter.attach_surface(gpu, surface, viewport.width_px, viewport.height_px)?;
+        self.presented_on_surface = false;
         self.build_renderer(format)
     }
 
@@ -1001,6 +1069,7 @@ impl Map {
     /// consumed).
     fn upload_stage0_plans(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Result<(), ApiError> {
         let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+        let has_shell_source = has_imdf || self.package.context_plan_path().is_some();
         let active = self.scene.active_floor();
         let mut need_rebuild_active = false;
         let mut need_rebuild_shell = false;
@@ -1009,7 +1078,7 @@ impl Map {
             gpu.validated(|| {
                 renderer.install_plan_shell(gpu, shell);
             })?;
-        } else if has_imdf && !renderer.has_plan_shell() {
+        } else if has_shell_source && !renderer.has_plan_shell() {
             need_rebuild_shell = true;
         }
 
@@ -1071,7 +1140,7 @@ impl Map {
         self.reset_3d_gpu_state();
         let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
         let gpu = gpu.clone();
-        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::default()))?;
+        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
 
         // Stage 0: when not suspended, upload the active storey 2D plan + shell
         // synchronously so frame 1 draws immediately with zero GLB bytes read.
@@ -1267,8 +1336,9 @@ impl Map {
     fn install_wasm_stepper(&mut self, renderer: Renderer) {
         let floor_count = self.scene.assets().floors.len();
         let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+        let has_shell_source = has_imdf || self.package.context_plan_path().is_some();
         let manifest = self.package.manifest();
-        let shell_pending = has_imdf && !renderer.has_plan_shell();
+        let shell_pending = has_shell_source && !renderer.has_plan_shell();
         let stage1_plans: Vec<usize> = if has_imdf { (0..floor_count).filter(|&f| !renderer.has_plan(f)).collect() } else { Vec::new() };
         let stage2_floors: Vec<usize> = (0..floor_count).collect();
         let circulation_pending =
@@ -1303,7 +1373,7 @@ impl Map {
         self.reset_3d_gpu_state();
         let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
         let gpu = gpu.clone();
-        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::default()))?;
+        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
         if !self.suspended {
             self.upload_stage0_plans(&gpu, &mut renderer)?;
         }
@@ -1529,23 +1599,24 @@ impl Map {
     /// [`take_gpu_lost`](Self::take_gpu_lost) and [`take_gpu_error`](Self::take_gpu_error)
     /// rather than panicking.
     pub fn attach_opened(&mut self, viewport: Viewport, gpu: Option<Gpu>, surface: wgpu::Surface<'static>) -> Result<(), ApiError> {
+        self.attach_opened_with_lost_hook(viewport, gpu, surface, None)
+    }
+
+    /// As [`attach_opened`](Self::attach_opened), additionally invoking `on_lost`
+    /// when `gpu`'s device-lost callback fires (used by wasm `onGpuLost` without
+    /// overwriting the map's own loss tracking).
+    pub fn attach_opened_with_lost_hook(
+        &mut self,
+        viewport: Viewport,
+        gpu: Option<Gpu>,
+        surface: wgpu::Surface<'static>,
+        on_lost: Option<Box<dyn Fn() + Send + 'static>>,
+    ) -> Result<(), ApiError> {
         self.detach_surface();
         Self::check_viewport(&viewport)?;
         if let Some(gpu) = gpu {
             self.drop_gpu();
-            // Each device reports to its own flag and error sink: one dropped on purpose
-            // must neither report its successor lost nor show its late errors under it.
-            let (lost, error) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
-            let sink = error.clone();
-            let report = move |message: String| *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
-            let (flag, on_lost) = (lost.clone(), report.clone());
-            gpu.device.set_device_lost_callback(move |reason, message| {
-                flag.store(true, Ordering::Relaxed);
-                on_lost(format!("device lost ({reason:?}): {message}"));
-            });
-            gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| report(e.to_string())));
-            (self.gpu_lost, self.gpu_error) = (lost, error);
-            self.gpu = Some(gpu);
+            self.install_gpu(gpu, on_lost);
         }
         if self.gpu.is_none() {
             return Err(ApiError::new("gpu_unavailable", "no device to draw with"));
@@ -1582,14 +1653,15 @@ impl Map {
             gpu.device.destroy();
         }
         self.gpu = None;
+        self.presented_on_surface = false;
         // Whatever the old device still reports goes to sinks nobody reads.
         (self.gpu_lost, self.gpu_error) = (Arc::default(), Arc::default());
         self.dirty = true;
     }
 
-    /// True once after the device opened by [`attach_opened`](Self::attach_opened) was lost.
+    /// True once after the current device was lost.
     pub fn take_gpu_lost(&self) -> bool {
-        self.gpu_lost.swap(false, Ordering::Relaxed)
+        self.gpu_lost.swap(false, Ordering::AcqRel) || self.gpu.as_ref().is_some_and(Gpu::is_lost)
     }
 
     /// The last error the current device raised outside an error scope since
@@ -1614,6 +1686,9 @@ impl Map {
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
         self.dirty |= !suspended;
+        if !suspended {
+            self.presented_on_surface = false;
+        }
         // The mesh worker first: once it is parked, the wait below covers everything it submitted.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.worker {
@@ -1634,6 +1709,7 @@ impl Map {
             self.detach_calls += 1;
         }
         self.cancel_build();
+        self.presented_on_surface = false;
         if let Some(gpu) = &self.gpu {
             self.presenter.detach_surface(gpu);
         }
@@ -1644,8 +1720,12 @@ impl Map {
     /// any non-finite value, or a zoom factor that is not positive, is ignored.
     #[allow(clippy::too_many_arguments)]
     pub fn gesture(&mut self, cx_pt: f32, cy_pt: f32, pan_dx_pt: f32, pan_dy_pt: f32, zoom_factor: f32, d_azimuth_rad: f32, d_tilt_rad: f32) {
+        if ![cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad].iter().all(|v| v.is_finite()) || !(1e-4..=1e4).contains(&zoom_factor) {
+            return;
+        }
         self.scene.gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
         self.auto_frame = AutoFrame::Off;
+        self.gesture_active_frames = 2;
         self.dirty = true;
     }
 
@@ -1799,10 +1879,14 @@ impl Map {
         } else {
             self.glide.tick(dt_s)
         };
+        let thermal = self.scene.thermal_tier();
         let animating = self.scene.tick(dt_s) | gliding | pacing_floor;
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
-        let labels_settling = !self.scene.reduced_motion() && self.scratch.is_settling();
+        let labels_settling = !self.scene.reduced_motion() && !thermal.pause_non_essential_animations() && self.scratch.is_settling();
         let position = self.position();
+
+        let chevron_moved = self.scene.route_flows() && dt_s.is_finite() && dt_s > 0.0;
+        let needs_gpu_render = !self.presented_on_surface || self.dirty || animating || chevron_moved;
 
         let mut status = FrameStatus::Skipped;
         let mut pip_cached_hit = false;
@@ -1811,13 +1895,23 @@ impl Map {
             // Nothing of the old device can be used again: attach a surface to open a new one.
             self.drop_gpu();
             status = FrameStatus::SurfaceLost;
-        }
-        if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
-            self.scene.snapshot_into(&mut self.frame);
-            let (st, stats) = self.presenter.render_to_surface(gpu, renderer, &self.frame);
-            status = st;
-            pip_cached_hit = stats.pip_cached_hit;
-            pip_deferred = stats.pip_deferred;
+        } else if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
+            if !needs_gpu_render {
+                // Zero redundant GPU command-buffer submission when nothing changed since last presentation.
+                status = FrameStatus::Unchanged;
+                pip_cached_hit = self.last_pip_cached_hit;
+            } else {
+                self.scene.snapshot_into(&mut self.frame);
+                let (st, stats) = self.presenter.render_to_surface(gpu, renderer, &self.frame);
+                status = st;
+                pip_cached_hit = stats.pip_cached_hit;
+                pip_deferred = stats.pip_deferred;
+                if status == FrameStatus::Presented {
+                    self.presented_on_surface = true;
+                } else if status == FrameStatus::SurfaceLost && gpu.is_lost() {
+                    self.drop_gpu();
+                }
+            }
         }
         self.last_pip_cached_hit = pip_cached_hit;
         self.dirty = frame_still_owed(self.dirty, status, worker_running, pip_deferred);
@@ -1825,7 +1919,16 @@ impl Map {
         let can_draw = self.renderer.is_some() && self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
         let owed = (self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost;
         let awaiting_stale = !stale_now && self.estimate.as_ref().is_some_and(|e| nav::can_age_stale(e, self.nav.as_ref()));
-        let pacing = frame_pacing(self.suspended, animating || labels_settling, self.scene.route_flows() || awaiting_stale, owed);
+        let user_gesturing = self.gesture_active_frames > 0;
+        self.gesture_active_frames = self.gesture_active_frames.saturating_sub(1);
+        let in_cruise = self.nav.is_some_and(|n| n.active && n.stage == knz_nav::types::nav_stage::CRUISE);
+        let cruise_cap_slow = in_cruise && !user_gesturing && !pacing_floor && !self.scene.has_non_camera_animation() && self.scene.camera().is_cruise_calm();
+        let thermal_cap_slow = thermal.cap_non_gesture_pacing_slow() && !user_gesturing;
+        let cap_slow = cruise_cap_slow || thermal_cap_slow;
+        let any_motion = animating || labels_settling;
+        let full_motion = (any_motion && !cap_slow) || user_gesturing;
+        let slow_motion = any_motion && cap_slow;
+        let pacing = frame_pacing(self.suspended, full_motion, slow_motion || self.scene.route_flows() || awaiting_stale, owed);
         let active_floor = self.scene.active_floor();
         let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
         let (pip_active, pip_ready, pip_elevator, pip_transition_index) = match (self.scene.pip_config().is_valid_active(), self.scene.pip_plan()) {
@@ -2148,6 +2251,74 @@ impl Map {
         }))
     }
 
+    #[inline(never)]
+    fn set_thermal_tier_call(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let bad = || invalid("map.set_thermal_tier expects {\"tier\": 0 | 1 | 2 | 3}");
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let obj = root.as_object().ok_or_else(bad)?;
+        let raw = obj.get("tier").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).ok_or_else(bad)?;
+        let tier = ThermalTier::from_u8(raw).ok_or_else(bad)?;
+        self.scene.set_thermal_tier(tier);
+        Ok(json!({
+            "tier": tier as u8,
+            "name": tier.as_str(),
+            "scale_cap": tier.scale_cap(),
+            "pip_hz": tier.pip_hz(),
+            "pause_chevrons": tier.pause_chevrons(),
+            "view": self.view_json(),
+        }))
+    }
+
+    #[inline(never)]
+    fn parse_backend_pref(payload: &[u8], optional: bool) -> Result<Option<bool>, ApiError> {
+        if optional && payload.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        let bad = || invalid("backend must be \"auto\" or \"gles\"");
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let obj = root.as_object().ok_or_else(bad)?;
+        match obj.get("backend") {
+            None if optional => Ok(None),
+            Some(v) => match v.as_str() {
+                Some("auto") | Some("vulkan") => Ok(Some(false)),
+                Some("gles") | Some("gl") => Ok(Some(true)),
+                _ => Err(bad()),
+            },
+            None => Err(bad()),
+        }
+    }
+
+    #[inline(never)]
+    fn set_backend_call(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        if let Some(gles) = Self::parse_backend_pref(payload, false)? {
+            if gles != self.prefer_gles {
+                self.prefer_gles = gles;
+                self.drop_gpu();
+            }
+        }
+        Ok(json!({
+            "prefer_gles": self.prefer_gles,
+            "gpu_epoch": self.gpu_epoch,
+        }))
+    }
+
+    /// Drops the current/lost GPU and swapchain while preserving camera state,
+    /// active floor, route, selection, theme, markers, PiP config, and thermal tier.
+    /// The host then attaches a fresh surface without reloading the station.
+    #[inline(never)]
+    fn recover_call(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        if let Some(gles) = Self::parse_backend_pref(payload, true)? {
+            self.prefer_gles = gles;
+        }
+        self.drop_gpu();
+        Ok(json!({
+            "recovered": true,
+            "gpu_epoch": self.gpu_epoch,
+            "prefer_gles": self.prefer_gles,
+            "view": self.view_json(),
+        }))
+    }
+
     fn level_id(&self, floor: usize) -> Option<&str> {
         self.scene.assets().floors.get(floor).map(|f| self.package.levels().get(f.level).level_id.as_str())
     }
@@ -2159,6 +2330,8 @@ impl Map {
         json!({
             "package_generation": self.package.generation(),
             "label_count": assets.labels.len(),
+            "gpu_epoch": self.gpu_epoch,
+            "thermal_tier": self.scene.thermal_tier() as u8,
             "view": self.view_json(),
             "load": {
                 "stage": self.load_stage as u8,
@@ -2519,6 +2692,9 @@ impl Map {
                 self.sync_bridge();
                 self.set_pip(payload)?
             }
+            "map.set_thermal_tier" => self.set_thermal_tier_call(payload)?,
+            "map.recover" => self.recover_call(payload)?,
+            "map.set_backend" => self.set_backend_call(payload)?,
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
         // The selected POI's label stays on show under the chrome.
@@ -2725,7 +2901,8 @@ fn run_native_progressive_worker(
     }
 
     // ── Stage 1: Remaining 2D plans (strictly before any Stage 2 GLB decode) ──
-    if has_imdf && !floors.is_empty() {
+    let has_shell_source = has_imdf || package.context_plan_path().is_some();
+    if has_shell_source && !floors.is_empty() {
         // If shell was still not uploaded (e.g., suspended attach after device loss), build it now.
         if !shell_uploaded {
             let active = priority.active_floor.load(Ordering::Relaxed).min(floors.len() - 1);
@@ -2772,7 +2949,7 @@ fn run_native_progressive_worker(
         }
 
         let uploaded_count = (0..floors.len()).filter(|&f| is_plan_uploaded(uploaded_plans_mask, f)).count();
-        if uploaded_count < floors.len() {
+        if has_imdf && uploaded_count < floors.len() {
             let skip_floor = (0..floors.len()).find(|&f| is_plan_uploaded(uploaded_plans_mask, f));
             if let Ok(remaining) = build_remaining_plans(package, &floors, skip_floor) {
                 for (f, plan) in remaining {

@@ -103,6 +103,8 @@ fun MenuSheet(
     onOpenMySpots: () -> Unit = {},
     onLoadPlaceContent: () -> Unit = {},
     onClearPlaceContent: () -> Unit = {},
+    isUsingGlesFallback: Boolean = false,
+    onResetGpuBackend: () -> Unit = {},
     appVersion: String = BuildConfig.VERSION_NAME,
     isDebugBuild: Boolean = BuildConfig.DEBUG,
 ) {
@@ -304,6 +306,14 @@ fun MenuSheet(
                             tag = "developer.q8Inspector",
                         ) {
                             q8InspectorOpen = true
+                        }
+                    }
+                    if (isUsingGlesFallback) {
+                        row {
+                            ButtonRow("Reset GPU fallback (GLES -> Auto)") {
+                                onResetGpuBackend()
+                                close()
+                            }
                         }
                     }
                 }

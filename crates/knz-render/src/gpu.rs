@@ -1,6 +1,11 @@
 //! Device acquisition: headless, or for a surface the host created.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Monotonic GPU device creation epoch counter; increments on every new device.
+static GPU_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Why a frame could not be produced.
 #[derive(Debug)]
@@ -81,6 +86,49 @@ pub struct Gpu {
     /// honoured clears it before attaching: a browser on a fallback WebGPU
     /// adapter (SwiftShader) shows a canvas drawn through one unencoded.
     pub srgb_views: bool,
+    /// Monotonic epoch incremented each time a GPU device is created.
+    pub epoch: u64,
+    /// Set by wgpu's device-lost callback when the underlying GPU device is lost.
+    lost: Arc<AtomicBool>,
+}
+
+/// ASCII case-insensitive substring match (zero heap allocation).
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Selects fixed MSAA sample count (`1` or `4`) once at GPU/pipeline creation time.
+///
+/// NEVER toggled at runtime: low-tier mobile TBDR GPUs, OpenGL ES / WebGL2
+/// fallbacks, software rasterisers, and texture-constrained adapters use `1×`
+/// (no MSAA resolve buffer) to cut bandwidth and VRAM; capable hardware uses `4×`.
+pub fn sample_count_for_adapter(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> u32 {
+    if info.device_type == wgpu::DeviceType::Cpu || info.backend == wgpu::Backend::Gl || limits.max_texture_dimension_2d <= 2048 {
+        return 1;
+    }
+    const LOW_TIER: [&str; 13] = [
+        "powervr",
+        "mali-4",
+        "mali-t",
+        "mali-g31",
+        "mali-g51",
+        "mali-g52",
+        "adreno (tm) 5",
+        "adreno 5",
+        "adreno (tm) 61",
+        "adreno 61",
+        "swiftshader",
+        "llvmpipe",
+        "lavapipe",
+    ];
+    if LOW_TIER.iter().any(|needle| contains_ascii_ci(&info.name, needle)) {
+        return 1;
+    }
+    4
 }
 
 fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
@@ -110,7 +158,13 @@ async fn open(instance: &wgpu::Instance, adapter: wgpu::Adapter, limits: wgpu::L
         Ok((device, queue)) => {
             let (instance, info, downlevel) = (instance.clone(), adapter.get_info(), adapter.get_downlevel_capabilities());
             let srgb_views = downlevel.flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
-            Ok(Gpu { instance, adapter, device, queue, info, downlevel, limits, webgl2_limits, srgb_views })
+            let lost = Arc::new(AtomicBool::new(false));
+            let flag = lost.clone();
+            device.set_device_lost_callback(move |_reason, _message| {
+                flag.store(true, Ordering::Release);
+            });
+            let epoch = GPU_EPOCH.fetch_add(1, Ordering::Relaxed);
+            Ok(Gpu { instance, adapter, device, queue, info, downlevel, limits, webgl2_limits, srgb_views, epoch, lost })
         }
         Err(e) => Err(format!("{}: {e}", adapter.get_info().name)),
     }
@@ -239,5 +293,69 @@ impl Gpu {
     /// One line describing the adapter, for logs and reports.
     pub fn describe(&self) -> String {
         format!("{} ({:?}, {:?}{})", self.info.name, self.info.backend, self.info.device_type, if self.webgl2_limits { ", WebGL2 limits" } else { "" })
+    }
+
+    /// True once wgpu's device-lost callback has fired for this device.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Marks this device lost (used by host-triggered loss recovery and tests).
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    /// Replaces the device-lost callback while preserving [`Self::is_lost`] tracking.
+    pub fn set_device_lost_hook(&self, hook: impl Fn(wgpu::DeviceLostReason, String) + Send + 'static) {
+        let flag = self.lost.clone();
+        self.device.set_device_lost_callback(move |reason, message| {
+            flag.store(true, Ordering::Release);
+            hook(reason, message);
+        });
+    }
+
+    /// Fixed MSAA sample count (`1` or `4`) recommended for this adapter at
+    /// pipeline/surface creation time (never toggled at runtime).
+    pub fn recommended_sample_count(&self) -> u32 {
+        sample_count_for_adapter(&self.info, &self.limits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(name: &str, backend: wgpu::Backend, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: false,
+        }
+    }
+
+    #[test]
+    fn sample_count_falls_back_to_1x_on_low_tier_software_and_gles() {
+        let high = wgpu::Limits::default();
+        let tiny = wgpu::Limits::downlevel_webgl2_defaults();
+
+        assert_eq!(sample_count_for_adapter(&adapter("Apple A17 GPU", wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu), &high), 4);
+        assert_eq!(sample_count_for_adapter(&adapter("Adreno (TM) 740", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 4);
+        assert_eq!(sample_count_for_adapter(&adapter("Mali-G715", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 4);
+
+        // Software, GLES fallback, constrained limits, and weak mobile GPUs drop to 1x at creation.
+        assert_eq!(sample_count_for_adapter(&adapter("llvmpipe", wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu), &high), 1);
+        assert_eq!(sample_count_for_adapter(&adapter("Adreno (TM) 740", wgpu::Backend::Gl, wgpu::DeviceType::IntegratedGpu), &high), 1);
+        assert_eq!(sample_count_for_adapter(&adapter("Adreno (TM) 740", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &tiny), 1);
+        assert_eq!(sample_count_for_adapter(&adapter("PowerVR Rogue GE8320", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 1);
+        assert_eq!(sample_count_for_adapter(&adapter("Mali-G52 MC2", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 1);
+        assert_eq!(sample_count_for_adapter(&adapter("Adreno (TM) 610", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu), &high), 1);
     }
 }

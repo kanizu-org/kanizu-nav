@@ -77,10 +77,22 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    /// Applies the Gem #8 + thermal ladder capped backing-store scale (`<= 2.0x` on 3x phones)
+    /// while keeping UIKit logical points, touch picking, and label anchors 100% consistent.
+    func applyRenderScale(_ scale: CGFloat) {
+        let clamped = min(max(scale, 1.0), ThermalTier.nativeScaleCap)
+        if contentScaleFactor != clamped {
+            contentScaleFactor = clamped
+        }
+        if metalLayer.contentsScale != clamped {
+            metalLayer.contentsScale = clamped
+        }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if let window {
-            contentScaleFactor = window.traitCollection.displayScale
+            applyRenderScale(host.cappedRenderScale(for: window.traitCollection.displayScale))
         } else {
             rawTouches.removeAll()
             touches = 0

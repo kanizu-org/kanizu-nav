@@ -241,7 +241,7 @@ fn canvas_srgb_views(gpu: &Gpu) -> bool {
         );
         let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = surface.get_current_texture() else { return None };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
-        let sample_count = knz_render::RendererOptions::default().sample_count;
+        let sample_count = knz_render::RendererOptions::for_gpu(gpu).sample_count;
         let samples = (sample_count > 1).then(|| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("knz srgb probe"),
@@ -352,18 +352,17 @@ async fn attach(map: Rc<RefCell<Map>>, attaches: Rc<Cell<u64>>, ticket: u64, can
         }
     }
     let device = gpu.as_ref().map(|gpu| gpu.device.clone()).or(device).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU);
-    if let Some(device) = gpu.as_ref().map(|gpu| gpu.device.clone()).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU) {
-        // In addition to the map's own callback, which runs first and marks the device lost.
-        let key = listener_key(&map);
-        let lost = device.clone();
-        device.set_device_lost_callback(move |_, _| notify_gpu_lost(key, &lost));
-    }
+    let lost_hook: Option<Box<dyn Fn() + Send + 'static>> =
+        gpu.as_ref().map(|gpu| gpu.device.clone()).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU).map(|lost| {
+            let key = listener_key(&map);
+            Box::new(move || notify_gpu_lost(key, &lost)) as Box<dyn Fn() + Send + 'static>
+        });
     let scopes =
         device.as_ref().map(|device| (device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Validation)));
     let attached = {
         let mut map = map.borrow_mut();
         let viewport = map.scene().viewport();
-        map.attach_opened(viewport, gpu, surface).map(|()| map.describe().to_string())
+        map.attach_opened_with_lost_hook(viewport, gpu, surface, lost_hook).map(|()| map.describe().to_string())
     };
     if let (Some(device), Some((out_of_memory, validation))) = (device, scopes) {
         // Popped in the reverse order of pushing, before anything else can run.
