@@ -1686,19 +1686,33 @@ impl Scene {
 
                 // Compute foreground-only sightline protectors (0 allocs, stack locals only):
                 // Protector 1: visible station indoor AABB (locally clamped when zoomed in < 130 m).
-                let mut shown_box = Aabb::EMPTY;
-                let mut y_target = f32::INFINITY;
+                // Prefer street/above-ground visible floors so deep basement tunnels do not bloat
+                // the above-ground box or drag `y_target` underground.
+                let street_y = assets.street_floor().and_then(|i| assets.floors.get(i)).map(|f| f.y);
+                let mut above_box = Aabb::EMPTY;
+                let mut above_y = f32::INFINITY;
+                let mut all_box = Aabb::EMPTY;
+                let mut all_y = f32::INFINITY;
                 for (i, floor) in assets.floors.iter().enumerate() {
                     let ff = out.floors[i];
                     if ff.state == FloorState::Hidden || ff.opacity <= HIDDEN {
                         continue;
                     }
                     let sb = floor.slab_bounds();
+                    let fy = floor.y + ff.y_offset;
                     if !sb.is_empty() {
-                        shown_box.union(&sb);
+                        all_box.union(&sb);
                     }
-                    y_target = y_target.min(floor.y + ff.y_offset);
+                    all_y = all_y.min(fy);
+                    if street_y.is_none_or(|sy| floor.y >= sy - 1.5) {
+                        if !sb.is_empty() {
+                            above_box.union(&sb);
+                        }
+                        above_y = above_y.min(fy);
+                    }
                 }
+                let mut shown_box = if !above_box.is_empty() { above_box } else { all_box };
+                let mut y_target = if above_y.is_finite() { above_y } else { all_y };
                 if shown_box.is_empty() {
                     if let Some(active) = assets.floors.get(self.active) {
                         shown_box = active.slab_bounds();
@@ -1706,6 +1720,9 @@ impl Scene {
                 }
                 if !y_target.is_finite() {
                     y_target = self.active_y() + out.floors.get(self.active).map_or(0.0, |f| f.y_offset);
+                }
+                if let Some(sy) = street_y {
+                    y_target = y_target.max(sy + y_offset - 1.0);
                 }
                 y_target -= 0.5;
 

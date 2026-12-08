@@ -1042,3 +1042,155 @@ fn arena29_foreground_tower_ducks_cleanly_while_background_tower_stays_solid_and
         assert!(crown_diff > 200, "{theme:?}: StackGhost host crown must render visibly (diff={crown_diff})");
     }
 }
+
+#[test]
+fn mega_station_concave_notch_keeps_low_foreground_buildings_visible_while_ducking_tall_blockers() {
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    let geo = knz_core::testkit::Geo::default();
+    let rect_feature = |height: f64, e0: f64, n0: f64, e1: f64, n1: f64| {
+        let pt = |e: f64, n: f64| {
+            let (lon, lat) = geo.lon_lat(e, n);
+            format!("[{lon:.8},{lat:.8}]")
+        };
+        let ring = format!("[{},{},{},{},{}]", pt(e0, n0), pt(e1, n0), pt(e1, n1), pt(e0, n1), pt(e0, n0));
+        format!(
+            "{{\"type\":\"Feature\",\"properties\":{{\"surface_kind\":\"neighbor_building\",\"base_z_m\":0.0,\"height_m\":{height}}},\"geometry\":{{\"type\":\"Polygon\",\"coordinates\":[{ring}]}}}}"
+        )
+    };
+
+    let build_scene_gpu = |extra_features: &[String]| {
+        let mut fixture = knz_scene::testkit::synthetic_station(&grounded());
+        {
+            let (_, bytes) = fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+            let mut text = String::from_utf8(bytes.clone()).expect("utf8").replace("\"height_m\"", "\"ignored_height_m\"");
+            if !extra_features.is_empty() {
+                let marker = "\"features\":[";
+                let at = text.find(marker).expect("features array") + marker.len();
+                let extra = extra_features.join(",");
+                text.insert_str(at, &format!("{extra},"));
+            }
+            *bytes = text.into_bytes();
+        }
+        let pkg = Arc::new(LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("open"));
+        let mut assets = SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets");
+        // Simulate a wide 600 m × 600 m concave mega-station footprint & surrounding city bounds.
+        let mega_box = knz_scene::math::Aabb { min: knz_scene::math::vec3(-300.0, 0.0, -300.0), max: knz_scene::math::vec3(300.0, 20.0, 300.0) };
+        assets.bounds.union(&mega_box);
+        if let Some(street) = assets.street_floor() {
+            assets.floors[street].slab_bounds.union(&mega_box);
+        }
+        assets.outdoor_bounds = knz_scene::math::Aabb { min: knz_scene::math::vec3(-600.0, -10.0, -600.0), max: knz_scene::math::vec3(600.0, 200.0, 600.0) };
+        let assets = Arc::new(assets);
+        let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+        renderer.upload(&gpu, &assets);
+        (assets, renderer)
+    };
+
+    // High oblique 3D overview looking North (-Z) from South (+Z) across a wide 600 m concave station AABB:
+    // 1. Low/mid-rise (25 m) foreground building inside the empty SW notch of the 600 m × 600 m AABB
+    //    (east = -150..-110, north = -220..-180 -> world z = +180..+220, strictly inside |x|,|z| < 300):
+    //    sits far below the oblique sightline and must stay 100% full height (never flattened/clip-culled!).
+    // 2. Tall (180 m) foreground tower directly between the eye and the station core
+    //    (east = -22..+22, north = -180..-130 -> world z = +130..+180):
+    //    must duck smoothly beneath the sightline without occluding the station.
+    // 3. Background tower (140 m) behind the 600 m station AABB
+    //    (east = -35..+35, north = +315..+365 -> world z = -365..-315):
+    //    must stay 100% solid at full height.
+    let notch_low = rect_feature(25.0, -150.0, -220.0, -110.0, -180.0);
+    let fg_blocker = rect_feature(180.0, -22.0, -180.0, 22.0, -130.0);
+    let bg_tower = rect_feature(140.0, -35.0, 315.0, 35.0, 365.0);
+
+    let (base_assets, mut base_renderer) = build_scene_gpu(&[]);
+    let (all_assets, mut all_renderer) = build_scene_gpu(&[notch_low.clone(), fg_blocker, bg_tower.clone()]);
+    let (bg_only_assets, mut bg_only_renderer) = build_scene_gpu(&[bg_tower]);
+    let target = Offscreen::new(&gpu, W, H, FORMAT, RendererOptions::default().sample_count);
+
+    let make_overview_frame = |assets: &Arc<SceneAssets>| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(Theme::STA_NAVI);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(ViewMode::Oblique3d);
+        s.set_active_floor(assets.floor_at(0.0).unwrap());
+        s.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(380.0), Some(0.0), Some(TILT_3D));
+        s.settle();
+        let mut frame = s.snapshot();
+        // Disable outer radial haze so all three test buildings render at full contrast.
+        frame.haze_outer_half = [0.0, 0.0];
+        frame
+    };
+
+    let render = |renderer: &mut Renderer, frame: &FrameSnapshot| {
+        gpu.validated(|| render_to_rgba(&gpu, renderer, frame, &target)).expect("no validation error").expect("readback").0
+    };
+
+    let frame_base = make_overview_frame(&base_assets);
+    let frame_all = make_overview_frame(&all_assets);
+    let frame_bg_only = make_overview_frame(&bg_only_assets);
+    assert!(frame_all.camera.eye.y > 300.0 && frame_all.camera.eye.y < 550.0, "expected high oblique overview eye_y ≈ 400 m, got {}", frame_all.camera.eye.y);
+    assert!(
+        frame_all.bldg_protect_box[2] >= 299.0 && frame_all.bldg_protect_box[3] >= 299.0,
+        "expected wide 600 m protect box enclosing the concave notch, got {:?}",
+        frame_all.bldg_protect_box
+    );
+    assert_eq!(frame_all.buildings.len(), 3, "all three test building chunks should be in frustum");
+
+    let mut frame_unducked = frame_all.clone();
+    frame_unducked.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
+    frame_unducked.bldg_protect_params[3] = 0.0;
+
+    let px_base = render(&mut base_renderer, &frame_base);
+    let px_all = render(&mut all_renderer, &frame_all);
+    let px_unducked = render(&mut all_renderer, &frame_unducked);
+    let px_bg_only = render(&mut bg_only_renderer, &frame_bg_only);
+
+    // Project a world-space box to a clamped screen-space [x0, y0, x1, y1] rect.
+    let screen_rect = |frame: &FrameSnapshot, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32| -> [u32; 4] {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for x in [x0, x1] {
+            for y in [y0, y1] {
+                for z in [z0, z1] {
+                    let p = frame.camera.project(knz_scene::math::vec3(x, y, z));
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            }
+        }
+        [
+            (min_x.floor() as i32 - 2).clamp(0, W as i32) as u32,
+            (min_y.floor() as i32 - 2).clamp(0, H as i32) as u32,
+            (max_x.ceil() as i32 + 2).clamp(0, W as i32) as u32,
+            (max_y.ceil() as i32 + 2).clamp(0, H as i32) as u32,
+        ]
+    };
+
+    // 1. Low/mid-rise (25 m) foreground building inside the SW concave notch stays 100% visible at full height.
+    let notch_rect = screen_rect(&frame_all, -150.0, -110.0, 0.0, 25.0, 180.0, 220.0);
+    let notch_visible = differing_in(&px_all, &px_base, notch_rect, 6);
+    assert!(
+        notch_visible > 150,
+        "25 m foreground building in concave AABB notch must stay visible (not flattened/culled): visible={notch_visible}, rect={notch_rect:?}"
+    );
+    let notch_vs_unducked = differing_in(&px_all, &px_unducked, notch_rect, 1);
+    assert_eq!(notch_vs_unducked, 0, "25 m foreground building in concave notch should remain 100% full height (diff vs unducked={notch_vs_unducked})");
+
+    // 2. Tall (180 m) foreground tower directly blocking the camera->station sightline ducks cleanly beneath the ray.
+    let station_core = screen_rect(&frame_all, -30.0, 30.0, 0.0, 4.0, -20.0, 20.0);
+    let occluded = differing_in(&px_all, &px_bg_only, station_core, 2);
+    assert_eq!(occluded, 0, "tall 180 m foreground blocker must duck cleanly without occluding station core (diff={occluded})");
+    // The ducked foreground blocker still renders smoothly beneath the sightline instead of vanishing to 0 m.
+    let blocker_lower = screen_rect(&frame_all, -22.0, 22.0, 0.0, 40.0, 130.0, 180.0);
+    let blocker_visible = differing_in(&px_all, &px_base, blocker_lower, 6);
+    assert!(blocker_visible > 100, "ducked 180 m foreground tower should remain visible below the ray (diff={blocker_visible})");
+    // Positive control: without ducking, the same 180 m tower heavily occludes the station core.
+    let blocked_unducked = differing_in(&px_unducked, &px_bg_only, station_core, 10);
+    assert!(blocked_unducked > 200, "positive control: unducked 180 m foreground tower must block station core (diff={blocked_unducked})");
+
+    // 3. Background 140 m tower behind the 600 m station AABB stays 100% solid at full height.
+    let bg_rect = screen_rect(&frame_all, -35.0, 35.0, 0.0, 140.0, -365.0, -315.0);
+    let bg_visible = differing_in(&px_all, &px_base, bg_rect, 10);
+    assert!(bg_visible > 200, "background 140 m tower behind 600 m station must be clearly visible (diff={bg_visible}, rect={bg_rect:?})");
+    let bg_vs_unducked = differing_in(&px_all, &px_unducked, bg_rect, 1);
+    assert_eq!(bg_vs_unducked, 0, "background 140 m tower behind station must stay 100% full height (diff vs unducked={bg_vs_unducked})");
+}

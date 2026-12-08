@@ -772,3 +772,46 @@ fn host_building_is_excluded_from_2d_plan_and_gated_by_mode_span_ordinal_and_exp
     .expect("decode_geometry");
     assert_eq!(got_total, host_assets.building_meshes.len() + host_assets.host_building_meshes.len());
 }
+
+#[test]
+fn deep_basement_floors_never_drag_bldg_protect_target_or_box_underground() {
+    let pkg = station(&with_ground());
+    let baseline = assets(&pkg);
+    let mut deep = SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets");
+    let street_idx = deep.street_floor().expect("street floor");
+    let street_y = deep.floors[street_idx].y;
+    // Push B1F deep underground (y = -20 m) and widen its tunnel footprint to 700 m × 700 m.
+    deep.floors[B1].y = -20.0;
+    deep.floors[B1].slab_bounds = Aabb { min: knz_scene::math::vec3(-350.0, -20.0, -350.0), max: knz_scene::math::vec3(350.0, -16.0, 350.0) };
+    let deep = Arc::new(deep);
+
+    for cutaway in [CutawayMode::Stack, CutawayMode::StackGhost] {
+        let mut s_base = scene(&baseline, ViewMode::Oblique3d, F1, cutaway);
+        let mut s_deep = scene(&deep, ViewMode::Oblique3d, F1, cutaway);
+        // Zoom out wide (`span > 200 m`) so `bldg_protect_box` uses the full `shown_box` without local clamping.
+        s_base.camera_mut().fly_to(None, None, None, Some(220.0), None, None);
+        s_deep.camera_mut().fly_to(None, None, None, Some(220.0), None, None);
+        s_base.settle();
+        s_deep.settle();
+
+        let fb = s_base.snapshot();
+        let fd = s_deep.snapshot();
+        assert_ne!(fd.floors[B1].state, knz_scene::scene::FloorState::Hidden, "{cutaway:?}: deep basement is visible alongside 1F");
+        assert!(fd.floors[B1].opacity > 0.0, "{cutaway:?}: deep basement has non-zero opacity");
+        // `y_target` must stay anchored to street level (`street_y - 0.5`), never pulled to -20.5 m.
+        assert!(
+            fd.bldg_protect_params[0] >= street_y - 1.5,
+            "{cutaway:?}: deep basement dragged y_target underground: got {}, street_y={street_y}",
+            fd.bldg_protect_params[0]
+        );
+        assert!(
+            (fd.bldg_protect_params[0] - (street_y - 0.5)).abs() < 1e-4,
+            "{cutaway:?}: expected y_target = street_y - 0.5 ({}), got {}",
+            street_y - 0.5,
+            fd.bldg_protect_params[0]
+        );
+        // Deep basement's 700 m tunnel footprint must NOT bloat the above-ground protect box.
+        assert_eq!(fd.bldg_protect_box, fb.bldg_protect_box, "{cutaway:?}: deep basement bloated bldg_protect_box");
+        assert!(fd.bldg_protect_box[2] < 200.0 && fd.bldg_protect_box[3] < 200.0);
+    }
+}
