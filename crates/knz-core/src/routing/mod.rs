@@ -39,7 +39,9 @@ pub const MAX_STAFF_POIS: usize = 5;
 pub enum Profile {
     /// Minimises walked metres.
     Shortest,
-    /// Minimises seconds: connector speeds, one elevator wait per ride, gate penalties, congestion.
+    /// Minimises perceived-effort generalized time: connector speeds, MLIT 2026
+    /// effort weights, one elevator wait per ride, gate penalties, congestion.
+    /// Reported route and step durations remain physical wall-clock seconds.
     Fastest,
     /// `Fastest`, restricted to step-free edges wide enough for a wheelchair.
     StepFree,
@@ -544,7 +546,7 @@ fn staff_assistance(pkg: &LoadedPackage, scratch: &RouteScratch, origin: NodeIdx
         .iter()
         .map(|&index| {
             let poi = pkg.pois().get(index);
-            let eta_s = scratch.cost(poi.node);
+            let eta_s = scratch.real(poi.node).map(|r| f64::from(r.seconds));
             let (dx, dy, dz) = (f64::from(poi.xyz[0] - here[0]), f64::from(poi.xyz[1] - here[1]), f64::from(poi.xyz[2] - here[2]));
             StaffAssistancePoi {
                 poi_id: poi.id.clone(),
@@ -583,7 +585,296 @@ pub fn costs_from(pkg: &LoadedPackage, mask: &GraphOverlayMask, scratch: &mut Ro
     search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, None);
     let mut costs = vec![f32::INFINITY; graph.node_count()];
     for node in scratch.settled() {
-        costs[node as usize] = scratch.cost(node).unwrap_or(f64::INFINITY) as f32;
+        costs[node as usize] = scratch.real(node).map_or(f32::INFINITY, |r| if spec.time_weighted { r.seconds } else { r.metres });
     }
     Ok(costs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo::{Anchor, EnuProjector, Frame};
+    use crate::package::levels::Levels;
+    use crate::package::manifest::Manifest;
+    use crate::routing::graph::{effort_multiplier, HalfEdge, TimeModel};
+    use serde_json::json;
+
+    const ANCHOR: Anchor = Anchor { lon: 0.0, lat: 0.0, elev_m: 0.0 };
+
+    fn build_graph(nodes: &[serde_json::Value], edges: &[serde_json::Value], time_model: TimeModel) -> Graph {
+        let manifest = Manifest::parse(
+            br#"{
+                "schema_version":"1.0",
+                "station_id":"unit-station",
+                "anchor":{"lon":0.0,"lat":0.0,"elev_m":0.0},
+                "floors":[
+                    {"level_id":"b1f","ordinal":-1,"short_name":"B1F","z_m":-5.0,"glb_path":"b1f.glb"},
+                    {"level_id":"1f","ordinal":0,"short_name":"1F","z_m":0.0,"glb_path":"1f.glb"},
+                    {"level_id":"2f","ordinal":1,"short_name":"2F","z_m":5.0,"glb_path":"2f.glb"}
+                ],
+                "entries":{"network_graph":"g.json","poi_index":"p.json"}
+            }"#,
+        )
+        .unwrap();
+        let projector = EnuProjector::new(ANCHOR, Frame::StationLocalTp);
+        let mut levels = Levels::from_floors(&manifest.floors).unwrap();
+        let mut warnings = Vec::new();
+        let bytes = serde_json::to_vec(&json!({
+            "schema_version": "1.1",
+            "nodes": nodes,
+            "edges": edges,
+        }))
+        .unwrap();
+        Graph::build("g.json", &bytes, &projector, &mut levels, time_model, &mut warnings).unwrap()
+    }
+
+    fn node_at(id: u32, x_m: f64, y_m: f64, level_id: &str, z_m: f64, kind: &str) -> serde_json::Value {
+        // Near equator (lat = 0): 1 deg ~= 111319.490793 m in lon, ~110574.2758 m in lat.
+        let lon = x_m / 111_319.490_793;
+        let lat = y_m / 110_574.275_8;
+        json!({ "id": id, "lon": lon, "lat": lat, "level_id": level_id, "z_m": z_m, "kind": kind })
+    }
+
+    fn run_route(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest, h_scale_override: Option<f64>) -> Option<(Vec<RouteHop>, RouteSummary, f64)> {
+        let mut scratch = RouteScratch::new();
+        let mut spec = spec_for(graph, mask, req);
+        if let Some(h) = h_scale_override {
+            spec.h_scale = h;
+        }
+        set_allowed_zones(graph, &mut scratch, req, req.fare_policy, false, None);
+        if !search(&graph.forward, &graph.node_xyz, mask, &spec, &mut scratch, req.from, Some(req.to)) {
+            return None;
+        }
+        let g = scratch.cost(req.to)?;
+        let (hops, summary, ..) = collect_route(graph, mask, &scratch, req);
+        Some((hops, summary, g))
+    }
+
+    #[test]
+    fn half_edge_is_thirty_two_bytes_and_effort_multipliers_match_mlit_2026() {
+        assert_eq!(std::mem::size_of::<HalfEdge>(), 32);
+
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Stairs), 5.0), 1.32);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Stairs), 0.11), 1.32);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Stairs), 0.10), 1.22);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Stairs), 0.0), 1.22);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Stairs), -0.10), 1.22);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Stairs), -5.0), 1.22);
+
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Escalator), 5.0), 0.71);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Escalator), 0.0), 0.71);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Escalator), -5.0), 0.71);
+
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Ramp), 5.0), 1.10);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Ramp), 0.11), 1.10);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Ramp), 0.10), 1.0);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Ramp), 0.0), 1.0);
+        assert_eq!(effort_multiplier(Some(ConnectorKind::Ramp), -5.0), 1.0);
+
+        for kind in [None, Some(ConnectorKind::Elevator), Some(ConnectorKind::MovingWalkway), Some(ConnectorKind::Other)] {
+            assert_eq!(effort_multiplier(kind, 5.0), 1.0);
+            assert_eq!(effort_multiplier(kind, 0.0), 1.0);
+            assert_eq!(effort_multiplier(kind, -5.0), 1.0);
+        }
+    }
+
+    #[test]
+    fn fastest_prefers_parallel_escalator_over_up_stairs_with_honest_eta() {
+        // Parallel 12 m flight rising dz = +5 m (sqrt(10.9087^2 + 5^2) = 12 m).
+        let nodes = [node_at(1, 0.0, 0.0, "1f", 0.0, "landing"), node_at(2, 10.9087, 0.0, "2f", 5.0, "landing")];
+        let edges = [
+            json!({ "id": 10, "from": 1, "to": 2, "cost_m": 12.0, "step_free": false, "one_way": false, "connector": "stairs", "asset_id": "stairs-a" }),
+            json!({ "id": 11, "from": 1, "to": 2, "cost_m": 12.0, "step_free": false, "one_way": true, "connector": "escalator", "asset_id": "esc-a" }),
+        ];
+        let graph = build_graph(&nodes, &edges, TimeModel::default());
+        let mask = GraphOverlayMask::new(&graph);
+        let (from, to) = (graph.node_index(1).unwrap(), graph.node_index(2).unwrap());
+
+        for prefer_indoor in [false, true] {
+            let req = RouteRequest { prefer_indoor, ..RouteRequest::new(from, to, Profile::Fastest) };
+            let (hops, summary, g) = run_route(&graph, &mask, &req, None).unwrap();
+            assert_eq!(hops.len(), 1);
+            assert_eq!(graph.edge(hops[0].edge).connector, Some(ConnectorKind::Escalator));
+            // Honest physical wall-clock ETA: 12 / 0.50 + 3.0 = 27.0 s (NOT 27.0 * 0.71 = 19.17 s).
+            assert!((summary.duration_s - 27.0).abs() < 1e-3, "expected 27.0 s wall-clock ETA, got {}", summary.duration_s);
+            assert!((f64::from(hops[0].duration_s) - 27.0).abs() < 1e-3);
+            assert!((g - 27.0 * 0.71).abs() < 1e-3, "expected 19.17 s generalized effort, got {g}");
+        }
+
+        // Verify outdoor penalty stacks on top of effort_factor while duration_s stays honest.
+        let outdoor_edges = [
+            json!({ "id": 10, "from": 1, "to": 2, "cost_m": 12.0, "step_free": false, "one_way": false, "connector": "stairs", "indoor": true, "asset_id": "stairs-in" }),
+            json!({ "id": 11, "from": 1, "to": 2, "cost_m": 12.0, "step_free": false, "one_way": true, "connector": "escalator", "indoor": false, "asset_id": "esc-out" }),
+        ];
+        let outdoor_graph = build_graph(&nodes, &outdoor_edges, TimeModel::default());
+        let outdoor_mask = GraphOverlayMask::new(&outdoor_graph);
+        let req_indoor = RouteRequest { prefer_indoor: true, ..RouteRequest::new(from, to, Profile::Fastest) };
+        let (hops, summary, g) = run_route(&outdoor_graph, &outdoor_mask, &req_indoor, None).unwrap();
+        assert_eq!(outdoor_graph.edge(hops[0].edge).connector, Some(ConnectorKind::Stairs), "indoor stairs must beat outdoor escalator under prefer_indoor");
+        let expected_wall = 12.0 / 0.65;
+        assert!((summary.duration_s - expected_wall).abs() < 1e-3);
+        assert!((g - expected_wall * 1.32).abs() < 1e-3);
+    }
+
+    #[test]
+    fn up_stairs_cost_more_than_down_stairs_and_short_stairs_beat_distant_escalator() {
+        let nodes = [
+            node_at(1, 0.0, 0.0, "1f", 0.0, "landing"),
+            node_at(2, 10.9087, 0.0, "2f", 5.0, "landing"),
+            node_at(3, 60.0, 0.0, "1f", 0.0, "landing"),
+            node_at(4, 70.9087, 0.0, "2f", 5.0, "landing"),
+        ];
+        let edges = [
+            // Direct 12 m stairs between 1 (1F) and 2 (2F).
+            json!({ "id": 10, "from": 1, "to": 2, "cost_m": 12.0, "step_free": false, "one_way": false, "connector": "stairs", "asset_id": "stairs-direct" }),
+            // Distant escalator: 60 m walk on 1F -> 12 m escalator -> 60 m walk on 2F.
+            json!({ "id": 20, "from": 1, "to": 3, "cost_m": 60.0, "step_free": true, "one_way": false }),
+            json!({ "id": 21, "from": 3, "to": 4, "cost_m": 12.0, "step_free": false, "one_way": true, "connector": "escalator", "asset_id": "esc-far" }),
+            json!({ "id": 22, "from": 4, "to": 2, "cost_m": 60.0, "step_free": true, "one_way": false }),
+        ];
+        let graph = build_graph(&nodes, &edges, TimeModel::default());
+        let mask = GraphOverlayMask::new(&graph);
+        let (n1, n2) = (graph.node_index(1).unwrap(), graph.node_index(2).unwrap());
+
+        let (up_hops, up_summary, up_g) = run_route(&graph, &mask, &RouteRequest::new(n1, n2, Profile::Fastest), None).unwrap();
+        let (down_hops, down_summary, down_g) = run_route(&graph, &mask, &RouteRequest::new(n2, n1, Profile::Fastest), None).unwrap();
+
+        // Short stairs beat the 120 m detour to the distant escalator.
+        assert_eq!(up_hops.len(), 1);
+        assert_eq!(graph.edge(up_hops[0].edge).connector, Some(ConnectorKind::Stairs));
+        assert_eq!(down_hops.len(), 1);
+        assert_eq!(graph.edge(down_hops[0].edge).connector, Some(ConnectorKind::Stairs));
+
+        // Up-stairs (1.32x) has strictly higher objective cost than down-stairs (1.22x).
+        let wall_s = 12.0 / 0.65;
+        assert!((up_g - wall_s * 1.32).abs() < 1e-3, "up_g={up_g}");
+        assert!((down_g - wall_s * 1.22).abs() < 1e-3, "down_g={down_g}");
+        assert!(up_g > down_g);
+        assert!(((up_g / down_g) - (1.32 / 1.22)).abs() < 1e-5);
+
+        // Both directions report identical honest wall-clock ETA.
+        assert!((up_summary.duration_s - wall_s).abs() < 1e-3);
+        assert!((down_summary.duration_s - wall_s).abs() < 1e-3);
+    }
+
+    #[test]
+    fn astar_heuristic_is_admissible_and_matches_dijkstra_on_mixed_multi_floor_graph() {
+        let nodes = [
+            // B1F (z = -5)
+            node_at(1, 0.0, 0.0, "b1f", -5.0, "walk"),
+            node_at(2, 20.0, 0.0, "b1f", -5.0, "elevator"),
+            node_at(3, 40.0, 0.0, "b1f", -5.0, "walk"),
+            // 1F (z = 0)
+            node_at(4, 10.9087, 0.0, "1f", 0.0, "walk"),
+            node_at(5, 20.0, 0.0, "1f", 0.0, "elevator"),
+            node_at(6, 40.0, 0.0, "1f", 0.0, "walk"),
+            node_at(7, 60.0, 0.0, "1f", 0.0, "walk"),
+            // 2F (z = +5)
+            node_at(8, 21.8174, 0.0, "2f", 5.0, "walk"),
+            node_at(9, 20.0, 0.0, "2f", 5.0, "elevator"),
+            node_at(10, 40.0, 0.0, "2f", 5.0, "walk"),
+            node_at(11, 60.0, 0.0, "2f", 5.0, "walk"),
+        ];
+        let edges = [
+            // Level corridors (cost_m >= straight-line distance)
+            json!({ "id": 1, "from": 1, "to": 2, "cost_m": 20.0, "step_free": true, "one_way": false }),
+            json!({ "id": 2, "from": 2, "to": 3, "cost_m": 20.0, "step_free": true, "one_way": false }),
+            json!({ "id": 3, "from": 4, "to": 5, "cost_m": 10.0, "step_free": true, "one_way": false }),
+            json!({ "id": 4, "from": 5, "to": 6, "cost_m": 20.0, "step_free": true, "one_way": false }),
+            json!({ "id": 5, "from": 6, "to": 7, "cost_m": 20.0, "step_free": true, "one_way": false, "indoor": false }),
+            json!({ "id": 6, "from": 8, "to": 9, "cost_m": 2.0, "step_free": true, "one_way": false }),
+            json!({ "id": 7, "from": 9, "to": 10, "cost_m": 20.0, "step_free": true, "one_way": false }),
+            json!({ "id": 8, "from": 10, "to": 11, "cost_m": 20.0, "step_free": true, "one_way": false }),
+            // Stairs (B1F<->1F, 1F<->2F; straight-line distance = 12 m)
+            json!({ "id": 10, "from": 1, "to": 4, "cost_m": 12.0, "step_free": false, "one_way": false, "connector": "stairs", "asset_id": "st-b1-1" }),
+            json!({ "id": 11, "from": 4, "to": 8, "cost_m": 12.0, "step_free": false, "one_way": false, "connector": "stairs", "asset_id": "st-1-2" }),
+            // Escalators (up and down; straight-line distance 1->4 and 4->8 = 12 m)
+            json!({ "id": 20, "from": 1, "to": 4, "cost_m": 12.0, "step_free": false, "one_way": true, "connector": "escalator", "asset_id": "esc-up-1" }),
+            json!({ "id": 21, "from": 4, "to": 8, "cost_m": 12.0, "step_free": false, "one_way": true, "connector": "escalator", "asset_id": "esc-up-2" }),
+            json!({ "id": 22, "from": 10, "to": 6, "cost_m": 12.0, "step_free": false, "one_way": true, "connector": "escalator", "asset_id": "esc-dn-1" }),
+            // Ramps (step-free, uphill 1.10x, downhill 1.0x)
+            json!({ "id": 30, "from": 3, "to": 6, "cost_m": 30.0, "step_free": true, "one_way": false, "connector": "ramp", "asset_id": "ramp-b1-1" }),
+            json!({ "id": 31, "from": 7, "to": 11, "cost_m": 30.0, "step_free": true, "one_way": false, "connector": "ramp", "asset_id": "ramp-1-2" }),
+            // 3-stop continuous elevator shaft (B1F <-> 1F <-> 2F)
+            json!({ "id": 40, "from": 2, "to": 5, "cost_m": 5.0, "step_free": true, "one_way": false, "connector": "elevator", "asset_id": "ev-shaft" }),
+            json!({ "id": 41, "from": 5, "to": 9, "cost_m": 5.0, "step_free": true, "one_way": false, "connector": "elevator", "asset_id": "ev-shaft" }),
+        ];
+
+        // Test both default TimeModel and a fast-escalator TimeModel where escalator effort/dist
+        // (0.71 s/m) is strictly below walk rate (0.80 s/m), actively constraining h_scale_time.
+        let fast_esc = TimeModel { escalator_mps: 1.0, escalator_boarding_s: 0.0, ..TimeModel::default() };
+        for (idx, model) in [TimeModel::default(), fast_esc].into_iter().enumerate() {
+            let graph = build_graph(&nodes, &edges, model);
+            assert!(graph.h_scale_time > 0.0);
+            if idx == 1 {
+                assert!(graph.h_scale_time < 0.71 && graph.h_scale_time > 0.70, "expected escalator 0.71x to bound h_scale_time, got {}", graph.h_scale_time);
+            }
+            let mask = GraphOverlayMask::new(&graph);
+            let n = graph.node_count() as NodeIdx;
+            for (profile, prefer_indoor) in [(Profile::Fastest, false), (Profile::Fastest, true), (Profile::StepFree, false)] {
+                for from in 0..n {
+                    for to in 0..n {
+                        let req = RouteRequest { prefer_indoor, ..RouteRequest::new(from, to, profile) };
+                        let astar_res = run_route(&graph, &mask, &req, None);
+                        let dijkstra_res = run_route(&graph, &mask, &req, Some(0.0));
+                        match (astar_res, dijkstra_res) {
+                            (Some((_, _, a_g)), Some((_, _, d_g))) => {
+                                let a = graph.node_xyz(from);
+                                let b = graph.node_xyz(to);
+                                let dist = ((f64::from(a[0] - b[0])).powi(2) + (f64::from(a[1] - b[1])).powi(2) + (f64::from(a[2] - b[2])).powi(2)).sqrt();
+                                let h = dist * graph.h_scale_time;
+                                assert!(h <= d_g + 1e-6, "heuristic inadmissible for {from}->{to} ({profile:?}): h={h} > d_g={d_g}");
+                                assert!((a_g - d_g).abs() < 1e-4, "A* {a_g} != Dijkstra {d_g} for {from}->{to} ({profile:?})");
+                            }
+                            (None, None) => {}
+                            (a, d) => panic!("reachability mismatch for {from}->{to}: astar={a:?} vs dijkstra={d:?}"),
+                        }
+                    }
+                }
+            }
+
+            // Confirm continuous 3-stop elevator ride (2 -> 5 -> 9) pays elevator_overhead_s = 30.0 once
+            // in both objective g and wall-clock duration_s.
+            let (ev_b1, ev_2f) = (graph.node_index(2).unwrap(), graph.node_index(9).unwrap());
+            let (_, ev_summary, ev_g) = run_route(&graph, &mask, &RouteRequest::new(ev_b1, ev_2f, Profile::StepFree), None).unwrap();
+            let expected_ev = 5.0 + 30.0 + 5.0; // 10 s travel + single 30 s overhead = 40 s
+            assert!((ev_summary.duration_s - expected_ev).abs() < 1e-3, "ev_summary={}", ev_summary.duration_s);
+            assert!((ev_g - expected_ev).abs() < 1e-3, "ev_g={ev_g}");
+        }
+    }
+
+    #[test]
+    fn step_free_hard_blocks_stairs_and_escalators_and_weights_uphill_ramps() {
+        let nodes = [node_at(1, 0.0, 0.0, "1f", 0.0, "landing"), node_at(2, 20.0, 0.0, "2f", 5.0, "landing")];
+        // Even if stairs and escalators are mislabelled step_free: true, ADR-05 hard-blocks them.
+        let stepped_only = [
+            json!({ "id": 10, "from": 1, "to": 2, "cost_m": 12.0, "step_free": true, "one_way": false, "connector": "stairs", "asset_id": "stairs-bad" }),
+            json!({ "id": 11, "from": 1, "to": 2, "cost_m": 12.0, "step_free": true, "one_way": false, "connector": "escalator", "asset_id": "esc-bad" }),
+        ];
+        let blocked_graph = build_graph(&nodes, &stepped_only, TimeModel::default());
+        let blocked_mask = GraphOverlayMask::new(&blocked_graph);
+        let (n1, n2) = (blocked_graph.node_index(1).unwrap(), blocked_graph.node_index(2).unwrap());
+        assert!(run_route(&blocked_graph, &blocked_mask, &RouteRequest::new(n1, n2, Profile::StepFree), None).is_none());
+        assert!(run_route(&blocked_graph, &blocked_mask, &RouteRequest::new(n2, n1, Profile::StepFree), None).is_none());
+
+        // Add a step-free ramp alongside the stairs and escalator: StepFree uses only the ramp,
+        // applying 1.10x generalized effort uphill vs 1.0x downhill while reporting honest wall-clock ETA.
+        let with_ramp = [
+            stepped_only[0].clone(),
+            stepped_only[1].clone(),
+            json!({ "id": 12, "from": 1, "to": 2, "cost_m": 25.0, "step_free": true, "one_way": false, "connector": "ramp", "asset_id": "ramp-main" }),
+        ];
+        let ramp_graph = build_graph(&nodes, &with_ramp, TimeModel::default());
+        let ramp_mask = GraphOverlayMask::new(&ramp_graph);
+        let (up_hops, up_summary, up_g) = run_route(&ramp_graph, &ramp_mask, &RouteRequest::new(n1, n2, Profile::StepFree), None).unwrap();
+        let (dn_hops, dn_summary, dn_g) = run_route(&ramp_graph, &ramp_mask, &RouteRequest::new(n2, n1, Profile::StepFree), None).unwrap();
+
+        assert_eq!(ramp_graph.edge(up_hops[0].edge).connector, Some(ConnectorKind::Ramp));
+        assert_eq!(ramp_graph.edge(dn_hops[0].edge).connector, Some(ConnectorKind::Ramp));
+        let wall_s = 25.0 / 1.0; // ramp_mps = 1.0
+        assert!((up_summary.duration_s - wall_s).abs() < 1e-3);
+        assert!((dn_summary.duration_s - wall_s).abs() < 1e-3);
+        assert!((up_g - wall_s * 1.10).abs() < 1e-3, "up_g={up_g}");
+        assert!((dn_g - wall_s * 1.0).abs() < 1e-3, "dn_g={dn_g}");
+    }
 }

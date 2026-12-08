@@ -1049,9 +1049,21 @@ struct RefArc {
     head: NodeIdx,
     edge: u32,
     weight: f64,
+    effort: f64,
     /// For an elevator under a time profile: its asset, and the share of
     /// `weight` that is waiting to board.
     ride: Option<(u32, f64)>,
+}
+
+/// Independent MLIT 2026 perceived-effort multiplier for reference Dijkstra checks.
+fn ref_effort_factor(connector: Option<ConnectorKind>, dz: f32) -> f64 {
+    match connector {
+        Some(ConnectorKind::Stairs) if dz > 0.1 => 1.32,
+        Some(ConnectorKind::Stairs) => 1.22,
+        Some(ConnectorKind::Escalator) => 0.71,
+        Some(ConnectorKind::Ramp) if dz > 0.1 => 1.10,
+        _ => 1.0,
+    }
 }
 
 impl RefArc {
@@ -1086,22 +1098,27 @@ impl Reference<'_> {
             if edge.width_m.is_some_and(|w| w < min_width) || !allowed_zones[edge.zone as usize] {
                 continue;
             }
-            let mut weight = match req.profile {
+            let mut base_weight = match req.profile {
                 Profile::Shortest => f64::from(edge.cost_m),
                 _ => f64::from(edge.time_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0),
             };
             let mut boarding = f64::from(graph.time_model().elevator_overhead_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0);
             if edge.outdoor && req.prefer_indoor {
-                weight *= f64::from(OUTDOOR_PENALTY);
+                base_weight *= f64::from(OUTDOOR_PENALTY);
                 boarding *= f64::from(OUTDOOR_PENALTY);
             }
             let ride = (req.profile != Profile::Shortest && edge.connector == Some(ConnectorKind::Elevator)).then_some((edge.asset, boarding));
             let flipped = asset_known && edge.reversible && self.mask.is_flipped(edge.asset);
+            let push = |out: &mut [Vec<RefArc>], tail: NodeIdx, head: NodeIdx| {
+                let dz = graph.node_xyz(head)[2] - graph.node_xyz(tail)[2];
+                let effort = if req.profile == Profile::Shortest { 1.0 } else { ref_effort_factor(edge.connector, dz) };
+                out[tail as usize].push(RefArc { head, edge: index as u32, weight: base_weight * effort, effort, ride });
+            };
             if !edge.one_way || !flipped {
-                out[edge.from as usize].push(RefArc { head: edge.to, edge: index as u32, weight, ride });
+                push(&mut out, edge.from, edge.to);
             }
             if !edge.one_way || flipped {
-                out[edge.to as usize].push(RefArc { head: edge.from, edge: index as u32, weight, ride });
+                push(&mut out, edge.to, edge.from);
             }
         }
         out
@@ -1173,10 +1190,8 @@ impl Reference<'_> {
                 .unwrap_or_else(|| panic!("engine used a traversal the reference forbids: edge index {} from {at}", hop.edge));
             let cost = arc.cost(via, sole_cars[at as usize]);
             if req.profile != Profile::Shortest {
-                assert!(
-                    close(f64::from(hop.duration_s), cost / if graph_outdoor_penalised(self.pkg, req, hop.edge) { f64::from(OUTDOOR_PENALTY) } else { 1.0 }),
-                    "hop duration"
-                );
+                let outdoor = if graph_outdoor_penalised(self.pkg, req, hop.edge) { f64::from(OUTDOOR_PENALTY) } else { 1.0 };
+                assert!(close(f64::from(hop.duration_s), cost / (outdoor * arc.effort)), "hop duration");
             }
             total += cost;
             (at, via) = (arc.head, arc.arrives_by());

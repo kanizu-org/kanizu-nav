@@ -71,8 +71,9 @@ pub struct RouteScratch {
     settled: Vec<State>,
     pub(crate) zone_allowed: Vec<bool>,
     /// Un-penalised seconds, metres and outdoor metres along each state's
-    /// best path. The objective `g` may weight outdoor edges ×5 under
-    /// `prefer_indoor` or count metres under `Shortest`; these never do.
+    /// best path. The objective `g` applies MLIT effort multipliers, weights
+    /// outdoor edges ×5 under `prefer_indoor`, or counts metres under
+    /// `Shortest`; these never do.
     real_s: Vec<f32>,
     real_m: Vec<f32>,
     outdoor_m: Vec<f32>,
@@ -157,6 +158,7 @@ impl RouteScratch {
     }
 
     /// Final cost of a settled node in the last search's objective.
+    #[cfg(test)]
     pub(crate) fn cost(&self, node: NodeIdx) -> Option<f64> {
         self.best_state(node).map(|state| self.g[state as usize])
     }
@@ -245,7 +247,7 @@ fn passable(spec: &SearchSpec, mask_flags: u8, arc: &HalfEdge) -> bool {
 #[inline(always)]
 fn arc_weight(spec: &SearchSpec, mask: &GraphOverlayMask, arc: &HalfEdge, riding: bool) -> (f32, f32) {
     let seconds = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
-    let mut weight = if spec.time_weighted { seconds } else { arc.len_m };
+    let mut weight = if spec.time_weighted { seconds * arc.effort_factor } else { arc.len_m };
     if arc.flags & arc_flag::OUTDOOR != 0 {
         weight *= spec.outdoor_factor;
     }
@@ -335,7 +337,7 @@ pub(crate) fn approach(
             let (tier, _, gate) = tier_step(node_zone, rules, &scratch.origin_island, arc, scratch.tier[i], scratch.entry_zone[i], scratch.gate[i])?;
             let board = if state & RIDING != 0 { 0.0 } else { arc.board_s };
             let seconds = ((arc.time_s - arc.board_s) * share + board) * multiplier;
-            let mut weight = if spec.time_weighted { seconds } else { arc.len_m * share };
+            let mut weight = if spec.time_weighted { seconds * arc.effort_factor } else { arc.len_m * share };
             if outdoor {
                 weight *= spec.outdoor_factor;
             }
