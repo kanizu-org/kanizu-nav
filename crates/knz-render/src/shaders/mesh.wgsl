@@ -134,112 +134,130 @@ fn vs_mesh(in: VertexIn) -> Varyings {
     return finish(world, normal, in, world.y - draw.params.w);
 }
 
-// Foreground-only sightline ducking helpers (strictly `full_h` behind target).
-fn eval_duck_cap(
-    eye_y: f32,
-    y_target: f32,
-    clearance_m: f32,
-    d_b: f32,
-    r_bldg: f32,
-    base_y: f32,
-    full_h: f32,
-    s_near: f32,
-    s_far: f32,
-    w_lat: f32,
-    notch_gap: f32,
-) -> f32 {
-    let w = w_lat * smoothstep(-2.0, 14.0, s_far - d_b);
-    if (w <= 0.001) {
-        return full_h;
-    }
-    let in_notch = smoothstep(0.0, 24.0, d_b + r_bldg - s_near);
-    let s_occ = max(s_near, d_b + r_bldg + notch_gap * in_notch);
-    let frac = clamp(min(d_b + r_bldg, s_occ) / max(s_occ, 1.0), 0.0, 1.0);
-    let cap_h = max(0.0, mix(eye_y, y_target, frac) - clearance_m - base_y);
-    return mix(full_h, min(full_h, cap_h), w);
-}
-
-fn duck_against_box(
-    eye_xz: vec2<f32>, eye_y: f32, u: vec2<f32>, v: vec2<f32>,
-    d_b: f32, r_bldg: f32, base_y: f32, full_h: f32,
-    box_c: vec2<f32>, box_h: vec2<f32>,
-    y_target: f32, feather_m: f32, clearance_m: f32,
-) -> f32 {
-    let rel = box_c - eye_xz;
-    let s_c = dot(rel, u);
-    let p_signed = dot(rel, v);
-    let w_proj = box_h.x * abs(v.x) + box_h.y * abs(v.y);
-    let l_proj = box_h.x * abs(u.x) + box_h.y * abs(u.y);
-    let w_lat = 1.0 - smoothstep(0.0, feather_m, abs(p_signed) - (w_proj + r_bldg + 4.0));
-    if (w_lat <= 0.001) {
-        return full_h;
-    }
-    let s_lo = s_c - l_proj;
-    let s_hi = s_c + l_proj;
-    let sx = abs(u.x) > 1.0e-4;
-    let sy = abs(u.y) > 1.0e-4;
+// Ray-vs-AABB projection along (u, v) -> (lat_gap, s_near, s_far).
+fn box_ray_span(e: vec2<f32>, u: vec2<f32>, v: vec2<f32>, c: vec2<f32>, h: vec2<f32>) -> vec3<f32> {
+    let r = c - e;
+    let sc0 = dot(r, u);
+    let ps = dot(r, v);
+    let wp = h.x * abs(v.x) + h.y * abs(v.y);
+    let lp = h.x * abs(u.x) + h.y * abs(u.y);
+    let lg = max(abs(ps) - wp, 0.0);
+    let lo = sc0 - lp;
+    let hi = sc0 + lp;
+    let sx = abs(u.x) > 1e-4;
+    let sy = abs(u.y) > 1e-4;
     let ix = select(0.0, 1.0 / select(1.0, u.x, sx), sx);
     let iy = select(0.0, 1.0 / select(1.0, u.y, sy), sy);
-    let tx0 = select(s_lo, (rel.x - box_h.x) * ix, sx);
-    let tx1 = select(s_hi, (rel.x + box_h.x) * ix, sx);
-    let ty0 = select(s_lo, (rel.y - box_h.y) * iy, sy);
-    let ty1 = select(s_hi, (rel.y + box_h.y) * iy, sy);
-    let s_min = clamp(max(min(tx0, tx1), min(ty0, ty1)), s_lo, s_hi);
-    let s_max = clamp(min(max(tx0, tx1), max(ty0, ty1)), s_lo, s_hi);
-
-    // Smooth corner mean +/- spread avoids cardinal-axis pops in the lateral feather band.
-    let c0 = rel + vec2<f32>(-box_h.x, -box_h.y);
-    let c1 = rel + vec2<f32>( box_h.x, -box_h.y);
-    let c2 = rel + vec2<f32>(-box_h.x,  box_h.y);
-    let c3 = rel + vec2<f32>( box_h.x,  box_h.y);
+    let tx0 = select(lo, (r.x - h.x) * ix, sx);
+    let tx1 = select(hi, (r.x + h.x) * ix, sx);
+    let ty0 = select(lo, (r.y - h.y) * iy, sy);
+    let ty1 = select(hi, (r.y + h.y) * iy, sy);
+    let sn0 = clamp(max(min(tx0, tx1), min(ty0, ty1)), lo, hi);
+    let sf0 = clamp(min(max(tx0, tx1), max(ty0, ty1)), lo, hi);
+    let c0 = r - h;
+    let c1 = r + vec2<f32>(h.x, -h.y);
+    let c2 = r + vec2<f32>(-h.x, h.y);
+    let c3 = r + h;
     let sc = vec4<f32>(dot(c0, u), dot(c1, u), dot(c2, u), dot(c3, u));
     let dl = abs(vec4<f32>(dot(c0, v), dot(c1, v), dot(c2, v), dot(c3, v)));
     let md = min(min(dl.x, dl.y), min(dl.z, dl.w));
     let wt = exp(-max(dl - vec4<f32>(md), vec4<f32>(0.0)) / 6.0);
-    let ws = dot(wt, vec4<f32>(1.0));
-    let savg = dot(wt, sc) / ws;
-    let ds = sc - vec4<f32>(savg);
-    let spr = sqrt(max(dot(wt, ds * ds) / ws, 0.0));
-
-    let t_in = 1.0 - smoothstep(0.0, 2.0, abs(p_signed) - w_proj);
-    let s_near = mix(clamp(savg - spr, s_lo, s_hi), s_min, t_in);
-    let s_far = mix(clamp(savg + spr, s_lo, s_hi), s_max, t_in);
-    let notch_gap = clamp((s_far - s_near) * 0.25, 24.0, 125.0);
-    return eval_duck_cap(eye_y, y_target, clearance_m, d_b, r_bldg, base_y, full_h, s_near, s_far, w_lat, notch_gap);
+    let ws = max(dot(wt, vec4<f32>(1.0)), 1e-4);
+    let sa = dot(wt, sc) / ws;
+    let ds = sc - vec4<f32>(sa);
+    let sp = sqrt(max(dot(wt, ds * ds) / ws, 0.0));
+    let ti = 1.0 - smoothstep(0.0, 2.0, lg);
+    return vec3<f32>(lg, mix(clamp(sa - sp, lo, hi), sn0, ti), mix(clamp(sa + sp, lo, hi), sf0, ti));
 }
 
-fn duck_against_corridor(
-    eye_xz: vec2<f32>, eye_y: f32, u: vec2<f32>, v: vec2<f32>,
-    d_b: f32, r_bldg: f32, base_y: f32, full_h: f32,
-    p0: vec2<f32>, p1: vec2<f32>, corr_r: f32,
-    y_target: f32, feather_m: f32, clearance_m: f32,
-) -> f32 {
-    let r0 = p0 - eye_xz;
-    let r1 = p1 - eye_xz;
-    let s0 = dot(r0, u);
-    let q0 = dot(r0, v);
-    let s1 = dot(r1, u);
-    let q1 = dot(r1, v);
-    let dq = q1 - q0;
-    let ok = abs(dq) > 1.0e-4;
-    let idq = select(0.0, 1.0 / select(1.0, dq, ok), ok);
-    let t_lat = select(0.5, clamp(-q0 * idq, 0.0, 1.0), ok);
-    let lat = abs(q0 + t_lat * dq);
-    let r_eff = corr_r + r_bldg;
-    let w_lat = 1.0 - smoothstep(0.0, feather_m * 0.85, lat - r_eff);
-    if (w_lat <= 0.001) {
-        return full_h;
+// Conservative per-building Slot A / Slot B router (building-constant inputs only).
+fn building_in_sightline(bc: vec3<f32>, fh: f32, rb: f32) -> bool {
+    let p = globals.bldg_protect_params;
+    let yt = p.x;
+    let fm = max(p.y, 1.0);
+    let cm = p.z;
+    let cr = p.w;
+    let hb = globals.bldg_protect_box.z > 0.0 && globals.bldg_protect_box.w > 0.0;
+    let hc = cr > 0.0;
+    if (!hb && !hc) { return false; }
+    let eye = globals.eye.xyz;
+    let tb = bc.xz - eye.xz;
+    let db = length(tb);
+    let top = bc.y + fh;
+    let u = select(vec2<f32>(0.0, 1.0), tb / max(db, 1e-3), db > 1e-3);
+    let v = vec2<f32>(-u.y, u.x);
+    if (hc) {
+        let ro = cr + fm;
+        if (db <= rb + ro + 8.0) { return true; }
+        let r0 = globals.bldg_corridor.xy - eye.xz;
+        let r1 = globals.bldg_corridor.zw - eye.xz;
+        let q0 = dot(r0, v);
+        let dq = dot(r1, v) - q0;
+        let ok = abs(dq) > 1e-4;
+        let tl = select(0.5, clamp(-q0 / select(1.0, dq, ok), 0.0, 1.0), ok);
+        let sm = max(dot(r0, u), dot(r1, u));
+        if (abs(q0 + tl * dq) <= ro + rb + 8.0 && db - rb <= sm + 8.0 && sm > -rb) {
+            let rl = min(eye.y, mix(eye.y, yt, clamp((db + rb) / max(sm, 1.0), 0.0, 1.0)));
+            if (top + ro + cm + 12.0 >= rl) { return true; }
+        }
     }
-    let r_slab = max(r_eff, lat + 2.0);
-    let ta = (-r_slab - q0) * idq;
-    let tb = ( r_slab - q0) * idq;
-    let t_lo = select(0.0, clamp(min(ta, tb), 0.0, 1.0), ok);
-    let t_hi = select(1.0, clamp(max(ta, tb), 0.0, 1.0), ok);
-    let ds = s1 - s0;
-    let sa = s0 + t_lo * ds;
-    let sb = s0 + t_hi * ds;
-    let notch_gap = max(corr_r * 0.5, 10.0);
-    return eval_duck_cap(eye_y, y_target, clearance_m, d_b, r_bldg, base_y, full_h, min(sa, sb) - corr_r, max(sa, sb) + corr_r, w_lat, notch_gap);
+    if (hb) {
+        if (db <= rb + fm + 8.0) { return true; }
+        let sp = box_ray_span(eye.xz, u, v, globals.bldg_protect_box.xy, globals.bldg_protect_box.zw);
+        if (sp.x <= fm + rb + 8.0 && db - rb <= sp.z + 8.0 && sp.z > -rb) {
+            let dm = db + rb;
+            let ng = clamp((sp.z - sp.y) * 0.25, 24.0, 125.0);
+            let so = max(sp.y, dm + ng * smoothstep(0.0, 24.0, max(db - rb, 0.0) - sp.y));
+            let rl = min(eye.y, mix(eye.y, yt, clamp(dm / max(so, 1.0), 0.0, 1.0)));
+            if (top + fm + cm + 12.0 >= rl) { return true; }
+        }
+    }
+    return false;
+}
+
+// Per-fragment soft camera-to-focus/corridor + station-box sightline capsule fade.
+fn eval_sightline_ghost(wp: vec3<f32>) -> f32 {
+    let eye = globals.eye.xyz;
+    let p = globals.bldg_protect_params;
+    let yt = p.x;
+    let fm = max(p.y, 1.0);
+    let cm = p.z;
+    let cr = p.w;
+    var fg = 0.0;
+    if (cr > 0.0) {
+        let f0 = vec3<f32>(globals.bldg_corridor.x, yt, globals.bldg_corridor.y);
+        let f1 = vec3<f32>(globals.bldg_corridor.z, yt, globals.bldg_corridor.w);
+        let rel = wp - eye;
+        let ray = rel / max(length(rel), 1e-3);
+        let a = f0 - eye;
+        let b = f1 - f0;
+        let ap = a - ray * dot(a, ray);
+        let bp = b - ray * dot(b, ray);
+        let bb = dot(bp, bp);
+        let foc = f0 + b * select(0.0, clamp(-dot(ap, bp) / max(bb, 1e-4), 0.0, 1.0), bb > 1e-4);
+        let sxz = foc.xz - eye.xz;
+        let sl = length(sxz);
+        let fwd = select(vec2<f32>(0.0, -1.0), sxz / max(sl, 1e-2), sl > 1e-2);
+        let rxz = wp.xz - eye.xz;
+        let s = dot(rxz, fwd);
+        let dl = length(rxz - fwd * clamp(s, 0.0, max(sl, 0.0)));
+        let bl = max(mix(eye.y, yt, clamp(s / max(sl, 1.0), 0.0, 1.0)) - cm - wp.y, 0.0);
+        fg = max(fg, (1.0 - smoothstep(cr, cr + fm, length(vec2<f32>(dl, bl)))) * (1.0 - smoothstep(sl - 10.0, sl + 2.0, s)));
+    }
+    if (globals.bldg_protect_box.z > 0.0 && globals.bldg_protect_box.w > 0.0) {
+        let tp = wp.xz - eye.xz;
+        let dp = length(tp);
+        let u = select(vec2<f32>(0.0, 1.0), tp / max(dp, 1e-3), dp > 1e-3);
+        let sp = box_ray_span(eye.xz, u, vec2<f32>(-u.y, u.x), globals.bldg_protect_box.xy, globals.bldg_protect_box.zw);
+        let wf = 1.0 - smoothstep(sp.z - 10.0, sp.z + 2.0, dp);
+        if (wf > 0.001) {
+            let ng = clamp((sp.z - sp.y) * 0.25, 24.0, 125.0);
+            let so = max(sp.y, dp + ng * smoothstep(0.0, 24.0, dp - sp.y));
+            let bl = max(mix(eye.y, yt, clamp(dp / max(so, 1.0), 0.0, 1.0)) - cm - wp.y, 0.0);
+            fg = max(fg, (1.0 - smoothstep(0.0, fm, length(vec2<f32>(sp.x, bl)))) * wf);
+        }
+    }
+    return fg;
 }
 
 @vertex
@@ -256,35 +274,17 @@ fn vs_building(in: VertexIn) -> Varyings {
     let rise = select(globals.haze_params.w, clamp(draw.params.w, 0.0, 1.0), is_host);
     let full_h = max(full_bldg_h * rise, 0.0);
 
-    var eff_h = full_h;
-    if (!is_host && full_h > 0.01) {
-        let eye_xz = globals.eye.xz;
-        let to_b = bldg_c.xz - eye_xz;
-        let d_b = length(to_b);
-        let u = select(vec2<f32>(0.0, 1.0), to_b / max(d_b, 1.0e-3), d_b > 1.0e-3);
-        let v = vec2<f32>(-u.y, u.x);
-        let yt = globals.bldg_protect_params.x;
-        let fm = max(globals.bldg_protect_params.y, 1.0);
-        let cm = globals.bldg_protect_params.z;
-        let cr = globals.bldg_protect_params.w;
-        if (globals.bldg_protect_box.z > 0.0 && globals.bldg_protect_box.w > 0.0) {
-            eff_h = min(eff_h, duck_against_box(
-                eye_xz, globals.eye.y, u, v, d_b, r_bldg, bldg_c.y, full_h,
-                globals.bldg_protect_box.xy, globals.bldg_protect_box.zw, yt, fm, cm,
-            ));
+    var culled = select(full_h < 0.08 || rise <= 0.002 || draw.params.x <= 0.002, rise <= 0.002 || draw.params.x <= 0.002, is_host);
+    if (!culled && !is_host) {
+        let slot_a = draw.params.z < -0.5;
+        let slot_b = draw.params.z > 0.5;
+        if (slot_a || slot_b) {
+            let is_fg = building_in_sightline(bldg_c, full_h, r_bldg);
+            culled = (slot_a && is_fg) || (slot_b && !is_fg);
         }
-        if (cr > 0.0) {
-            eff_h = min(eff_h, duck_against_corridor(
-                eye_xz, globals.eye.y, u, v, d_b, r_bldg, bldg_c.y, full_h,
-                globals.bldg_corridor.xy, globals.bldg_corridor.zw, cr, yt, fm, cm,
-            ));
-        }
-        let near_w = 1.0 - smoothstep(r_bldg + 6.0, r_bldg + 28.0, d_b);
-        let near_cap = min(max(0.0, globals.eye.y - 10.0 - bldg_c.y), full_h * smoothstep(r_bldg + 2.0, r_bldg + 14.0, d_b));
-        eff_h = mix(eff_h, min(eff_h, near_cap), near_w);
     }
 
-    if (select(eff_h < 0.08 || draw.params.x <= 0.002, rise <= 0.002 || draw.params.x <= 0.002, is_host)) {
+    if (culled) {
         var out: Varyings;
         out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
         out.normal = vec3<f32>(0.0, 1.0, 0.0);
@@ -296,13 +296,13 @@ fn vs_building(in: VertexIn) -> Varyings {
         return out;
     }
 
-    let duck_scale = select(clamp(eff_h / max(full_h, 1.0e-3), 0.0, 1.0), 1.0, is_host);
-    let world = vec3<f32>(base_world.x, base_world.y + extrude_dy * rise * duck_scale + select(0.02, 0.0, is_host), base_world.z);
+    // Permanent static real-world height: zero camera-driven vertical movement.
+    let world = vec3<f32>(base_world.x, base_world.y + extrude_dy * rise + select(0.02, 0.0, is_host), base_world.z);
     let normal = (draw.normal * vec4<f32>(in.normal.xyz, 0.0)).xyz;
     var v_in = in;
-    v_in.color = vec4<f32>(in.color.r, in.color.g, eff_h, in.normal.w * 0.5 + 0.5);
+    v_in.color = vec4<f32>(in.color.r, in.color.g, full_h, in.normal.w * 0.5 + 0.5);
     var out = finish(world, normal, v_in, rise);
-    out.opacity = draw.params.x * select(mix(0.68, 1.0, smoothstep(0.05, 0.65, duck_scale)), 1.0, is_host);
+    out.opacity = draw.params.x;
     return out;
 }
 
@@ -571,7 +571,8 @@ const BLDG_DARK_AO: vec3<f32>      = vec3<f32>(0.0080, 0.0110, 0.0194);
 const BLDG_DARK_RIM: vec3<f32>     = vec3<f32>(0.1559, 0.2232, 0.3813);
 const BLDG_DARK_SOFFIT: vec3<f32>  = vec3<f32>(0.0203, 0.0307, 0.0545);
 
-// Sculpted LOD1 buildings (Slot A) and frosted host crowns (Slot B); 100% discard-free.
+// Sculpted static LOD1 buildings (Slot A solid + Slot B foreground sightline ghost)
+// and frosted host crowns (Slot B); 100% discard-free.
 @fragment
 fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let dy_px = clamp(fwidth(in.world_pos.y), 0.08, 3.0);
@@ -585,9 +586,9 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let is_soffit = max(select(0.0, 1.0, in.feature.y == BLDG_FLAG_HOST_SOFFIT), smoothstep(0.55, 0.85, -n.y));
     let wall_mask = clamp(1.0 - is_roof - is_soffit, 0.0, 1.0);
 
-    let eff_h_m = max(in.color.b, 0.01);
-    let y_base = clamp(in.color.r, 0.0, 1.0) * eff_h_m;
-    let d_top = max(eff_h_m - y_base, 0.0);
+    let full_h_m = max(in.color.b, 0.01);
+    let y_base = clamp(in.color.r, 0.0, 1.0) * full_h_m;
+    let d_top = max(full_h_m - y_base, 0.0);
     let jitter = in.color.a * 2.0 - 1.0;
 
     let sun_len = length(globals.sun_dir.xyz);
@@ -605,10 +606,10 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let sof = mix(BLDG_LIGHT_SOFFIT, BLDG_DARK_SOFFIT, scheme);
 
     let w_base = select(mix(w_shd, w_mid, facet * 2.0), mix(w_mid, w_key, (facet - 0.5) * 2.0), facet >= 0.5);
-    let ao_t = select(smoothstep(0.0, clamp(eff_h_m * 0.45, 2.0, 12.0), y_base), 1.0, is_host);
+    let ao_t = select(smoothstep(0.0, clamp(full_h_m * 0.45, 2.0, 12.0), y_base), 1.0, is_host);
     let sky = smoothstep(20.0, 150.0, y_base) * mix(0.06, 0.10, scheme);
 
-    let pw_hi = max(0.05, min(2.2, eff_h_m * 0.18));
+    let pw_hi = max(0.05, min(2.2, full_h_m * 0.18));
     let pw = min(max(0.75, dy_px * 1.35), pw_hi);
     let w_rim = (1.0 - smoothstep(0.0, pw, d_top)) * wall_mask;
     let crease = smoothstep(pw * 0.8, pw * 1.4, d_top) * (1.0 - smoothstep(pw * 1.4, pw * 2.6, d_top)) * wall_mask * 0.035;
@@ -622,9 +623,9 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
 
     let rise_fade = smoothstep(0.0, 0.18, clamp(in.h_rel, 0.0, 1.0));
     let haze = outdoor_haze(in.world_pos.xz);
+    let v_rim = mix(vec3<f32>(0.98, 0.98, 0.99), vec3<f32>(0.26, 0.36, 0.58), scheme);
     if (is_host) {
         let cut_rim = (1.0 - smoothstep(0.0, clamp(max(0.55, dy_px * 1.3), 0.55, 1.8), y_base)) * wall_mask;
-        let v_rim = mix(vec3<f32>(0.98, 0.98, 0.99), vec3<f32>(0.26, 0.36, 0.58), scheme);
         color = mix(color, v_rim, max(cut_rim * 0.85, w_rim * 0.60));
         let to_p = 0.5 * (globals.bldg_corridor.xy + globals.bldg_corridor.zw) - globals.eye.xz;
         let sl = max(length(to_p), 1.0);
@@ -636,7 +637,15 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
         color = mix(color, globals.backdrop.rgb, haze * 0.80);
         return vec4<f32>(display(color), mix(0.15, 0.19, scheme) * in.opacity * rise_fade * keep * (1.0 - haze));
     }
+    var fg_t = 0.0;
+    if (draw.params.z > 0.5) {
+        fg_t = eval_sightline_ghost(in.world_pos);
+    }
+    let frosted_rim = max(w_rim * 0.48, c_bev * 0.28) * fg_t;
+    color = mix(color, v_rim, frosted_rim);
     color = mix(color, globals.backdrop.rgb, haze * 0.80);
-    let alpha = mix(0.90, 0.92, scheme) * in.opacity * rise_fade * smoothstep(0.08, 3.0, eff_h_m) * (1.0 - haze);
+    let base_alpha = mix(mix(0.90, 0.92, scheme), mix(0.20, 0.24, scheme), fg_t);
+    let rim_alpha = max(w_rim * 0.08, c_bev * 0.04) * fg_t;
+    let alpha = min(base_alpha + rim_alpha, 1.0) * in.opacity * rise_fade * smoothstep(0.08, 3.0, full_h_m) * (1.0 - haze);
     return vec4<f32>(display(color), alpha);
 }
