@@ -26,3 +26,6 @@ knz-nav = { path = "../knz-nav" }
 [[example]]
 name = "knz_pos_bench"
 required-features = ["sim"]
+
+[[example]]
+name = "knz_trace_replay"

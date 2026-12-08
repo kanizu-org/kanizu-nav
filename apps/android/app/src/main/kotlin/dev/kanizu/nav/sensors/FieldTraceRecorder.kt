@@ -38,10 +38,15 @@ data class RawSensorsSample(
     val headingAccuracyDeg: Double? = null,
     val magFieldUt: Double? = null,
     val magAccuracy: Int? = null,
+    val yawRelDeg: Double? = null,
+    val gravityG: List<Double>? = null,
     val baroKpa: Double? = null,
     val accelG: List<Double>? = null,
     val gyroRadS: List<Double>? = null,
     val stepsBatch: JsonArray? = null,
+    val baroBatch: JsonArray? = null,
+    val radioBatch: JsonArray? = null,
+    val imuChunks: List<List<Double>>? = null,
 )
 
 /** Periodic / throttled navigation & positioning engine snapshot for walk alignment. */
@@ -57,6 +62,19 @@ data class EngineSnapshotSample(
     val activeStepIdx: Int? = null,
     val remainingM: Double? = null,
     val routeProfile: String? = null,
+    val tier: String? = null,
+    val nodeId: Int? = null,
+    val edgeId: Int? = null,
+    val floorLocked: Boolean? = null,
+    val zoneAmbiguous: Boolean? = null,
+    val hypotheses: Int? = null,
+    val verticalMode: String? = null,
+    val baroQuarantined: Boolean? = null,
+    val pistonSpikeRejected: Boolean? = null,
+    val spikesRejectedTotal: Int? = null,
+    val baroAltitudeM: Double? = null,
+    val baroFilteredHpa: Double? = null,
+    val radioVerdict: String? = null,
 )
 
 /** Optional raw-sample sink attached to [LiveSensorCollector] only while recording is active. */
@@ -82,11 +100,17 @@ interface FieldTraceRecording : FieldTraceRawSink {
     fun recordLocation(sample: RawLocationSample)
     fun recordSensors(sample: RawSensorsSample)
     fun recordEngineSnapshot(sample: EngineSnapshotSample, force: Boolean = false)
+    fun recordUserFix(kind: String, payload: JsonObject)
     fun recordMark(
         label: String? = null,
         floorId: String? = null,
         xM: Double? = null,
         yM: Double? = null,
+        gtLabel: String? = null,
+        gtNodeId: Int? = null,
+        gtFloorId: String? = null,
+        gtXM: Double? = null,
+        gtYM: Double? = null,
     ): Int?
 
     override fun onRawLocation(sample: RawLocationSample) = recordLocation(sample)
@@ -121,7 +145,7 @@ class VersionTapUnlocker(
 }
 
 /**
- * Opt-in, thread-safe line-delimited JSONL (`knz-field-trace-v1`) recorder for live field walks.
+ * Opt-in, thread-safe line-delimited JSONL (`knz-field-trace-v2`) recorder for live field walks.
  * Writes directly to `cacheDir/traces/trace-<station>-<yyyyMMdd'T'HHmmss'Z'>.jsonl` and flushes
  * cleanly so phone screen recordings can be aligned to monotonic `elapsed_ms` timestamps.
  */
@@ -261,16 +285,30 @@ class FieldTraceRecorder(
         synchronized(lock) {
             if (!isRecording) return
             val stepsBatch = sample.stepsBatch?.takeIf { it.isNotEmpty() }
+            val baroBatch = sample.baroBatch?.takeIf { it.isNotEmpty() }
+            val radioBatch = sample.radioBatch?.takeIf { it.isNotEmpty() }
+            val validGravity = sample.gravityG?.takeIf { it.size == 3 && it.all(Double::isFinite) }
             val validAccel = sample.accelG?.takeIf { it.size == 3 && it.all(Double::isFinite) }
             val validGyro = sample.gyroRadS?.takeIf { it.size == 3 && it.all(Double::isFinite) }
+            val validImuChunks = sample.imuChunks
+                ?.asSequence()
+                ?.filter { it.size == IMU_CHUNK_WIDTH && it.all(Double::isFinite) }
+                ?.take(MAX_IMU_CHUNKS_PER_FLUSH)
+                ?.toList()
+                ?.takeIf { it.isNotEmpty() }
             val hasAny = sample.headingDeg?.isFinite() == true ||
                 sample.headingAccuracyDeg?.isFinite() == true ||
                 sample.magFieldUt?.isFinite() == true ||
                 sample.magAccuracy != null ||
+                sample.yawRelDeg?.isFinite() == true ||
+                validGravity != null ||
                 sample.baroKpa?.isFinite() == true ||
                 validAccel != null ||
                 validGyro != null ||
-                stepsBatch != null
+                stepsBatch != null ||
+                baroBatch != null ||
+                radioBatch != null ||
+                validImuChunks != null
             if (!hasAny) return
 
             val monoNow = monotonicMs()
@@ -285,11 +323,33 @@ class FieldTraceRecorder(
                 putFiniteDouble("heading_accuracy_deg", sample.headingAccuracyDeg)
                 putFiniteDouble("mag_field_ut", sample.magFieldUt)
                 sample.magAccuracy?.let { put("mag_accuracy", it) }
+                putFiniteDouble("yaw_rel_deg", sample.yawRelDeg)
+                putFiniteVec3("gravity_g", validGravity)
                 putFiniteDouble("baro_kpa", sample.baroKpa)
                 putFiniteVec3("accel_g", validAccel)
                 putFiniteVec3("gyro_rad_s", validGyro)
                 if (stepsBatch != null) {
                     put("steps_batch", stepsBatch)
+                }
+                if (baroBatch != null) {
+                    put("baro_batch", baroBatch)
+                }
+                if (radioBatch != null) {
+                    put("radio_batch", radioBatch)
+                }
+                if (validImuChunks != null) {
+                    put(
+                        "imu_chunks",
+                        buildJsonArray {
+                            for (chunk in validImuChunks) {
+                                add(
+                                    buildJsonArray {
+                                        for (v in chunk) add(v)
+                                    },
+                                )
+                            }
+                        },
+                    )
                 }
             }
             if (writeLineLocked(obj)) eventCount++
@@ -322,6 +382,39 @@ class FieldTraceRecorder(
                 sample.activeStepIdx?.let { put("active_step_idx", it) }
                 putFiniteDouble("remaining_m", sample.remainingM)
                 sample.routeProfile?.takeIf { it.isNotBlank() }?.let { put("route_profile", it) }
+                sample.tier?.takeIf { it.isNotBlank() }?.let { put("tier", it) }
+                sample.nodeId?.let { put("node_id", it) }
+                sample.edgeId?.let { put("edge_id", it) }
+                sample.floorLocked?.let { put("floor_locked", it) }
+                sample.zoneAmbiguous?.let { put("zone_ambiguous", it) }
+                sample.hypotheses?.let { put("hypotheses", it) }
+                sample.verticalMode?.takeIf { it.isNotBlank() }?.let { put("vertical_mode", it) }
+                sample.baroQuarantined?.let { put("baro_quarantined", it) }
+                sample.pistonSpikeRejected?.let { put("piston_spike_rejected", it) }
+                sample.spikesRejectedTotal?.let { put("spikes_rejected_total", it) }
+                putFiniteDouble("baro_altitude_m", sample.baroAltitudeM)
+                putFiniteDouble("baro_filtered_hpa", sample.baroFilteredHpa)
+                sample.radioVerdict?.takeIf { it.isNotBlank() }?.let { put("radio_verdict", it) }
+            }
+            if (writeLineLocked(obj)) eventCount++
+        }
+    }
+
+    override fun recordUserFix(kind: String, payload: JsonObject) {
+        synchronized(lock) {
+            if (!isRecording) return
+            val trimmedKind = kind.trim()
+            if (trimmedKind.isEmpty()) return
+            val monoNow = monotonicMs()
+            val unixNow = unixMs()
+            val elapsed = (monoNow - startMonoMs).coerceAtLeast(0L)
+            val obj = buildJsonObject {
+                put("type", "user_fix")
+                put("unix_ms", unixNow)
+                put("monotonic_ms", monoNow)
+                put("elapsed_ms", elapsed)
+                put("kind", trimmedKind)
+                put("payload", payload)
             }
             if (writeLineLocked(obj)) eventCount++
         }
@@ -332,6 +425,11 @@ class FieldTraceRecorder(
         floorId: String?,
         xM: Double?,
         yM: Double?,
+        gtLabel: String?,
+        gtNodeId: Int?,
+        gtFloorId: String?,
+        gtXM: Double?,
+        gtYM: Double?,
     ): Int? = synchronized(lock) {
         if (!isRecording) return null
         val monoNow = monotonicMs()
@@ -339,6 +437,7 @@ class FieldTraceRecorder(
         val elapsed = (monoNow - startMonoMs).coerceAtLeast(0L)
         val seq = marks + 1
         val resolvedLabel = label?.trim()?.takeIf { it.isNotEmpty() } ?: "mark_$seq"
+        val validFloor = floorId?.takeIf { it.isNotBlank() }
         val obj = buildJsonObject {
             put("type", "mark")
             put("unix_ms", unixNow)
@@ -346,9 +445,19 @@ class FieldTraceRecorder(
             put("elapsed_ms", elapsed)
             put("seq", seq)
             put("label", resolvedLabel)
-            floorId?.takeIf { it.isNotBlank() }?.let { put("floor_id", it) }
+            validFloor?.let {
+                put("floor_id", it)
+                put("est_floor_id", it)
+            }
             putFiniteDouble("x_m", xM)
             putFiniteDouble("y_m", yM)
+            putFiniteDouble("est_x_m", xM)
+            putFiniteDouble("est_y_m", yM)
+            gtLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { put("gt_label", it) }
+            gtNodeId?.let { put("gt_node_id", it) }
+            gtFloorId?.takeIf { it.isNotBlank() }?.let { put("gt_floor_id", it) }
+            putFiniteDouble("gt_x_m", gtXM)
+            putFiniteDouble("gt_y_m", gtYM)
         }
         if (!writeLineLocked(obj)) return null
         marks = seq
@@ -387,9 +496,11 @@ class FieldTraceRecorder(
     }
 
     companion object {
-        const val SCHEMA = "knz-field-trace-v1"
+        const val SCHEMA = "knz-field-trace-v2"
         const val TRACES_DIR_NAME = "traces"
         const val SNAPSHOT_MIN_INTERVAL_MS = 250L
+        const val IMU_CHUNK_WIDTH = 8
+        const val MAX_IMU_CHUNKS_PER_FLUSH = 64
 
         /** Sanitizes a station ID to `[A-Za-z0-9._-]` for safe filenames (fallback `"station"`). */
         fun sanitizeStationId(raw: String): String {

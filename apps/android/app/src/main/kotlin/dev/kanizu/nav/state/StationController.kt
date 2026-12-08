@@ -747,8 +747,15 @@ class StationController(
         return file
     }
 
-    /** Records a numbered manual checkpoint (`mark`) at the current estimated position. */
-    fun recordFieldTraceMark(label: String? = null): Int? {
+    /** Records a numbered manual checkpoint (`mark`) at the current estimated position, with optional ground truth. */
+    fun recordFieldTraceMark(
+        label: String? = null,
+        gtLabel: String? = null,
+        gtNodeId: Int? = null,
+        gtFloorId: String? = null,
+        gtXM: Double? = null,
+        gtYM: Double? = null,
+    ): Int? {
         if (!state.value.fieldTraceRecording) return null
         val here = liveHere ?: state.value.here
         val seq = fieldTraceRecorder?.recordMark(
@@ -756,6 +763,11 @@ class StationController(
             floorId = here?.levelId,
             xM = here?.xyz?.getOrNull(0),
             yM = here?.xyz?.getOrNull(1),
+            gtLabel = gtLabel,
+            gtNodeId = gtNodeId,
+            gtFloorId = gtFloorId,
+            gtXM = gtXM,
+            gtYM = gtYM,
         ) ?: return null
         _state.update { it.copy(fieldTraceMarkCount = seq) }
         if (state.value.hapticsEnabled) {
@@ -821,9 +833,28 @@ class StationController(
                 activeStepIdx = activeStepIdx,
                 remainingM = remainingM,
                 routeProfile = routeProfile,
+                tier = here?.tier?.takeIf { it.isNotBlank() },
+                nodeId = here?.nodeId,
+                edgeId = here?.edgeId,
+                floorLocked = here?.floorLocked,
+                zoneAmbiguous = here?.zoneAmbiguous,
+                hypotheses = here?.hypotheses,
+                verticalMode = here?.vertical?.mode?.takeIf { it.isNotBlank() },
+                baroQuarantined = here?.baro?.quarantined,
+                pistonSpikeRejected = here?.baro?.pistonSpikeRejected,
+                spikesRejectedTotal = here?.baro?.spikesRejectedTotal,
+                baroAltitudeM = here?.baro?.altitudeM,
+                baroFilteredHpa = here?.baro?.filteredHpa,
+                radioVerdict = here?.radio?.verdict?.takeIf { it.isNotBlank() },
             ),
             force = force,
         )
+    }
+
+    private fun recordFieldTraceUserFix(kind: String, payload: JsonObject) {
+        if (state.value.fieldTraceRecording) {
+            fieldTraceRecorder?.recordUserFix(kind, payload)
+        }
     }
 
     fun shutdownSensors() {
@@ -834,13 +865,13 @@ class StationController(
 
     fun shouldAcceptLiveSensors(): Boolean {
         val s = state.value
-        val nav = s.phase as? Phase.Navigating ?: return false
-        val demoPlaying = (liveWalk ?: nav.walk).playing
-        return s.liveSensorsEnabled && !demoPlaying
+        val nav = s.phase as? Phase.Navigating
+        val demoPlaying = (liveWalk ?: nav?.walk)?.playing == true
+        return s.liveSensorsEnabled && !demoPlaying && (nav != null || s.fieldTraceRecording)
     }
 
     fun recordLiveSensorBatch(payload: JsonObject) {
-        if (state.value.tripRecordingEnabled) {
+        if (state.value.phase is Phase.Navigating && state.value.tripRecordingEnabled) {
             tripRecorder?.recordSensors(payload)
         }
     }
@@ -2081,13 +2112,16 @@ class StationController(
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordConfirmFloor(levelId, ts)
         }
+        val payload = buildJsonObject {
+            put("level_id", levelId)
+            put("timestamp_ms", ts)
+        }
         runCatching {
-            decode<PositionResult>(mirrored("position.confirm_floor", buildJsonObject {
-                put("level_id", levelId)
-                put("timestamp_ms", ts)
-            }))
+            decode<PositionResult>(mirrored("position.confirm_floor", payload))
         }.getOrNull()?.let { posResult ->
+            recordFieldTraceUserFix("confirm_floor", payload)
             applyPositionResult(posResult, forcePublish = true)
+            maybeRecordEngineSnapshot(force = true)
         }
         if (state.value.phase is Phase.Navigating) {
             navCall("nav.confirm_floor", buildJsonObject {
@@ -2144,7 +2178,9 @@ class StationController(
 
     /** Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly. */
     fun clearPosition() {
-        runCatching { mirrored("position.reset", buildJsonObject {}) }
+        val payload = buildJsonObject {}
+        runCatching { mirrored("position.reset", payload) }
+        recordFieldTraceUserFix("clear", payload)
         liveHere = null
         followedLevel = null
         _state.update { s ->
@@ -2164,6 +2200,7 @@ class StationController(
                 zoneDialogOpen = false,
             )
         }
+        maybeRecordEngineSnapshot(force = true)
         val preview = state.value.phase as? Phase.Preview
         if (preview != null && preview.origin is RouteEndpoint.CurrentLocation) {
             replanPreview(preview)
@@ -2232,6 +2269,7 @@ class StationController(
             if (!pick.poiId.isNullOrBlank()) put("poi_id", pick.poiId) else put("node_id", pick.nodeId)
         }
         val result = runCatching { decode<PositionResult>(mirrored("position.quick_pick", payload)) }.getOrNull() ?: return
+        recordFieldTraceUserFix("quick_pick", payload)
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordPin(result.estimate?.levelId ?: pick.levelId, ts)
         }
@@ -2239,6 +2277,7 @@ class StationController(
         _state.update { it.copy(fixSheetOpen = false, noPositionDialogOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        maybeRecordEngineSnapshot(force = true)
         val preview = state.value.phase as? Phase.Preview
         if (preview != null && preview.needsOrigin) {
             replanPreview(preview)
@@ -2257,20 +2296,22 @@ class StationController(
         if (trimmed.isEmpty()) return false
         val ts = timestamp()
         val currentLevelId = (liveHere ?: state.value.here)?.levelId?.takeIf { it.isNotBlank() }
+        val req = buildJsonObject {
+            if (asCode && !trimmed.contains("://")) {
+                put("code", trimmed)
+            } else {
+                put("payload", trimmed)
+            }
+            if (currentLevelId != null) {
+                put("current_level_id", currentLevelId)
+            }
+            put("timestamp_ms", ts)
+        }
         val result = runCatching {
-            decode<PositionResult>(mirrored("position.scan_anchor", buildJsonObject {
-                if (asCode && !trimmed.contains("://")) {
-                    put("code", trimmed)
-                } else {
-                    put("payload", trimmed)
-                }
-                if (currentLevelId != null) {
-                    put("current_level_id", currentLevelId)
-                }
-                put("timestamp_ms", ts)
-            }))
+            decode<PositionResult>(mirrored("position.scan_anchor", req))
         }.getOrNull() ?: return false
         val est = result.estimate ?: return false
+        recordFieldTraceUserFix("scan_anchor", req)
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordPin(est.levelId ?: result.anchor?.levelId.orEmpty(), ts)
         }
@@ -2285,6 +2326,7 @@ class StationController(
         }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        maybeRecordEngineSnapshot(force = true)
         if (state.value.phase !is Phase.Navigating) {
             est.levelId?.takeIf { it.isNotBlank() }?.let { level ->
                 mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
@@ -2325,15 +2367,18 @@ class StationController(
 
     fun confirmZone(paid: Boolean) {
         val ts = timestamp()
+        val payload = buildJsonObject {
+            put("paid", paid)
+            put("timestamp_ms", ts)
+        }
         val result = runCatching {
-            decode<PositionResult>(mirrored("position.confirm_zone", buildJsonObject {
-                put("paid", paid)
-                put("timestamp_ms", ts)
-            }))
+            decode<PositionResult>(mirrored("position.confirm_zone", payload))
         }.getOrNull() ?: return
+        recordFieldTraceUserFix("confirm_zone", payload)
         _state.update { it.copy(fixSheetOpen = false, zoneDialogOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        maybeRecordEngineSnapshot(force = true)
         toast(Str.zoneConfirmedToast)
     }
 
@@ -3109,13 +3154,15 @@ class StationController(
     /** Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does. */
     private fun pinAt(at: JsonObject): Boolean {
         val ts = timestamp()
+        val payload = buildJsonObject {
+            put("at", at)
+            put("timestamp_ms", ts)
+        }
         val result = runCatching {
-            decode<PositionResult>(mirrored("position.pin", buildJsonObject {
-                put("at", at)
-                put("timestamp_ms", ts)
-            }))
+            decode<PositionResult>(mirrored("position.pin", payload))
         }.getOrNull() ?: return false
         val estimate = result.estimate ?: return false
+        recordFieldTraceUserFix("pin", payload)
         if (state.value.tripRecordingEnabled) {
             estimate.levelId?.let { tripRecorder?.recordPin(it, ts) }
         }
@@ -3123,14 +3170,17 @@ class StationController(
             pauseLiveWalkForManualFix(result.routeProgress?.progressM)
             followedLevel = null
             applyPositionResult(result, forcePublish = true)
+            maybeRecordEngineSnapshot(force = true)
             syncSensorsForNavigation()
         } else {
+            liveHere = estimate
             _state.update { s ->
                 s.copy(
                     here = estimate,
                     relocatedSeq = if (estimate.relocated) s.relocatedSeq + 1 else s.relocatedSeq,
                 )
             }
+            maybeRecordEngineSnapshot(force = true)
             val preview = state.value.phase as? Phase.Preview
             if (preview != null && preview.needsOrigin) {
                 replanPreview(preview)

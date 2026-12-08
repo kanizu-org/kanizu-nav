@@ -149,6 +149,13 @@ class FakeSession(
                 """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
             }
             "position.scan_anchor" -> scanAnchorJson ?: throw IllegalStateException("unknown_anchor")
+            "position.confirm_floor" -> {
+                val levelId = body?.get("level_id")?.jsonPrimitive?.content ?: "level-1f"
+                val floorName = if (levelId == "level-b1f") "B1F" else "1F"
+                """{"estimate":${estimateJson(0.0, 0.0, ++seq, level = levelId, floor = floorName)}}"""
+            }
+            "position.confirm_zone" -> """{"estimate":${estimateJson(0.0, 0.0, ++seq)}}"""
+            "position.reset" -> "{}"
             "nav.start" -> {
                 navActive = true
                 navPaused = false

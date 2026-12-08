@@ -459,6 +459,29 @@ final class TripRecorderTests: XCTestCase {
             .notDetermined
         )
     }
+
+    func testVerticalLinearAccelProjectsUpwardAcrossOrientations() {
+        // Flat face-up: CoreMotion gravity points (0, 0, -1); upward accel is (0, 0, +0.1) -> +0.1 g.
+        let flatUp = LiveSensorCollector.verticalLinearAccelG(
+            userAccel: (x: 0.0, y: 0.0, z: 0.1),
+            gravity: (x: 0.0, y: 0.0, z: -1.0)
+        )
+        XCTAssertEqual(flatUp, 0.1, accuracy: 1e-5)
+
+        // Upside-down: CoreMotion gravity points (0, 0, +1); upward accel in body frame is (0, 0, -0.1) -> +0.1 g.
+        let invertedUp = LiveSensorCollector.verticalLinearAccelG(
+            userAccel: (x: 0.0, y: 0.0, z: -0.1),
+            gravity: (x: 0.0, y: 0.0, z: 1.0)
+        )
+        XCTAssertEqual(invertedUp, 0.1, accuracy: 1e-5)
+
+        // Zero gravity returns 0 cleanly without NaN.
+        let zeroG = LiveSensorCollector.verticalLinearAccelG(
+            userAccel: (x: 0.0, y: 0.0, z: 0.2),
+            gravity: (x: 0.0, y: 0.0, z: 0.0)
+        )
+        XCTAssertEqual(zeroG, 0.0, accuracy: 1e-6)
+    }
 }
 
 private final class FlushReceiver: SensorCollectorDelegate {

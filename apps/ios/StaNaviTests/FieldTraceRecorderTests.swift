@@ -293,6 +293,243 @@ final class FieldTraceRecorderTests: XCTestCase {
         controller.consumeFieldTraceShare()
         XCTAssertNil(controller.state.pendingFieldTraceSharePath)
     }
+
+    func testRecordsV2FieldsUserFixGtMarksAndExpandedSnapshot() throws {
+        var wallMs: Int64 = 1_700_000_000_000
+        var monoMs: Int64 = 5_000
+        let recorder = FieldTraceRecorder(
+            tracesDir: tempDir,
+            unixMs: { wallMs },
+            monotonicMs: { monoMs }
+        )
+        XCTAssertEqual(FieldTraceRecorder.schema, "knz-field-trace-v2")
+        XCTAssertNotNil(recorder.start(stationId: "synthetic-station", packageGeneration: 3, liveSensorsActive: true))
+
+        monoMs += 100
+        wallMs += 100
+        recorder.recordUserFix(kind: "pin", payload: ["at": ["poi_id": "poi-gate"], "timestamp_ms": wallMs])
+
+        monoMs += 250
+        wallMs += 250
+        recorder.recordSensors(
+            RawSensorsSample(
+                yawRelDeg: 135.5,
+                gravityG: [0.0, 0.0, -1.0],
+                baroBatch: [["timestamp_ms": wallMs - 50, "pressure_hpa": 1012.4] as [String: Any]],
+                radioBatch: [["timestamp_ms": wallMs - 20, "lon": 139.7, "lat": 35.6, "accuracy_m": 8.0, "source": "gnss_outdoor"] as [String: Any]],
+                imuChunks: [
+                    [0.0, 0.01, -0.01, -1.0, 0.0, 0.0, 0.02, 0.01],
+                    [20.0, 0.02, 0.0, -1.05, 0.0, 0.0, 0.03, 0.05],
+                    [20.0, Double.nan, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+                ]
+            )
+        )
+
+        monoMs += 100
+        wallMs += 100
+        recorder.recordEngineSnapshot(
+            EngineSnapshotSample(
+                phase: "explore",
+                floorId: "level-1f",
+                xM: 10.0,
+                yM: 5.0,
+                tier: "sensor",
+                nodeId: 42,
+                edgeId: 9,
+                floorLocked: true,
+                zoneAmbiguous: false,
+                hypotheses: 16,
+                verticalMode: "elevator",
+                baroQuarantined: true,
+                pistonSpikeRejected: true,
+                spikesRejectedTotal: 3,
+                baroAltitudeM: 4.2,
+                baroFilteredHpa: 1012.35,
+                radioVerdict: "accepted"
+            ),
+            force: true
+        )
+
+        monoMs += 200
+        wallMs += 200
+        let seq = recorder.recordMark(
+            label: "cp_1",
+            floorId: "level-1f",
+            xM: 10.2,
+            yM: 5.1,
+            gtLabel: "Gate North",
+            gtNodeId: 42,
+            gtFloorId: "level-1f",
+            gtXM: 10.0,
+            gtYM: 5.0
+        )
+        XCTAssertEqual(seq, 1)
+
+        guard let url = recorder.stop() else {
+            XCTFail("Expected trace file URL")
+            return
+        }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+        XCTAssertEqual(lines.count, 6)
+        let parsed: [[String: Any]] = try lines.map { line in
+            (try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]) ?? [:]
+        }
+
+        XCTAssertEqual(parsed[0]["schema"] as? String, "knz-field-trace-v2")
+        XCTAssertEqual(parsed[1]["type"] as? String, "user_fix")
+        XCTAssertEqual(parsed[1]["kind"] as? String, "pin")
+
+        let sensors = parsed[2]
+        XCTAssertEqual(sensors["yaw_rel_deg"] as? Double ?? 0, 135.5, accuracy: 1e-4)
+        XCTAssertEqual((sensors["gravity_g"] as? [Double])?.count, 3)
+        XCTAssertNil(sensors["baro_kpa"])
+        XCTAssertEqual((sensors["baro_batch"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((sensors["radio_batch"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((sensors["imu_chunks"] as? [[Double]])?.count, 2)
+
+        let snap = parsed[3]
+        XCTAssertEqual(snap["tier"] as? String, "sensor")
+        XCTAssertEqual(snap["node_id"] as? Int, 42)
+        XCTAssertEqual(snap["edge_id"] as? Int, 9)
+        XCTAssertEqual(snap["floor_locked"] as? Bool, true)
+        XCTAssertEqual(snap["zone_ambiguous"] as? Bool, false)
+        XCTAssertEqual(snap["hypotheses"] as? Int, 16)
+        XCTAssertEqual(snap["vertical_mode"] as? String, "elevator")
+        XCTAssertEqual(snap["baro_quarantined"] as? Bool, true)
+        XCTAssertEqual(snap["piston_spike_rejected"] as? Bool, true)
+        XCTAssertEqual(snap["spikes_rejected_total"] as? Int, 3)
+        XCTAssertEqual(snap["baro_altitude_m"] as? Double ?? 0, 4.2, accuracy: 1e-4)
+        XCTAssertEqual(snap["baro_filtered_hpa"] as? Double ?? 0, 1012.35, accuracy: 1e-4)
+        XCTAssertEqual(snap["radio_verdict"] as? String, "accepted")
+
+        let mark = parsed[4]
+        XCTAssertEqual(mark["floor_id"] as? String, "level-1f")
+        XCTAssertEqual(mark["est_floor_id"] as? String, "level-1f")
+        XCTAssertEqual(mark["est_x_m"] as? Double ?? 0, 10.2, accuracy: 1e-4)
+        XCTAssertEqual(mark["gt_label"] as? String, "Gate North")
+        XCTAssertEqual(mark["gt_node_id"] as? Int, 42)
+        XCTAssertEqual(mark["gt_floor_id"] as? String, "level-1f")
+        XCTAssertEqual(mark["gt_x_m"] as? Double ?? 0, 10.0, accuracy: 1e-4)
+        XCTAssertEqual(mark["gt_y_m"] as? Double ?? 0, 5.0, accuracy: 1e-4)
+    }
+
+    func testExploreModeAcceptsLiveSensorsWhileRecordingAndEmitsUserFixEvents() throws {
+        let suiteName = "dev.kanizu.nav.tests.fieldtrace.explore.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var monoMs: Int64 = 1_000
+        let recorder = FieldTraceRecorder(
+            tracesDir: tempDir,
+            unixMs: { 1_700_000_000_000 + monoMs },
+            monotonicMs: { monoMs }
+        )
+        let sensors = TrackingSensorCollector()
+        let session = FakeSession()
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        let controller = StationController(
+            session: session,
+            defaults: defaults,
+            sensorCollector: sensors,
+            fieldTraceRecorder: recorder
+        )
+        controller.map = FakeMap()
+        controller.load(info: info, pois: pois, lang: .en)
+
+        controller.setLiveSensorsEnabled(true)
+        controller.setFieldTraceRecording(true)
+        XCTAssertTrue(sensors.isActive)
+
+        monoMs += 300
+        controller.onLiveSensorBatch([
+            "baro": [["timestamp_ms": Int64(1_700_000_001_300), "pressure_hpa": 1012.5] as [String: Any]]
+        ])
+        XCTAssertEqual(session.count("position.sensors"), 1)
+
+        monoMs += 300
+        if let firstPoi = pois.first {
+            controller.startFromHere(firstPoi)
+        }
+        monoMs += 300
+        controller.confirmArrivedFloor("level-1f")
+        monoMs += 300
+        controller.confirmZone(paid: true)
+        monoMs += 300
+        controller.clearPosition()
+
+        guard let url = controller.setFieldTraceRecording(false, triggerShareOnStop: false) else {
+            XCTFail("Expected trace URL")
+            return
+        }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+        let parsed: [[String: Any]] = try lines.map { line in
+            (try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]) ?? [:]
+        }
+        let fixKinds = parsed
+            .filter { ($0["type"] as? String) == "user_fix" }
+            .compactMap { $0["kind"] as? String }
+        XCTAssertTrue(fixKinds.contains("pin"))
+        XCTAssertTrue(fixKinds.contains("confirm_floor"))
+        XCTAssertTrue(fixKinds.contains("confirm_zone"))
+        XCTAssertTrue(fixKinds.contains("clear"))
+    }
+
+    func testEstimateDecodesTelemetryFieldsWithSafeDefaults() throws {
+        let richJson = """
+        {
+            "xyz": [1.0, 2.0, 0.0],
+            "level_id": "level-1f",
+            "seq": 7,
+            "accuracy_m": 1.8,
+            "tier": "sensor",
+            "node_id": 101,
+            "edge_id": 22,
+            "hypotheses": 14,
+            "floor_locked": true,
+            "floor_confidence": 0.96,
+            "zone_ambiguous": false,
+            "vertical": { "mode": "escalator" },
+            "baro": {
+                "raw_hpa": 1011.2,
+                "filtered_hpa": 1011.1,
+                "altitude_m": 3.5,
+                "quarantined": false,
+                "piston_spike_rejected": true,
+                "transition_confirmed": false,
+                "spikes_rejected_total": 4
+            },
+            "radio": {
+                "source": "gnss_outdoor",
+                "verdict": "accepted",
+                "mahalanobis_d2": 1.25
+            }
+        }
+        """
+        let est = try KnzJSON.decode(Estimate.self, richJson)
+        XCTAssertEqual(est.tier, "sensor")
+        XCTAssertEqual(est.nodeId, 101)
+        XCTAssertEqual(est.edgeId, 22)
+        XCTAssertEqual(est.hypotheses, 14)
+        XCTAssertEqual(est.vertical?.mode, "escalator")
+        XCTAssertEqual(est.baro?.filteredHpa ?? 0, 1011.1, accuracy: 1e-4)
+        XCTAssertEqual(est.baro?.pistonSpikeRejected, true)
+        XCTAssertEqual(est.baro?.spikesRejectedTotal, 4)
+        XCTAssertEqual(est.radio?.verdict, "accepted")
+        XCTAssertEqual(est.radio?.mahalanobisD2 ?? 0, 1.25, accuracy: 1e-4)
+
+        // Minimal legacy payload must still decode cleanly with nil telemetry.
+        let minimal = try KnzJSON.decode(Estimate.self, #"{"xyz":[0,0,0],"seq":1}"#)
+        XCTAssertNil(minimal.nodeId)
+        XCTAssertNil(minimal.vertical)
+        XCTAssertNil(minimal.baro)
+        XCTAssertNil(minimal.radio)
+    }
 }
 
 private final class TrackingSensorCollector: SensorCollecting {

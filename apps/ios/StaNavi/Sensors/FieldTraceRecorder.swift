@@ -19,11 +19,16 @@ struct RawSensorsSample {
     var headingAccuracyDeg: Double? = nil
     var magFieldUt: Double? = nil
     var magAccuracy: Int? = nil
+    var yawRelDeg: Double? = nil
+    var gravityG: [Double]? = nil
     var baroKpa: Double? = nil
     var relAltitudeM: Double? = nil
     var accelG: [Double]? = nil
     var gyroRadS: [Double]? = nil
     var stepsBatch: [[String: Any]]? = nil
+    var baroBatch: [[String: Any]]? = nil
+    var radioBatch: [[String: Any]]? = nil
+    var imuChunks: [[Double]]? = nil
 }
 
 /// Periodic / throttled navigation & positioning engine snapshot for walk alignment.
@@ -39,6 +44,19 @@ struct EngineSnapshotSample {
     var activeStepIdx: Int? = nil
     var remainingM: Double? = nil
     var routeProfile: String? = nil
+    var tier: String? = nil
+    var nodeId: Int? = nil
+    var edgeId: Int? = nil
+    var floorLocked: Bool? = nil
+    var zoneAmbiguous: Bool? = nil
+    var hypotheses: Int? = nil
+    var verticalMode: String? = nil
+    var baroQuarantined: Bool? = nil
+    var pistonSpikeRejected: Bool? = nil
+    var spikesRejectedTotal: Int? = nil
+    var baroAltitudeM: Double? = nil
+    var baroFilteredHpa: Double? = nil
+    var radioVerdict: String? = nil
 }
 
 /// Optional raw-sample sink attached to `LiveSensorCollector` only while recording is active.
@@ -60,8 +78,19 @@ protocol FieldTraceRecording: FieldTraceRawSink {
     func recordLocation(_ sample: RawLocationSample)
     func recordSensors(_ sample: RawSensorsSample)
     func recordEngineSnapshot(_ sample: EngineSnapshotSample, force: Bool)
+    func recordUserFix(kind: String, payload: [String: Any])
     @discardableResult
-    func recordMark(label: String?, floorId: String?, xM: Double?, yM: Double?) -> Int?
+    func recordMark(
+        label: String?,
+        floorId: String?,
+        xM: Double?,
+        yM: Double?,
+        gtLabel: String?,
+        gtNodeId: Int?,
+        gtFloorId: String?,
+        gtXM: Double?,
+        gtYM: Double?
+    ) -> Int?
 }
 
 extension FieldTraceRecording {
@@ -101,13 +130,15 @@ final class VersionTapUnlocker {
     }
 }
 
-/// Opt-in, thread-safe line-delimited JSONL (`knz-field-trace-v1`) recorder for live field walks.
+/// Opt-in, thread-safe line-delimited JSONL (`knz-field-trace-v2`) recorder for live field walks.
 /// Writes directly to `cachesDirectory/traces/trace-<station>-<yyyyMMdd'T'HHmmss'Z'>.jsonl`
 /// and flushes cleanly so phone screen recordings can be aligned to monotonic `elapsed_ms`.
 final class FieldTraceRecorder: FieldTraceRecording {
-    static let schema = "knz-field-trace-v1"
+    static let schema = "knz-field-trace-v2"
     static let tracesDirName = "traces"
     static let snapshotMinIntervalMs: Int64 = 250
+    static let imuChunkWidth = 8
+    static let maxImuChunksPerFlush = 64
 
     private let lock = NSLock()
     private let tracesDir: URL
@@ -288,19 +319,35 @@ final class FieldTraceRecorder: FieldTraceRecording {
         defer { lock.unlock() }
         guard _isRecording else { return }
 
+        let validGravity = sample.gravityG.flatMap { $0.count == 3 && $0.allSatisfy(\.isFinite) ? $0 : nil }
         let validAccel = sample.accelG.flatMap { $0.count == 3 && $0.allSatisfy(\.isFinite) ? $0 : nil }
         let validGyro = sample.gyroRadS.flatMap { $0.count == 3 && $0.allSatisfy(\.isFinite) ? $0 : nil }
         let validSteps = sample.stepsBatch.flatMap { $0.isEmpty ? nil : $0 }
+        let validBaro = sample.baroBatch.flatMap { $0.isEmpty ? nil : $0 }
+        let validRadio = sample.radioBatch.flatMap { $0.isEmpty ? nil : $0 }
+        let validImuChunks: [[Double]]? = sample.imuChunks.flatMap { chunks in
+            let filtered = Array(
+                chunks
+                    .filter { $0.count == Self.imuChunkWidth && $0.allSatisfy(\.isFinite) }
+                    .prefix(Self.maxImuChunksPerFlush)
+            )
+            return filtered.isEmpty ? nil : filtered
+        }
 
         let hasAny = (sample.headingDeg?.isFinite == true)
             || (sample.headingAccuracyDeg?.isFinite == true)
             || (sample.magFieldUt?.isFinite == true)
             || (sample.magAccuracy != nil)
+            || (sample.yawRelDeg?.isFinite == true)
+            || (validGravity != nil)
             || (sample.baroKpa?.isFinite == true)
             || (sample.relAltitudeM?.isFinite == true)
             || (validAccel != nil)
             || (validGyro != nil)
             || (validSteps != nil)
+            || (validBaro != nil)
+            || (validRadio != nil)
+            || (validImuChunks != nil)
         guard hasAny else { return }
 
         let monoNow = monotonicMs()
@@ -316,11 +363,16 @@ final class FieldTraceRecorder: FieldTraceRecording {
         if let ha = sample.headingAccuracyDeg, ha.isFinite { obj["heading_accuracy_deg"] = ha }
         if let m = sample.magFieldUt, m.isFinite { obj["mag_field_ut"] = m }
         if let ma = sample.magAccuracy { obj["mag_accuracy"] = ma }
+        if let y = sample.yawRelDeg, y.isFinite { obj["yaw_rel_deg"] = y }
+        if let g = validGravity { obj["gravity_g"] = g }
         if let b = sample.baroKpa, b.isFinite { obj["baro_kpa"] = b }
         if let ra = sample.relAltitudeM, ra.isFinite { obj["rel_altitude_m"] = ra }
         if let accel = validAccel { obj["accel_g"] = accel }
         if let gyro = validGyro { obj["gyro_rad_s"] = gyro }
         if let steps = validSteps { obj["steps_batch"] = steps }
+        if let baro = validBaro { obj["baro_batch"] = baro }
+        if let radio = validRadio { obj["radio_batch"] = radio }
+        if let chunks = validImuChunks { obj["imu_chunks"] = chunks }
 
         if writeLineLocked(obj, sync: false) {
             eventCount += 1
@@ -356,14 +408,60 @@ final class FieldTraceRecorder: FieldTraceRecording {
         if let idx = sample.activeStepIdx { obj["active_step_idx"] = idx }
         if let rem = sample.remainingM, rem.isFinite { obj["remaining_m"] = rem }
         if let prof = sample.routeProfile, !prof.isEmpty { obj["route_profile"] = prof }
+        if let tier = sample.tier, !tier.isEmpty { obj["tier"] = tier }
+        if let nodeId = sample.nodeId { obj["node_id"] = nodeId }
+        if let edgeId = sample.edgeId { obj["edge_id"] = edgeId }
+        if let floorLocked = sample.floorLocked { obj["floor_locked"] = floorLocked }
+        if let zoneAmbiguous = sample.zoneAmbiguous { obj["zone_ambiguous"] = zoneAmbiguous }
+        if let hypotheses = sample.hypotheses { obj["hypotheses"] = hypotheses }
+        if let verticalMode = sample.verticalMode, !verticalMode.isEmpty { obj["vertical_mode"] = verticalMode }
+        if let baroQuarantined = sample.baroQuarantined { obj["baro_quarantined"] = baroQuarantined }
+        if let pistonSpikeRejected = sample.pistonSpikeRejected { obj["piston_spike_rejected"] = pistonSpikeRejected }
+        if let spikesRejectedTotal = sample.spikesRejectedTotal { obj["spikes_rejected_total"] = spikesRejectedTotal }
+        if let baroAltitudeM = sample.baroAltitudeM, baroAltitudeM.isFinite { obj["baro_altitude_m"] = baroAltitudeM }
+        if let baroFilteredHpa = sample.baroFilteredHpa, baroFilteredHpa.isFinite { obj["baro_filtered_hpa"] = baroFilteredHpa }
+        if let radioVerdict = sample.radioVerdict, !radioVerdict.isEmpty { obj["radio_verdict"] = radioVerdict }
 
         if writeLineLocked(obj, sync: false) {
             eventCount += 1
         }
     }
 
+    func recordUserFix(kind: String, payload: [String: Any]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _isRecording else { return }
+        let trimmedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKind.isEmpty else { return }
+
+        let monoNow = monotonicMs()
+        let unixNow = unixMs()
+        let elapsed = max(Int64(0), monoNow - startMonoMs)
+        let obj: [String: Any] = [
+            "type": "user_fix",
+            "unix_ms": unixNow,
+            "monotonic_ms": monoNow,
+            "elapsed_ms": elapsed,
+            "kind": trimmedKind,
+            "payload": payload,
+        ]
+        if writeLineLocked(obj, sync: true) {
+            eventCount += 1
+        }
+    }
+
     @discardableResult
-    func recordMark(label: String?, floorId: String?, xM: Double?, yM: Double?) -> Int? {
+    func recordMark(
+        label: String?,
+        floorId: String?,
+        xM: Double?,
+        yM: Double?,
+        gtLabel: String? = nil,
+        gtNodeId: Int? = nil,
+        gtFloorId: String? = nil,
+        gtXM: Double? = nil,
+        gtYM: Double? = nil
+    ) -> Int? {
         lock.lock()
         defer { lock.unlock() }
         guard _isRecording else { return nil }
@@ -382,9 +480,25 @@ final class FieldTraceRecorder: FieldTraceRecording {
             "seq": seq,
             "label": resolvedLabel,
         ]
-        if let floorId, !floorId.isEmpty { obj["floor_id"] = floorId }
-        if let x = xM, x.isFinite { obj["x_m"] = x }
-        if let y = yM, y.isFinite { obj["y_m"] = y }
+        if let floorId, !floorId.isEmpty {
+            obj["floor_id"] = floorId
+            obj["est_floor_id"] = floorId
+        }
+        if let x = xM, x.isFinite {
+            obj["x_m"] = x
+            obj["est_x_m"] = x
+        }
+        if let y = yM, y.isFinite {
+            obj["y_m"] = y
+            obj["est_y_m"] = y
+        }
+        if let trimmedGt = gtLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedGt.isEmpty {
+            obj["gt_label"] = trimmedGt
+        }
+        if let gtNodeId { obj["gt_node_id"] = gtNodeId }
+        if let gtFloorId, !gtFloorId.isEmpty { obj["gt_floor_id"] = gtFloorId }
+        if let gtX = gtXM, gtX.isFinite { obj["gt_x_m"] = gtX }
+        if let gtY = gtYM, gtY.isFinite { obj["gt_y_m"] = gtY }
 
         guard writeLineLocked(obj, sync: true) else { return nil }
         _markCount = seq

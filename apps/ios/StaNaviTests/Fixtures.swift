@@ -151,6 +151,16 @@ final class FakeSession: JSONCaller {
         case "position.scan_anchor":
             if let scanAnchorJSON { return scanAnchorJSON }
             throw KnzError(code: "unknown_anchor", message: "unknown anchor")
+        case "position.confirm_floor":
+            seq += 1
+            let levelId = body?.string("level_id") ?? "level-1f"
+            let floorName = levelId == "level-b1f" ? "B1F" : "1F"
+            return #"{"estimate":\#(estimateJSON(0, 0, seq: seq, level: levelId, floor: floorName))}"#
+        case "position.confirm_zone":
+            seq += 1
+            return #"{"estimate":\#(estimateJSON(0, 0, seq: seq))}"#
+        case "position.reset":
+            return "{}"
         case "nav.start":
             navActive = true
             navPaused = false

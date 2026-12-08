@@ -43,8 +43,30 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     weak var delegate: SensorCollectorDelegate?
     private(set) var isActive = false
 
+    private struct MotionSnapshot {
+        var yawRelDeg: Double
+        var gravity: (x: Double, y: Double, z: Double)
+        var accelG: [Double]
+        var gyroRadS: [Double]
+        var magAccuracy: Int
+    }
+
+    static let maxImuChunksPerFlush = 64
+
     private let pedometer = CMPedometer()
     private let motionManager = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "dev.kanizu.nav.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInteractive
+        return q
+    }()
+    private let motionLock = NSLock()
+    private var latestMotionSnapshot: MotionSnapshot?
+    private var pendingImuChunks: [[Double]] = []
+    private var lastImuTimestampS: TimeInterval?
+    private var recordImuChunks = false
     private let altimeter: CMAltimeter? = CMAltimeter.isRelativeAltitudeAvailable() ? CMAltimeter() : nil
     private let locationManager = CLLocationManager()
 
@@ -80,6 +102,12 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         latestRelAltitudeM = nil
         lastPedometerEndMs = nil
         maxEmittedTimestampMs = 0
+        motionLock.lock()
+        latestMotionSnapshot = nil
+        pendingImuChunks.removeAll(keepingCapacity: true)
+        lastImuTimestampS = nil
+        recordImuChunks = (traceSink != nil)
+        motionLock.unlock()
 
         if motionManager.isDeviceMotionAvailable {
             motionManager.deviceMotionUpdateInterval = 1.0 / 50.0
@@ -101,12 +129,19 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         flushTimer = nil
         pedometer.stopUpdates()
         motionManager.stopDeviceMotionUpdates()
+        motionQueue.cancelAllOperations()
         altimeter?.stopRelativeAltitudeUpdates()
         locationManager.stopUpdatingLocation()
         locationManager.stopUpdatingHeading()
         pendingSteps.removeAll()
         pendingBaro.removeAll()
         pendingRadio.removeAll()
+        motionLock.lock()
+        latestMotionSnapshot = nil
+        pendingImuChunks.removeAll()
+        lastImuTimestampS = nil
+        recordImuChunks = false
+        motionLock.unlock()
         lastStepCount = 0
         lastDistanceM = nil
         lastGravity = nil
@@ -119,9 +154,29 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
     func setTraceSink(_ sink: FieldTraceRawSink?) {
         traceSink = sink
+        motionLock.lock()
+        recordImuChunks = (sink != nil)
+        if sink == nil {
+            pendingImuChunks.removeAll()
+            lastImuTimestampS = nil
+        }
+        motionLock.unlock()
     }
 
     // MARK: - Pure sensor physics helpers (unit-tested)
+
+    /// Gravity-projected vertical user acceleration in g's (`-(userAccel · gravity_unit)`),
+    /// positive upward because CoreMotion's `gravity` vector points downward.
+    static func verticalLinearAccelG(
+        userAccel: (x: Double, y: Double, z: Double),
+        gravity: (x: Double, y: Double, z: Double)
+    ) -> Double {
+        let mag = sqrt(gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z)
+        guard mag.isFinite, mag > 1e-6 else { return 0.0 }
+        let dot = (userAccel.x * gravity.x + userAccel.y * gravity.y + userAccel.z * gravity.z) / mag
+        let up = -dot
+        return up.isFinite ? up : 0.0
+    }
 
     /// Converts CoreMotion `CMAttitude.yaw` (CCW radians around +Z) to clockwise degrees in `[0, 360)`.
     static func clockwiseYawDeg(fromAttitudeYawRad yawRad: Double) -> Double {
@@ -299,7 +354,17 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
                 var yawRelDeg: Double?
                 var poseChanged = false
-                if let dm = self.motionManager.deviceMotion {
+                self.motionLock.lock()
+                let motionSnap = self.latestMotionSnapshot
+                self.motionLock.unlock()
+                if let motionSnap {
+                    yawRelDeg = motionSnap.yawRelDeg
+                    let currGravity = motionSnap.gravity
+                    if let prevGravity = self.lastGravity {
+                        poseChanged = Self.didPoseChange(prev: prevGravity, curr: currGravity)
+                    }
+                    self.lastGravity = currGravity
+                } else if let dm = self.motionManager.deviceMotion {
                     yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
                     let currGravity = (x: dm.gravity.x, y: dm.gravity.y, z: dm.gravity.z)
                     if let prevGravity = self.lastGravity {
@@ -343,8 +408,53 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
     private func startDeviceMotion() {
         guard motionManager.isDeviceMotionAvailable else { return }
-        // Magnetometer-free attitude reference frame for steel-immune gyro yaw.
-        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
+        // Magnetometer-free attitude reference frame for steel-immune gyro yaw,
+        // delivered on a dedicated serial queue so 50 Hz IMU chunk capture never blocks main.
+        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] dm, _ in
+            guard let self, let dm else { return }
+            self.handleDeviceMotion(dm)
+        }
+    }
+
+    private func handleDeviceMotion(_ dm: CMDeviceMotion) {
+        let yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
+        let gx = dm.gravity.x
+        let gy = dm.gravity.y
+        let gz = dm.gravity.z
+        let ax = gx + dm.userAcceleration.x
+        let ay = gy + dm.userAcceleration.y
+        let az = gz + dm.userAcceleration.z
+        let rx = dm.rotationRate.x
+        let ry = dm.rotationRate.y
+        let rz = dm.rotationRate.z
+        let snap = MotionSnapshot(
+            yawRelDeg: yawRelDeg,
+            gravity: (x: gx, y: gy, z: gz),
+            accelG: [ax, ay, az],
+            gyroRadS: [rx, ry, rz],
+            magAccuracy: Int(dm.magneticField.accuracy.rawValue)
+        )
+        let linAz = Self.verticalLinearAccelG(
+            userAccel: (x: dm.userAcceleration.x, y: dm.userAcceleration.y, z: dm.userAcceleration.z),
+            gravity: (x: gx, y: gy, z: gz)
+        )
+        let ts = dm.timestamp
+
+        motionLock.lock()
+        latestMotionSnapshot = snap
+        if recordImuChunks {
+            let dtMs: Double
+            if let prev = lastImuTimestampS {
+                dtMs = max(0.0, (ts - prev) * 1000.0)
+            } else {
+                dtMs = 0.0
+            }
+            lastImuTimestampS = ts
+            if pendingImuChunks.count < Self.maxImuChunksPerFlush {
+                pendingImuChunks.append([dtMs, ax, ay, az, rx, ry, rz, linAz])
+            }
+        }
+        motionLock.unlock()
     }
 
     // MARK: - Altimeter
@@ -483,9 +593,19 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         let steps = pendingSteps
         let baro = pendingBaro
         let radio = pendingRadio
+        let freshBaroKpa = latestBaroKpa
+        let freshRelAltitudeM = latestRelAltitudeM
         pendingSteps.removeAll(keepingCapacity: true)
         pendingBaro.removeAll(keepingCapacity: true)
         pendingRadio.removeAll(keepingCapacity: true)
+        latestBaroKpa = nil
+        latestRelAltitudeM = nil
+
+        motionLock.lock()
+        let motionSnap = latestMotionSnapshot
+        let imuChunks = pendingImuChunks
+        pendingImuChunks.removeAll(keepingCapacity: true)
+        motionLock.unlock()
 
         if let sink = traceSink {
             var headingDeg: Double?
@@ -501,10 +621,20 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 headingAccDeg = compass.accuracyDeg
                 magFieldUt = Self.magneticFieldMagnitudeUt(x: h.x, y: h.y, z: h.z)
             }
+            var yawRelDeg: Double?
+            var gravityG: [Double]?
             var accelG: [Double]?
             var gyroRadS: [Double]?
             var magAccuracy: Int?
-            if let dm = motionManager.deviceMotion {
+            if let motionSnap {
+                yawRelDeg = motionSnap.yawRelDeg
+                gravityG = [motionSnap.gravity.x, motionSnap.gravity.y, motionSnap.gravity.z]
+                accelG = motionSnap.accelG
+                gyroRadS = motionSnap.gyroRadS
+                magAccuracy = motionSnap.magAccuracy
+            } else if let dm = motionManager.deviceMotion {
+                yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
+                gravityG = [dm.gravity.x, dm.gravity.y, dm.gravity.z]
                 accelG = [
                     dm.gravity.x + dm.userAcceleration.x,
                     dm.gravity.y + dm.userAcceleration.y,
@@ -523,11 +653,16 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                     headingAccuracyDeg: headingAccDeg,
                     magFieldUt: magFieldUt,
                     magAccuracy: magAccuracy,
-                    baroKpa: latestBaroKpa,
-                    relAltitudeM: latestRelAltitudeM,
+                    yawRelDeg: yawRelDeg,
+                    gravityG: gravityG,
+                    baroKpa: freshBaroKpa,
+                    relAltitudeM: freshRelAltitudeM,
                     accelG: accelG,
                     gyroRadS: gyroRadS,
-                    stepsBatch: steps.isEmpty ? nil : steps
+                    stepsBatch: steps.isEmpty ? nil : steps,
+                    baroBatch: baro.isEmpty ? nil : baro,
+                    radioBatch: radio.isEmpty ? nil : radio,
+                    imuChunks: imuChunks.isEmpty ? nil : imuChunks
                 )
             )
         }
