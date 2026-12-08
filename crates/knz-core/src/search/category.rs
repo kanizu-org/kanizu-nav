@@ -229,6 +229,7 @@ impl PoiCategory {
                 "nursing room",
                 "baby room",
                 "mothers room",
+                "diaper",
                 "哺乳室",
                 "育婴室",
                 "母婴室",
