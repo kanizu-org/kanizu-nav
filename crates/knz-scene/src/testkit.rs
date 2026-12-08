@@ -997,6 +997,28 @@ pub fn context_plan_geojson() -> Vec<u8> {
     serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson")
 }
 
+/// `context/props.json`: stylized outdoor streetscape props along the synthetic
+/// south sidewalk, west plaza, and north-west park (cleanly outside the station core).
+pub fn context_props_json() -> Vec<u8> {
+    let props = vec![
+        json!({ "kind": "street_tree_broadleaf", "pos": [-92.0, -51.0, STREET_Y], "yaw_rad": 0.0, "height_m": 6.0, "radius_m": 2.1, "source": "synthetic" }),
+        json!({ "kind": "street_tree_broadleaf", "pos": [-70.0, -51.0, STREET_Y], "yaw_rad": 0.5, "height_m": 6.2, "radius_m": 2.2, "source": "synthetic" }),
+        json!({ "kind": "street_tree_conifer", "pos": [-135.0, 88.0, STREET_Y], "yaw_rad": 0.0, "height_m": 7.5, "radius_m": 1.8, "source": "synthetic" }),
+        json!({ "kind": "shrub_bed", "pos": [-98.0, -30.0, STREET_Y], "yaw_rad": 0.0, "height_m": 0.9, "radius_m": 1.8, "source": "synthetic" }),
+        json!({ "kind": "street_lamp", "pos": [-80.0, -53.0, STREET_Y], "yaw_rad": -1.57, "height_m": 6.0, "radius_m": 0.6, "source": "synthetic" }),
+        json!({ "kind": "street_lamp", "pos": [-55.0, -53.0, STREET_Y], "yaw_rad": -1.57, "height_m": 6.0, "radius_m": 0.6, "source": "synthetic" }),
+        json!({ "kind": "street_lamp", "pos": [-10.0, -53.0, STREET_Y], "yaw_rad": -1.57, "height_m": 6.0, "radius_m": 0.6, "source": "synthetic" }),
+        json!({ "kind": "street_lamp", "pos": [25.0, -53.0, STREET_Y], "yaw_rad": -1.57, "height_m": 6.0, "radius_m": 0.6, "source": "synthetic" }),
+        json!({ "kind": "traffic_signal", "pos": [-96.0, -54.0, STREET_Y], "yaw_rad": -1.57, "height_m": 5.0, "radius_m": 0.8, "source": "synthetic" }),
+        json!({ "kind": "bus_shelter", "pos": [-35.0, -51.5, STREET_Y], "yaw_rad": -1.57, "height_m": 2.8, "radius_m": 2.2, "source": "synthetic" }),
+        json!({ "kind": "statue", "pos": [-96.0, 10.0, STREET_Y], "yaw_rad": 0.0, "height_m": 1.8, "radius_m": 1.0, "source": "synthetic" }),
+        json!({ "kind": "bench", "pos": [-94.0, -2.0, STREET_Y], "yaw_rad": 0.0, "height_m": 0.8, "radius_m": 0.9, "source": "synthetic" }),
+        json!({ "kind": "bollard", "pos": [-86.0, -48.0, STREET_Y], "yaw_rad": 0.0, "height_m": 0.9, "radius_m": 0.18, "source": "synthetic" }),
+        json!({ "kind": "kiosk", "pos": [-98.0, 26.0, STREET_Y], "yaw_rad": 0.0, "height_m": 2.6, "radius_m": 1.5, "source": "synthetic" }),
+    ];
+    serde_json::to_vec(&json!({ "schema_version": "1.0", "props": props })).expect("context props json")
+}
+
 /// `(asset id, bottom ordinal, top ordinal, start east, end east, north, half width, escalator)`.
 type Flight = (&'static str, i32, i32, f32, f32, f32, f32, bool);
 
@@ -1361,8 +1383,10 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     if options.ground {
         entries["context_ground_glb"] = json!("3d/context_ground.glb");
         entries["context_plan_geojson"] = json!("context/plan.geojson");
+        entries["context_props"] = json!("context/props.json");
         blobs.push(("3d/context_ground.glb".to_owned(), context_ground_glb(options)));
         texts.push(("context/plan.geojson".to_owned(), context_plan_geojson()));
+        texts.push(("context/props.json".to_owned(), context_props_json()));
     }
     let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
     let mut manifest = json!({

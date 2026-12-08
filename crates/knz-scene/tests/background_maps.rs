@@ -815,3 +815,75 @@ fn deep_basement_floors_never_drag_bldg_protect_target_or_box_underground() {
         assert!(fd.bldg_protect_box[2] < 200.0 && fd.bldg_protect_box[3] < 200.0);
     }
 }
+
+// ── Outdoor streetscape props (`context/props.json`, PR-BG2) ──────────────
+
+#[test]
+fn outdoor_props_load_with_fallback_and_respect_visibility_fade_and_bounds() {
+    let pkg = station(&with_ground());
+    let loaded = assets(&pkg);
+    let plain = assets(&station(&StationOptions::v1_2()));
+    assert!(loaded.outdoor_prop_catalog.is_some());
+    assert!(loaded.outdoor_props.instance_count() >= 10);
+    assert!(plain.outdoor_prop_catalog.is_none() && plain.outdoor_props.is_empty());
+    assert_eq!(loaded.bounds, plain.bounds, "outdoor props must never widen station bounds");
+
+    // Fallback when `entries.context_props` is omitted from manifest.
+    let mut fallback_fixture = synthetic_station(&with_ground());
+    fallback_fixture.manifest["entries"].as_object_mut().expect("entries").remove("context_props");
+    let fallback_pkg = open(fallback_fixture);
+    assert_eq!(fallback_pkg.context_props_path(), Some("context/props.json"));
+    let fallback_assets = assets(&fallback_pkg);
+    assert_eq!(fallback_assets.outdoor_props.instance_count(), loaded.outdoor_props.instance_count());
+
+    // Older bundle without `context/props.json` loads cleanly with zero warnings and zero outdoor props.
+    let mut no_props_fixture = synthetic_station(&with_ground());
+    no_props_fixture.manifest["entries"].as_object_mut().expect("entries").remove("context_props");
+    no_props_fixture.texts.retain(|(name, _)| name != "context/props.json");
+    let no_props_pkg = open(no_props_fixture);
+    assert_eq!(no_props_pkg.context_props_path(), None);
+    let no_props_assets = assets(&no_props_pkg);
+    assert!(no_props_assets.outdoor_props.is_empty() && no_props_assets.outdoor_prop_catalog.is_none());
+    assert!(no_props_assets.warnings.is_empty());
+
+    // 3D at street / above-ground draws outdoor props; 2D plan & underground hide them.
+    let f_3d = scene(&loaded, ViewMode::Oblique3d, F1, CutawayMode::SingleFloor).snapshot();
+    assert!(!f_3d.outdoor_props.is_empty());
+    assert!(f_3d.outdoor_props.iter().all(|d| d.opacity == 1.0));
+    let f_2d = scene(&loaded, ViewMode::Plan2d, F1, CutawayMode::SingleFloor).snapshot();
+    assert!(f_2d.outdoor_props.is_empty(), "pure 2D plan must hide outdoor props");
+    for cutaway in [CutawayMode::SingleFloor, CutawayMode::Stack, CutawayMode::StackGhost, CutawayMode::RouteStack] {
+        let f_b1 = scene(&loaded, ViewMode::Oblique3d, B1, cutaway).snapshot();
+        assert!(f_b1.outdoor_props.is_empty(), "{cutaway:?} on B1F must hide outdoor props");
+    }
+
+    // Smooth opacity fade during 2D -> 3D tilt transition.
+    let mut tilt = scene(&loaded, ViewMode::Plan2d, F1, CutawayMode::SingleFloor);
+    tilt.set_mode(ViewMode::Oblique3d);
+    let mut saw_mid_fade = false;
+    for _ in 0..240 {
+        tilt.tick(1.0 / 60.0);
+        let f = tilt.snapshot();
+        if f.outdoor_props.iter().any(|d| d.opacity > 0.05 && d.opacity < 0.95) {
+            saw_mid_fade = true;
+            break;
+        }
+    }
+    assert!(saw_mid_fade, "outdoor props must fade smoothly during 2D -> 3D tilt");
+
+    // Stage 2 decode works both with indoor+outdoor props and outdoor-only props.
+    let (mut staged, _, _) = SceneAssets::stage0_from_package(&pkg, None, &SceneOptions::default()).expect("stage 0");
+    let floors = staged.floors.clone();
+    let decoded = SceneAssets::decode_props_3d(&pkg, &floors, &staged.palette).expect("decode").expect("props");
+    assert!(decoded.catalog.is_some() && decoded.outdoor_catalog.is_some());
+    staged.apply_props_3d(decoded);
+    assert_eq!(staged.outdoor_props.instance_count(), loaded.outdoor_props.instance_count());
+
+    let outdoor_only_pkg = station(&StationOptions { v1_2: false, ground: true, ..StationOptions::v1_2() });
+    let (mut staged_o, _, _) = SceneAssets::stage0_from_package(&outdoor_only_pkg, None, &SceneOptions::default()).expect("stage 0");
+    let floors_o = staged_o.floors.clone();
+    let decoded_o = SceneAssets::decode_props_3d(&outdoor_only_pkg, &floors_o, &staged_o.palette).expect("decode").expect("outdoor-only props");
+    assert!(decoded_o.catalog.is_none() && decoded_o.outdoor_catalog.is_some());
+    staged_o.apply_props_3d(decoded_o);
+    assert_eq!(staged_o.outdoor_props.instance_count(), loaded.outdoor_props.instance_count());
+}

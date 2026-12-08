@@ -461,6 +461,13 @@ impl TriSoup {
         self.tris().push(i);
     }
 
+    /// A flat-normal triangle with per-vertex colours (e.g. radial glow falloff).
+    pub fn tri_colored(&mut self, pts: [Vec3; 3], colors: [[u8; 4]; 3], class: MaterialClass) {
+        let n = (pts[1] - pts[0]).cross(pts[2] - pts[0]).normalize_or(Vec3::UP);
+        let i = [self.push(pts[0], n, colors[0], class), self.push(pts[1], n, colors[1], class), self.push(pts[2], n, colors[2], class)];
+        self.tris().push(i);
+    }
+
     /// A flat-shaded quad `a → b → c → d`, counter-clockwise seen from its front.
     pub fn quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: [u8; 4], class: MaterialClass) {
         let n = (b - a).cross(d - a).normalize_or((c - b).cross(d - b).normalize_or(Vec3::UP));

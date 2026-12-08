@@ -38,6 +38,8 @@ use zip::{ArchiveIndex, Data, Method, ZipLimits};
 
 /// Where a bundle packs its 2D background plan when `entries` does not name it.
 pub const CONTEXT_PLAN_ENTRY: &str = "context/plan.geojson";
+/// Where a bundle packs its outdoor context props when `entries` does not name them.
+pub const CONTEXT_PROPS_ENTRY: &str = "context/props.json";
 
 /// Portals farther than this from any node on their level stay unbound.
 const PORTAL_SNAP_RADIUS_M: f32 = 50.0;
@@ -631,6 +633,15 @@ impl LoadedPackage {
         match self.manifest.entries.context_plan_geojson.as_deref() {
             Some(path) => self.archive.get(path).is_some().then_some(path),
             None => self.archive.get(CONTEXT_PLAN_ENTRY).is_some().then_some(CONTEXT_PLAN_ENTRY),
+        }
+    }
+
+    /// Where the outdoor context props JSON is: `entries.context_props`, else
+    /// [`CONTEXT_PROPS_ENTRY`] when the archive carries it; `None` without one.
+    pub fn context_props_path(&self) -> Option<&str> {
+        match self.manifest.entries.context_props.as_deref() {
+            Some(path) => self.archive.get(path).is_some().then_some(path),
+            None => self.archive.get(CONTEXT_PROPS_ENTRY).is_some().then_some(CONTEXT_PROPS_ENTRY),
         }
     }
 

@@ -539,6 +539,8 @@ pub struct Entries {
     /// Kanizu `--ground` export: the outdoor surfaces as an RFC 7946
     /// `FeatureCollection` for the 2D background plan.
     pub context_plan_geojson: Option<String>,
+    /// Optional outdoor streetscape props JSON (`context/props.json`).
+    pub context_props: Option<String>,
     pub network_graph: String,
     pub poi_index: String,
     pub icon_atlas: Option<String>,
@@ -759,6 +761,7 @@ struct RawEntries {
     context_glb: Option<String>,
     context_ground_glb: Option<String>,
     context_plan_geojson: Option<String>,
+    context_props: Option<String>,
     network_graph: String,
     poi_index: String,
     icon_atlas: Option<String>,
@@ -886,7 +889,11 @@ impl Manifest {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("entries.{field}: must not be empty")));
             }
         }
-        for (field, path) in [("context_ground_glb", &raw.entries.context_ground_glb), ("context_plan_geojson", &raw.entries.context_plan_geojson)] {
+        for (field, path) in [
+            ("context_ground_glb", &raw.entries.context_ground_glb),
+            ("context_plan_geojson", &raw.entries.context_plan_geojson),
+            ("context_props", &raw.entries.context_props),
+        ] {
             if path.as_deref().is_some_and(|p| !is_safe_entry_path(p)) {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("entries.{field}: must be a relative archive path")));
             }
@@ -952,6 +959,7 @@ impl Manifest {
                 context_glb: raw.entries.context_glb,
                 context_ground_glb: raw.entries.context_ground_glb,
                 context_plan_geojson: raw.entries.context_plan_geojson,
+                context_props: raw.entries.context_props,
                 network_graph: raw.entries.network_graph,
                 poi_index: raw.entries.poi_index,
                 icon_atlas: raw.entries.icon_atlas,
@@ -995,6 +1003,7 @@ impl Manifest {
                 &e.context_glb,
                 &e.context_ground_glb,
                 &e.context_plan_geojson,
+                &e.context_props,
                 &e.icon_atlas,
             ]
             .into_iter()
@@ -1149,24 +1158,26 @@ mod background_map_tests {
     #[test]
     fn older_bundles_parse_without_background_maps() {
         let m = manifest("", "").unwrap();
-        assert_eq!((m.entries.context_ground_glb, m.entries.context_plan_geojson, m.context_ground), (None, None, None));
+        assert_eq!((m.entries.context_ground_glb, m.entries.context_plan_geojson, m.entries.context_props, m.context_ground), (None, None, None, None));
     }
 
     #[test]
     fn ground_entries_and_chunks_parse() {
         let m = manifest(
-            r#","context_ground_glb":"3d/context_ground.glb","context_plan_geojson":"context/plan.geojson""#,
+            r#","context_ground_glb":"3d/context_ground.glb","context_plan_geojson":"context/plan.geojson","context_props":"context/props.json""#,
             r#","context_ground":{"glb":"3d/context_ground.glb","chunk_size_m":100,"chunks":[
                 {"node":"ground_0_0","min":[-100,-1,-100],"max":[0,2,0]}]}"#,
         )
         .unwrap();
         assert_eq!(m.entries.context_ground_glb.as_deref(), Some("3d/context_ground.glb"));
         assert_eq!(m.entries.context_plan_geojson.as_deref(), Some("context/plan.geojson"));
+        assert_eq!(m.entries.context_props.as_deref(), Some("context/props.json"));
         let ground = m.context_ground.clone().expect("context_ground");
         assert!(ground.slab_mask_excluded, "defaults to excluded");
         assert_eq!(ground.chunk_size_m, 100.0);
         assert_eq!(ground.chunks, vec![GroundChunk { node: "ground_0_0".into(), min: [-100.0, -1.0, -100.0], max: [0.0, 2.0, 0.0] }]);
-        assert!(m.referenced_paths().contains(&"3d/context_ground.glb") && m.referenced_paths().contains(&"context/plan.geojson"));
+        let refs = m.referenced_paths();
+        assert!(refs.contains(&"3d/context_ground.glb") && refs.contains(&"context/plan.geojson") && refs.contains(&"context/props.json"));
     }
 
     #[test]
@@ -1188,7 +1199,7 @@ mod background_map_tests {
     #[test]
     fn background_entry_paths_must_stay_inside_the_archive() {
         for bad in ["", "/etc/g.glb", "../g.glb", "3d/../../g.glb", "3d//g.glb", "./g.glb", "c:/g.glb", "3d\\g.glb"] {
-            for key in ["context_ground_glb", "context_plan_geojson"] {
+            for key in ["context_ground_glb", "context_plan_geojson", "context_props"] {
                 let entries = format!(r#","{key}":{}"#, serde_json::to_string(bad).unwrap());
                 assert!(matches!(manifest(&entries, ""), Err(PackageError::Schema { .. })), "{key} = {bad:?}");
             }

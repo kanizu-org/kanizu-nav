@@ -1580,3 +1580,70 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
         "B3 regression: tower whose wedge straddles a station AABB corner must route to Slot B and ghost cleanly (ghost={b3_ghost_delta:.2}, solid={b3_solid_delta:.2})"
     );
 }
+
+#[test]
+fn outdoor_context_props_render_in_3d_light_and_dark_with_night_lamp_glow_and_hide_underground_or_2d() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    // Identical grounded bundle stripped of `context/props.json` as baseline.
+    let mut no_props_fixture = knz_scene::testkit::synthetic_station(&grounded());
+    no_props_fixture.manifest["entries"].as_object_mut().expect("entries").remove("context_props");
+    no_props_fixture.texts.retain(|(name, _)| name != "context/props.json");
+    let no_props_pkg = Arc::new(knz_core::LoadedPackage::from_vec(no_props_fixture.build(), &knz_core::OpenOptions::default()).expect("open no-props"));
+    let no_props_assets = Arc::new(SceneAssets::from_package(&no_props_pkg, &SceneOptions::default()).expect("assets"));
+    assert!(no_props_assets.outdoor_props.is_empty());
+    let mut no_props_renderer = Renderer::new(&bench.gpu, FORMAT, RendererOptions::default());
+    no_props_renderer.upload(&bench.gpu, &no_props_assets);
+    let no_props_target = Offscreen::new(&bench.gpu, W, H, FORMAT, no_props_renderer.options().sample_count);
+
+    let make_scene = |assets: &Arc<SceneAssets>, mode: ViewMode, floor_y: f32, theme: Theme| {
+        let mut s = Scene::new(assets.clone(), W, H);
+        s.set_theme(theme);
+        s.set_cutaway_mode(CutawayMode::SingleFloor);
+        s.set_mode(mode);
+        s.set_active_floor(assets.floor_at(floor_y).expect("floor"));
+        // Aim at the south sidewalk & west plaza where trees, lamps, shelter, signal & statue sit.
+        s.camera_mut().fly_to(Some(-55.0), Some(-50.0), Some(0.0), Some(75.0), Some(0.15), Some(if mode == ViewMode::Oblique3d { 0.85 } else { 0.0 }));
+        s.settle();
+        s
+    };
+    let shoot_base = |gpu: &Gpu, scene: &mut Scene, renderer: &mut Renderer| {
+        let frame = scene.snapshot();
+        let (rgba, stats) = gpu.validated(|| render_to_rgba(gpu, renderer, &frame, &no_props_target)).expect("no validation error").expect("readback");
+        (rgba, stats, frame)
+    };
+
+    // 1. 3D Light mode: outdoor props visibly render (trees, shelter, lamps, signal).
+    let (light_with, _, light_frame) = bench.shoot(&mut make_scene(&bench.assets, ViewMode::Oblique3d, 0.0, Theme::STA_NAVI));
+    let (light_base, _, _) = shoot_base(&bench.gpu, &mut make_scene(&no_props_assets, ViewMode::Oblique3d, 0.0, Theme::STA_NAVI), &mut no_props_renderer);
+    assert!(!light_frame.outdoor_props.is_empty());
+    let light_diff = differing(&light_with, &light_base, 8);
+    assert!(light_diff > 400, "3D Light outdoor props must visibly render (diff={light_diff})");
+
+    // 2. 3D Dark mode: outdoor props visibly render AND street lamps emit warm amber-gold glow.
+    let (dark_with, _, dark_frame) = bench.shoot(&mut make_scene(&bench.assets, ViewMode::Oblique3d, 0.0, Theme::STA_NAVI_DARK));
+    let (dark_base, _, _) = shoot_base(&bench.gpu, &mut make_scene(&no_props_assets, ViewMode::Oblique3d, 0.0, Theme::STA_NAVI_DARK), &mut no_props_renderer);
+    assert!(!dark_frame.outdoor_props.is_empty());
+    let dark_diff = differing(&dark_with, &dark_base, 8);
+    assert!(dark_diff > 400, "3D Dark outdoor props must visibly render (diff={dark_diff})");
+    let warm_amber = |rgba: &[u8]| {
+        count(rgba, |p| p[0] > 110 && p[1] > 75 && p[0] > p[1] + 15 && p[1] > p[2] + 20)
+    };
+    let warm_dark_with = warm_amber(&dark_with);
+    let warm_dark_base = warm_amber(&dark_base);
+    assert!(
+        warm_dark_with > warm_dark_base + 100,
+        "Dark mode street lamps must emit warm amber glow + ground pool (with={warm_dark_with}, base={warm_dark_base})"
+    );
+
+    // 3. Underground B1F in 3D: outdoor props hidden completely (0 differing pixels).
+    let (b1_with, _, b1_frame) = bench.shoot(&mut make_scene(&bench.assets, ViewMode::Oblique3d, -6.0, Theme::STA_NAVI_DARK));
+    let (b1_base, _, _) = shoot_base(&bench.gpu, &mut make_scene(&no_props_assets, ViewMode::Oblique3d, -6.0, Theme::STA_NAVI_DARK), &mut no_props_renderer);
+    assert!(b1_frame.outdoor_props.is_empty());
+    assert_eq!(differing(&b1_with, &b1_base, 0), 0, "underground B1F must hide outdoor props completely");
+
+    // 4. Pure 2D Plan: outdoor props hidden completely (0 differing pixels).
+    let (plan_with, _, plan_frame) = bench.shoot(&mut make_scene(&bench.assets, ViewMode::Plan2d, 0.0, Theme::STA_NAVI));
+    let (plan_base, _, _) = shoot_base(&bench.gpu, &mut make_scene(&no_props_assets, ViewMode::Plan2d, 0.0, Theme::STA_NAVI), &mut no_props_renderer);
+    assert!(plan_frame.outdoor_props.is_empty());
+    assert_eq!(differing(&plan_with, &plan_base, 0), 0, "pure 2D plan must hide outdoor props completely");
+}

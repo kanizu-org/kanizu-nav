@@ -1066,6 +1066,8 @@ impl Map {
         assets.outdoor_bounds = knz_scene::math::Aabb::EMPTY;
         assets.prop_catalog = None;
         assets.props = Default::default();
+        assets.outdoor_prop_catalog = None;
+        assets.outdoor_props = Default::default();
         for f in &mut assets.floors {
             f.meshes = 0..0;
             f.context.clear();
@@ -1357,7 +1359,7 @@ impl Map {
         let stage2_floors: Vec<usize> = (0..floor_count).collect();
         let circulation_pending =
             manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
-        let props_pending = manifest.entries.prop_instances.is_some();
+        let props_pending = manifest.entries.prop_instances.is_some() || self.package.context_props_path().is_some();
         let context_pending =
             manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || self.package.context_plan_path().is_some();
         let stepper =
@@ -1515,7 +1517,7 @@ impl Map {
             Stage2Task::Props => {
                 let floors = self.scene.assets().floors.clone();
                 if let Some(decoded) = SceneAssets::decode_props_3d(&self.package, &floors, &palette)? {
-                    let upload = gpu.validated(|| PropsUpload::from_decoded(&gpu, &decoded.catalog, &decoded.instances))?;
+                    let upload = gpu.validated(|| PropsUpload::from_decoded(&gpu, &decoded))?;
                     self.scene.assets_mut().apply_props_3d(decoded);
                     if let Some(renderer) = &mut self.renderer {
                         renderer.install_props(upload);
@@ -3037,7 +3039,7 @@ fn run_native_progressive_worker(
     let mut pending_floors: Vec<usize> = (0..floors.len()).collect();
     let mut circulation_pending =
         manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
-    let mut props_pending = manifest.entries.prop_instances.is_some();
+    let mut props_pending = manifest.entries.prop_instances.is_some() || package.context_props_path().is_some();
     let mut context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || package.context_plan_path().is_some();
 
     loop {
@@ -3112,7 +3114,7 @@ fn run_native_progressive_worker(
                 if let Some(decoded) = SceneAssets::decode_props_3d(package, &floors, &palette)? {
                     let mut out = None;
                     if !upload_gated(&mut || {
-                        out = Some(PropsUpload::from_decoded(gpu, &decoded.catalog, &decoded.instances));
+                        out = Some(PropsUpload::from_decoded(gpu, &decoded));
                     })? {
                         return Ok(());
                     }

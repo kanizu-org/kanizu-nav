@@ -28,6 +28,7 @@ use crate::labels::{
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
+use crate::outdoor_props::OutdoorPropKind;
 use crate::pip::{compute_cutback_plane, quantize_progress_m, PipCacheKey, PipConfig, PipFrame, PIP_BEACON_RADIUS_M, PIP_PROGRESS_STEP_M};
 use crate::plan::PlanFrame;
 use crate::props::CatalogId;
@@ -191,6 +192,19 @@ pub struct PropDraw {
     pub recede: f32,
 }
 
+/// One instanced outdoor streetscape prop draw: all placements of one kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutdoorPropDraw {
+    pub kind: OutdoorPropKind,
+    /// Index into [`OutdoorProps::batches`](crate::outdoor_props::OutdoorProps::batches).
+    pub batch: usize,
+    pub instance_count: u32,
+    /// `1.0` in settled 3D, `< 1.0` during 2D↔3D tilt crossfade.
+    pub opacity: f32,
+    /// Streetscape recession.
+    pub recede: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloorState {
     Hidden,
@@ -345,6 +359,8 @@ pub struct FrameSnapshot {
     /// `[0.0, 0.0]` disables outer haze.
     pub haze_outer_half: [f32; 2],
     pub props: Vec<PropDraw>,
+    /// Stylized outdoor streetscape props (`context/props.json`); only populated when `context_ground` is visible in 3D.
+    pub outdoor_props: Vec<OutdoorPropDraw>,
     pub route: Option<RouteFrame>,
     pub highlight: Option<Highlight>,
     /// In plan view, the storeys drawn flat from IMDF in place of their meshes.
@@ -384,6 +400,7 @@ impl Default for FrameSnapshot {
             haze_box: [0.0; 4],
             haze_outer_half: [0.0; 2],
             props: Vec::new(),
+            outdoor_props: Vec::new(),
             route: None,
             highlight: None,
             plan: None,
@@ -1594,6 +1611,7 @@ impl Scene {
         out.glass.clear();
         out.buildings.clear();
         out.host_buildings.clear();
+        out.outdoor_props.clear();
         out.building_rise = tilt_blend.building_rise;
         out.host_crown_rise = tilt_blend.host_crown_rise;
         out.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
@@ -1682,6 +1700,24 @@ impl Scene {
                     let chunk = &assets.meshes[mesh as usize];
                     let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
                     emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (opacity, recede));
+                }
+                if opacity > HIDDEN {
+                    let prop_opacity = if opacity >= OPAQUE { 1.0 } else { opacity };
+                    for (batch, b) in assets.outdoor_props.batches.iter().enumerate() {
+                        if b.instances.is_empty() {
+                            continue;
+                        }
+                        let bounds = Aabb { min: b.bounds.min + lift, max: b.bounds.max + lift };
+                        if frustum.intersects(&bounds) {
+                            out.outdoor_props.push(OutdoorPropDraw {
+                                kind: b.kind,
+                                batch,
+                                instance_count: b.instances.len() as u32,
+                                opacity: prop_opacity,
+                                recede,
+                            });
+                        }
+                    }
                 }
 
                 // Compute foreground-only sightline protectors (0 allocs, stack locals only):
