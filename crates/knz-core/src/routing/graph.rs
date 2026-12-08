@@ -251,7 +251,23 @@ pub(crate) mod arc_flag {
     pub const FARE_GATE: u16 = 1 << 6;
 }
 
-/// Directed half-edge: everything the relaxation step reads, in 28 bytes.
+/// MLIT 2026 empirical perceived-effort multiplier for a directed traversal
+/// with vertical rise `dz = z_to - z_from` (metres).
+///
+/// Applied to the time-weighted routing objective only; wall-clock travel
+/// durations (`time_s`, `Route::duration_s`, `RouteHop::duration_s`,
+/// `PoiWalk::walk_s`) always report honest physical seconds.
+pub(crate) fn effort_multiplier(connector: Option<ConnectorKind>, dz: f32) -> f32 {
+    match connector {
+        Some(ConnectorKind::Stairs) if dz > 0.1 => 1.32,
+        Some(ConnectorKind::Stairs) => 1.22,
+        Some(ConnectorKind::Escalator) => 0.71,
+        Some(ConnectorKind::Ramp) if dz > 0.1 => 1.10,
+        _ => 1.0,
+    }
+}
+
+/// Directed half-edge: everything the relaxation step reads, in 32 bytes.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct HalfEdge {
@@ -262,6 +278,8 @@ pub(crate) struct HalfEdge {
     pub time_s: f32,
     /// Share of `time_s` waived when the arc continues a ride.
     pub board_s: f32,
+    /// MLIT 2026 perceived-effort multiplier applied to the search objective.
+    pub effort_factor: f32,
     /// `+inf` when the package does not state a width.
     pub width_m: f32,
     pub zone: ZoneIdx,
@@ -303,7 +321,8 @@ impl Csr {
             offsets[i + 1] += offsets[i];
         }
         let mut cursor = offsets.clone();
-        let mut out = vec![HalfEdge { node: 0, edge: 0, len_m: 0.0, time_s: 0.0, board_s: 0.0, width_m: 0.0, zone: 0, flags: 0 }; arcs.len()];
+        let mut out =
+            vec![HalfEdge { node: 0, edge: 0, len_m: 0.0, time_s: 0.0, board_s: 0.0, effort_factor: 1.0, width_m: 0.0, zone: 0, flags: 0 }; arcs.len()];
         for (tail, arc) in arcs {
             out[cursor[*tail as usize] as usize] = *arc;
             cursor[*tail as usize] += 1;
@@ -747,30 +766,39 @@ impl Graph {
             let base = if e.step_free { arc_flag::STEP_FREE } else { 0 }
                 | if e.outdoor { arc_flag::OUTDOOR } else { 0 }
                 | if e.fare_gate { arc_flag::FARE_GATE } else { 0 };
-            let half = |node: NodeIdx, flags: u16| HalfEdge {
-                node,
-                edge: i as EdgeIdx,
-                len_m: e.cost_m,
-                time_s: e.time_s,
-                board_s: e.boarding_s,
-                width_m: e.width_m.unwrap_or(f32::INFINITY),
-                zone: e.zone,
-                flags: base | flags | if rides_through(e, node) { arc_flag::RIDE } else { 0 },
-            };
-            if e.one_way {
-                arcs.push((e.from, half(e.to, arc_flag::ONEWAY_FORWARD)));
-                if e.reversible {
-                    arcs.push((e.to, half(e.from, arc_flag::REVERSED | arc_flag::ONEWAY_CONTRA)));
-                }
-            } else {
-                arcs.push((e.from, half(e.to, 0)));
-                arcs.push((e.to, half(e.from, arc_flag::REVERSED)));
-            }
             let straight = f64::from(dist3(node_xyz[e.from as usize], node_xyz[e.to as usize]));
             if straight > 1e-6 {
                 h_scale_len = h_scale_len.min(f64::from(e.cost_m) / straight);
-                // The cheapest crossing is the one that continues a ride.
-                h_scale_time = h_scale_time.min(f64::from(e.time_s - e.boarding_s) / straight);
+            }
+            let mut push = |tail: NodeIdx, head: NodeIdx, flags: u16| {
+                let dz = node_xyz[head as usize][2] - node_xyz[tail as usize][2];
+                let effort_factor = effort_multiplier(e.connector, dz);
+                let arc = HalfEdge {
+                    node: head,
+                    edge: i as EdgeIdx,
+                    len_m: e.cost_m,
+                    time_s: e.time_s,
+                    board_s: e.boarding_s,
+                    effort_factor,
+                    width_m: e.width_m.unwrap_or(f32::INFINITY),
+                    zone: e.zone,
+                    flags: base | flags | if rides_through(e, head) { arc_flag::RIDE } else { 0 },
+                };
+                if straight > 1e-6 {
+                    // The cheapest crossing continues an elevator ride and scales by perceived effort.
+                    let min_effort_s = f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
+                    h_scale_time = h_scale_time.min(min_effort_s / straight);
+                }
+                arcs.push((tail, arc));
+            };
+            if e.one_way {
+                push(e.from, e.to, arc_flag::ONEWAY_FORWARD);
+                if e.reversible {
+                    push(e.to, e.from, arc_flag::REVERSED | arc_flag::ONEWAY_CONTRA);
+                }
+            } else {
+                push(e.from, e.to, 0);
+                push(e.to, e.from, arc_flag::REVERSED);
             }
         }
         // Shave one part in 10^6 so f32 coordinate rounding can never push the
