@@ -15,7 +15,7 @@ use crate::package::levels::LevelIdx;
 use crate::package::manifest::L10n;
 use crate::package::LoadedPackage;
 use crate::routing::graph::{AssetIdx, ConnectorKind, DoorHint, DoorSide, EdgeIdx, Graph, NodeIdx, ZoneIdx, NO_ASSET, UNPAID_ZONE};
-use crate::routing::{Fence, Route, RouteHop};
+use crate::routing::{Fence, Profile, Route, RouteHop};
 
 /// Heading changes below this are "keep going".
 const STRAIGHT_BELOW_DEG: f32 = 35.0;
@@ -423,6 +423,9 @@ fn connector_maneuver(kind: ConnectorKind) -> Maneuver {
 const STAIR_RISER_M: f64 = 0.165;
 /// Maximum walk between a gate and a vertical connector for a post-gate lookahead cue.
 const POST_GATE_SHORT_HOP_M: f64 = 10.0;
+/// Upper clear-width bound (metres) below which [`Profile::StepFree`] steps
+/// emit a tight-clearance advisory.
+const TIGHT_CLEARANCE_MAX_M: f32 = 0.90;
 
 fn is_generic_destination(target: &L10n) -> bool {
     target.ja == "目的地" && target.en == "your destination"
@@ -709,6 +712,39 @@ impl Builder<'_> {
             direction: if to_z > from_z { VerticalDirection::Up } else { VerticalDirection::Down },
         })
     }
+
+    /// Sub-slice of `group_hops` whose polyline segments overlap vertex range `(s, e)`.
+    fn leg_hops(&self, group_hops: std::ops::Range<usize>, s: usize, e: usize) -> &[RouteHop] {
+        let mut lo = group_hops.end;
+        let mut hi = group_hops.start;
+        for idx in group_hops {
+            if self.hop_end[idx] > s && self.hop_start(idx) < e {
+                lo = lo.min(idx);
+                hi = hi.max(idx + 1);
+            }
+        }
+        if lo < hi {
+            &self.hops[lo..hi]
+        } else {
+            &[]
+        }
+    }
+
+    /// Tight-clearance advisory when `Profile::StepFree` traverses a known finite
+    /// clear width strictly below [`TIGHT_CLEARANCE_MAX_M`] (0.90 m).
+    fn tight_clearance_note(&self, step_free_profile: bool, hops: &[RouteHop], is_gate: bool) -> Option<L10n> {
+        if !step_free_profile {
+            return None;
+        }
+        let min_w = hops
+            .iter()
+            .filter_map(|h| self.graph.edge(h.edge).width_m)
+            .filter(|&w| w.is_finite() && w > 0.0 && w < TIGHT_CLEARANCE_MAX_M)
+            .reduce(f32::min)?;
+        let cm = (min_w * 100.0).round() as u32;
+        let ja = if is_gate { format!("幅がやや狭め（{cm}cm）") } else { format!("通路幅がやや狭め（{cm}cm）") };
+        Some(L10n::new(ja, format!("Tight clearance ({cm} cm)")))
+    }
 }
 
 /// Builds the step list for `route`.
@@ -769,6 +805,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         name: None,
     }];
 
+    let step_free_profile = route.profile == Profile::StepFree;
     let mut last_heading: Option<f32> = None;
     let mut exit_heading: Option<f32> = None;
     let mut connectors: Vec<ConnectorUse> = Vec::new();
@@ -814,12 +851,18 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                     let distance_m = b.cumulative[e] - b.cumulative[s];
                     let reaches_target = c + 2 == cuts.len();
                     let from_node = if s == a { first_hop.from } else { hops[b.points[s].hop as usize].to };
+                    let leg_hops = b.leg_hops(group.hops.clone(), s, e);
+                    let base_detail = outdoor.then(|| L10n::new("屋外を通ります", "Outdoors"));
+                    let detail = match b.tight_clearance_note(step_free_profile, leg_hops, false) {
+                        Some(note) => Some(append_detail(base_detail, note)),
+                        None => base_detail,
+                    };
                     steps.push(Step {
                         maneuver,
                         level_id: b.level_id(b.points[s].level),
                         floor_change: None,
                         instruction: walk_instruction(maneuver, metres(distance_m), &target, reaches_target, steps.len() == 1),
-                        detail: outdoor.then(|| L10n::new("屋外を通ります", "Outdoors")),
+                        detail,
                         distance_m,
                         duration_s: if group_len > 0.0 { group_s * distance_m / group_len } else { 0.0 },
                         cumulative_m: b.cumulative[e],
@@ -867,6 +910,10 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                 let detail = match b.post_gate_connector_lookahead(&groups, gi) {
                     Some(lookahead) => Some(append_detail(base_detail, lookahead)),
                     None => base_detail,
+                };
+                let detail = match b.tight_clearance_note(step_free_profile, group_hops, true) {
+                    Some(note) => Some(append_detail(detail, note)),
+                    None => detail,
                 };
                 steps.push(Step {
                     maneuver: Maneuver::PassTicketGate,
@@ -936,6 +983,10 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                         let to = change.as_ref().map_or_else(|| b.floor_name(to_level), |c| c.to_short_name.clone());
                         (Maneuver::Continue, L10n::new(format!("そのまま{to}へ進む"), format!("Continue through to {to}")), None)
                     }
+                };
+                let detail = match b.tight_clearance_note(step_free_profile, group_hops, false) {
+                    Some(note) => Some(append_detail(detail, note)),
+                    None => detail,
                 };
                 let step_idx = steps.len();
                 steps.push(Step {

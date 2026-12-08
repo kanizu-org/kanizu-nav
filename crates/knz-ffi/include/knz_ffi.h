@@ -193,7 +193,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "content.image"            {poi_id}                            → {image: {path, base64} | null}  the hero photo
  *
  * A location is {node_id} | {poi_id} | {x, y, level_id} | {lon, lat, level_id}.
- * profile is "shortest" | "fastest" | "step_free".
+ * profile is "shortest" | "fastest" | "assisted" | "step_free".
  *
  * Positioning (ADR-05). Tier 0 is the traveller saying where they are; Tier 1
  * fuses barometer and step detection; Tier 2 adds radio. The engine is built

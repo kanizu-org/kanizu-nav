@@ -540,3 +540,48 @@ fn accessibility_boost_requires_prefix_not_stray_substring() {
     // and must not light up every accessible POI in the station.
     assert!(find(&pkg, "chair").is_empty(), "'chair' must not trigger the wheelchair accessibility boost");
 }
+
+#[test]
+fn bilingual_station_search_synonyms_resolve_expected_categories() {
+    let pkg = demo();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "精算機",
+                "のりこし精算",
+                "乗り越し精算",
+                "ICチャージ",
+                "チャージ",
+                "定期券うりば",
+                "定期券",
+                "fare adjustment",
+                "ic top up",
+                "top up",
+                "recharge",
+                "paper ticket",
+                "commuter pass",
+                "补票机",
+                "充值",
+                "정산기",
+                "충전",
+            ],
+            "poi-ticket-office",
+        ),
+        (
+            &["乗り換え改札", "乗換改札", "連絡改札", "IC専用改札", "transfer gate", "interchange gate", "换乘闸机", "轉乘閘門", "환승 개찰구"],
+            "poi-gate",
+        ),
+        (
+            &["手荷物預かり", "手荷物", "クローク", "cloakroom", "baggage storage", "left luggage", "行李寄放", "수하물 보관", "물품 보관"],
+            "poi-locker",
+        ),
+        (&["観光案内所", "遺失物", "忘れ物", "lost and found", "concierge", "失物招领", "분실물"], "poi-info"),
+        (&["おむつ交換", "ベビーチェア", "baby changing", "changing table", "換尿布", "기저귀"], "poi-nursing"),
+    ];
+    for &(queries, expected_poi) in cases {
+        for &query in queries {
+            let hits = set(&pkg, query);
+            assert!(hits.contains(expected_poi), "query {query:?} must match {expected_poi}, got {hits:?}");
+        }
+    }
+}
