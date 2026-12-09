@@ -2125,8 +2125,9 @@ impl Renderer {
                     (plan.underlay_indices..plan.index_count, plan.underlay_segments.min(seg_count)..seg_count)
                 }
             };
-            // The underlay is painted whole, fills then outlines, before any other
-            // plan's fills, so no street line is ever drawn over the station.
+            // Three layers, each painted whole (fills then outlines) before the
+            // next: the underlay, the shell, then the storeys. No street line is
+            // drawn over the station, and no shell outline over a storey's fills.
             let draw_plan_role = |pass: &mut wgpu::RenderPass<'_>,
                                   fill_pipe: &wgpu::RenderPipeline,
                                   seg_pipe: &wgpu::RenderPipeline,
@@ -2134,9 +2135,14 @@ impl Renderer {
              -> (u32, u64) {
                 let (mut draws, mut triangles) = (0u32, 0u64);
                 pass.set_bind_group(2, &self.inks_bind, &[]);
-                for underlay in [true, false] {
+                let layer_of = |e: &PlanDrawSlot| match (e.underlay, e.floor) {
+                    (true, _) => 0u8,
+                    (false, None) => 1,
+                    (false, Some(_)) => 2,
+                };
+                for layer in 0..3u8 {
                     pass.set_pipeline(fill_pipe);
-                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay && role_filter.is_none_or(|r| e.role == r)) {
+                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| layer_of(e) == layer && role_filter.is_none_or(|r| e.role == r)) {
                         let Some(plan) = plan_of(entry) else { continue };
                         let (fills, _) = ranges(entry, plan);
                         if fills.is_empty() {
@@ -2150,7 +2156,7 @@ impl Renderer {
                         draws += 1;
                     }
                     pass.set_pipeline(seg_pipe);
-                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay && role_filter.is_none_or(|r| e.role == r)) {
+                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| layer_of(e) == layer && role_filter.is_none_or(|r| e.role == r)) {
                         let Some(plan) = plan_of(entry) else { continue };
                         let (_, segments) = ranges(entry, plan);
                         if segments.is_empty() {

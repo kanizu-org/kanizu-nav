@@ -145,6 +145,41 @@ impl Levels {
         Ok(level)
     }
 
+    /// Names each level the graph added (absent from `manifest.floors`)
+    /// after its IMDF `level` feature: `short_name`, else `name`. A level the
+    /// IMDF does not name keeps its id prefix.
+    pub(crate) fn name_undeclared(&mut self, level_geojson: &[u8]) -> Result<(), serde_json::Error> {
+        // Read as a `Value`, which the POI index already links, rather than
+        // through typed structs that cost the native and web builds their code.
+        let file: serde_json::Value = serde_json::from_slice(level_geojson)?;
+        for feature in file.get("features").and_then(|f| f.as_array()).into_iter().flatten() {
+            let Some(&index) = feature.get("id").and_then(|id| id.as_str()).and_then(|id| self.by_id.get(id)) else { continue };
+            let level = &mut self.levels[index as usize];
+            if level.in_manifest {
+                continue;
+            }
+            // A bare string, or a `{ja, en, zh-Hant, zh-Hans, ko}` map.
+            let named = |key: &str| {
+                let value = feature.get("properties")?.get(key)?;
+                let text = |lang: &str| value.get(lang).and_then(|t| t.as_str()).unwrap_or_default();
+                let label = match value.as_str() {
+                    Some(text) => CompactL10n::same(text),
+                    None => {
+                        let ja = Some(text("ja")).filter(|t| !t.is_empty()).unwrap_or(text("en"));
+                        CompactL10n::with_all(ja, text("en"), text("zh-Hant"), text("zh-Hans"), text("ko"), "")
+                    }
+                };
+                Some(label).filter(|label| !label.ja().is_empty())
+            };
+            let (short_name, name) = (named("short_name"), named("name"));
+            let Some(short) = short_name.as_ref().or(name.as_ref()) else { continue };
+            level.short_name = short.en().to_owned();
+            level.name = name.or(short_name).unwrap_or_default();
+            self.groups[level.group as usize].short_name = level.short_name.clone();
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.levels.len()
     }

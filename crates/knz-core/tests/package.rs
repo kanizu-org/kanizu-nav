@@ -207,6 +207,44 @@ fn dangling_edges_and_undeclared_levels_degrade_to_warnings() {
     assert!(pkg.floor_glb(mezzanine).is_err());
 }
 
+/// Two graph levels `manifest.floors` leaves out, and the IMDF levels that
+/// name one of them (and a declared level, under another name).
+fn graph_only_levels() -> Fixture {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph["nodes"][0]["level_id"] = json!("level-roof-0001");
+    fixture.graph["nodes"][1]["level_id"] = json!("level-unnamed-0002");
+    let level =
+        |id: &str, properties: serde_json::Value| json!({ "type": "Feature", "id": id, "feature_type": "level", "geometry": null, "properties": properties });
+    let levels = json!({ "type": "FeatureCollection", "features": [
+        level("level-roof-0001", json!({ "ordinal": 9, "short_name": { "en": "RF", "ja": "RF" }, "name": { "en": "Roof", "ja": "屋上" } })),
+        level("level-unnamed-0002", json!({ "ordinal": 10, "short_name": null, "name": { "en": "" } })),
+        level("level-1f", json!({ "ordinal": 0, "short_name": { "en": "G" } })),
+    ] });
+    fixture.texts.push(("imdf/level.geojson".to_owned(), serde_json::to_vec(&levels).unwrap()));
+    fixture
+}
+
+#[test]
+fn graph_only_levels_take_their_imdf_names() {
+    let pkg = open(&graph_only_levels());
+    let levels = pkg.levels();
+    let roof = levels.get(levels.index_of("level-roof-0001").expect("interned"));
+    assert!(!roof.in_manifest);
+    assert_eq!((roof.short_name.as_str(), roof.name.ja(), roof.name.en()), ("RF", "屋上", "Roof"));
+    assert_eq!(levels.group_of(levels.index_of("level-roof-0001").unwrap()).short_name, "RF");
+    // Without an IMDF name the id prefix stays; a declared level keeps the manifest's name.
+    assert_eq!(levels.get(levels.index_of("level-unnamed-0002").unwrap()).short_name, "level-un");
+    assert_eq!(levels.get(levels.index_of("level-1f").unwrap()).short_name, "1F");
+    assert!(!pkg.warnings().iter().any(|w| w.contains("level.geojson")));
+
+    // An unreadable level file costs the names, never the package.
+    let mut broken = graph_only_levels();
+    broken.texts.last_mut().unwrap().1 = b"{\"features\": [".to_vec();
+    let pkg = open(&broken);
+    assert_eq!(pkg.levels().get(pkg.levels().index_of("level-roof-0001").unwrap()).short_name, "level-ro");
+    assert!(pkg.warnings().iter().any(|w| w.contains("imdf/level.geojson")));
+}
+
 /// Rewrites an archive member by member, without touching the manifest.
 /// Connectors nobody named keep working, and the package says so in a form
 /// a host can act on: a server overlay has no id to report their outages by.

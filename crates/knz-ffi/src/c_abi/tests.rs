@@ -522,6 +522,27 @@ fn info_reports_connectors_a_server_overlay_cannot_target() {
     assert!(info["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("server overlay cannot target")));
 }
 
+/// A level the graph reaches but `manifest.floors` leaves out has no storey:
+/// it stays off `floors` (the floor rail), and its IMDF name labels it.
+#[test]
+fn info_keeps_graph_only_levels_off_the_floors() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph["nodes"][0]["level_id"] = json!("level-roof-0001");
+    let roof = json!({ "type": "Feature", "id": "level-roof-0001", "feature_type": "level", "geometry": null, "properties": { "ordinal": 9, "short_name": { "en": "RF", "ja": "RF" } } });
+    fixture.texts.push(("imdf/level.geojson".to_owned(), serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": [roof] })).unwrap()));
+    let info = Package::from_vec(fixture.build(), Verify::Full).unwrap().info();
+    let floors = info["floors"].as_array().unwrap();
+    assert_eq!(floors.len(), 3, "one entry per floor mesh");
+    assert!(floors.iter().all(|f| f["glb"]["path"].is_string() && f["canonical_level_id"] != "level-roof-0001"));
+    let levels = info["levels"].as_array().unwrap();
+    let roof = levels.iter().find(|l| l["level_id"] == "level-roof-0001").unwrap();
+    assert_eq!((&roof["short_name"], &roof["floor"], &roof["in_manifest"]), (&json!("RF"), &Value::Null, &json!(false)));
+    for level in levels.iter().filter(|l| l["in_manifest"] == true) {
+        let floor = &floors[level["floor"].as_u64().unwrap() as usize];
+        assert!(floor["level_ids"].as_array().unwrap().contains(&level["level_id"]), "a level's floor index points at its storey");
+    }
+}
+
 /// v1.2 manifest entries reach the host through `info`.
 #[test]
 fn info_reports_v1_2_manifest_entries() {
