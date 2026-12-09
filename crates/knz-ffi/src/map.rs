@@ -2066,8 +2066,7 @@ impl Map {
         self.tether_shown = tether.is_some();
         self.scene.set_off_route_tether(tether);
         self.scene.set_pip_traveller_enu(estimate.as_ref().map(|e| nav::dot_enu(e, nav.as_ref())));
-        let guiding = nav.is_some_and(|n| !matches!(n.stage, knz_nav::types::nav_stage::ARRIVED | knz_nav::types::nav_stage::ENDED));
-        self.scene.set_trip_active(guiding);
+        self.scene.set_trip_active(nav.is_some());
         let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
         self.scene.set_route_cue(cue);
         let key = nav::pins_key(nav.as_ref());

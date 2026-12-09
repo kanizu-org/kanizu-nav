@@ -933,11 +933,7 @@ impl Scene {
         self.landing_route_total_m = 0.0;
         if let Some(guided) = guided {
             let total_m = guided.summary.distance_m as f32;
-            self.landing_route_total_m = if total_m.is_finite() && total_m > 0.0 {
-                total_m
-            } else {
-                self.route.as_ref().map_or(0.0, |r| r.length_m)
-            };
+            self.landing_route_total_m = if total_m.is_finite() && total_m > 0.0 { total_m } else { self.route.as_ref().map_or(0.0, |r| r.length_m) };
             let assets = &*self.assets;
             for tr in &guided.transitions {
                 if ConnectorViewKind::from_core(tr.kind).is_none() {
@@ -945,12 +941,8 @@ impl Scene {
                 }
                 let p_start = (tr.point_range.0 as usize).min(guided.points.len().saturating_sub(1));
                 let p_end = (tr.point_range.1 as usize).min(guided.points.len().saturating_sub(1));
-                let from_floor = assets
-                    .floor_of_level(tr.from_level)
-                    .or_else(|| guided.points.get(p_start).and_then(|p| assets.floor_at(p.xyz[2])));
-                let to_floor = assets
-                    .floor_of_level(tr.to_level)
-                    .or_else(|| guided.points.get(p_end).and_then(|p| assets.floor_at(p.xyz[2])));
+                let from_floor = assets.floor_of_level(tr.from_level).or_else(|| guided.points.get(p_start).and_then(|p| assets.floor_at(p.xyz[2])));
+                let to_floor = assets.floor_of_level(tr.to_level).or_else(|| guided.points.get(p_end).and_then(|p| assets.floor_at(p.xyz[2])));
                 let (Some(from_floor), Some(to_floor)) = (from_floor, to_floor) else { continue };
                 if from_floor == to_floor {
                     continue;
@@ -1029,6 +1021,9 @@ impl Scene {
         if target > 0.0 {
             let total_m = self.landing_route_total_m.max(self.route.as_ref().map_or(0.0, |r| r.length_m)).max(tr.exit_m);
             let to_y = self.assets.floors[tr.to_floor].y;
+            if self.landing_ghost.to_floor != Some(tr.to_floor) {
+                self.landing_ghost.strength = 0.0;
+            }
             self.landing_ghost.to_floor = Some(tr.to_floor);
             self.landing_ghost.landing_xz = tr.landing_xz;
             self.landing_ghost.going_down = to_y < active_y;
@@ -1905,11 +1900,8 @@ impl Scene {
         if plan_only_view {
             if let (Some(to_floor), Some(plan)) = (landing_to_floor, out.plan.as_mut()) {
                 if assets.plans.floor(to_floor).is_some() && !plan.floors.iter().any(|d| d.floor == to_floor) {
-                    plan.landing_ghost = Some(PlanLandingGhost {
-                        floor: to_floor,
-                        opacity: (if lg.going_down { 0.32 } else { 0.30 }) * lg.strength,
-                        going_down: lg.going_down,
-                    });
+                    plan.landing_ghost =
+                        Some(PlanLandingGhost { floor: to_floor, opacity: (if lg.going_down { 0.32 } else { 0.30 }) * lg.strength, going_down: lg.going_down });
                 }
             }
         }
@@ -3564,8 +3556,7 @@ mod tests {
         assert!(scene.is_floor_shown(1), "Wing B GF below in stack");
     }
 
-    #[test]
-    fn landing_ghost_proximity_ramp_up_down_crossfade_and_idle_disable() {
+    fn landing_ghost_test_scene() -> Scene {
         let bounds = Aabb { min: vec3(-60.0, -6.0, -30.0), max: vec3(60.0, 10.0, 30.0) };
         let make_floor = |idx: u16, short: &str, ordinal: i32, y: f32| FloorAsset {
             group: idx,
@@ -3588,6 +3579,12 @@ mod tests {
         let mut scene = Scene::new(assets, 1280, 800);
         scene.set_mode(ViewMode::Oblique3d);
         scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        scene
+    }
+
+    #[test]
+    fn landing_ghost_proximity_ramp_up_down_crossfade_and_idle_disable() {
+        let mut scene = landing_ghost_test_scene();
         scene.set_active_floor(1); // 1F
         scene.settle();
 
@@ -3673,5 +3670,42 @@ mod tests {
         scene.tick(0.016);
         assert_eq!(scene.landing_ghost_state().strength, 0.0);
         assert!(scene.landing_ghost_state().to_floor.is_none());
+    }
+
+    #[test]
+    fn landing_ghost_back_to_back_legs_ramp_the_next_landing_in_from_zero() {
+        let mut scene = landing_ghost_test_scene();
+        scene.set_active_floor(0); // B1F
+        let route = RoutePath {
+            points: vec![
+                crate::route::RoutePoint { enu: [-30.0, -5.0, 0.0], dist_m: 0.0, hop_floor_y: [-5.0, -5.0] },
+                crate::route::RoutePoint { enu: [10.0, -5.0, 0.0], dist_m: 40.0, hop_floor_y: [-5.0, 0.0] },
+                crate::route::RoutePoint { enu: [10.0, 0.0, 5.0], dist_m: 52.0, hop_floor_y: [0.0, 5.0] },
+                crate::route::RoutePoint { enu: [10.0, 5.0, 10.0], dist_m: 64.0, hop_floor_y: [5.0, 5.0] },
+                crate::route::RoutePoint { enu: [-20.0, 5.0, 10.0], dist_m: 100.0, hop_floor_y: [5.0, 5.0] },
+            ],
+            length_m: 100.0,
+            legs: Vec::new(),
+        };
+        scene.set_route(Some(route));
+        let transitions = [
+            LandingTransition { from_floor: 0, to_floor: 1, landing_xz: [10.0, -5.0], entry_m: 40.0, exit_m: 52.0, going_down: false },
+            LandingTransition { from_floor: 1, to_floor: 2, landing_xz: [10.0, -10.0], entry_m: 52.0, exit_m: 64.0, going_down: false },
+        ];
+        scene.set_landing_transitions(&transitions, 100.0);
+        scene.set_trip_active(true);
+        scene.set_route_progress(48.0);
+        scene.settle();
+        assert_eq!(scene.landing_ghost_state().to_floor, Some(1));
+        assert!((scene.landing_ghost_state().strength - 1.0).abs() < 1e-4);
+
+        // Arriving on 1F re-anchors the ghost on 2F: it must start from zero, not pop in at full strength.
+        scene.set_active_floor(1);
+        scene.set_route_progress(53.0);
+        assert_eq!(scene.landing_ghost_state().to_floor, Some(2));
+        assert_eq!(scene.landing_ghost_state().strength, 0.0);
+        assert!(scene.tick(0.05));
+        let rising = scene.landing_ghost_state().strength;
+        assert!(rising > 0.0 && rising < 1.0, "expected a ramp in, got {rising}");
     }
 }
