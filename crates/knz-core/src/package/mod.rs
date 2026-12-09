@@ -414,10 +414,15 @@ impl LoadedPackage {
             let dir = manifest.entries.imdf_manifest.as_deref().and_then(|m| m.rsplit_once('/')).map_or("imdf", |(dir, _)| dir);
             let path = format!("{dir}/level.geojson");
             if archive.get(&path).is_some() {
-                let named = archive
-                    .read(data, &path, options.max_json_bytes)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| levels.name_undeclared(&bytes).map_err(|e| e.to_string()));
+                // Index verification only hashes members the loader parses.
+                // A direct archive read would accept a tampered level file
+                // when a package is reopened, and still use it to name floors.
+                // A checksum miss is integrity, so it fails the open. A file
+                // that will not parse only costs the names.
+                let named = match verifier.read_json(&path, checksums) {
+                    Err(error @ PackageError::ChecksumMismatch { .. }) => return Err(error),
+                    other => other.map_err(|e| e.to_string()).and_then(|bytes| levels.name_undeclared(&bytes).map_err(|e| e.to_string())),
+                };
                 if let Err(error) = named {
                     warnings.push(format!("{path}: graph-only levels keep their ids ({error})"));
                 }

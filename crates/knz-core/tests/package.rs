@@ -245,6 +245,21 @@ fn graph_only_levels_take_their_imdf_names() {
     assert!(pkg.warnings().iter().any(|w| w.contains("imdf/level.geojson")));
 }
 
+/// Index verification hashes only what the loader parses. The level file is
+/// parsed, so a byte flipped after the checksum was written must fail the open.
+#[test]
+fn a_tampered_level_file_fails_index_verification() {
+    let bytes = graph_only_levels().build_with(|name, bytes| {
+        if name == "imdf/level.geojson" {
+            bytes[0] ^= 0xff;
+        }
+    });
+    match LoadedPackage::from_bytes(bytes.into(), &OpenOptions { verify: Verify::Index, ..OpenOptions::default() }) {
+        Err(PackageError::ChecksumMismatch { name, .. }) => assert_eq!(name, "imdf/level.geojson"),
+        other => panic!("expected ChecksumMismatch, got {:?}", other.map(|_| ())),
+    }
+}
+
 /// Rewrites an archive member by member, without touching the manifest.
 /// Connectors nobody named keep working, and the package says so in a form
 /// a host can act on: a server overlay has no id to report their outages by.
