@@ -203,6 +203,7 @@ fn the_dark_background_uses_the_shared_kanizu_tokens() {
         (Ink::ContextGreen, 0x1b4a45),
         (Ink::ContextWater, 0x163352),
         (Ink::ContextSubwayHatch, 0x264552),
+        (Ink::ContextRailCorridor, 0x29303e),
         (Ink::ContextHatchLine, 0x4fb3bd),
         (Ink::ContextNeighborBuilding, 0x2d384c),
         (Ink::ContextBuildingLine, 0x4e5e7a),

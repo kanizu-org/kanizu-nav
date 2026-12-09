@@ -244,6 +244,9 @@ pub struct ContextPalette {
     pub pedestrian_deck: Srgb,
     pub crosswalk: Srgb,
     pub subway_hatch: Srgb,
+    /// Railway ballast. A step darker than the paving, with no hairline, so a
+    /// yard reads as track beds instead of a hole cut through the blocks.
+    pub rail_corridor: Srgb,
     pub neighbor_building: Srgb,
     /// A deck's parapet.
     pub deck_line: Srgb,
@@ -267,6 +270,7 @@ impl ContextPalette {
         pedestrian_deck: Srgb(0xe8e4dc),
         crosswalk: Srgb(0xd5d2ca),
         subway_hatch: Srgb(0xd8eaec),
+        rail_corridor: Srgb(0xb8b3a9),
         neighbor_building: Srgb(0xe5e1da),
         deck_line: Srgb(0xccc6bc),
         hatch_line: Srgb(0x4a9ba4),
@@ -288,6 +292,7 @@ impl ContextPalette {
         pedestrian_deck: Srgb(0x3a475e),
         crosswalk: Srgb(0x62708a),
         subway_hatch: Srgb(0x264552),
+        rail_corridor: Srgb(0x29303e),
         neighbor_building: Srgb(0x2d384c),
         deck_line: Srgb(0x5a6b88),
         hatch_line: Srgb(0x4fb3bd),

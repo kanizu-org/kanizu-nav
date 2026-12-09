@@ -173,6 +173,7 @@ pub enum Ink {
     ContextPedestrianDeck,
     ContextCrosswalk,
     ContextSubwayHatch,
+    ContextRailCorridor,
     ContextNeighborBuilding,
     ContextDeckLine,
     ContextHatchLine,
@@ -187,7 +188,7 @@ pub const INK_SLOTS: usize = 40;
 pub const CONTEXT_RECEDED_CLARITY: f32 = 0.45;
 
 impl Ink {
-    pub const ALL: [Ink; 34] = [
+    pub const ALL: [Ink; 35] = [
         Ink::Free,
         Ink::Paid,
         Ink::ExpressPaid,
@@ -218,6 +219,7 @@ impl Ink {
         Ink::ContextPedestrianDeck,
         Ink::ContextCrosswalk,
         Ink::ContextSubwayHatch,
+        Ink::ContextRailCorridor,
         Ink::ContextNeighborBuilding,
         Ink::ContextDeckLine,
         Ink::ContextHatchLine,
@@ -274,6 +276,7 @@ impl Ink {
             Ink::ContextPedestrianDeck => p.context.pedestrian_deck,
             Ink::ContextCrosswalk => p.context.crosswalk,
             Ink::ContextSubwayHatch => p.context.subway_hatch,
+            Ink::ContextRailCorridor => p.context.rail_corridor,
             Ink::ContextNeighborBuilding => p.context.neighbor_building,
             Ink::ContextDeckLine => p.context.deck_line,
             Ink::ContextHatchLine => p.context.hatch_line,
@@ -297,11 +300,12 @@ pub enum OutdoorSurfaceKind {
     Crosswalk,
     PedestrianDeck,
     SubwayHatch,
+    RailCorridor,
     NeighborBuilding,
 }
 
 impl OutdoorSurfaceKind {
-    pub const ALL: [OutdoorSurfaceKind; 13] = [
+    pub const ALL: [OutdoorSurfaceKind; 14] = [
         Self::OpenParcel,
         Self::Green,
         Self::Water,
@@ -314,6 +318,7 @@ impl OutdoorSurfaceKind {
         Self::Crosswalk,
         Self::PedestrianDeck,
         Self::SubwayHatch,
+        Self::RailCorridor,
         Self::NeighborBuilding,
     ];
 
@@ -332,6 +337,7 @@ impl OutdoorSurfaceKind {
             "crosswalk" => Self::Crosswalk,
             "pedestrian_deck" => Self::PedestrianDeck,
             "subway_hatch" => Self::SubwayHatch,
+            "rail_corridor" => Self::RailCorridor,
             "neighbor_building" => Self::NeighborBuilding,
             _ => return None,
         })
@@ -343,7 +349,7 @@ impl OutdoorSurfaceKind {
         match self {
             Self::OpenParcel => 0,
             Self::Green => 1,
-            Self::Water => 2,
+            Self::Water | Self::RailCorridor => 2,
             Self::Carriageway | Self::Intersection | Self::SharedRoad => 3,
             Self::Island | Self::Sidewalk | Self::Plaza | Self::PedestrianDeck => 4,
             Self::Crosswalk | Self::SubwayHatch => 5,
@@ -365,6 +371,7 @@ impl OutdoorSurfaceKind {
             Self::Crosswalk => Ink::ContextCrosswalk,
             Self::PedestrianDeck => Ink::ContextPedestrianDeck,
             Self::SubwayHatch => Ink::ContextSubwayHatch,
+            Self::RailCorridor => Ink::ContextRailCorridor,
             Self::NeighborBuilding => Ink::ContextNeighborBuilding,
         }
     }
