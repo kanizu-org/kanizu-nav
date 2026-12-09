@@ -60,6 +60,18 @@ pub const DEFAULT_BUILDING_CHUNK_SIZE_M: f64 = 150.0;
 /// as architectural corners (`> 35°` turn); smoother curved towers stay un-bevelled.
 const SHARP_CORNER_COS: f64 = 0.819_152_044_288_991_8;
 
+/// Share of a `neighbor_building` footprint inside [`StationOutline`] at or above
+/// which the footprint is treated as a stray piece of the station itself and not
+/// extruded. Leftover slivers of an unmarked host tower sit 83–100% inside the
+/// above-ground floors; a real neighbour that abuts or straddles the station edge
+/// stays far below, since most of its footprint is outdoors.
+pub const STATION_INTERIOR_SKIP_FRACTION: f64 = 0.8;
+
+/// Each footprint triangle is split into `n²` equal-area sub-triangles whose
+/// centroids are tested against the outline; `n²` tracks the triangle's area
+/// in square metres within this range (16 to 256 samples per triangle).
+const INTERIOR_SAMPLE_GRID: std::ops::RangeInclusive<usize> = 4..=16;
+
 /// `feature[1]` role tag for grounded `neighbor_building` and lateral `host_wing` geometry.
 pub const BLDG_FLAG_NEIGHBOR: u16 = 0;
 /// `feature[1]` role tag for elevated `host_building` upper tower crown roofs and walls.
@@ -86,6 +98,189 @@ pub struct ExtrudedBuildings {
     pub hosts: Vec<MeshChunk>,
     /// Per-chunk cutaway metadata parallel to [`hosts`](Self::hosts).
     pub host_meta: Vec<HostBuildingMeta>,
+    /// `neighbor_building` polygons not extruded because they lie inside the
+    /// station's above-ground floors (see [`STATION_INTERIOR_SKIP_FRACTION`]).
+    pub skipped_inside_station: usize,
+}
+
+/// Union of the station's above-ground (`ordinal >= 0`) IMDF level outlines in
+/// world `(x, z)`. Underground levels are left out: real buildings stand on top
+/// of underground concourses.
+#[derive(Debug, Default)]
+pub struct StationOutline {
+    points: Vec<[f64; 2]>,
+    /// Start of each ring in `points`.
+    rings: Vec<usize>,
+    /// Each polygon's ring range and its `[min_x, min_z, max_x, max_z]` bounds.
+    polygons: Vec<(std::ops::Range<usize>, [f64; 4])>,
+    bounds: [f64; 4],
+}
+
+impl StationOutline {
+    /// Reads the above-ground level outlines from raw `level.geojson` bytes.
+    /// Malformed JSON yields an empty outline, which skips nothing.
+    pub fn from_levels_geojson(json: &[u8], projector: EnuProjector, datum_elev_m: f64) -> Self {
+        let mut outline = Self::default();
+        let mut shape = Shape::default();
+        let mut scanner = FeatureStreamScanner::new();
+        let fed = scanner.feed(json, |feature| outline.add_level(&feature, &mut shape, projector, datum_elev_m));
+        if fed.is_err() || scanner.finish().is_err() {
+            return Self::default();
+        }
+        outline
+    }
+
+    /// Streams `<imdf>/level.geojson` from `pkg`; empty when absent or malformed.
+    pub fn from_package(pkg: &LoadedPackage) -> Self {
+        let manifest = pkg.manifest();
+        let dir = manifest.entries.imdf_manifest.as_deref().and_then(|m| m.rsplit_once('/')).map_or("imdf", |(dir, _)| dir);
+        let path = format!("{dir}/level.geojson");
+        if pkg.archive().get(&path).is_none() {
+            return Self::default();
+        }
+        let (projector, datum) = (*pkg.projector(), manifest.anchor.elev_m);
+        let mut outline = Self::default();
+        let mut shape = Shape::default();
+        let mut scanner = FeatureStreamScanner::new();
+        let read = pkg.stream_text_entry(&path, |chunk| scanner.feed(chunk, |feature| outline.add_level(&feature, &mut shape, projector, datum)));
+        if read.is_err() || scanner.finish().is_err() {
+            return Self::default();
+        }
+        outline
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.polygons.is_empty()
+    }
+
+    fn add_level(&mut self, feature: &FeatureRef<'_>, shape: &mut Shape, projector: EnuProjector, datum: f64) -> Result<(), SceneError> {
+        let (Some(ordinal), Some(geometry)) = (feature.ordinal, feature.geometry) else { return Ok(()) };
+        if ordinal < 0.0 {
+            return Ok(());
+        }
+        parse_geometry(geometry, shape)?;
+        if shape.kind != ShapeKind::Polygons {
+            return Ok(());
+        }
+        for polygon in 0..shape.polygons.len() {
+            let first_ring = self.rings.len();
+            let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for part in shape.polygon(polygon) {
+                let points = shape.part(part);
+                if points.len() < 3 {
+                    continue;
+                }
+                self.rings.push(self.points.len());
+                for &[lon, lat] in points {
+                    let [east, north, _] = projector.to_enu(lon, lat, datum);
+                    let p = [east, -north];
+                    bb = [bb[0].min(p[0]), bb[1].min(p[1]), bb[2].max(p[0]), bb[3].max(p[1])];
+                    self.points.push(p);
+                }
+            }
+            if self.rings.len() == first_ring {
+                continue;
+            }
+            self.bounds = if self.polygons.is_empty() {
+                bb
+            } else {
+                let b = self.bounds;
+                [b[0].min(bb[0]), b[1].min(bb[1]), b[2].max(bb[2]), b[3].max(bb[3])]
+            };
+            self.polygons.push((first_ring..self.rings.len(), bb));
+        }
+        Ok(())
+    }
+
+    /// The outline edges that can decide containment of a point in `fb`
+    /// (`[min_x, min_z, max_x, max_z]`), grouped per polygon: a `+x` ray from
+    /// inside `fb` only crosses edges spanning its `z` and not wholly left of it.
+    fn edges_near(&self, fb: [f64; 4], edges: &mut Vec<[[f64; 2]; 2]>, groups: &mut Vec<usize>) {
+        edges.clear();
+        groups.clear();
+        let b = self.bounds;
+        if b[2] < fb[0] || b[3] < fb[1] || b[0] > fb[2] || b[1] > fb[3] {
+            return;
+        }
+        for (rings, bb) in &self.polygons {
+            if bb[2] < fb[0] || bb[3] < fb[1] || bb[0] > fb[2] || bb[1] > fb[3] {
+                continue;
+            }
+            groups.push(edges.len());
+            for r in rings.clone() {
+                let end = self.rings.get(r + 1).copied().unwrap_or(self.points.len());
+                let ring = &self.points[self.rings[r]..end];
+                let mut j = ring.len() - 1;
+                for i in 0..ring.len() {
+                    let (a, b) = (ring[j], ring[i]);
+                    j = i;
+                    if a[1].max(b[1]) < fb[1] || a[1].min(b[1]) > fb[3] || a[0].max(b[0]) < fb[0] {
+                        continue;
+                    }
+                    edges.push([a, b]);
+                }
+            }
+        }
+    }
+
+    /// Area-weighted share of the triangulated footprint inside the outline.
+    /// Stops early, returning a value below `target`, once the share can no
+    /// longer reach `target`.
+    fn inside_fraction(&self, ring: &[[f64; 2]], triangles: &[u32], target: f64) -> f64 {
+        let mut fb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &[x, z] in ring {
+            fb = [fb[0].min(x), fb[1].min(z), fb[2].max(x), fb[3].max(z)];
+        }
+        let (mut edges, mut groups) = (Vec::new(), Vec::new());
+        self.edges_near(fb, &mut edges, &mut groups);
+        if groups.is_empty() {
+            return 0.0;
+        }
+        // Even-odd per polygon (outer ring and holes); inside any one counts.
+        let contains = |[x, z]: [f64; 2]| {
+            (0..groups.len()).any(|g| {
+                let group = &edges[groups[g]..groups.get(g + 1).copied().unwrap_or(edges.len())];
+                group.iter().filter(|[[xa, za], [xb, zb]]| (*za > z) != (*zb > z) && x < (xb - xa) * (z - za) / (zb - za) + xa).count() % 2 == 1
+            })
+        };
+        let area_of = |t: &[u32]| {
+            let [a, b, c] = [0, 1, 2].map(|k| ring[t[k] as usize]);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+        };
+        let total: f64 = triangles.chunks_exact(3).map(area_of).sum();
+        if total <= 0.0 {
+            return 0.0;
+        }
+        let mut outside = 0.0;
+        for t in triangles.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| ring[t[k] as usize]);
+            let area = area_of(t);
+            // `area` is twice the triangle's area: about one sample per square metre.
+            let grid = ((area / 2.0).sqrt().ceil() as usize).clamp(*INTERIOR_SAMPLE_GRID.start(), *INTERIOR_SAMPLE_GRID.end());
+            let n = grid as f64;
+            let at = |u: f64, v: f64| [a[0] + (b[0] - a[0]) * u / n + (c[0] - a[0]) * v / n, a[1] + (b[1] - a[1]) * u / n + (c[1] - a[1]) * v / n];
+            let mut hits = 0usize;
+            for i in 0..grid {
+                for j in 0..grid - i {
+                    let (i, j) = (i as f64, j as f64);
+                    hits += usize::from(contains(at(i + 1.0 / 3.0, j + 1.0 / 3.0)));
+                    if i + j + 2.0 <= n {
+                        hits += usize::from(contains(at(i + 2.0 / 3.0, j + 2.0 / 3.0)));
+                    }
+                }
+            }
+            outside += area * (1.0 - hits as f64 / (n * n));
+            if 1.0 - outside / total < target {
+                break;
+            }
+        }
+        1.0 - outside / total
+    }
+
+    /// Whether the footprint should be left out as part of the station.
+    fn swallows(&self, ring: &[[f64; 2]], triangles: &[u32]) -> bool {
+        !self.is_empty() && self.inside_fraction(ring, triangles, STATION_INTERIOR_SKIP_FRACTION) >= STATION_INTERIOR_SKIP_FRACTION
+    }
 }
 
 /// Decodes a building vertex's `position[3]` snorm16 lane back into extrusion
@@ -303,6 +498,8 @@ struct BuildingAccumulator {
     projector: EnuProjector,
     datum_elev_m: f64,
     cell_size_m: f64,
+    outline: StationOutline,
+    skipped_inside_station: usize,
     buckets: Vec<(BucketKey, f32, BuildingBucket)>,
     shape: Shape,
     ring: Vec<[f64; 2]>,
@@ -312,12 +509,14 @@ struct BuildingAccumulator {
 }
 
 impl BuildingAccumulator {
-    fn new(projector: EnuProjector, datum_elev_m: f64, cell_size_m: f64) -> Self {
+    fn new(projector: EnuProjector, datum_elev_m: f64, cell_size_m: f64, outline: StationOutline) -> Self {
         let cell_size_m = if cell_size_m.is_finite() && cell_size_m >= 20.0 { cell_size_m } else { DEFAULT_BUILDING_CHUNK_SIZE_M };
         Self {
             projector,
             datum_elev_m,
             cell_size_m,
+            outline,
+            skipped_inside_station: 0,
             buckets: Vec::new(),
             shape: Shape::default(),
             ring: Vec::new(),
@@ -381,6 +580,10 @@ impl BuildingAccumulator {
             self.triangles.clear();
             triangulate(&self.ring, &self.starts, &mut self.triangles);
             if self.triangles.is_empty() {
+                continue;
+            }
+            if !is_host && self.outline.swallows(&self.ring, &self.triangles) {
+                self.skipped_inside_station += 1;
                 continue;
             }
 
@@ -516,7 +719,7 @@ impl BuildingAccumulator {
     }
 
     fn finish(self) -> ExtrudedBuildings {
-        let mut out = ExtrudedBuildings::default();
+        let mut out = ExtrudedBuildings { skipped_inside_station: self.skipped_inside_station, ..ExtrudedBuildings::default() };
         for (key, cut_base_z_m, bucket) in self.buckets {
             if key.is_host {
                 let meta = HostBuildingMeta { host_floor_max_ordinal: key.max_ordinal, cut_base_z_m };
@@ -539,7 +742,19 @@ fn feed_chunk(scanner: &mut FeatureStreamScanner, acc: &mut BuildingAccumulator,
 /// Extrudes all eligible `neighbor_building` and `host_building` features from
 /// raw GeoJSON bytes into Slot A (`neighbors`) and Slot B (`hosts`) `IDX16` chunks.
 pub fn extrude_all_buildings_geojson(json: &[u8], projector: EnuProjector, datum_elev_m: f64, chunk_size_m: f64) -> ExtrudedBuildings {
-    let mut acc = BuildingAccumulator::new(projector, datum_elev_m, chunk_size_m);
+    extrude_station_buildings_geojson(json, StationOutline::default(), projector, datum_elev_m, chunk_size_m)
+}
+
+/// [`extrude_all_buildings_geojson`], leaving out `neighbor_building` polygons
+/// that lie inside `outline` (host buildings are always kept).
+pub fn extrude_station_buildings_geojson(
+    json: &[u8],
+    outline: StationOutline,
+    projector: EnuProjector,
+    datum_elev_m: f64,
+    chunk_size_m: f64,
+) -> ExtrudedBuildings {
+    let mut acc = BuildingAccumulator::new(projector, datum_elev_m, chunk_size_m, outline);
     let mut scanner = FeatureStreamScanner::new();
     if feed_chunk(&mut scanner, &mut acc, json).is_err() || scanner.finish().is_err() {
         return ExtrudedBuildings::default();
@@ -556,6 +771,8 @@ pub fn extrude_buildings_geojson(json: &[u8], projector: EnuProjector, datum_ele
 /// Streams `context/plan.geojson` from `pkg` (64 KiB chunks, zero full-DOM
 /// allocation) and extrudes every eligible `neighbor_building` and
 /// `host_building` (`height_m > 0.5`) into Slot A & Slot B `IDX16` chunks.
+/// Neighbour footprints inside the station's above-ground floors are left out
+/// ([`StationOutline`]).
 ///
 /// Older bundles without `context/plan.geojson` or without `height_m` yield
 /// empty batches with zero errors; malformed JSON degrades cleanly to empty.
@@ -566,7 +783,7 @@ pub fn build_station_buildings(pkg: &LoadedPackage) -> ExtrudedBuildings {
     let manifest = pkg.manifest();
     let chunk_size_m =
         manifest.context_ground.as_ref().map(|g| g.chunk_size_m).filter(|&s| s.is_finite() && s >= 20.0).unwrap_or(DEFAULT_BUILDING_CHUNK_SIZE_M);
-    let mut acc = BuildingAccumulator::new(*pkg.projector(), manifest.anchor.elev_m, chunk_size_m);
+    let mut acc = BuildingAccumulator::new(*pkg.projector(), manifest.anchor.elev_m, chunk_size_m, StationOutline::from_package(pkg));
     let mut scanner = FeatureStreamScanner::new();
     let read = pkg.stream_text_entry(path, |chunk| feed_chunk(&mut scanner, &mut acc, chunk));
     if read.is_err() || scanner.finish().is_err() {
@@ -818,6 +1035,103 @@ mod tests {
         let ords: Vec<_> = out.host_meta.iter().map(|m| (m.host_floor_max_ordinal, m.cut_base_z_m)).collect();
         assert!(ords.contains(&(Some(4), 18.5)));
         assert!(ords.contains(&(Some(2), 12.0)));
+    }
+
+    /// Station levels: an above-ground 100x60 m concourse at `(0..100, 0..60)` and
+    /// an underground level reaching further east to `e = 300`.
+    fn station_outline(proj: &EnuProjector) -> StationOutline {
+        let level = |ordinal: i32, ring: Vec<[f64; 2]>| json!({ "type": "Feature", "properties": { "ordinal": ordinal }, "geometry": { "type": "Polygon", "coordinates": [ring] } });
+        let json = serde_json::to_vec(&json!({
+            "type": "FeatureCollection",
+            "features": [level(0, rect_ring(proj, 0.0, 0.0, 100.0, 60.0)), level(2, rect_ring(proj, 0.0, 0.0, 100.0, 60.0)), level(-1, rect_ring(proj, 0.0, 0.0, 300.0, 60.0))]
+        }))
+        .unwrap();
+        let outline = StationOutline::from_levels_geojson(&json, *proj, 0.0);
+        assert!(!outline.is_empty());
+        outline
+    }
+
+    fn building(kind: &str, height_m: f64, ring: Vec<[f64; 2]>) -> serde_json::Value {
+        json!({ "type": "Feature", "properties": { "surface_kind": kind, "base_z_m": 1.0, "height_m": height_m }, "geometry": { "type": "Polygon", "coordinates": [ring] } })
+    }
+
+    /// A thin 134 m sliver standing inside the concourse, as leftover tower pieces do.
+    fn sliver(proj: &EnuProjector) -> serde_json::Value {
+        building("neighbor_building", 134.0, rect_ring(proj, 40.0, 20.0, 42.0, 45.0))
+    }
+
+    fn extrude_in_station(proj: &EnuProjector, features: Vec<serde_json::Value>) -> ExtrudedBuildings {
+        let json = serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).unwrap();
+        extrude_station_buildings_geojson(&json, station_outline(proj), *proj, 0.0, 150.0)
+    }
+
+    /// World `x` extent of every extruded neighbour vertex.
+    fn neighbor_x_range(out: &ExtrudedBuildings) -> (f32, f32) {
+        let xs = out.neighbors.iter().flat_map(|c| c.vertices.iter().map(|v| c.model.transform_point(snorm_position(v.position)).x));
+        xs.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+    }
+
+    #[test]
+    fn skips_neighbor_building_inside_the_station_floors() {
+        let proj = projector();
+        let out = extrude_in_station(&proj, vec![sliver(&proj)]);
+        assert!(out.neighbors.is_empty(), "a sliver inside the concourse must not extrude");
+        assert_eq!(out.skipped_inside_station, 1);
+    }
+
+    #[test]
+    fn keeps_neighbor_building_outside_the_station() {
+        let proj = projector();
+        let out = extrude_in_station(&proj, vec![sliver(&proj), building("neighbor_building", 30.0, rect_ring(&proj, 120.0, 10.0, 140.0, 30.0))]);
+        assert_eq!(out.skipped_inside_station, 1);
+        let (lo, hi) = neighbor_x_range(&out);
+        assert!((lo - 120.0).abs() < 0.5 && (hi - 140.0).abs() < 0.5, "only the outside building remains: x {lo}..{hi}");
+    }
+
+    #[test]
+    fn keeps_neighbor_building_straddling_the_station_edge() {
+        let proj = projector();
+        // 20 m wide, 6 m of it (30%) inside the concourse's east edge at e = 100.
+        let out = extrude_in_station(&proj, vec![sliver(&proj), building("neighbor_building", 30.0, rect_ring(&proj, 94.0, 10.0, 114.0, 30.0))]);
+        assert_eq!(out.skipped_inside_station, 1);
+        let (lo, hi) = neighbor_x_range(&out);
+        assert!((lo - 94.0).abs() < 0.5 && (hi - 114.0).abs() < 0.5, "the straddling building remains: x {lo}..{hi}");
+    }
+
+    #[test]
+    fn keeps_neighbor_building_above_an_underground_level_only() {
+        let proj = projector();
+        // Inside the B1 outline (e < 300) but east of every above-ground floor.
+        let out = extrude_in_station(&proj, vec![sliver(&proj), building("neighbor_building", 30.0, rect_ring(&proj, 200.0, 10.0, 220.0, 30.0))]);
+        assert_eq!(out.skipped_inside_station, 1);
+        let (lo, hi) = neighbor_x_range(&out);
+        assert!((lo - 200.0).abs() < 0.5 && (hi - 220.0).abs() < 0.5, "the building over the underground level remains: x {lo}..{hi}");
+    }
+
+    #[test]
+    fn keeps_host_building_inside_the_station_floors() {
+        let proj = projector();
+        let out = extrude_in_station(&proj, vec![sliver(&proj), building("host_building", 120.0, rect_ring(&proj, 10.0, 10.0, 90.0, 50.0))]);
+        assert!(out.neighbors.is_empty());
+        assert_eq!(out.skipped_inside_station, 1);
+        assert_eq!(out.hosts.len(), 1);
+        assert_eq!(out.hosts[0].vertices.len(), 24, "the host crown keeps its roof, soffit and walls");
+    }
+
+    #[test]
+    fn inside_fraction_measures_area_share() {
+        let outline = station_outline(&projector());
+        // World `(x, z)` with `z = -north`, wound like the extruder's rings.
+        let fraction = |e0: f64, e1: f64| {
+            let ring = [[e0, -10.0], [e1, -10.0], [e1, -30.0], [e0, -30.0]];
+            let mut tris = Vec::new();
+            triangulate(&ring, &[0], &mut tris);
+            outline.inside_fraction(&ring, &tris, 0.0)
+        };
+        assert!((fraction(94.0, 114.0) - 0.3).abs() < 0.05);
+        assert!((fraction(80.0, 105.0) - 0.8).abs() < 0.05);
+        assert!(fraction(40.0, 60.0) > 0.99);
+        assert!(fraction(120.0, 140.0) < 0.01);
     }
 
     #[test]
