@@ -476,7 +476,11 @@ export function useCategoryResults(): Poi[] {
 
 export function floorOf(station: Station, levelId: string) {
   const canon = station.levelAlias[levelId] ?? levelId;
-  return station.floors.find((f) => f.levelId === canon);
+  const onRail = station.floors.find((f) => f.levelId === canon);
+  if (onRail) return onRail;
+  // A level the graph reaches but the manifest leaves out is not a storey.
+  // Guidance still names it from the IMDF short name carried on the package.
+  return station.offRailLevels?.find((f) => f.levelId === canon || f.levelId === levelId);
 }
 
 export function floorShort(station: Station, levelId: string): string {

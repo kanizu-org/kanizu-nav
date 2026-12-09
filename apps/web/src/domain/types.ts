@@ -182,6 +182,8 @@ export interface CategoryChipInfo {
 export interface Station {
   meta: StationMeta;
   floors: Floor[]; // sorted by zM / ordinal ascending (one per distinct storey)
+  /** Levels the routing graph reaches that have no storey on the floor rail; looked up only for names. */
+  offRailLevels?: Floor[];
   pois: Poi[];
   lines: Line[];
   elevators: ElevatorAsset[];

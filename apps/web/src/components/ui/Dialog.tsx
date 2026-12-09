@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { pickL10n } from '../../i18n/lang.ts';
 import { useT } from '../../i18n/index.ts';
+import { floorShort } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import type { QuickPickItem } from '../../wasm/types.ts';
 import { Button } from './Button.tsx';
@@ -216,10 +217,7 @@ export function FixLocationDialog() {
     }
   };
 
-  const floorShortOf = (levelId: string): string => {
-    const canon = station.levelAlias[levelId] ?? levelId;
-    return station.floors.find((f) => f.levelId === canon || f.levelId === levelId)?.shortName ?? levelId;
-  };
+  const floorShortOf = (levelId: string): string => floorShort(station, levelId) || levelId;
 
   const quickPickLabel = (item: QuickPickItem): string => {
     if (item.name) return pickL10n(item.name, lang);

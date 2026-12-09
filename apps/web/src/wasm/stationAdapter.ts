@@ -230,6 +230,16 @@ export function buildStationFromPackage(
     })
     .sort((a, b) => a.zM - b.zM || a.ordinal - b.ordinal);
 
+  const offRailLevels: Floor[] = info.levels
+    .filter((l) => l.floor == null && levelAlias[l.level_id] === undefined)
+    .map((l) => ({
+      levelId: l.level_id,
+      ordinal: l.ordinal,
+      shortName: l.short_name || l.name?.ja || l.name?.en || l.level_id,
+      name: l.name?.ja || l.name?.en ? l.name : { ja: l.short_name, en: l.short_name },
+      zM: l.z_m,
+    }));
+
   const canonLevel = (id: string): LevelId => levelAlias[id] ?? id;
   const floorZ = new Map(floors.map((f) => [f.levelId, f.zM]));
 
@@ -351,6 +361,7 @@ export function buildStationFromPackage(
       sizeBytes: opts.sizeBytes,
     },
     floors,
+    offRailLevels,
     pois,
     lines: [],
     elevators: elevatorAssets,
