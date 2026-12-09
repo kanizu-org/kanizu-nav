@@ -408,6 +408,26 @@ impl LoadedPackage {
             let bytes = verifier.read_json(&manifest.entries.network_graph, checksums)?;
             Graph::build(&manifest.entries.network_graph, &bytes, &projector, &mut levels, options.time_model, &mut warnings)?
         };
+        // A level the graph reaches but `manifest.floors` leaves out has no
+        // storey to draw; its IMDF level still names it for routes and guidance.
+        if levels.all().iter().any(|level| !level.in_manifest) {
+            let dir = manifest.entries.imdf_manifest.as_deref().and_then(|m| m.rsplit_once('/')).map_or("imdf", |(dir, _)| dir);
+            let path = format!("{dir}/level.geojson");
+            if archive.get(&path).is_some() {
+                // Index verification only hashes members the loader parses.
+                // A direct archive read would accept a tampered level file
+                // when a package is reopened, and still use it to name floors.
+                // A checksum miss is integrity, so it fails the open. A file
+                // that will not parse only costs the names.
+                let named = match verifier.read_json(&path, checksums) {
+                    Err(error @ PackageError::ChecksumMismatch { .. }) => return Err(error),
+                    other => other.map_err(|e| e.to_string()).and_then(|bytes| levels.name_undeclared(&bytes).map_err(|e| e.to_string())),
+                };
+                if let Err(error) = named {
+                    warnings.push(format!("{path}: graph-only levels keep their ids ({error})"));
+                }
+            }
+        }
         let mut pois = {
             let bytes = verifier.read_json(&manifest.entries.poi_index, checksums)?;
             PoiTable::build(&manifest.entries.poi_index, &bytes, &graph, &levels, &projector, &mut warnings)?

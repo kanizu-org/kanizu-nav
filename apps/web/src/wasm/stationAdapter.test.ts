@@ -155,3 +155,28 @@ test('buildStationFromPackage forwards keywords and badges without fabricating a
     ostomate: true,
   });
 });
+
+test('a graph-only level stays off the floor rail but still names itself', async () => {
+  const { floorShort } = await import('../state/derived.ts');
+  const info: PkgInfo = {
+    generation: 1,
+    schema_version: '1.4',
+    station_id: 'synth-station',
+    name: { ja: '合成駅', en: 'Synthetic Station' },
+    generated_at: '2026-01-01T00:00:00Z',
+    content_hash: null,
+    levels: [
+      { level_id: 'level-1f', short_name: '1F', name: { ja: '1階', en: '1F' }, ordinal: 0, z_m: 0, floor: 0, in_manifest: true },
+      { level_id: 'level-roof', short_name: 'RF', name: { ja: '屋上', en: 'Roof' }, ordinal: 9, z_m: 30, floor: null, in_manifest: false },
+    ],
+    floors: [{ short_name: '1F', z_m: 0, canonical_level_id: 'level-1f', level_ids: ['level-1f'], glb: null }],
+    assets: [],
+    fare_zones: [],
+    counts: { nodes: 0, edges: 0, pois: 0 },
+    warnings: [],
+  };
+  const station = buildStationFromPackage(info, [], [], { source: 'synthetic' });
+  assert.deepEqual(station.floors.map((f) => f.levelId), ['level-1f']);
+  assert.equal(floorShort(station, 'level-roof'), 'RF');
+  assert.equal(floorShort(station, 'level-1f'), '1F');
+});

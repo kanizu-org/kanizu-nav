@@ -1784,7 +1784,10 @@ export const useApp = create<AppState>((set, get) => ({
   toggleSavePoint(pin) {
     const s = get();
     const canonLevel = s.station.levelAlias[pin.levelId] ?? pin.levelId;
-    const floor = s.station.floors.find((f) => f.levelId === canonLevel)?.shortName ?? canonLevel;
+    const named =
+      s.station.floors.find((f) => f.levelId === canonLevel) ??
+      s.station.offRailLevels?.find((f) => f.levelId === canonLevel || f.levelId === pin.levelId);
+    const floor = named?.shortName || canonLevel;
     const defaultName = pin.name?.trim() || formatStr('mapPinOnFloor', s.lang, { floor });
     const res = mySpotStore.togglePoint({
       stationId: s.station.meta.id,

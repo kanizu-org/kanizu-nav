@@ -544,10 +544,7 @@ export function NavHeader() {
   const followingHeadingUp = follow && headingUp && !navOverview;
   const toneCss = arrived ? 'var(--sn-color-ok)' : ROUTE_COLOR[active.tone].css;
 
-  const floorShortOf = (levelId: string): string => {
-    const canon = station.levelAlias[levelId] ?? levelId;
-    return station.floors.find((f) => f.levelId === canon || f.levelId === levelId)?.shortName ?? levelId;
-  };
+  const floorShortOf = (levelId: string): string => floorShort(station, levelId) || levelId;
 
   const arrivedFloorTarget = (() => {
     if (arrived) return null;

@@ -6,7 +6,8 @@ export interface PkgLevelInfo {
   name: L10n;
   ordinal: number;
   z_m: number;
-  floor: number;
+  /** `null` for a graph-only level (absent from `manifest.floors`), which has no storey. */
+  floor: number | null;
   in_manifest: boolean;
 }
 

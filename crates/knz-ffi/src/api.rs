@@ -284,16 +284,19 @@ impl Package {
                 "building_id": level.building_id,
                 "ordinal": level.ordinal,
                 "z_m": level.z_m,
-                "floor": level.group,
+                // A graph-only level (absent from `manifest.floors`) has no storey.
+                "floor": level.in_manifest.then_some(level.group),
                 "in_manifest": level.in_manifest,
             })).collect::<Vec<_>>(),
             // One entry per distinct floor mesh; buildings sharing a storey share an entry.
-            "floors": levels.groups().iter().map(|group| json!({
+            // Graph-only levels have no mesh and come after every storey, so
+            // leaving them out keeps each entry's index the map's floor index.
+            "floors": levels.groups().iter().filter(|group| !group.glb_path.is_empty()).map(|group| json!({
                 "short_name": group.short_name,
                 "z_m": group.z_m,
                 "canonical_level_id": level_id(group.canonical_level),
                 "level_ids": group.members.iter().map(|&m| level_id(m)).collect::<Vec<_>>(),
-                "glb": (!group.glb_path.is_empty()).then(|| self.mesh(&group.glb_path)),
+                "glb": self.mesh(&group.glb_path),
             })).collect::<Vec<_>>(),
             "circulation_glb": manifest.entries.circulation_glb.as_deref().map(|path| self.mesh(path)),
             "circulation_spec": manifest.entries.circulation_spec,

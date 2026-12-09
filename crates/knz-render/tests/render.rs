@@ -42,8 +42,11 @@ struct Bench {
 
 impl Bench {
     fn new(station: &StationOptions, gpu_options: &GpuOptions) -> Option<Self> {
+        Self::with_package(testkit::open_station(station), gpu_options)
+    }
+
+    fn with_package(package: Arc<LoadedPackage>, gpu_options: &GpuOptions) -> Option<Self> {
         let gpu = acquire(gpu_options)?;
-        let package = testkit::open_station(station);
         let assets = Arc::new(SceneAssets::from_package(&package, &SceneOptions::default()).expect("decode"));
         let (renderer, target) = Self::pipeline(&gpu, &assets, FORMAT);
         Some(Self { gpu, package, assets, renderer, target })
@@ -307,6 +310,47 @@ fn a_package_without_imdf_plans_with_its_floor_meshes() {
     assert!(!frame.opaque.is_empty() && stats.draw_calls as usize >= frame.opaque.len());
     assert!(count(&rgba, |p| !near(p, BACKDROP, 6)) > (W * H / 8) as usize);
     assert_eq!(ink(&rgba, 0x657678), 0, "no plan outlines");
+}
+
+/// The synthetic station plus `imdf/footprint.geojson`: one footprint
+/// without an `ordinal`, which the plan draws in the shell under every
+/// storey, inside the 1F concourse and clear of its holes and outlines.
+fn station_with_a_shell_footprint() -> Arc<LoadedPackage> {
+    let geo = knz_core::testkit::Geo::default();
+    let ring: Vec<String> = [[-60.0, -20.0], [-45.0, -20.0], [-45.0, -5.0], [-60.0, -5.0], [-60.0, -20.0]]
+        .iter()
+        .map(|&[e, n]| {
+            let (lon, lat) = geo.lon_lat(e, n);
+            format!("[{lon},{lat}]")
+        })
+        .collect();
+    let footprint = format!(
+        r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","id":"footprint-shell","feature_type":"footprint","properties":{{"category":"ground","building_ids":[]}},"geometry":{{"type":"Polygon","coordinates":[[{}]]}}}}]}}"#,
+        ring.join(",")
+    );
+    let mut fixture = testkit::synthetic_station(&StationOptions::v1_2());
+    fixture.texts.push(("imdf/footprint.geojson".to_owned(), footprint.into_bytes()));
+    Arc::new(LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("station opens"))
+}
+
+#[test]
+fn a_storey_covers_the_shell_outlines_under_it() {
+    // The shell is drawn on every storey. Each layer is painted whole,
+    // fills then outlines, so the storey's fills hide the shell's outlines
+    // wherever the storey has floor. On the primary backend and on GLES (WebGL2).
+    let package = station_with_a_shell_footprint();
+    for options in [GpuOptions::default(), GpuOptions::gles()] {
+        let Some(mut plain) = Bench::new(&StationOptions::v1_2(), &options) else { return };
+        let Some(mut with_footprint) = Bench::with_package(package.clone(), &options) else { return };
+        assert!(with_footprint.assets.plans.shell.segments.len() > plain.assets.plans.shell.segments.len(), "the footprint is in the shell");
+        let mut scene = plain.scene(ViewMode::Plan2d, 0.0);
+        let (expected, _, _) = plain.shoot(&mut scene);
+        let mut scene = with_footprint.scene(ViewMode::Plan2d, 0.0);
+        let (rgba, _, frame) = with_footprint.shoot(&mut scene);
+        assert!(frame.plan.as_ref().is_some_and(|p| p.draw_shell && p.floors.len() == 1));
+        let shows_through = differing(&rgba, &expected, 8);
+        assert_eq!(shows_through, 0, "{}: {shows_through} pixels of the shell footprint show through the 1F fills", with_footprint.gpu.describe());
+    }
 }
 
 #[test]
