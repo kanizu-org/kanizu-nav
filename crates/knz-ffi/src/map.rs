@@ -650,6 +650,9 @@ pub struct Map {
     /// Monotonic counter bumped on every critical `map.trim_memory` call (mirrored into `PriorityState`).
     #[cfg(not(target_arch = "wasm32"))]
     trim_epoch: u64,
+    /// Destination storey already scheduled for native on-demand 3D reload by `PR-NAV-LandingGhost`.
+    #[cfg(not(target_arch = "wasm32"))]
+    landing_reload_pending: Option<usize>,
     /// Web cooperative `<= 4 ms/frame` Stage 1 → Stage 2 stepper.
     #[cfg(any(target_arch = "wasm32", test))]
     stepper: Option<WasmLoadStepper>,
@@ -737,6 +740,8 @@ impl Map {
             evicted_3d_floors: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             trim_epoch: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            landing_reload_pending: None,
             #[cfg(any(target_arch = "wasm32", test))]
             stepper: None,
             build_error: None,
@@ -1190,6 +1195,7 @@ impl Map {
         {
             self.resident_3d_floors.clear();
             self.evicted_3d_floors.clear();
+            self.landing_reload_pending = None;
         }
     }
 
@@ -1447,6 +1453,9 @@ impl Map {
                     self.resident_3d_floors[floor] = Some((pages, self.resident_3d_lru_clock));
                 }
                 self.evicted_3d_floors.retain(|&f| f != floor);
+                if self.landing_reload_pending == Some(floor) {
+                    self.landing_reload_pending = None;
+                }
                 self.scene.mark_floor_3d_ready(floor);
                 self.load_stage = LoadStage::Stage2Meshes;
             }
@@ -1472,9 +1481,13 @@ impl Map {
             }
             WorkerMsg::Stage2Done => {
                 self.worker = None;
+                self.landing_reload_pending = None;
                 let active = self.scene.active_floor();
                 if self.needs_3d_floor_reload(active) {
                     self.schedule_native_floor_reload(active);
+                } else if let Some(to_floor) = self.scene.landing_ghost_floor().filter(|&f| self.needs_3d_floor_reload(f)) {
+                    self.landing_reload_pending = Some(to_floor);
+                    self.schedule_native_floor_reload(to_floor);
                 } else {
                     self.load_stage = LoadStage::Complete;
                 }
@@ -1977,15 +1990,22 @@ impl Map {
             (None, None) => true,
             _ => false,
         };
+        let same_guided = match (&self.guided, &guided) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         if !same_route {
             // A reroute pins its own landmarks: the next nav view picks them afresh.
             self.pins_key = None;
             self.pip_plan_key = None;
             self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, &self.package)));
+            self.scene.set_guided_transitions(guided.as_deref());
             self.route = route;
             self.guided = guided;
             self.update_worker_priority();
-        } else {
+        } else if !same_guided {
+            self.scene.set_guided_transitions(guided.as_deref());
             self.guided = guided;
         }
         if self.route.is_some() {
@@ -2046,7 +2066,8 @@ impl Map {
         self.tether_shown = tether.is_some();
         self.scene.set_off_route_tether(tether);
         self.scene.set_pip_traveller_enu(estimate.as_ref().map(|e| nav::dot_enu(e, nav.as_ref())));
-        self.scene.set_trip_active(nav.is_some());
+        let guiding = nav.is_some_and(|n| !matches!(n.stage, knz_nav::types::nav_stage::ARRIVED | knz_nav::types::nav_stage::ENDED));
+        self.scene.set_trip_active(guiding);
         let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
         self.scene.set_route_cue(cue);
         let key = nav::pins_key(nav.as_ref());
@@ -2108,6 +2129,7 @@ impl Map {
         };
         let thermal = self.scene.thermal_tier();
         let animating = self.scene.tick(dt_s) | gliding | pacing_floor;
+        self.ensure_landing_ghost_floor_ready();
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let labels_settling = !self.scene.reduced_motion() && !thermal.pause_non_essential_animations() && self.scratch.is_settling();
         let position = self.position();
@@ -2768,6 +2790,7 @@ impl Map {
         let mut freed_bytes = 0u64;
         if critical && self.renderer.is_some() {
             self.trim_epoch += 1;
+            self.landing_reload_pending = None;
             if let Some(worker) = &self.worker {
                 worker.priority.active_floor.store(self.scene.active_floor(), Ordering::Release);
                 worker.priority.trim_epoch.store(self.trim_epoch, Ordering::Release);
@@ -2804,6 +2827,40 @@ impl Map {
             "freed_bytes": freed_bytes,
             "released_offscreen": released_offscreen,
         }))
+    }
+
+    /// Ensures an approaching destination-floor landing ghost (`PR-NAV-LandingGhost`) has its
+    /// 3D mesh (and 2D plan) resident even if previously evicted by `map.trim_memory`.
+    fn ensure_landing_ghost_floor_ready(&mut self) {
+        let Some(to_floor) = self.scene.landing_ghost_floor() else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(Some((_, touched))) = self.resident_3d_floors.get_mut(to_floor) {
+                self.resident_3d_lru_clock += 1;
+                *touched = self.resident_3d_lru_clock;
+            }
+            if !self.suspended {
+                if self.worker.is_none() && self.renderer.as_ref().is_some_and(|r| !r.has_plan(to_floor)) {
+                    self.ensure_floor_plan_ready(to_floor);
+                }
+                if self.needs_3d_floor_reload(to_floor) && (self.landing_reload_pending != Some(to_floor) || self.worker.is_none()) {
+                    self.landing_reload_pending = Some(to_floor);
+                    self.schedule_native_floor_reload(to_floor);
+                }
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(stepper) = &mut self.stepper {
+            stepper.touch_resident(to_floor);
+            if !self.scene.is_floor_3d_ready(to_floor) {
+                stepper.ensure_stage2_floor(to_floor);
+                if self.load_stage == LoadStage::Complete {
+                    self.load_stage = LoadStage::Stage2Meshes;
+                }
+            }
+        }
     }
 
     fn on_active_floor_changed(&mut self, floor: usize) {
@@ -3388,13 +3445,13 @@ fn run_native_progressive_worker(
     let mut context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || package.context_plan_path().is_some();
 
     loop {
-        priority.drain_reload_floors(&mut pending_floors);
         let obs_epoch = priority.trim_epoch.load(Ordering::Acquire);
         let active = priority.active_floor.load(Ordering::Acquire);
         if obs_epoch > last_trim_epoch {
             last_trim_epoch = obs_epoch;
             pending_floors.retain(|&f| f == active);
         }
+        priority.drain_reload_floors(&mut pending_floors);
         let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
         let mut best: Option<((u8, usize), Stage2Task)> = None;
         for &f in &pending_floors {
@@ -3547,13 +3604,13 @@ fn run_native_floor_reload_worker(
     mut last_trim_epoch: u64,
 ) -> Result<(), ApiError> {
     loop {
-        priority.drain_reload_floors(&mut pending_floors);
         let obs_epoch = priority.trim_epoch.load(Ordering::Acquire);
         let active = priority.active_floor.load(Ordering::Acquire);
         if obs_epoch > last_trim_epoch {
             last_trim_epoch = obs_epoch;
             pending_floors.retain(|&f| f == active);
         }
+        priority.drain_reload_floors(&mut pending_floors);
         let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
         let best = pending_floors.iter().enumerate().min_by_key(|(_, &f)| floor_priority(f, active, route_mask)).map(|(i, _)| i);
         let Some(idx) = best else { break };

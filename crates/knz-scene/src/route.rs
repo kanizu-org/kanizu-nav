@@ -196,6 +196,9 @@ pub struct RibbonParams {
     /// upward-leaving stair/escalator hops are cleanly clipped (`0.0` = disabled;
     /// [`UPWARD_CLIP_HEIGHT_M`] in 3D cutaway / single-floor views).
     pub upward_clip_m: f32,
+    /// Include off-floor stretches after [`RibbonMesh::on_floor_end`] even outside
+    /// single-floor 3D (used for the 2D / stack 25 m post-landing continuation ribbon).
+    pub include_off_floor: bool,
 }
 
 impl RibbonParams {
@@ -211,6 +214,7 @@ impl RibbonParams {
             pin_height_m: 0.3,
             single_floor: false,
             upward_clip_m: 0.0,
+            include_off_floor: false,
         }
     }
 
@@ -223,6 +227,11 @@ impl RibbonParams {
     /// so stairs/escalators leaving the active floor carry a clipped ribbon tip.
     pub fn upward_clip(self, height_m: f32) -> Self {
         Self { upward_clip_m: if height_m.is_finite() { height_m.max(0.0) } else { 0.0 }, ..self }
+    }
+
+    /// Includes off-floor stretches after [`RibbonMesh::on_floor_end`].
+    pub fn include_off_floor(self, include: bool) -> Self {
+        Self { include_off_floor: include, ..self }
     }
 
     fn single_floor_3d(&self) -> bool {
@@ -801,7 +810,7 @@ fn build_ribbon_dyn(path: &RoutePath, params: &RibbonParams, floor_shown: &dyn F
         builder.pin(pin, along, top - params.pin_height_m - params.lift_m + PIN_FOOT_M);
     }
     let on_floor_end = builder.indices.len() as u32;
-    if params.single_floor_3d() {
+    if params.single_floor_3d() || params.include_off_floor {
         for run in &runs_where(path, params, false, floor_shown).0 {
             builder.run(run);
         }

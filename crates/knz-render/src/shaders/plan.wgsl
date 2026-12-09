@@ -42,6 +42,11 @@ struct Globals {
     bldg_protect_params: vec4<f32>,
     // xy = corridor P0.xz, zw = corridor P1.xz.
     bldg_corridor: vec4<f32>,
+    // xy = landing world (x, z), z = inner radius (18 m), w = outer radius (26 m; <= 0 disables).
+    landing_portal: vec4<f32>,
+    // x = ghost strength (0..1), y = xray window dip (0..0.60 when going DOWN, 0 when going UP),
+    // z = continuation start_m (< 0 disables), w = continuation end_m.
+    landing_params: vec4<f32>,
 };
 
 struct Draw {
@@ -82,6 +87,7 @@ struct Varyings {
     // Mid-tilt plan colour pass tests depth with Equal against `plan_prepass`.
     @invariant @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) world_xz: vec2<f32>,
 };
 
 // Vertical separation per IMDF paint layer (2 mm) so `plan_prepass` resolves
@@ -112,6 +118,7 @@ fn vs_plan_fill(in: FillIn) -> Varyings {
         color = mix(color, globals.highlight.rgb, globals.highlight.w);
     }
     out.color = vec4<f32>(color, draw.params.x);
+    out.world_xz = in.position;
     return out;
 }
 
@@ -123,19 +130,26 @@ fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varying
     let lift_m = (7.0 + f32(min(in.ink.y, 8u))) * PLAN_LAYER_LIFT_M;
     var a = on_slab(in.ends.xy, lift_m);
     var b = on_slab(in.ends.zw, lift_m);
+    var xz_a = in.ends.xy;
+    var xz_b = in.ends.zw;
     // Clip to the near plane before the divide: while the lens eases from
     // perspective to flat, a long segment can run behind the eye, and an end
     // with w <= 0 would flip or twist the quad. Under every blend of the
     // camera's lenses z >= 0 keeps w >= the near distance (at least 0.5).
     let behind = a.z < 0.0 && b.z < 0.0;
     if (!behind && a.z < 0.0) {
-        a = mix(a, b, a.z / (a.z - b.z));
+        let t_clip = a.z / (a.z - b.z);
+        a = mix(a, b, t_clip);
+        xz_a = mix(xz_a, xz_b, t_clip);
     } else if (!behind && b.z < 0.0) {
-        b = mix(b, a, b.z / (b.z - a.z));
+        let t_clip = b.z / (b.z - a.z);
+        b = mix(b, a, t_clip);
+        xz_b = mix(xz_b, xz_a, t_clip);
     }
     if (behind || a.w <= 0.0 || b.w <= 0.0) {
         out.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
         out.color = vec4<f32>(0.0);
+        out.world_xz = vec2<f32>(0.0);
         return out;
     }
     // Corners 0 1 2 / 3 4 5 of the quad a- b- b+ / a- b+ a+.
@@ -154,6 +168,7 @@ fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varying
     let p = select(a, b, at_b);
     out.clip = vec4<f32>(p.xy + offset * p.w, p.zw);
     out.color = vec4<f32>(inks.colors[min(in.ink.x, 39u)].rgb, draw.params.x);
+    out.world_xz = select(xz_a, xz_b, at_b);
     return out;
 }
 
@@ -167,7 +182,18 @@ fn display(color: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_plan(in: Varyings) -> @location(0) vec4<f32> {
-    return vec4<f32>(display(in.color.rgb), in.color.a);
+    var alpha = in.color.a;
+    if (globals.landing_portal.w > 0.0) {
+        let dist_xz = length(in.world_xz - globals.landing_portal.xy);
+        if (draw.params.z < -100.0) {
+            alpha *= 1.0 - smoothstep(globals.landing_portal.z, globals.landing_portal.w, dist_xz);
+        } else if (globals.landing_params.y > 0.0 && draw.params.z > -50.0) {
+            let win = 1.0 - smoothstep(12.0, 18.0, dist_xz);
+            let dip_2d = min(globals.landing_params.y * 0.9167, 0.55);
+            alpha = mix(alpha, alpha * (1.0 - dip_2d), win);
+        }
+    }
+    return vec4<f32>(display(in.color.rgb), alpha);
 }
 
 // Depth prepass for mid-tilt plan cross-fade: colour writes are masked off so
