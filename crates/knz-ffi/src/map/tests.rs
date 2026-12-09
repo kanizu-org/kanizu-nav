@@ -1062,3 +1062,66 @@ fn set_suspended_false_retries_pending_3d_floor_reload() {
     assert_eq!(map.load_stage(), LoadStage::Complete);
     assert!(map.scene().is_floor_3d_ready(target_floor), "active floor 3D geometry reloaded on resume");
 }
+
+#[test]
+fn landing_ghost_reloads_evicted_destination_floor_on_approach() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+    let total_floors = map.scene().assets().floors.len();
+    assert!(total_floors >= 2);
+    let top_floor = total_floors - 1;
+    let target_floor = 0usize;
+
+    map.gpu = Some(device);
+    map.build_renderer(RGBA).expect("initial build");
+    finish_and_settle(&mut map);
+    assert_eq!(map.scene().active_floor(), top_floor);
+
+    // Evict non-active floors (`target_floor`) via critical trim.
+    let crit: serde_json::Value = serde_json::from_str(&map.call("map.trim_memory", br#"{"level":"critical"}"#).expect("critical trim")).unwrap();
+    assert_eq!(crit["evicted_floors"], json!(total_floors - 1));
+    assert!(!map.scene().is_floor_3d_ready(target_floor));
+    assert!(map.worker.is_none());
+
+    // Approach a vertical transition from `top_floor` -> `target_floor` (`10 m` before entry).
+    let top_y = map.scene().assets().floors[top_floor].y;
+    let target_y = map.scene().assets().floors[target_floor].y;
+    let route = knz_scene::route::RoutePath {
+        points: vec![
+            knz_scene::route::RoutePoint { enu: [-20.0, 0.0, top_y], dist_m: 0.0, hop_floor_y: [top_y, top_y] },
+            knz_scene::route::RoutePoint { enu: [10.0, 0.0, top_y], dist_m: 30.0, hop_floor_y: [top_y, target_y] },
+            knz_scene::route::RoutePoint { enu: [10.0, 5.0, target_y], dist_m: 42.0, hop_floor_y: [target_y, target_y] },
+            knz_scene::route::RoutePoint { enu: [35.0, 5.0, target_y], dist_m: 67.0, hop_floor_y: [target_y, target_y] },
+        ],
+        length_m: 67.0,
+        legs: Vec::new(),
+    };
+    map.scene.set_route(Some(route));
+    map.scene.set_landing_transitions(
+        &[knz_scene::LandingTransition {
+            from_floor: top_floor,
+            to_floor: target_floor,
+            landing_xz: [10.0, -5.0],
+            entry_m: 30.0,
+            exit_m: 42.0,
+            going_down: target_y < top_y,
+        }],
+        67.0,
+    );
+    map.scene.set_trip_active(true);
+    map.scene.set_route_progress(20.0);
+    assert_eq!(map.scene().landing_ghost_floor(), Some(target_floor));
+
+    // Approaching transition schedules native Stage-2 reload for the evicted destination floor.
+    map.ensure_landing_ghost_floor_ready();
+    assert!(map.worker.is_some(), "approaching vertical transition must schedule reload for evicted to_floor");
+    assert_eq!(map.landing_reload_pending, Some(target_floor));
+
+    finish_and_settle(&mut map);
+    assert_eq!(map.load_stage(), LoadStage::Complete);
+    assert!(map.scene().is_floor_3d_ready(target_floor), "evicted destination floor must reload cleanly before arrival");
+    assert!(!map.evicted_3d_floors.contains(&target_floor));
+    assert!(map.landing_reload_pending.is_none());
+}

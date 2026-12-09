@@ -55,6 +55,11 @@ struct Globals {
     bldg_protect_params: vec4<f32>,
     // xy = corridor P0.xz, zw = corridor P1.xz.
     bldg_corridor: vec4<f32>,
+    // xy = landing world (x, z), z = inner radius (18 m), w = outer radius (26 m; <= 0 disables).
+    landing_portal: vec4<f32>,
+    // x = ghost strength (0..1), y = xray window dip (0..0.60 when going DOWN, 0 when going UP),
+    // z = continuation start_m (< 0 disables), w = continuation end_m.
+    landing_params: vec4<f32>,
 };
 
 struct Draw {
@@ -553,6 +558,18 @@ fn shade_outdoor_prop(in: Varyings, n: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(display(color), in.opacity);
 }
 
+fn portal_alpha(base_alpha: f32, world_xz: vec2<f32>, portal_bits: u32) -> f32 {
+    if (portal_bits == 0u || globals.landing_portal.w <= 0.0) {
+        return base_alpha;
+    }
+    let dist_xz = length(world_xz - globals.landing_portal.xy);
+    if (portal_bits == 1u) {
+        return base_alpha * (1.0 - smoothstep(globals.landing_portal.z, globals.landing_portal.w, dist_xz));
+    }
+    let win = 1.0 - smoothstep(12.0, 18.0, dist_xz);
+    return mix(base_alpha, base_alpha * (1.0 - globals.landing_params.y), win);
+}
+
 fn shade_fragment(in: Varyings) -> vec4<f32> {
     let len = length(in.normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(len, 1e-5), len > 1e-5);
@@ -563,7 +580,9 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
     let selected = abs(f32(in.feature.x) - draw.params.z) < 0.5;
     var albedo = in.color.rgb;
     let scheme = globals.pin_destination.w;
-    let rail = draw.params.y > 1.5;
+    let portal_bits = u32(floor(max(draw.params.y, 0.0) / 4.0));
+    let base_y = draw.params.y - f32(portal_bits) * 4.0;
+    let rail = base_y > 1.5;
     // Context of no storey (no slab under it) is the background streetscape.
     let street = rail && draw.params.w < -1.0e5;
     if (scheme > 0.0) {
@@ -573,7 +592,7 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
     if (selected) {
         albedo = mix(albedo, globals.highlight.rgb, globals.highlight.w);
     }
-    let r = clamp(draw.params.y - select(0.0, 2.0, rail), 0.0, 1.0);
+    let r = clamp(base_y - select(0.0, 2.0, rail), 0.0, 1.0);
     let keep = accent_keep(albedo, r, rail);
     albedo = recede_albedo(albedo, r, rail, keep);
     if (material == CLASS_EDGE) {
@@ -582,7 +601,7 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
         if (rail) {
             edge_col = mix(edge_col, globals.backdrop.rgb, outdoor_haze(in.world_pos.xz));
         }
-        return vec4<f32>(display(edge_col), in.opacity);
+        return vec4<f32>(display(edge_col), portal_alpha(in.opacity, in.world_pos.xz, portal_bits));
     }
     if (material == CLASS_PAPER && !selected) {
         // In plan, wall tops are inked in so walls read as drawn lines.
@@ -635,7 +654,7 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
     if (rail) {
         color = mix(color, globals.backdrop.rgb, outdoor_haze(in.world_pos.xz));
     }
-    return vec4<f32>(display(color), alpha);
+    return vec4<f32>(display(color), portal_alpha(alpha, in.world_pos.xz, portal_bits));
 }
 
 // Main opaque/ghost/glass fragment shader: 100% free of `discard` so mobile
@@ -677,6 +696,17 @@ fn fs_lit_pip(in: Varyings) -> @location(0) vec4<f32> {
 // Depth prepass of the ghost and rising-building layers: colour writes are masked off.
 @fragment
 fn fs_depth_only(in: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+// Depth prepass of the localized destination-floor landing ghost: discards outside
+// the outer portal radius (`globals.landing_portal.w`) so outer fragments write zero
+// depth and never occlude glass, buildings, or props outside the portal.
+@fragment
+fn fs_depth_portal(in: Varyings) -> @location(0) vec4<f32> {
+    if (globals.landing_portal.w > 0.0 && length(in.world_pos.xz - globals.landing_portal.xy) > globals.landing_portal.w) {
+        discard;
+    }
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
 

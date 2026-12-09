@@ -659,11 +659,33 @@ pub struct PlanFrame {
     /// the street-level storey active, [`CONTEXT_RECEDED_CLARITY`] above or
     /// below it. Already folded into the context entries of [`inks`](Self::inks).
     pub context_clarity: f32,
+    /// Optional localized destination-floor 2D onion-skin ghost (`PR-NAV-LandingGhost`).
+    pub landing_ghost: Option<PlanLandingGhost>,
+}
+
+/// Destination-floor 2D onion-skin ghost parameters on [`PlanFrame`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanLandingGhost {
+    /// Index into [`PlanSet::floors`].
+    pub floor: usize,
+    /// Base opacity (`~0.30..=0.32 * strength`), radially masked `18 -> 26 m` in `plan.wgsl`.
+    pub opacity: f32,
+    /// True when descending (`to_floor_y < active_floor_y`): draws underneath the active 2D floor.
+    pub going_down: bool,
 }
 
 impl Default for PlanFrame {
     fn default() -> Self {
-        Self { shell_y: 0.0, draw_shell: false, floors: Vec::new(), inks: [[0.0; 4]; INK_SLOTS], outline_pt: 0.0, alpha: 0.0, context_clarity: 1.0 }
+        Self {
+            shell_y: 0.0,
+            draw_shell: false,
+            floors: Vec::new(),
+            inks: [[0.0; 4]; INK_SLOTS],
+            outline_pt: 0.0,
+            alpha: 0.0,
+            context_clarity: 1.0,
+            landing_ghost: None,
+        }
     }
 }
 
@@ -716,6 +738,7 @@ impl PlanFrame {
         recede_context_inks(&mut self.inks, theme.backdrop, self.context_clarity);
         self.outline_pt = theme.plan_outline_pt;
         self.alpha = alpha.clamp(0.0, 1.0);
+        self.landing_ghost = None;
         true
     }
 }

@@ -80,10 +80,10 @@ pub use pip::{
     PipCacheKey, PipConfig, PipFrame, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M, PIP_MAX_FPS, PIP_MAX_HEIGHT_PX, PIP_MAX_WIDTH_PX,
     PIP_MIN_REDRAW_INTERVAL_S, PIP_MIN_SIDE_PX, PIP_PROGRESS_STEP_M,
 };
-pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
+pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanLandingGhost, PlanSet, PlanStore};
 pub use scene::{
-    CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, OffRouteTether, OutdoorPropDraw, PickOptions, PickResult, PositionAnchor, PositionHalo,
-    Scene, UserPosition,
+    CutawayMode, DrawItem, FrameSnapshot, HaloFrame, LandingGhostFrame, LandingGhostState, LandingTransition, MarkerError, OffRouteTether, OutdoorPropDraw,
+    PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition,
 };
 pub use theme::{ColorScheme, Theme};
 pub use thermal::{ThermalTier, NATIVE_SCALE_CAP};

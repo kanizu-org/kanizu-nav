@@ -30,7 +30,7 @@ use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
 use crate::outdoor_props::OutdoorPropKind;
 use crate::pip::{compute_cutback_plane, quantize_progress_m, PipCacheKey, PipConfig, PipFrame, PIP_BEACON_RADIUS_M, PIP_PROGRESS_STEP_M};
-use crate::plan::PlanFrame;
+use crate::plan::{PlanFrame, PlanLandingGhost};
 use crate::props::CatalogId;
 use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
 use crate::theme::{LightRig, Theme};
@@ -157,6 +157,22 @@ pub const OUTDOOR_HAZE_INNER_RATIO: f32 = 0.65;
 const BUILDING_RISE_EPS: f32 = 0.001;
 /// Alpha multiplier applied to stale/degraded GPU accuracy halos.
 const STALE_HALO_ALPHA_SCALE: f32 = 0.65;
+/// Distance (metres) before a vertical transition entry where the destination-floor landing ghost starts ramping in.
+pub const LANDING_APPROACH_FAR_M: f32 = 25.0;
+/// Distance (metres) before a vertical transition entry where the destination-floor landing ghost reaches full strength.
+pub const LANDING_APPROACH_NEAR_M: f32 = 8.0;
+/// Inner radial portal fade radius (metres) around the arrival landing anchor.
+pub const LANDING_INNER_RADIUS_M: f32 = 18.0;
+/// Outer radial portal fade radius (metres) around the arrival landing anchor (fades smoothly to 0).
+pub const LANDING_OUTER_RADIUS_M: f32 = 26.0;
+/// Post-landing dashed continuation route ribbon highlight length (metres).
+pub const LANDING_CONTINUATION_M: f32 = 25.0;
+/// Base 3D opacity of the localized destination-floor landing ghost at strength 1.0.
+pub const LANDING_GHOST_OPACITY: f32 = 0.30;
+/// Maximum active-floor X-Ray opacity dip when going DOWN (leaves ~0.40 alpha inside 12 m).
+pub const LANDING_XRAY_DIP_MAX: f32 = 0.60;
+/// Exponential ease rate (1/s) for smooth ~0.35–0.45 s landing ghost crossfades.
+const LANDING_FADE_RATE: f32 = 10.5;
 
 /// One indexed draw: a range of one mesh chunk with its final transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -302,6 +318,79 @@ pub struct Highlight {
     pub strength: f32,
 }
 
+/// One vertical transition along the active route, extracted once on route change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LandingTransition {
+    pub from_floor: usize,
+    pub to_floor: usize,
+    /// World `(x, z)` = `(east, -north)` of the arrival landing on `to_floor`.
+    pub landing_xz: [f32; 2],
+    /// Cumulative route distance (metres) at transition entry (`start_m`).
+    pub entry_m: f32,
+    /// Cumulative route distance (metres) at transition exit (`end_m`).
+    pub exit_m: f32,
+    /// True when descending (`to_floor_y < from_floor_y`).
+    pub going_down: bool,
+}
+
+/// Proximity-driven destination-floor portal ghost state (`PR-NAV-LandingGhost`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LandingGhostState {
+    /// Destination storey index (`SceneAssets::floors`), locked while fading out.
+    pub to_floor: Option<usize>,
+    /// World `(x, z)` of the arrival landing on `to_floor`.
+    pub landing_xz: [f32; 2],
+    /// True when descending (`to_floor_y < active_floor_y`), enabling the soft X-Ray floor window.
+    pub going_down: bool,
+    /// Current eased visibility strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Target visibility strength (`0.0..=1.0`) from the proximity smoothstep ramp.
+    pub target_strength: f32,
+    /// Walked route metres where the post-landing dashed continuation begins (`exit_m`).
+    pub continuation_start_m: f32,
+    /// Walked route metres where the post-landing dashed continuation ends (`min(exit_m + 25.0, total_m)`).
+    pub continuation_end_m: f32,
+}
+
+/// Per-frame destination-floor portal ghost parameters on [`FrameSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LandingGhostFrame {
+    /// Destination storey index (`SceneAssets::floors`), or `None` when inactive.
+    pub to_floor: Option<usize>,
+    /// World `(x, z)` of the arrival landing anchor on `to_floor`.
+    pub landing_xz: [f32; 2],
+    /// Inner radial portal fade radius in metres (`18.0`).
+    pub inner_radius_m: f32,
+    /// Outer radial portal fade radius in metres (`26.0`; `<= 0.0` disables portal masking).
+    pub outer_radius_m: f32,
+    /// Eased portal ghost strength (`0.0..=1.0`; `0.0` when idle or `> 25 m` away).
+    pub strength: f32,
+    /// Active-floor soft X-Ray window dip (`0.0..=0.60` when going DOWN, `0.0` when going UP).
+    pub xray_window_dip: f32,
+    /// True when descending to a lower storey (`to_floor_y < active_floor_y`).
+    pub going_down: bool,
+    /// Walked route metres where the dashed continuation begins (`< 0.0` disables).
+    pub continuation_start_m: f32,
+    /// Walked route metres where the dashed continuation ends.
+    pub continuation_end_m: f32,
+}
+
+impl Default for LandingGhostFrame {
+    fn default() -> Self {
+        Self {
+            to_floor: None,
+            landing_xz: [0.0, 0.0],
+            inner_radius_m: 0.0,
+            outer_radius_m: 0.0,
+            strength: 0.0,
+            xray_window_dip: 0.0,
+            going_down: false,
+            continuation_start_m: -1.0,
+            continuation_end_m: -1.0,
+        }
+    }
+}
+
 /// Everything one frame draws. No GPU types; cheap to clone or send.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameSnapshot {
@@ -330,6 +419,12 @@ pub struct FrameSnapshot {
     pub clip_y: f32,
     /// Single-layer translucent floors: depth prepass, then equal-depth blend.
     pub ghost: Vec<DrawItem>,
+    /// Localized destination-floor landing ghost chunks (`PR-NAV-LandingGhost`):
+    /// `fs_depth_portal` prepass + `Equal` `ghost_color` with radial `18 -> 26 m` fade.
+    pub landing_ghost: Vec<DrawItem>,
+    /// Active floor chunks routed through soft X-Ray `ActiveWindow` (`12 -> 18 m` dip)
+    /// when approaching a Going DOWN vertical transition in 3D.
+    pub landing_active: Vec<DrawItem>,
     /// Alpha-blended glass on opaque floors.
     pub glass: Vec<DrawItem>,
     /// Rising Apple Maps LOD1 surrounding neighbor & lateral host-wing buildings:
@@ -369,6 +464,8 @@ pub struct FrameSnapshot {
     pub halo: Option<HaloFrame>,
     /// Live 3D cutaway Picture-in-Picture pass & composite state (`PR-F19`).
     pub pip: PipFrame,
+    /// Localized destination-floor portal ghost parameters (`PR-NAV-LandingGhost`).
+    pub landing: LandingGhostFrame,
 }
 
 impl Default for FrameSnapshot {
@@ -389,6 +486,8 @@ impl Default for FrameSnapshot {
             opaque_clipped: Vec::new(),
             clip_y: f32::INFINITY,
             ghost: Vec::new(),
+            landing_ghost: Vec::new(),
+            landing_active: Vec::new(),
             glass: Vec::new(),
             buildings: Vec::new(),
             host_buildings: Vec::new(),
@@ -406,6 +505,7 @@ impl Default for FrameSnapshot {
             plan: None,
             halo: None,
             pip: PipFrame::default(),
+            landing: LandingGhostFrame::default(),
         }
     }
 }
@@ -413,7 +513,14 @@ impl Default for FrameSnapshot {
 impl FrameSnapshot {
     /// Indexed draws the frame issues for massing.
     pub fn draw_item_count(&self) -> usize {
-        self.opaque.len() + self.opaque_clipped.len() + self.ghost.len() + self.glass.len() + self.buildings.len() + self.host_buildings.len()
+        self.opaque.len()
+            + self.opaque_clipped.len()
+            + self.ghost.len()
+            + self.landing_ghost.len()
+            + self.landing_active.len()
+            + self.glass.len()
+            + self.buildings.len()
+            + self.host_buildings.len()
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -421,6 +528,8 @@ impl FrameSnapshot {
         tris(&self.opaque)
             + tris(&self.opaque_clipped)
             + tris(&self.ghost)
+            + tris(&self.landing_ghost)
+            + tris(&self.landing_active)
             + tris(&self.glass)
             + tris(&self.buildings)
             + tris(&self.host_buildings)
@@ -518,6 +627,7 @@ struct RibbonKey {
     mode: ViewMode,
     cutaway_mode: CutawayMode,
     single_floor: bool,
+    include_off_floor: bool,
     explode: u32,
     active_y: u32,
     max_visible_y: u32,
@@ -586,6 +696,12 @@ pub struct Scene {
     pip_ribbon_generation: u64,
     /// Optional explicit traveller ENU position for the PiP 3D beacon.
     pip_traveller_enu: Option<[f32; 3]>,
+    /// Vertical transitions extracted once per guided route for `PR-NAV-LandingGhost`.
+    landing_transitions: Vec<LandingTransition>,
+    /// Total length (metres) of the guided route backing [`landing_transitions`](Self::landing_transitions).
+    landing_route_total_m: f32,
+    /// Proximity-driven destination-floor portal ghost state machine.
+    landing_ghost: LandingGhostState,
 }
 
 /// Why [`Scene::set_markers`] turned a set of markers down.
@@ -662,6 +778,9 @@ impl Scene {
             pip_ribbon: None,
             pip_ribbon_generation: 0,
             pip_traveller_enu: None,
+            landing_transitions: Vec::new(),
+            landing_route_total_m: 0.0,
+            landing_ghost: LandingGhostState::default(),
         };
         scene.apply_visibility_goals();
         scene.camera.set_focus_elevation(scene.active_y());
@@ -808,6 +927,114 @@ impl Scene {
         self.pip_traveller_enu = enu.filter(|p| p.iter().all(|v| v.is_finite()));
     }
 
+    /// Extracts vertical transitions from `guided` for `PR-NAV-LandingGhost` (reuses `Vec` capacity).
+    pub fn set_guided_transitions(&mut self, guided: Option<&GuidedRoute>) {
+        self.landing_transitions.clear();
+        self.landing_route_total_m = 0.0;
+        if let Some(guided) = guided {
+            let total_m = guided.summary.distance_m as f32;
+            self.landing_route_total_m = if total_m.is_finite() && total_m > 0.0 { total_m } else { self.route.as_ref().map_or(0.0, |r| r.length_m) };
+            let assets = &*self.assets;
+            for tr in &guided.transitions {
+                if ConnectorViewKind::from_core(tr.kind).is_none() {
+                    continue;
+                }
+                let p_start = (tr.point_range.0 as usize).min(guided.points.len().saturating_sub(1));
+                let p_end = (tr.point_range.1 as usize).min(guided.points.len().saturating_sub(1));
+                let from_floor = assets.floor_of_level(tr.from_level).or_else(|| guided.points.get(p_start).and_then(|p| assets.floor_at(p.xyz[2])));
+                let to_floor = assets.floor_of_level(tr.to_level).or_else(|| guided.points.get(p_end).and_then(|p| assets.floor_at(p.xyz[2])));
+                let (Some(from_floor), Some(to_floor)) = (from_floor, to_floor) else { continue };
+                if from_floor == to_floor {
+                    continue;
+                }
+                let from_y = assets.floors[from_floor].y;
+                let to_y = assets.floors[to_floor].y;
+                if (from_y - to_y).abs() <= crate::mesh::LEVEL_EPS {
+                    continue;
+                }
+                let landing_enu = guided.points.get(p_end).map_or([0.0; 3], |p| p.xyz);
+                self.landing_transitions.push(LandingTransition {
+                    from_floor,
+                    to_floor,
+                    landing_xz: [landing_enu[0], -landing_enu[1]],
+                    entry_m: tr.start_m as f32,
+                    exit_m: tr.end_m as f32,
+                    going_down: to_y < from_y,
+                });
+            }
+        }
+        self.update_landing_ghost_goal();
+    }
+
+    /// Sets vertical transition candidates directly (for synthetic / headless render tests).
+    pub fn set_landing_transitions(&mut self, transitions: &[LandingTransition], route_total_m: f32) {
+        self.landing_transitions.clear();
+        self.landing_transitions.extend_from_slice(transitions);
+        self.landing_route_total_m = if route_total_m.is_finite() { route_total_m.max(0.0) } else { 0.0 };
+        self.update_landing_ghost_goal();
+    }
+
+    /// Current destination-floor landing ghost state.
+    pub fn landing_ghost_state(&self) -> LandingGhostState {
+        self.landing_ghost
+    }
+
+    /// Destination storey index currently targeted or rendered by the landing ghost (for LRU reload synergy).
+    pub fn landing_ghost_floor(&self) -> Option<usize> {
+        let lg = self.landing_ghost;
+        (lg.strength > HIDDEN || lg.target_strength > HIDDEN).then_some(lg.to_floor).flatten()
+    }
+
+    /// Recomputes `landing_ghost.target_strength` and anchor from active nav, progress, and active floor.
+    fn update_landing_ghost_goal(&mut self) {
+        if !self.trip_active || self.route.is_none() || !self.route_progress_m.is_finite() || self.route_progress_m < 0.0 {
+            self.landing_ghost.target_strength = 0.0;
+            return;
+        }
+        let progress = self.route_progress_m;
+        let active = self.active;
+        let active_y = self.active_y();
+        let chosen = self.landing_transitions.iter().copied().find(|tr| {
+            if tr.to_floor >= self.assets.floors.len() || self.is_sibling_floor(tr.to_floor, active) {
+                return false;
+            }
+            if tr.exit_m < progress - 1.0 {
+                return false;
+            }
+            let from_active = self.is_sibling_floor(tr.from_floor, active);
+            let traversing = progress >= tr.entry_m - 1.0 && progress <= tr.exit_m + 1.0;
+            from_active || traversing
+        });
+        let Some(tr) = chosen else {
+            self.landing_ghost.target_strength = 0.0;
+            return;
+        };
+        let dist_to_entry = (tr.entry_m - progress).max(0.0);
+        let target = if dist_to_entry >= LANDING_APPROACH_FAR_M {
+            0.0
+        } else if dist_to_entry <= LANDING_APPROACH_NEAR_M {
+            1.0
+        } else {
+            let t = ((LANDING_APPROACH_FAR_M - dist_to_entry) / (LANDING_APPROACH_FAR_M - LANDING_APPROACH_NEAR_M)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        if target > 0.0 {
+            let total_m = self.landing_route_total_m.max(self.route.as_ref().map_or(0.0, |r| r.length_m)).max(tr.exit_m);
+            let to_y = self.assets.floors[tr.to_floor].y;
+            if self.landing_ghost.to_floor != Some(tr.to_floor) {
+                self.landing_ghost.strength = 0.0;
+            }
+            self.landing_ghost.to_floor = Some(tr.to_floor);
+            self.landing_ghost.landing_xz = tr.landing_xz;
+            self.landing_ghost.going_down = to_y < active_y;
+            self.landing_ghost.continuation_start_m = tr.exit_m;
+            self.landing_ghost.continuation_end_m = (tr.exit_m + LANDING_CONTINUATION_M).min(total_m);
+            self.landing_ghost.target_strength = target;
+        } else {
+            self.landing_ghost.target_strength = 0.0;
+        }
+    }
+
     /// Live readiness check for `plan`: true once every required floor and station
     /// circulation 3D geometry are resident on the GPU.
     pub fn is_pip_plan_ready(&self, plan: &TransitionPlan) -> bool {
@@ -929,6 +1156,11 @@ impl Scene {
         self.thermal_tier = tier;
         if tier.pause_non_essential_animations() {
             self.halo_alpha.cur = self.halo_alpha.goal;
+            self.landing_ghost.strength = self.landing_ghost.target_strength;
+            if self.landing_ghost.strength <= HIDDEN {
+                self.landing_ghost.strength = 0.0;
+                self.landing_ghost.to_floor = None;
+            }
             for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
                 *load_i = if ready { 1.0 } else { 0.0 };
             }
@@ -939,11 +1171,12 @@ impl Scene {
         self.thermal_tier
     }
 
-    /// True while floor fades, recession, explode spread, halo alpha, or progressive
-    /// 3D load ease are still animating (independent of camera follow glide).
+    /// True while floor fades, recession, explode spread, halo alpha, landing ghost,
+    /// or progressive 3D load ease are still animating (independent of camera follow glide).
     pub fn has_non_camera_animation(&self) -> bool {
         self.explode.cur != self.explode.goal
             || self.halo_alpha.cur != self.halo_alpha.goal
+            || self.landing_ghost.strength != self.landing_ghost.target_strength
             || self.fades.iter().any(|f| f.cur != f.goal)
             || self.recedes.iter().any(|r| r.cur != r.goal)
             || self.floor_load_i.iter().zip(&self.floor_3d_ready).any(|(&load_i, &ready)| ready && load_i < 1.0)
@@ -1000,9 +1233,18 @@ impl Scene {
         if floor >= self.assets.floors.len() {
             return false;
         }
+        // Seamless floor-switch handoff: if `floor` was already rendered as the destination
+        // landing ghost, start its solid fade-in from the ghost's current opacity so there is
+        // zero dip or visual pop as the ghost crossfades out.
+        if self.landing_ghost.strength > HIDDEN && self.landing_ghost.to_floor == Some(floor) {
+            if let Some(fade) = self.fades.get_mut(floor) {
+                fade.cur = fade.cur.max(LANDING_GHOST_OPACITY * self.landing_ghost.strength);
+            }
+        }
         self.active = floor;
         self.camera.set_focus_elevation(self.active_y());
         self.apply_visibility_goals();
+        self.update_landing_ghost_goal();
         true
     }
 
@@ -1054,8 +1296,11 @@ impl Scene {
             self.tether = None;
             self.pip_plan = None;
             self.pip_traveller_enu = None;
+            self.landing_transitions.clear();
+            self.landing_route_total_m = 0.0;
         }
         self.route_progress_m = -1.0;
+        self.update_landing_ghost_goal();
         if self.cutaway == CutawayMode::RouteStack {
             self.apply_visibility_goals();
         }
@@ -1065,6 +1310,7 @@ impl Scene {
     /// label keep-clear while preserving `MAX_PINNED = 8` navigation landmarks).
     pub fn set_trip_active(&mut self, active: bool) {
         self.trip_active = active;
+        self.update_landing_ghost_goal();
     }
 
     /// Marks whether active navigation is currently inside an elevator ride,
@@ -1140,6 +1386,7 @@ impl Scene {
 
     pub fn set_route_progress(&mut self, metres: f32) {
         self.route_progress_m = metres;
+        self.update_landing_ghost_goal();
     }
 
     /// Frames the footprint of the station: the active floor in plan, every
@@ -1341,6 +1588,13 @@ impl Scene {
         self.explode.cur = self.explode.goal;
         self.fades.iter_mut().chain(&mut self.recedes).for_each(|f| f.cur = f.goal);
         self.halo_alpha.cur = self.halo_alpha.goal;
+        self.landing_ghost.strength = self.landing_ghost.target_strength;
+        if self.landing_ghost.strength <= HIDDEN {
+            self.landing_ghost.strength = 0.0;
+            if self.landing_ghost.target_strength <= HIDDEN {
+                self.landing_ghost.to_floor = None;
+            }
+        }
         for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
             *load_i = if ready { 1.0 } else { 0.0 };
         }
@@ -1374,6 +1628,13 @@ impl Scene {
             // Critical thermal survival: snap non-essential fades/halo/load eases immediately.
             self.explode.cur = self.explode.goal;
             self.halo_alpha.cur = self.halo_alpha.goal;
+            self.landing_ghost.strength = self.landing_ghost.target_strength;
+            if self.landing_ghost.strength <= HIDDEN {
+                self.landing_ghost.strength = 0.0;
+                if self.landing_ghost.target_strength <= HIDDEN {
+                    self.landing_ghost.to_floor = None;
+                }
+            }
             for fade in self.fades.iter_mut().chain(&mut self.recedes) {
                 fade.cur = fade.goal;
             }
@@ -1394,6 +1655,14 @@ impl Scene {
         };
         moving |= approach(&mut self.explode, EXPLODE_RATE, 0.0008);
         moving |= approach(&mut self.halo_alpha, FADE_RATE, 0.002);
+        if self.landing_ghost.strength != self.landing_ghost.target_strength {
+            let mut lg_fade = Fade { cur: self.landing_ghost.strength, goal: self.landing_ghost.target_strength };
+            moving |= approach(&mut lg_fade, LANDING_FADE_RATE, 0.004);
+            self.landing_ghost.strength = lg_fade.cur;
+            if self.landing_ghost.strength == 0.0 && self.landing_ghost.target_strength == 0.0 {
+                self.landing_ghost.to_floor = None;
+            }
+        }
         for fade in self.fades.iter_mut().chain(&mut self.recedes) {
             moving |= approach(fade, FADE_RATE, 0.004);
         }
@@ -1441,10 +1710,15 @@ impl Scene {
     fn ribbon(&mut self) -> Option<Arc<RibbonMesh>> {
         let route = self.route.as_ref()?;
         let single_floor = self.single_floor_3d();
+        let include_off_floor = self.landing_ghost.strength > HIDDEN
+            && self.landing_ghost.to_floor.is_some_and(|to_f| !self.is_sibling_floor(to_f, self.active))
+            && (self.camera.mode() == ViewMode::Plan2d || !single_floor);
         let upward_clip = if self.camera.mode() == ViewMode::Oblique3d && self.cutaway != CutawayMode::StackGhost { UPWARD_CLIP_HEIGHT_M } else { 0.0 };
         let max_visible_y = self.max_visible_y();
-        let params =
-            RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), max_visible_y).single_floor(single_floor).upward_clip(upward_clip);
+        let params = RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), max_visible_y)
+            .single_floor(single_floor)
+            .upward_clip(upward_clip)
+            .include_off_floor(include_off_floor);
         let mut visible_hash = 0xcbf2_9ce4_8422_2325u64;
         for (i, fade) in self.fades.iter().enumerate() {
             if fade.goal > 0.5 {
@@ -1456,6 +1730,7 @@ impl Scene {
             mode: params.mode,
             cutaway_mode: self.cutaway,
             single_floor,
+            include_off_floor,
             explode: params.explode.to_bits(),
             active_y: params.active_y.to_bits(),
             max_visible_y: params.max_visible_y.to_bits(),
@@ -1604,6 +1879,34 @@ impl Scene {
         let plan_only_view = has_plan && tilt_blend.mesh_alpha <= HIDDEN;
         let mesh_alpha = if has_any_plan { tilt_blend.mesh_alpha } else { 1.0 };
 
+        let lg = self.landing_ghost;
+        let landing_to_floor = lg.to_floor.filter(|&to_f| lg.strength > HIDDEN && to_f < assets.floors.len() && !self.is_sibling_floor(to_f, self.active));
+        out.landing_ghost.clear();
+        out.landing_active.clear();
+        out.landing = match landing_to_floor {
+            Some(to_floor) => LandingGhostFrame {
+                to_floor: Some(to_floor),
+                landing_xz: lg.landing_xz,
+                inner_radius_m: LANDING_INNER_RADIUS_M,
+                outer_radius_m: LANDING_OUTER_RADIUS_M,
+                strength: lg.strength,
+                xray_window_dip: if lg.going_down { LANDING_XRAY_DIP_MAX * lg.strength } else { 0.0 },
+                going_down: lg.going_down,
+                continuation_start_m: lg.continuation_start_m,
+                continuation_end_m: lg.continuation_end_m,
+            },
+            None => LandingGhostFrame::default(),
+        };
+        if plan_only_view {
+            if let (Some(to_floor), Some(plan)) = (landing_to_floor, out.plan.as_mut()) {
+                if assets.plans.floor(to_floor).is_some() && !plan.floors.iter().any(|d| d.floor == to_floor) {
+                    plan.landing_ghost =
+                        Some(PlanLandingGhost { floor: to_floor, opacity: (if lg.going_down { 0.32 } else { 0.30 }) * lg.strength, going_down: lg.going_down });
+                }
+            }
+        }
+        let use_active_window_3d = !plan_only_view && mesh_alpha > HIDDEN && out.landing.xray_window_dip > 0.001;
+
         out.opaque.clear();
         out.opaque_clipped.clear();
         out.clip_y = f32::INFINITY;
@@ -1617,46 +1920,54 @@ impl Scene {
         out.bldg_protect_box = [0.0, 0.0, -1.0, -1.0];
         out.bldg_protect_params = [0.0; 4];
         out.bldg_corridor = [0.0; 4];
-        let (opaque, opaque_clipped, ghost, glass) = (&mut out.opaque, &mut out.opaque_clipped, &mut out.ghost, &mut out.glass);
+        let (opaque, opaque_clipped, ghost, landing_ghost, landing_active, glass) =
+            (&mut out.opaque, &mut out.opaque_clipped, &mut out.ghost, &mut out.landing_ghost, &mut out.landing_active, &mut out.glass);
         // `look`: whether the chunk is railway context, and its slab's exploded `y` (or `NO_SLAB`).
-        let mut emit =
-            |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, highlight: u32, look: (bool, f32), opacity_of: &dyn Fn(&IndexGroup) -> (f32, f32)| {
-                if !frustum.intersects(&bounds) {
-                    return;
+        let mut emit = |mesh: u32,
+                        chunk: &MeshChunk,
+                        explode: Mat4,
+                        bounds: Aabb,
+                        highlight: u32,
+                        look: (bool, f32),
+                        active_window: bool,
+                        opacity_of: &dyn Fn(&IndexGroup) -> (f32, f32)| {
+            if !frustum.intersects(&bounds) {
+                return;
+            }
+            let (rail, slab_y) = look;
+            let model = explode * chunk.model;
+            let normal_matrix = model.normal_matrix();
+            // Merge neighbouring groups that end up in the same pass at the same opacity and recession.
+            let mut run: Option<(Layer, (f32, f32), u32, u32)> = None;
+            let mut flush = |run: Option<(Layer, (f32, f32), u32, u32)>| {
+                let Some((layer, (opacity, recede), first_index, index_count)) = run else { return };
+                let item = DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, highlight_feature: highlight, recede, rail, slab_y };
+                match layer {
+                    Layer::Opaque if active_window => landing_active.push(DrawItem { opacity: if opacity >= OPAQUE { 1.0 } else { opacity }, ..item }),
+                    Layer::Opaque if opacity >= OPAQUE => opaque.push(DrawItem { opacity: 1.0, ..item }),
+                    Layer::Opaque => ghost.push(item),
+                    // Glass on a ghosted floor would stack a second translucent layer: drop it.
+                    Layer::Glass if opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
+                    Layer::Glass => {}
                 }
-                let (rail, slab_y) = look;
-                let model = explode * chunk.model;
-                let normal_matrix = model.normal_matrix();
-                // Merge neighbouring groups that end up in the same pass at the same opacity and recession.
-                let mut run: Option<(Layer, (f32, f32), u32, u32)> = None;
-                let mut flush = |run: Option<(Layer, (f32, f32), u32, u32)>| {
-                    let Some((layer, (opacity, recede), first_index, index_count)) = run else { return };
-                    let item = DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, highlight_feature: highlight, recede, rail, slab_y };
-                    match layer {
-                        Layer::Opaque if opacity >= OPAQUE => opaque.push(DrawItem { opacity: 1.0, ..item }),
-                        Layer::Opaque => ghost.push(item),
-                        // Glass on a ghosted floor would stack a second translucent layer: drop it.
-                        Layer::Glass if opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
-                        Layer::Glass => {}
-                    }
-                };
-                for group in &chunk.groups {
-                    let look = opacity_of(group);
-                    let opacity = look.0;
-                    if opacity <= HIDDEN {
-                        flush(run.take());
-                        continue;
-                    }
-                    match &mut run {
-                        Some((layer, o, start, count)) if *layer == group.layer && *o == look && *start + *count == group.start => *count += group.count,
-                        _ => {
-                            flush(run.take());
-                            run = Some((group.layer, look, group.start, group.count));
-                        }
-                    }
-                }
-                flush(run.take());
             };
+            for group in &chunk.groups {
+                let look = opacity_of(group);
+                let opacity = look.0;
+                if opacity <= HIDDEN {
+                    flush(run.take());
+                    continue;
+                }
+                match &mut run {
+                    Some((layer, o, start, count)) if *layer == group.layer && *o == look && *start + *count == group.start => *count += group.count,
+                    _ => {
+                        flush(run.take());
+                        run = Some((group.layer, look, group.start, group.count));
+                    }
+                }
+            }
+            flush(run.take());
+        };
 
         // Floors top-down: from above, the nearest slab draws first and culls what it covers.
         for i in (0..assets.floors.len()).rev() {
@@ -1675,11 +1986,49 @@ impl Scene {
             };
             let look = (effective_opacity, frame.recede);
             let slab_y = floor.y + frame.y_offset;
+            let route_to_active_window = use_active_window_3d && self.is_sibling_floor(i, self.active);
             for mesh in floor.meshes.clone().chain(floor.context.iter().copied()) {
                 let chunk = &assets.meshes[mesh as usize];
                 let bounds = Aabb { min: chunk.bounds.min + vec3(0.0, frame.y_offset, 0.0), max: chunk.bounds.max + vec3(0.0, frame.y_offset, 0.0) };
                 let is_floor_mesh = floor.meshes.contains(&mesh);
-                emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, (!is_floor_mesh, slab_y), &|_| look);
+                let feat = if is_floor_mesh { highlight } else { NO_HIGHLIGHT };
+                emit(mesh, chunk, explode, bounds, feat, (!is_floor_mesh, slab_y), route_to_active_window, &|_| look);
+            }
+        }
+        // Localized 3D destination-floor landing ghost (`PR-NAV-LandingGhost`):
+        // emitted only when `to_floor` is not already drawn by `out.floors` (avoids double-draw in Stack/StackGhost/RouteStack).
+        if !plan_only_view && mesh_alpha > HIDDEN {
+            if let Some(to_floor) = landing_to_floor {
+                let to_ref = &assets.floors[to_floor];
+                for j in (0..assets.floors.len()).rev() {
+                    if j != to_floor && !floors_are_siblings(&assets.floors[j], to_ref) {
+                        continue;
+                    }
+                    let frame = out.floors[j];
+                    let floor_has_plan = assets.plans.floor(j).is_some();
+                    let floor_mesh_alpha = if floor_has_plan { tilt_blend.mesh_alpha } else { 1.0 };
+                    if frame.opacity > HIDDEN || (floor_has_plan && !self.floor_3d_ready[j]) {
+                        continue;
+                    }
+                    let ghost_op = LANDING_GHOST_OPACITY * lg.strength * floor_mesh_alpha;
+                    if ghost_op <= HIDDEN {
+                        continue;
+                    }
+                    let floor = &assets.floors[j];
+                    let explode = Mat4::explode_y(1.0, frame.y_offset);
+                    let slab_y = floor.y + frame.y_offset;
+                    for mesh in floor.meshes.clone().chain(floor.context.iter().copied()) {
+                        let chunk = &assets.meshes[mesh as usize];
+                        let bounds = Aabb { min: chunk.bounds.min + vec3(0.0, frame.y_offset, 0.0), max: chunk.bounds.max + vec3(0.0, frame.y_offset, 0.0) };
+                        if !frustum.intersects(&bounds) || !aabb_intersects_portal_xz(&bounds, lg.landing_xz, LANDING_OUTER_RADIUS_M) {
+                            continue;
+                        }
+                        let model = explode * chunk.model;
+                        let normal_matrix = model.normal_matrix();
+                        let is_floor_mesh = floor.meshes.contains(&mesh);
+                        push_portal_chunks(chunk, mesh, model, normal_matrix, ghost_op, NO_HIGHLIGHT, 0.0, !is_floor_mesh, slab_y, landing_ghost);
+                    }
+                }
             }
         }
         // The streetscape, at street level and receded, culled chunk by chunk,
@@ -1699,7 +2048,7 @@ impl Scene {
                 for mesh in assets.ground_meshes.clone() {
                     let chunk = &assets.meshes[mesh as usize];
                     let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
-                    emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (opacity, recede));
+                    emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), false, &|_| (opacity, recede));
                 }
                 if opacity > HIDDEN {
                     let prop_opacity = if opacity >= OPAQUE { 1.0 } else { opacity };
@@ -2636,6 +2985,51 @@ fn route_xz_at_dist(route: &RoutePath, dist_m: f32) -> [f32; 2] {
     [last.enu[0], -last.enu[1]]
 }
 
+/// True when `bounds` intersects the horizontal disc around `center_xz` of radius `radius_m`.
+fn aabb_intersects_portal_xz(b: &Aabb, center_xz: [f32; 2], radius_m: f32) -> bool {
+    if b.is_empty() || radius_m <= 0.0 {
+        return false;
+    }
+    let dx = (center_xz[0] - b.max.x).max(b.min.x - center_xz[0]).max(0.0);
+    let dz = (center_xz[1] - b.max.z).max(b.min.z - center_xz[1]).max(0.0);
+    dx * dx + dz * dz <= radius_m * radius_m
+}
+
+/// Emits contiguous `Layer::Opaque` index runs of `chunk` into `opaque_out`.
+#[allow(clippy::too_many_arguments)]
+fn push_portal_chunks(
+    chunk: &MeshChunk,
+    mesh: u32,
+    model: Mat4,
+    normal_matrix: Mat4,
+    opacity: f32,
+    highlight_feature: u32,
+    recede: f32,
+    rail: bool,
+    slab_y: f32,
+    opaque_out: &mut Vec<DrawItem>,
+) {
+    let mut run: Option<(u32, u32)> = None;
+    let mut flush = |r: Option<(u32, u32)>| {
+        let Some((first_index, index_count)) = r else { return };
+        opaque_out.push(DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, highlight_feature, recede, rail, slab_y });
+    };
+    for group in &chunk.groups {
+        if group.layer != Layer::Opaque {
+            flush(run.take());
+            continue;
+        }
+        match &mut run {
+            Some((start, count)) if *start + *count == group.start => *count += group.count,
+            _ => {
+                flush(run.take());
+                run = Some((group.start, group.count));
+            }
+        }
+    }
+    flush(run.take());
+}
+
 /// Exact minimum `outdoor_haze` across all `(x, z)` points in `bounds`, mirroring `mesh.wgsl::outdoor_haze`.
 /// When `>= 0.98`, every fragment in the chunk is dissolved into the backdrop and can be skipped cleanly.
 fn chunk_min_outdoor_haze(bounds: &Aabb, haze_box: [f32; 4], haze_outer_half: [f32; 2]) -> f32 {
@@ -3160,5 +3554,158 @@ mod tests {
         assert!(scene.is_floor_shown(3), "Wing C 1F at 6.0 m aligns with Wing A 2F at 5.0 m");
         assert!(scene.is_floor_shown(0), "Wing A 1F below in stack");
         assert!(scene.is_floor_shown(1), "Wing B GF below in stack");
+    }
+
+    fn landing_ghost_test_scene() -> Scene {
+        let bounds = Aabb { min: vec3(-60.0, -6.0, -30.0), max: vec3(60.0, 10.0, 30.0) };
+        let make_floor = |idx: u16, short: &str, ordinal: i32, y: f32| FloorAsset {
+            group: idx,
+            level: idx,
+            levels: vec![idx],
+            short_name: short.to_owned(),
+            building_id: None,
+            ordinal,
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds: Aabb { min: vec3(-40.0, y, -20.0), max: vec3(40.0, y + 3.0, 20.0) },
+            slab_bounds: Aabb { min: vec3(-40.0, y, -20.0), max: vec3(40.0, y + 3.0, 20.0) },
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        let floors = vec![make_floor(0, "B1F", -1, -5.0), make_floor(1, "1F", 0, 0.0), make_floor(2, "2F", 1, 5.0)];
+        let assets = Arc::new(SceneAssets { floors, bounds, ..SceneAssets::default() });
+        let mut scene = Scene::new(assets, 1280, 800);
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        scene
+    }
+
+    #[test]
+    fn landing_ghost_proximity_ramp_up_down_crossfade_and_idle_disable() {
+        let mut scene = landing_ghost_test_scene();
+        scene.set_active_floor(1); // 1F
+        scene.settle();
+
+        // Synthetic route of 140 m: 1F -> 2F (40..52 m), then 2F -> 1F (90..102 m).
+        let route = RoutePath {
+            points: vec![
+                crate::route::RoutePoint { enu: [-30.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                crate::route::RoutePoint { enu: [10.0, 0.0, 0.0], dist_m: 40.0, hop_floor_y: [0.0, 5.0] },
+                crate::route::RoutePoint { enu: [10.0, 5.0, 5.0], dist_m: 52.0, hop_floor_y: [5.0, 5.0] },
+                crate::route::RoutePoint { enu: [-10.0, 5.0, 5.0], dist_m: 90.0, hop_floor_y: [5.0, 0.0] },
+                crate::route::RoutePoint { enu: [-10.0, -5.0, 0.0], dist_m: 102.0, hop_floor_y: [0.0, 0.0] },
+                crate::route::RoutePoint { enu: [-35.0, -5.0, 0.0], dist_m: 140.0, hop_floor_y: [0.0, 0.0] },
+            ],
+            length_m: 140.0,
+            legs: Vec::new(),
+        };
+        scene.set_route(Some(route));
+        let transitions = [
+            LandingTransition { from_floor: 1, to_floor: 2, landing_xz: [10.0, -5.0], entry_m: 40.0, exit_m: 52.0, going_down: false },
+            LandingTransition { from_floor: 2, to_floor: 1, landing_xz: [-10.0, 5.0], entry_m: 90.0, exit_m: 102.0, going_down: true },
+        ];
+        scene.set_landing_transitions(&transitions, 140.0);
+
+        // Idle / preview (`trip_active == false`): completely disabled.
+        scene.set_route_progress(35.0);
+        scene.settle();
+        assert_eq!(scene.landing_ghost_state().target_strength, 0.0);
+        assert_eq!(scene.landing_ghost_state().strength, 0.0);
+        assert!(scene.snapshot().landing.to_floor.is_none());
+
+        // Active nav: > 25 m away (dist = 30 m) -> 0.0.
+        scene.set_trip_active(true);
+        scene.set_route_progress(10.0);
+        assert_eq!(scene.landing_ghost_state().target_strength, 0.0);
+
+        // Midpoint of 25 -> 8 m ramp (dist = 16.5 m -> t = 0.5 -> smoothstep = 0.5).
+        scene.set_route_progress(23.5);
+        assert!((scene.landing_ghost_state().target_strength - 0.5).abs() < 1e-4);
+        assert_eq!(scene.landing_ghost_state().to_floor, Some(2));
+        assert!(!scene.landing_ghost_state().going_down);
+
+        // <= 8 m before entry -> full strength 1.0, continuation 52..77 m.
+        scene.set_route_progress(32.0);
+        scene.settle();
+        let snap_up = scene.snapshot();
+        assert!((snap_up.landing.strength - 1.0).abs() < 1e-4);
+        assert_eq!(snap_up.landing.to_floor, Some(2));
+        assert!(!snap_up.landing.going_down);
+        assert_eq!(snap_up.landing.xray_window_dip, 0.0);
+        assert!((snap_up.landing.continuation_start_m - 52.0).abs() < 1e-4);
+        assert!((snap_up.landing.continuation_end_m - 77.0).abs() < 1e-4);
+
+        // On the vertical leg (46 m) -> holds 1.0.
+        scene.set_route_progress(46.0);
+        assert!((scene.landing_ghost_state().target_strength - 1.0).abs() < 1e-4);
+
+        // Floor switch to 2F -> target drops to 0, no double-draw in snapshot, smooth crossfade out.
+        scene.set_active_floor(2);
+        assert_eq!(scene.landing_ghost_state().target_strength, 0.0);
+        assert!(scene.snapshot().landing.to_floor.is_none(), "active destination floor must not double-draw as landing ghost");
+        assert!(scene.tick(0.05));
+        let mid_fade = scene.landing_ghost_state().strength;
+        assert!(mid_fade > 0.0 && mid_fade < 1.0, "expected smooth crossfade out, got {mid_fade}");
+        for _ in 0..15 {
+            scene.tick(0.04);
+        }
+        assert_eq!(scene.landing_ghost_state().strength, 0.0);
+        assert!(scene.landing_ghost_state().to_floor.is_none());
+
+        // Approaching Going DOWN (2F -> 1F at 90..102 m): dist = 8 m -> going_down + xray dip.
+        scene.set_route_progress(82.0);
+        scene.settle();
+        let snap_down = scene.snapshot();
+        assert_eq!(snap_down.landing.to_floor, Some(1));
+        assert!(snap_down.landing.going_down);
+        assert!((snap_down.landing.xray_window_dip - LANDING_XRAY_DIP_MAX).abs() < 1e-4);
+        assert!((snap_down.landing.continuation_start_m - 102.0).abs() < 1e-4);
+        assert!((snap_down.landing.continuation_end_m - 127.0).abs() < 1e-4);
+
+        // Reduced motion snaps crossfade out immediately on trip end.
+        scene.set_reduced_motion(true);
+        scene.set_trip_active(false);
+        scene.tick(0.016);
+        assert_eq!(scene.landing_ghost_state().strength, 0.0);
+        assert!(scene.landing_ghost_state().to_floor.is_none());
+    }
+
+    #[test]
+    fn landing_ghost_back_to_back_legs_ramp_the_next_landing_in_from_zero() {
+        let mut scene = landing_ghost_test_scene();
+        scene.set_active_floor(0); // B1F
+        let route = RoutePath {
+            points: vec![
+                crate::route::RoutePoint { enu: [-30.0, -5.0, 0.0], dist_m: 0.0, hop_floor_y: [-5.0, -5.0] },
+                crate::route::RoutePoint { enu: [10.0, -5.0, 0.0], dist_m: 40.0, hop_floor_y: [-5.0, 0.0] },
+                crate::route::RoutePoint { enu: [10.0, 0.0, 5.0], dist_m: 52.0, hop_floor_y: [0.0, 5.0] },
+                crate::route::RoutePoint { enu: [10.0, 5.0, 10.0], dist_m: 64.0, hop_floor_y: [5.0, 5.0] },
+                crate::route::RoutePoint { enu: [-20.0, 5.0, 10.0], dist_m: 100.0, hop_floor_y: [5.0, 5.0] },
+            ],
+            length_m: 100.0,
+            legs: Vec::new(),
+        };
+        scene.set_route(Some(route));
+        let transitions = [
+            LandingTransition { from_floor: 0, to_floor: 1, landing_xz: [10.0, -5.0], entry_m: 40.0, exit_m: 52.0, going_down: false },
+            LandingTransition { from_floor: 1, to_floor: 2, landing_xz: [10.0, -10.0], entry_m: 52.0, exit_m: 64.0, going_down: false },
+        ];
+        scene.set_landing_transitions(&transitions, 100.0);
+        scene.set_trip_active(true);
+        scene.set_route_progress(48.0);
+        scene.settle();
+        assert_eq!(scene.landing_ghost_state().to_floor, Some(1));
+        assert!((scene.landing_ghost_state().strength - 1.0).abs() < 1e-4);
+
+        // Arriving on 1F re-anchors the ghost on 2F: it must start from zero, not pop in at full strength.
+        scene.set_active_floor(1);
+        scene.set_route_progress(53.0);
+        assert_eq!(scene.landing_ghost_state().to_floor, Some(2));
+        assert_eq!(scene.landing_ghost_state().strength, 0.0);
+        assert!(scene.tick(0.05));
+        let rising = scene.landing_ghost_state().strength;
+        assert!(rising > 0.0 && rising < 1.0, "expected a ramp in, got {rising}");
     }
 }

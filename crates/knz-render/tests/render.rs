@@ -1944,3 +1944,268 @@ fn ghost_fresnel_boosts_grazing_silhouette_and_leaves_opaque_unaffected() {
         assert!((a_grazing - op).abs() < 0.015, "grazing wall at opacity={op} must be unaffected: got {a_grazing:.4}");
     }
 }
+
+#[test]
+fn landing_ghost_3d_going_up_radial_portal_inside_vs_outside() {
+    use knz_scene::camera::Camera;
+    use knz_scene::mesh::MaterialClass;
+    use knz_scene::LandingGhostFrame;
+
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    const SZ: u32 = 256;
+    let slab = |y: f32| [[-40.0, y, 40.0], [40.0, y, 40.0], [40.0, y, -40.0], [-40.0, y, -40.0]];
+    let active_col = [70u8, 80, 95, 255];
+    let dest_col = [250u8, 220, 110, 255];
+
+    let assets = SceneAssets {
+        meshes: vec![
+            synthetic_quad_chunk(slab(0.0), [0.0, 1.0, 0.0], active_col, MaterialClass::Matte),
+            synthetic_quad_chunk(slab(5.0), [0.0, 1.0, 0.0], dest_col, MaterialClass::Matte),
+        ],
+        ..SceneAssets::default()
+    };
+
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    renderer.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, SZ, SZ, FORMAT, renderer.options().sample_count);
+
+    // Steep look-down covering ~80 m across X so center = 0 m (< 18 m) and edge ≈ 32 m (> 26 m).
+    let mut cam = Camera::new(SZ, SZ);
+    cam.set_mode(ViewMode::Oblique3d);
+    cam.fly_to(Some(0.0), Some(0.0), Some(0.0), Some(105.0), Some(0.0), Some(0.08));
+    cam.snap();
+    let cam_snap = cam.snapshot(1.0);
+
+    let clear = [0.2, 0.2, 0.2, 1.0];
+    let base_frame = FrameSnapshot {
+        camera: cam_snap,
+        mode: ViewMode::Oblique3d,
+        clear_color: clear,
+        light: Theme::STA_NAVI.light,
+        opaque: vec![synthetic_quad_draw(0, 1.0)],
+        ..FrameSnapshot::default()
+    };
+    let (base_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &base_frame, &target)).expect("no validation error").expect("readback");
+
+    let up_frame = FrameSnapshot {
+        camera: cam_snap,
+        mode: ViewMode::Oblique3d,
+        clear_color: clear,
+        light: Theme::STA_NAVI.light,
+        opaque: vec![synthetic_quad_draw(0, 1.0)],
+        landing_ghost: vec![synthetic_quad_draw(1, 0.30)],
+        landing: LandingGhostFrame {
+            to_floor: Some(1),
+            landing_xz: [0.0, 0.0],
+            inner_radius_m: 18.0,
+            outer_radius_m: 26.0,
+            strength: 1.0,
+            xray_window_dip: 0.0,
+            going_down: false,
+            continuation_start_m: -1.0,
+            continuation_end_m: -1.0,
+        },
+        ..FrameSnapshot::default()
+    };
+    let (up_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &up_frame, &target)).expect("no validation error").expect("readback");
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * SZ + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let center_base = linear_luminance(px(&base_rgba, SZ / 2, SZ / 2));
+    let center_up = linear_luminance(px(&up_rgba, SZ / 2, SZ / 2));
+    assert!(
+        center_up > center_base + 0.04,
+        "Going UP upper landing ghost must tint pixels inside 18 m: center_up={center_up:.4}, center_base={center_base:.4}"
+    );
+
+    // Near the right edge (x = 240/256 -> ~32 m > 26 m outer radius): portal must fade to 0.
+    let outer_base = px(&base_rgba, 240, SZ / 2);
+    let outer_up = px(&up_rgba, 240, SZ / 2);
+    let max_diff = (0..3).map(|c| outer_base[c].abs_diff(outer_up[c])).max().unwrap_or(0);
+    assert!(max_diff <= 1, "Going UP portal must be invisible outside 26 m: base={outer_base:?}, up={outer_up:?}");
+}
+
+#[test]
+fn landing_ghost_3d_going_down_xray_window_reveals_lower_landing() {
+    use knz_scene::camera::Camera;
+    use knz_scene::mesh::MaterialClass;
+    use knz_scene::LandingGhostFrame;
+
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    const SZ: u32 = 256;
+    let slab = |y: f32| [[-40.0, y, 40.0], [40.0, y, 40.0], [40.0, y, -40.0], [-40.0, y, -40.0]];
+    let active_col = [50u8, 60, 80, 255];
+    let lower_col = [250u8, 210, 75, 255];
+
+    let assets = SceneAssets {
+        meshes: vec![
+            synthetic_quad_chunk(slab(0.0), [0.0, 1.0, 0.0], active_col, MaterialClass::Matte),
+            synthetic_quad_chunk(slab(-5.0), [0.0, 1.0, 0.0], lower_col, MaterialClass::Matte),
+        ],
+        ..SceneAssets::default()
+    };
+
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    renderer.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, SZ, SZ, FORMAT, renderer.options().sample_count);
+
+    let mut cam = Camera::new(SZ, SZ);
+    cam.set_mode(ViewMode::Oblique3d);
+    cam.fly_to(Some(0.0), Some(0.0), Some(0.0), Some(105.0), Some(0.0), Some(0.08));
+    cam.snap();
+    let cam_snap = cam.snapshot(1.0);
+
+    let clear = [0.2, 0.2, 0.2, 1.0];
+    let base_frame = FrameSnapshot {
+        camera: cam_snap,
+        mode: ViewMode::Oblique3d,
+        clear_color: clear,
+        light: Theme::STA_NAVI.light,
+        opaque: vec![synthetic_quad_draw(0, 1.0)],
+        ..FrameSnapshot::default()
+    };
+    let (base_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &base_frame, &target)).expect("no validation error").expect("readback");
+
+    let down_frame = FrameSnapshot {
+        camera: cam_snap,
+        mode: ViewMode::Oblique3d,
+        clear_color: clear,
+        light: Theme::STA_NAVI.light,
+        landing_ghost: vec![synthetic_quad_draw(1, 0.30)],
+        landing_active: vec![synthetic_quad_draw(0, 1.0)],
+        landing: LandingGhostFrame {
+            to_floor: Some(1),
+            landing_xz: [0.0, 0.0],
+            inner_radius_m: 18.0,
+            outer_radius_m: 26.0,
+            strength: 1.0,
+            xray_window_dip: 0.60,
+            going_down: true,
+            continuation_start_m: -1.0,
+            continuation_end_m: -1.0,
+        },
+        ..FrameSnapshot::default()
+    };
+    let (down_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &down_frame, &target)).expect("no validation error").expect("readback");
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * SZ + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let center_base = linear_luminance(px(&base_rgba, SZ / 2, SZ / 2));
+    let center_down = linear_luminance(px(&down_rgba, SZ / 2, SZ / 2));
+    assert!(
+        center_down > center_base + 0.03,
+        "Going DOWN X-Ray window inside 18 m must reveal lower landing underneath: center_down={center_down:.4}, center_base={center_base:.4}"
+    );
+
+    // Outside 18 m (x = 240/256 -> ~32 m): active floor stays solid and matches baseline.
+    let outer_base = px(&base_rgba, 240, SZ / 2);
+    let outer_down = px(&down_rgba, 240, SZ / 2);
+    let max_diff = (0..3).map(|c| outer_base[c].abs_diff(outer_down[c])).max().unwrap_or(0);
+    assert!(max_diff <= 1, "Going DOWN active floor must stay solid outside 18 m: base={outer_base:?}, down={outer_down:?}");
+}
+
+#[test]
+fn landing_ghost_2d_onion_skin_inside_vs_outside() {
+    use knz_scene::camera::Camera;
+    use knz_scene::plan::{FloorPlan, PlanDraw, PlanFrame, PlanLandingGhost, PlanSet, PlanVertex, INK_SLOTS, NO_UNIT};
+    use knz_scene::LandingGhostFrame;
+
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    const SZ: u32 = 256;
+    let make_plan = |ink: u16| {
+        let mut p = FloorPlan::default();
+        p.vertices = vec![
+            PlanVertex { position: [-40.0, -40.0], ink, unit: NO_UNIT },
+            PlanVertex { position: [40.0, -40.0], ink, unit: NO_UNIT },
+            PlanVertex { position: [40.0, 40.0], ink, unit: NO_UNIT },
+            PlanVertex { position: [-40.0, 40.0], ink, unit: NO_UNIT },
+        ];
+        p.indices = vec![0, 1, 2, 0, 2, 3];
+        p
+    };
+
+    let assets = SceneAssets {
+        plans: PlanSet { shell: FloorPlan::default(), floors: vec![make_plan(0), make_plan(1)] },
+        ..SceneAssets::default()
+    };
+
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    renderer.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, SZ, SZ, FORMAT, renderer.options().sample_count);
+
+    let mut cam = Camera::new(SZ, SZ);
+    cam.set_mode(ViewMode::Plan2d);
+    cam.fly_to(Some(0.0), Some(0.0), Some(0.0), Some(105.0), Some(0.0), Some(0.0));
+    cam.snap();
+    let cam_snap = cam.snapshot(1.0);
+
+    let mut inks = [[0.2, 0.2, 0.25, 1.0]; INK_SLOTS];
+    inks[0] = [0.15, 0.18, 0.22, 1.0]; // active floor dark slate
+    inks[1] = [0.95, 0.78, 0.20, 1.0]; // destination floor bright amber
+
+    let base_plan = PlanFrame {
+        shell_y: 0.0,
+        draw_shell: false,
+        floors: vec![PlanDraw { floor: 0, y: 0.0, highlight_unit: NO_UNIT }],
+        inks,
+        outline_pt: 1.0,
+        alpha: 1.0,
+        context_clarity: 1.0,
+        landing_ghost: None,
+    };
+    let base_frame = FrameSnapshot {
+        camera: cam_snap,
+        mode: ViewMode::Plan2d,
+        clear_color: [0.1, 0.1, 0.1, 1.0],
+        light: Theme::STA_NAVI.light,
+        plan: Some(base_plan.clone()),
+        ..FrameSnapshot::default()
+    };
+    let (base_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &base_frame, &target)).expect("no validation error").expect("readback");
+
+    let ghost_plan = PlanFrame {
+        landing_ghost: Some(PlanLandingGhost { floor: 1, opacity: 0.30, going_down: false }),
+        ..base_plan
+    };
+    let ghost_frame = FrameSnapshot {
+        camera: cam_snap,
+        mode: ViewMode::Plan2d,
+        clear_color: [0.1, 0.1, 0.1, 1.0],
+        light: Theme::STA_NAVI.light,
+        plan: Some(ghost_plan),
+        landing: LandingGhostFrame {
+            to_floor: Some(1),
+            landing_xz: [0.0, 0.0],
+            inner_radius_m: 18.0,
+            outer_radius_m: 26.0,
+            strength: 1.0,
+            xray_window_dip: 0.0,
+            going_down: false,
+            continuation_start_m: -1.0,
+            continuation_end_m: -1.0,
+        },
+        ..FrameSnapshot::default()
+    };
+    let (ghost_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &ghost_frame, &target)).expect("no validation error").expect("readback");
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * SZ + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let center_base = linear_luminance(px(&base_rgba, SZ / 2, SZ / 2));
+    let center_ghost = linear_luminance(px(&ghost_rgba, SZ / 2, SZ / 2));
+    assert!(
+        center_ghost > center_base + 0.05,
+        "2D onion-skin ghost must tint pixels inside 18 m: center_ghost={center_ghost:.4}, center_base={center_base:.4}"
+    );
+
+    // Outside 26 m (x = 244/256): onion-skin ghost must fade to 0.
+    let outer_base = px(&base_rgba, 244, SZ / 2);
+    let outer_ghost = px(&ghost_rgba, 244, SZ / 2);
+    let max_diff = (0..3).map(|c| outer_base[c].abs_diff(outer_ghost[c])).max().unwrap_or(0);
+    assert!(max_diff <= 1, "2D onion-skin ghost must be invisible outside 26 m: base={outer_base:?}, ghost={outer_ghost:?}");
+}

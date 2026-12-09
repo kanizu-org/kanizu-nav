@@ -79,7 +79,7 @@ pub fn pipeline_cache_fingerprint() -> &'static str {
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 432;
+const GLOBALS_BYTES: u64 = 464;
 const DRAW_BYTES: u64 = 144;
 const PIP_QUAD_BYTES: u64 = 64;
 /// Length of the maneuver arrowhead along the ribbon, in ribbon widths.
@@ -286,6 +286,7 @@ struct Pipelines {
     props: wgpu::RenderPipeline,
     props_blend: wgpu::RenderPipeline,
     ghost_prepass: wgpu::RenderPipeline,
+    landing_ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     building_prepass: wgpu::RenderPipeline,
@@ -341,10 +342,14 @@ impl PipTarget {
     }
 }
 
-/// `Draw.params.y` of a massing draw: its recession, `+ 2` for railway context.
+/// `Draw.params.y` of a massing draw: its recession, `+ 2` for railway context,
+/// plus optional portal mask offset (`+4` destination landing ghost, `+8` active floor X-Ray window).
 fn recede_param(recede: f32, rail: bool) -> f32 {
     recede.clamp(0.0, 1.0) + if rail { 2.0 } else { 0.0 }
 }
+
+const PORTAL_OFFSET_DEST: f32 = 4.0;
+const PORTAL_OFFSET_ACTIVE_WINDOW: f32 = 8.0;
 
 struct RouteBuffers {
     /// The mesh these buffers hold. Identity, not `generation`, tells ribbons
@@ -598,6 +603,9 @@ struct PlanDrawSlot {
     underlay: bool,
     y: f32,
     highlight: f32,
+    opacity: f32,
+    /// `0` = opaque/normal pass, `1` = active floor X-Ray window pass (2D down), `2` = 2D destination ghost pass.
+    role: u8,
 }
 
 /// How far under the active storey the background underlay is drawn, so a
@@ -1017,6 +1025,14 @@ impl Renderer {
             // 2. Ghost: depth prepass, then equal-depth blend, so a ghosted
             //    floor is one translucent layer however many walls overlap.
             ghost_prepass: lit("knz ghost prepass", "vs_mesh", ("fs_depth_only", None, wgpu::ColorWrites::empty()), &mesh_buffers, (Less, true, 0, 0.0), None),
+            landing_ghost_prepass: lit(
+                "knz landing ghost prepass",
+                "vs_mesh",
+                ("fs_depth_portal", None, wgpu::ColorWrites::empty()),
+                &mesh_buffers,
+                (Less, true, 0, 0.0),
+                None,
+            ),
             ghost_color: lit("knz ghost colour", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0), None),
             glass: lit("knz glass", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Less, false, 0, 0.0), None),
             // 2b. Rising LOD1 surrounding & host-crown buildings: back-face culled (`Face::Back`),
@@ -1448,6 +1464,8 @@ impl Renderer {
         bldg_protect_box: [f32; 4],
         bldg_protect_params: [f32; 4],
         bldg_corridor: [f32; 4],
+        landing_portal: [f32; 4],
+        landing_params: [f32; 4],
     ) -> bool {
         let sun = light.sun_direction();
         let eye = camera.eye;
@@ -1513,6 +1531,8 @@ impl Renderer {
             bldg_protect_box,
             bldg_protect_params,
             bldg_corridor,
+            landing_portal,
+            landing_params,
         ] {
             floats(out, &block);
         }
@@ -1543,6 +1563,8 @@ impl Renderer {
             frame.bldg_protect_box,
             frame.bldg_protect_params,
             frame.bldg_corridor,
+            [frame.landing.landing_xz[0], frame.landing.landing_xz[1], frame.landing.inner_radius_m, frame.landing.outer_radius_m],
+            [frame.landing.strength, frame.landing.xray_window_dip, frame.landing.continuation_start_m, frame.landing.continuation_end_m],
         );
         let mut pip_halo = false;
         if include_pip {
@@ -1568,6 +1590,8 @@ impl Renderer {
                 [0.0, 0.0, -1.0, -1.0],
                 [0.0; 4],
                 [0.0; 4],
+                [0.0; 4],
+                [0.0, 0.0, -1.0, -1.0],
             );
         }
         gpu.queue.write_buffer(&self.globals, 0, &self.scratch);
@@ -1699,6 +1723,19 @@ impl Renderer {
     }
 
     #[inline(never)]
+    fn draw_route_offfloor(&self, pass: &mut wgpu::RenderPass<'_>, route: &RouteBuffers) -> (u32, u64) {
+        let on_floor = route.on_floor_end;
+        if on_floor >= route.index_count {
+            return (0, 0);
+        }
+        pass.set_vertex_buffer(0, route.vertices.slice(..));
+        pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_pipeline(&self.pipelines.route_offfloor);
+        draw_indexed(pass, on_floor..route.index_count, 1);
+        (1, u64::from((route.index_count - on_floor) / 3))
+    }
+
+    #[inline(never)]
     fn draw_route_on_floor(&self, pass: &mut wgpu::RenderPass<'_>, route: &RouteBuffers) -> (u32, u64) {
         let on_floor = route.on_floor_end;
         if on_floor == 0 {
@@ -1751,7 +1788,7 @@ impl Renderer {
             self.write_pip_quad(gpu, frame);
         }
 
-        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings_bg][buildings_fg][host_buildings][props][outdoor_props][outdoor_pools][plan][pip...].
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][buildings_bg][buildings_fg][host_buildings][landing_ghost][landing_active][props][outdoor_props][outdoor_pools][plan][pip...].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
         let outdoor_drawable = self.outdoor_prop_meshes.len() > LAMP_GLOW_POOL_SLOT;
@@ -1761,27 +1798,68 @@ impl Renderer {
         } else {
             0
         };
-        let lists: [&[DrawItem]; 6] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass, &frame.buildings, &frame.host_buildings];
+        let lists: [&[DrawItem]; 8] = [
+            &frame.opaque,
+            &frame.opaque_clipped,
+            &frame.ghost,
+            &frame.glass,
+            &frame.buildings,
+            &frame.host_buildings,
+            &frame.landing_ghost,
+            &frame.landing_active,
+        ];
         let has_fg_buildings = !frame.buildings.is_empty()
             && ((frame.bldg_protect_box[2] > 0.0 && frame.bldg_protect_box[3] > 0.0) || frame.bldg_protect_params[3] > 0.0);
         let fg_buildings_slots = if has_fg_buildings { frame.buildings.len() } else { 0 };
         let pip_lists: [&[DrawItem]; 3] = if should_render_pip { [&frame.pip.opaque, &frame.pip.opaque_cutback, &frame.pip.glass] } else { [&[], &[], &[]] };
         // The plans this frame draws that are on the GPU, shell first.
+        let plan_alpha = frame.plan.as_ref().map_or(1.0, |p| p.alpha.clamp(0.0, 1.0));
+        let plan_lg = frame.plan.as_ref().and_then(|p| p.landing_ghost).filter(|lg| {
+            plan_alpha >= 0.995 && lg.opacity > 0.005 && self.plans.get(lg.floor).and_then(Option::as_ref).is_some()
+        });
+        let plan_2d_down = plan_lg.is_some_and(|lg| lg.going_down);
+        let plan_2d_up = plan_lg.is_some_and(|lg| !lg.going_down);
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
             if plan.draw_shell {
                 if let Some(shell) = &self.plan_shell {
+                    let (underlay_y, shell_y, shell_hl) = if plan_2d_down {
+                        (plan.shell_y - 0.20, plan.shell_y - 0.15, -64.0)
+                    } else {
+                        (plan.shell_y - UNDERLAY_DROP_M, plan.shell_y, -8.0)
+                    };
                     if shell.underlay_indices > 0 || shell.underlay_segments > 0 {
-                        self.plan_draws.push(PlanDrawSlot { floor: None, underlay: true, y: plan.shell_y - UNDERLAY_DROP_M, highlight: -8.0 });
+                        self.plan_draws.push(PlanDrawSlot { floor: None, underlay: true, y: underlay_y, highlight: shell_hl, opacity: plan_alpha, role: 0 });
                     }
-                    self.plan_draws.push(PlanDrawSlot { floor: None, underlay: false, y: plan.shell_y, highlight: -8.0 });
+                    self.plan_draws.push(PlanDrawSlot { floor: None, underlay: false, y: shell_y, highlight: shell_hl, opacity: plan_alpha, role: 0 });
                 }
+            }
+            if let Some(lg) = plan_lg.filter(|lg| lg.going_down) {
+                self.plan_draws.push(PlanDrawSlot {
+                    floor: Some(lg.floor),
+                    underlay: false,
+                    y: plan.shell_y - 0.08,
+                    highlight: -128.0,
+                    opacity: lg.opacity.clamp(0.0, 1.0),
+                    role: 2,
+                });
             }
             for draw in &plan.floors {
                 if self.plans.get(draw.floor).and_then(Option::as_ref).is_some() {
                     let highlight = if draw.highlight_unit == knz_scene::plan::NO_UNIT { -8.0 } else { f32::from(draw.highlight_unit) };
-                    self.plan_draws.push(PlanDrawSlot { floor: Some(draw.floor), underlay: false, y: draw.y, highlight });
+                    let role = if plan_2d_down { 1 } else { 0 };
+                    self.plan_draws.push(PlanDrawSlot { floor: Some(draw.floor), underlay: false, y: draw.y, highlight, opacity: plan_alpha, role });
                 }
+            }
+            if let Some(lg) = plan_lg.filter(|lg| !lg.going_down) {
+                self.plan_draws.push(PlanDrawSlot {
+                    floor: Some(lg.floor),
+                    underlay: false,
+                    y: plan.shell_y + 0.10,
+                    highlight: -128.0,
+                    opacity: lg.opacity.clamp(0.0, 1.0),
+                    role: 2,
+                });
             }
         }
         let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + outdoor_prop_draws + dark_lamp_pools + self.plan_draws.len();
@@ -1815,6 +1893,25 @@ impl Renderer {
         for item in lists[5] {
             write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), 0.0, item.slab_y]);
         }
+        // Destination-floor landing ghost (`draw.params.y` offset `+4.0`).
+        for item in lists[6] {
+            write(
+                &mut self.scratch,
+                &item.model,
+                &item.normal_matrix,
+                [item.opacity, recede_param(item.recede, item.rail) + PORTAL_OFFSET_DEST, -8.0, item.slab_y],
+            );
+        }
+        // Going-DOWN active-floor soft X-Ray window (`draw.params.y` offset `+8.0`).
+        for item in lists[7] {
+            let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
+            write(
+                &mut self.scratch,
+                &item.model,
+                &item.normal_matrix,
+                [item.opacity, recede_param(item.recede, item.rail) + PORTAL_OFFSET_ACTIVE_WINDOW, highlight, item.slab_y],
+            );
+        }
         for draw in frame.props.iter().take(prop_draws) {
             let (_, model) = &self.prop_meshes[draw.catalog as usize];
             write(&mut self.scratch, model, &Mat4::IDENTITY, [1.0, recede_param(draw.recede, false), -8.0, NO_SLAB]);
@@ -1832,10 +1929,9 @@ impl Renderer {
         // An outline's width in clip space: two units span the viewport.
         let [w, h] = frame.camera.viewport.map(|v| v.max(1.0));
         let outline = frame.plan.as_ref().map_or(0.0, |p| p.outline_pt);
-        let plan_alpha = frame.plan.as_ref().map_or(1.0, |p| p.alpha.clamp(0.0, 1.0));
         let plan_blended = !self.plan_draws.is_empty() && plan_alpha < 0.995;
         for &entry in &self.plan_draws {
-            write(&mut self.scratch, &Mat4::explode_y(1.0, entry.y), &Mat4::IDENTITY, [plan_alpha, 2.0 * outline / w, entry.highlight, 2.0 * outline / h]);
+            write(&mut self.scratch, &Mat4::explode_y(1.0, entry.y), &Mat4::IDENTITY, [entry.opacity, 2.0 * outline / w, entry.highlight, 2.0 * outline / h]);
         }
         for item in pip_lists.iter().flat_map(|l| l.iter()) {
             let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
@@ -1857,8 +1953,8 @@ impl Renderer {
         };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
-        let (opaque, opaque_clipped, ghost, glass, buildings, host_buildings) =
-            (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len(), lists[4].len(), lists[5].len());
+        let (opaque, opaque_clipped, ghost, glass, buildings, host_buildings, landing_ghost, landing_active) =
+            (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len(), lists[4].len(), lists[5].len(), lists[6].len(), lists[7].len());
         let opaque_base = 0;
         let opaque_clipped_base = opaque;
         let ghost_base = opaque_clipped_base + opaque_clipped;
@@ -1866,7 +1962,9 @@ impl Renderer {
         let buildings_bg_base = glass_base + glass;
         let buildings_fg_base = buildings_bg_base + buildings;
         let host_buildings_base = buildings_fg_base + fg_buildings_slots;
-        let prop_base = host_buildings_base + host_buildings;
+        let landing_ghost_base = host_buildings_base + host_buildings;
+        let landing_active_base = landing_ghost_base + landing_ghost;
+        let prop_base = landing_active_base + landing_active;
         let outdoor_prop_base = prop_base + prop_draws;
         let outdoor_pool_base = outdoor_prop_base + outdoor_prop_draws;
         let plan_base = outdoor_pool_base + dark_lamp_pools;
@@ -2029,12 +2127,16 @@ impl Renderer {
             };
             // The underlay is painted whole, fills then outlines, before any other
             // plan's fills, so no street line is ever drawn over the station.
-            let draw_plan_pass = |pass: &mut wgpu::RenderPass<'_>, fill_pipe: &wgpu::RenderPipeline, seg_pipe: &wgpu::RenderPipeline| -> (u32, u64) {
+            let draw_plan_role = |pass: &mut wgpu::RenderPass<'_>,
+                                  fill_pipe: &wgpu::RenderPipeline,
+                                  seg_pipe: &wgpu::RenderPipeline,
+                                  role_filter: Option<u8>|
+             -> (u32, u64) {
                 let (mut draws, mut triangles) = (0u32, 0u64);
                 pass.set_bind_group(2, &self.inks_bind, &[]);
                 for underlay in [true, false] {
                     pass.set_pipeline(fill_pipe);
-                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay) {
+                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay && role_filter.is_none_or(|r| e.role == r)) {
                         let Some(plan) = plan_of(entry) else { continue };
                         let (fills, _) = ranges(entry, plan);
                         if fills.is_empty() {
@@ -2048,7 +2150,7 @@ impl Renderer {
                         draws += 1;
                     }
                     pass.set_pipeline(seg_pipe);
-                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay) {
+                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| e.underlay == underlay && role_filter.is_none_or(|r| e.role == r)) {
                         let Some(plan) = plan_of(entry) else { continue };
                         let (_, segments) = ranges(entry, plan);
                         if segments.is_empty() {
@@ -2068,9 +2170,26 @@ impl Renderer {
             };
 
             if !self.plan_draws.is_empty() && !plan_blended {
-                // Opaque 2D plan (pure 2D or progressive Stage 2 fallback): painter's order.
-                count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill, &self.pipelines.plan_segment));
+                if plan_2d_down {
+                    // 2D Going DOWN: opaque shell/underlay -> blended destination onion-skin ghost -> blended active floor with 12..18 m window dip.
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill, &self.pipelines.plan_segment, Some(0)));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass, Some(2)));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend, Some(2)));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass, Some(1)));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend, Some(1)));
+                } else if plan_2d_up {
+                    // 2D Going UP: opaque active plan -> blended destination onion-skin ghost softly over it before route.
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill, &self.pipelines.plan_segment, Some(0)));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass, Some(2)));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend, Some(2)));
+                } else {
+                    // Opaque 2D plan (pure 2D or progressive Stage 2 fallback): painter's order.
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill, &self.pipelines.plan_segment, None));
+                }
             }
+
+            let going_down_3d = frame.landing.going_down && (landing_ghost > 0 || landing_active > 0);
+            let going_up_3d = !frame.landing.going_down && landing_ghost > 0;
 
             if opaque > 0 {
                 pass.set_pipeline(&self.pipelines.opaque);
@@ -2082,68 +2201,157 @@ impl Renderer {
             }
             let has_opaque_outdoor = outdoor_prop_draws > 0 && frame.outdoor_props.iter().take(outdoor_prop_draws).any(|d| d.opacity >= 0.995);
             let has_fading_outdoor = outdoor_prop_draws > 0 && frame.outdoor_props.iter().take(outdoor_prop_draws).any(|d| d.opacity < 0.995);
-            if prop_draws > 0 || has_opaque_outdoor {
-                pass.set_pipeline(&self.pipelines.props);
-                if prop_draws > 0 {
-                    let (draws, triangles, instances) = draw_props(&mut pass);
-                    count((draws, triangles));
-                    stats.instances += instances;
-                }
+            if going_down_3d {
+                // Outdoor context props & Slot A background buildings before lower destination landing.
                 if has_opaque_outdoor {
+                    pass.set_pipeline(&self.pipelines.props);
                     let (draws, triangles, instances) = draw_outdoor_props(&mut pass, true);
                     count((draws, triangles));
                     stats.instances += instances;
                 }
-            }
-            if dark_lamp_pools > 0 || has_fading_outdoor {
-                pass.set_pipeline(&self.pipelines.props_blend);
-                if dark_lamp_pools > 0 {
-                    let (draws, triangles, instances) = draw_lamp_pools(&mut pass);
+                if dark_lamp_pools > 0 || has_fading_outdoor {
+                    pass.set_pipeline(&self.pipelines.props_blend);
+                    if dark_lamp_pools > 0 {
+                        let (draws, triangles, instances) = draw_lamp_pools(&mut pass);
+                        count((draws, triangles));
+                        stats.instances += instances;
+                    }
+                    if has_fading_outdoor {
+                        let (draws, triangles, instances) = draw_outdoor_props(&mut pass, false);
+                        count((draws, triangles));
+                        stats.instances += instances;
+                    }
+                }
+                if buildings > 0 {
+                    pass.set_pipeline(&self.pipelines.building_prepass);
+                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
+                    pass.set_pipeline(&self.pipelines.building_color);
+                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
+                }
+                // 3D Going DOWN: lower destination landing ghost + dashed continuation ribbon FIRST,
+                // then active floor with soft X-Ray ActiveWindow blended cleanly over them, then props + active route on top.
+                if landing_ghost > 0 {
+                    pass.set_pipeline(&self.pipelines.landing_ghost_prepass);
+                    count(self.draw_items(&mut pass, lists[6], landing_ghost_base));
+                    pass.set_pipeline(&self.pipelines.ghost_color);
+                    count(self.draw_items(&mut pass, lists[6], landing_ghost_base));
+                }
+                if let Some(route) = &self.route_main {
+                    count(self.draw_route_offfloor(&mut pass, route));
+                }
+                if landing_active > 0 {
+                    pass.set_pipeline(&self.pipelines.ghost_prepass);
+                    count(self.draw_items(&mut pass, lists[7], landing_active_base));
+                    pass.set_pipeline(&self.pipelines.ghost_color);
+                    count(self.draw_items(&mut pass, lists[7], landing_active_base));
+                }
+                if prop_draws > 0 {
+                    pass.set_pipeline(&self.pipelines.props);
+                    let (draws, triangles, instances) = draw_props(&mut pass);
                     count((draws, triangles));
                     stats.instances += instances;
                 }
-                if has_fading_outdoor {
-                    let (draws, triangles, instances) = draw_outdoor_props(&mut pass, false);
-                    count((draws, triangles));
-                    stats.instances += instances;
+                if plan_blended {
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass, None));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend, None));
                 }
-            }
-            if plan_blended {
-                // Mid-tilt plan cross-fade: depth prepass (`Less`, `order * 2 mm` lift) then
-                // `Equal` alpha blend over the opaque 3D slabs, reusing the transient depth buffer.
-                count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass));
-                count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend));
-            }
-            // Slot A: solid Apple Maps background & flank buildings BEFORE `halo`, `route`,
-            // `ghost`, and `glass` so background skyline shines behind ghosted floors and glass.
-            if buildings > 0 {
-                pass.set_pipeline(&self.pipelines.building_prepass);
-                count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
-                pass.set_pipeline(&self.pipelines.building_color);
-                count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
-            }
+                if self.halo {
+                    pass.set_pipeline(&self.pipelines.halo);
+                    pass.draw(0..6, 0..1);
+                    count((1, 2));
+                }
+                if let Some(route) = &self.route_main {
+                    pass.set_vertex_buffer(0, route.vertices.slice(..));
+                    pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    count(self.draw_route_on_floor(&mut pass, route));
+                }
+                if ghost > 0 {
+                    pass.set_pipeline(&self.pipelines.ghost_prepass);
+                    count(self.draw_items(&mut pass, lists[2], ghost_base));
+                    pass.set_pipeline(&self.pipelines.ghost_color);
+                    count(self.draw_items(&mut pass, lists[2], ghost_base));
+                }
+            } else {
+                if prop_draws > 0 || has_opaque_outdoor {
+                    pass.set_pipeline(&self.pipelines.props);
+                    if prop_draws > 0 {
+                        let (draws, triangles, instances) = draw_props(&mut pass);
+                        count((draws, triangles));
+                        stats.instances += instances;
+                    }
+                    if has_opaque_outdoor {
+                        let (draws, triangles, instances) = draw_outdoor_props(&mut pass, true);
+                        count((draws, triangles));
+                        stats.instances += instances;
+                    }
+                }
+                if dark_lamp_pools > 0 || has_fading_outdoor {
+                    pass.set_pipeline(&self.pipelines.props_blend);
+                    if dark_lamp_pools > 0 {
+                        let (draws, triangles, instances) = draw_lamp_pools(&mut pass);
+                        count((draws, triangles));
+                        stats.instances += instances;
+                    }
+                    if has_fading_outdoor {
+                        let (draws, triangles, instances) = draw_outdoor_props(&mut pass, false);
+                        count((draws, triangles));
+                        stats.instances += instances;
+                    }
+                }
+                if plan_blended {
+                    // Mid-tilt plan cross-fade: depth prepass (`Less`, `order * 2 mm` lift) then
+                    // `Equal` alpha blend over the opaque 3D slabs, reusing the transient depth buffer.
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass, None));
+                    count(draw_plan_role(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend, None));
+                }
+                // Slot A: solid Apple Maps background & flank buildings BEFORE `halo`, `route`,
+                // `ghost`, and `glass` so background skyline shines behind ghosted floors and glass.
+                if buildings > 0 {
+                    pass.set_pipeline(&self.pipelines.building_prepass);
+                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
+                    pass.set_pipeline(&self.pipelines.building_color);
+                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
+                }
 
-            if self.halo {
-                pass.set_pipeline(&self.pipelines.halo);
-                pass.draw(0..6, 0..1);
-                count((1, 2));
-            }
-            if let Some(route) = &self.route_main {
-                let on_floor = route.on_floor_end;
-                pass.set_vertex_buffer(0, route.vertices.slice(..));
-                pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
-                if on_floor < route.index_count {
-                    pass.set_pipeline(&self.pipelines.route_offfloor);
-                    draw_indexed(&mut pass, on_floor..route.index_count, 1);
-                    count((1, u64::from((route.index_count - on_floor) / 3)));
+                if self.halo {
+                    pass.set_pipeline(&self.pipelines.halo);
+                    pass.draw(0..6, 0..1);
+                    count((1, 2));
                 }
-                count(self.draw_route_on_floor(&mut pass, route));
-            }
-            if ghost > 0 {
-                pass.set_pipeline(&self.pipelines.ghost_prepass);
-                count(self.draw_items(&mut pass, lists[2], ghost_base));
-                pass.set_pipeline(&self.pipelines.ghost_color);
-                count(self.draw_items(&mut pass, lists[2], ghost_base));
+                if going_up_3d {
+                    // 3D Going UP: active-floor approach ribbon -> floating upper destination landing -> dashed continuation on top.
+                    if let Some(route) = &self.route_main {
+                        pass.set_vertex_buffer(0, route.vertices.slice(..));
+                        pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        count(self.draw_route_on_floor(&mut pass, route));
+                    }
+                    if ghost > 0 {
+                        pass.set_pipeline(&self.pipelines.ghost_prepass);
+                        count(self.draw_items(&mut pass, lists[2], ghost_base));
+                        pass.set_pipeline(&self.pipelines.ghost_color);
+                        count(self.draw_items(&mut pass, lists[2], ghost_base));
+                    }
+                    pass.set_pipeline(&self.pipelines.landing_ghost_prepass);
+                    count(self.draw_items(&mut pass, lists[6], landing_ghost_base));
+                    pass.set_pipeline(&self.pipelines.ghost_color);
+                    count(self.draw_items(&mut pass, lists[6], landing_ghost_base));
+                    if let Some(route) = &self.route_main {
+                        count(self.draw_route_offfloor(&mut pass, route));
+                    }
+                } else {
+                    if let Some(route) = &self.route_main {
+                        count(self.draw_route_offfloor(&mut pass, route));
+                        pass.set_vertex_buffer(0, route.vertices.slice(..));
+                        pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        count(self.draw_route_on_floor(&mut pass, route));
+                    }
+                    if ghost > 0 {
+                        pass.set_pipeline(&self.pipelines.ghost_prepass);
+                        count(self.draw_items(&mut pass, lists[2], ghost_base));
+                        pass.set_pipeline(&self.pipelines.ghost_color);
+                        count(self.draw_items(&mut pass, lists[2], ghost_base));
+                    }
+                }
             }
             if glass > 0 {
                 pass.set_pipeline(&self.pipelines.glass);

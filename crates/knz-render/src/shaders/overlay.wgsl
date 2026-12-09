@@ -41,6 +41,11 @@ struct Globals {
     bldg_protect_params: vec4<f32>,
     // xy = corridor P0.xz, zw = corridor P1.xz.
     bldg_corridor: vec4<f32>,
+    // xy = landing world (x, z), z = inner radius (18 m), w = outer radius (26 m; <= 0 disables).
+    landing_portal: vec4<f32>,
+    // x = ghost strength (0..1), y = xray window dip (0..0.60 when going DOWN, 0 when going UP),
+    // z = continuation start_m (< 0 disables), w = continuation end_m.
+    landing_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -225,8 +230,26 @@ fn fs_route_offfloor(in: RouteVaryings) -> @location(0) vec4<f32> {
     let aa = clamp(fwidth(in.across) * 1.25, 0.0001, 0.25);
     let body = 1.0 - smoothstep(0.86 - aa, 0.86 + aa, edge);
     let ahead = step(globals.route_done.w, in.along);
-    let color = mix(globals.route_done.rgb, globals.route_color.rgb, ahead);
-    let alpha = select(OFF_FLOOR_ALPHA, OFF_FLOOR_FLIGHT_ALPHA, is_flight(in.across));
+    let start_m = globals.landing_params.z;
+    let end_m = globals.landing_params.w;
+    let lg_strength = globals.landing_params.x;
+    let flight = is_flight(in.across);
+    let base_alpha = select(select(OFF_FLOOR_ALPHA, OFF_FLOOR_FLIGHT_ALPHA, flight), 0.0, globals.params.z > 0.5);
+    var color = mix(globals.route_done.rgb, globals.route_color.rgb, ahead);
+    var alpha = base_alpha;
+    let dash_cycle = 1.4;
+    let dash_phase = fract((in.along - max(start_m, 0.0)) / dash_cycle);
+    let da = clamp(fwidth(in.along) / dash_cycle * 1.5, 0.0001, 0.25);
+    let dash = smoothstep(0.0, da, dash_phase) * (1.0 - smoothstep(0.58 - da, 0.58, dash_phase));
+    if (start_m >= 0.0 && lg_strength > 0.001 && in.along >= start_m && in.along <= end_m && !flight) {
+        let fade_start = max(start_m, end_m - 6.0);
+        let tail_fade = 1.0 - smoothstep(fade_start, max(end_m, fade_start + 0.01), in.along);
+        let cont_weight = lg_strength * tail_fade;
+        let in_core = 1.0 - smoothstep(0.62 - aa, 0.62 + aa, edge);
+        let cont_col = mix(globals.route_casing.rgb, globals.route_color.rgb, in_core);
+        color = mix(color, cont_col, cont_weight);
+        alpha = mix(base_alpha, 0.78 * dash, cont_weight);
+    }
     return vec4<f32>(display(color), alpha * body);
 }
 
