@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The menu (`MenuDrawer.tsx` + `DemoWalkPanel.tsx`): language, voice & haptics
+/// The menu (`MenuDrawer.tsx` + `DemoWalkPanel.tsx`): language, station choice, voice & haptics
 /// guidance, About & Legal information, and (in debug builds only) Developer tools.
 /// On iOS it is a sheet over the station sheet rather than a side drawer.
 struct MenuView: View {
@@ -40,6 +40,11 @@ struct MenuView: View {
                         .accessibilityAddTraits(option == lang ? [.isSelected] : [])
                         .accessibilityIdentifier("menu.language.\(option.bcp47)")
                     }
+                }
+
+                // Every build: riders pick the station here.
+                if !store.packages.isEmpty {
+                    stationsSection(state: state, lang: lang)
                 }
 
                 Section(MySpotStrings.mySpots.get(lang)) {
@@ -264,6 +269,37 @@ struct MenuView: View {
     }
 
     @ViewBuilder
+    private func stationsSection(state: UiState, lang: Lang) -> some View {
+        Section {
+            ForEach(store.packages) { entry in
+                Button {
+                    store.open(entry)
+                    onClose()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title).foregroundStyle(entry == store.current ? SnColor.brandInk : SnColor.ink).lineLimit(1)
+                            Text((entry.bundled ? Str.bundled : Str.onDevice).get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                        }
+                        Spacer()
+                        if entry == store.current {
+                            Image(systemName: "checkmark").foregroundStyle(SnColor.brand).accessibilityHidden(true)
+                        }
+                    }
+                }
+                .accessibilityAddTraits(entry == store.current ? .isSelected : [])
+                .accessibilityIdentifier("menu.package.\(entry.title)")
+            }
+        } header: {
+            Text(Str.dataPackage.get(lang))
+        } footer: {
+            if state.station != nil, store.current?.bundled == true {
+                Text(Str.synthetic.get(lang))
+            }
+        }
+    }
+
+    @ViewBuilder
     private func fieldDiagnosticsSection(
         state: UiState,
         controller: StationController?,
@@ -387,31 +423,6 @@ struct MenuView: View {
                     .accessibilityIdentifier("menu.tripRecording")
             }
 
-            Group {
-                Text(Str.dataPackage.get(lang))
-                    .font(SnText.caption)
-                    .foregroundStyle(SnColor.ink3)
-                ForEach(store.packages) { entry in
-                    Button {
-                        store.open(entry)
-                        onClose()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.title).foregroundStyle(entry == store.current ? SnColor.brandInk : SnColor.ink).lineLimit(1)
-                                Text((entry.bundled ? Str.bundled : Str.onDevice).get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
-                            }
-                            Spacer()
-                            if entry == store.current {
-                                Image(systemName: "checkmark").foregroundStyle(SnColor.brand).accessibilityHidden(true)
-                            }
-                        }
-                    }
-                    .accessibilityAddTraits(entry == store.current ? .isSelected : [])
-                    .accessibilityIdentifier("menu.package.\(entry.title)")
-                }
-            }
-
             NavigationLink {
                 Q8InspectorView(lang: lang, keys: unreviewedKeys)
             } label: {
@@ -431,7 +442,6 @@ struct MenuView: View {
                 Text(Str.developerDebugOnlyHint.get(lang))
                 Text(Str.demoWalkHint.get(lang))
                 Text(Str.tripRecordingHint.get(lang))
-                if store.current?.bundled == true { Text(Str.synthetic.get(lang)) }
                 Text(Str.documentsHint.get(lang))
                 Text("\(Str.coreInfo.get(lang)): knz-ffi ABI \(store.abiVersion)")
             }

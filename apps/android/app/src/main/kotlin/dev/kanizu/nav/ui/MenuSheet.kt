@@ -155,6 +155,23 @@ fun MenuSheet(
                 }
             }
 
+            // Every build: riders pick the station here; the rest of the old Developer data list stays debug-only.
+            if (packages.isNotEmpty()) {
+                MenuSection(
+                    Str.dataPackage.get(lang),
+                    choice = true,
+                    footer = if (state.station != null && current?.bundled == true) {
+                        { Text(Str.synthetic.get(lang)) }
+                    } else {
+                        null
+                    },
+                ) {
+                    for (entry in packages) {
+                        row { PackageRow(entry, entry == current, lang) { onPackage(entry); close() } }
+                    }
+                }
+            }
+
             MenuSection(MySpotStrings.mySpots.get(lang)) {
                 row {
                     val summary = if (state.mySpots.isNotEmpty()) {
@@ -307,7 +324,6 @@ fun MenuSheet(
                         Text(Str.developerDebugOnlyHint.get(lang))
                         Text(Str.demoWalkHint.get(lang))
                         Text(Str.tripRecordingHint.get(lang))
-                        if (state.station != null && current?.bundled == true) Text(Str.synthetic.get(lang))
                         Text(Str.pushHint.get(lang))
                         Text("${Str.coreInfo.get(lang)}: knz-ffi ABI $abiVersion")
                     },
@@ -332,11 +348,6 @@ fun MenuSheet(
                     row { SubheaderRow(Str.liveSensors.get(lang)) }
                     row { SwitchRow(Str.liveSensors.get(lang), state.liveSensorsEnabled, onLiveSensorsEnabled) }
                     row { SwitchRow(Str.tripRecording.get(lang), state.tripRecordingEnabled, onTripRecordingEnabled) }
-
-                    row { SubheaderRow(Str.dataPackage.get(lang)) }
-                    for (entry in packages) {
-                        row { PackageRow(entry, entry == current, lang) { onPackage(entry); close() } }
-                    }
 
                     row {
                         DisclosureRow(

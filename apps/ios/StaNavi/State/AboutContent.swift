@@ -68,6 +68,7 @@ private struct LicenceCatalog: Decodable {
 
 enum MenuSectionId: Equatable, Hashable {
     case language
+    case stations
     case guidance
     case about
     case developer
@@ -93,7 +94,7 @@ enum AboutContent {
     }
 
     static func menuSections(isDebugBuild: Bool = isCurrentBuildDebug, lang: Lang) -> MenuSectionsConfig {
-        var sections: [MenuSectionId] = [.language, .guidance, .about]
+        var sections: [MenuSectionId] = [.language, .stations, .guidance, .about]
         if isDebugBuild {
             sections.append(.developer)
         }

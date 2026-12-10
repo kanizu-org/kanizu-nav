@@ -43,6 +43,7 @@ data class LicenceCatalog(
 
 enum class MenuSectionId {
     Language,
+    Stations,
     Guidance,
     About,
     Developer,
@@ -62,6 +63,7 @@ object AboutContent {
     fun menuSections(isDebugBuild: Boolean, lang: Lang): MenuSectionsConfig {
         val list = buildList {
             add(MenuSectionId.Language)
+            add(MenuSectionId.Stations)
             add(MenuSectionId.Guidance)
             add(MenuSectionId.About)
             if (isDebugBuild) add(MenuSectionId.Developer)

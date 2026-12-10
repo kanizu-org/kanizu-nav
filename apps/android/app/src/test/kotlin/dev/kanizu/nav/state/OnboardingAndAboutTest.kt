@@ -32,6 +32,19 @@ class OnboardingAndAboutTest {
     }
 
     @Test
+    fun station_switcher_ships_in_every_build_above_about() {
+        for (lang in Lang.entries) {
+            for (isDebugBuild in listOf(false, true)) {
+                val sections = AboutContent.menuSections(isDebugBuild = isDebugBuild, lang = lang).sections
+                val stations = sections.indexOf(MenuSectionId.Stations)
+                assertTrue("Stations section missing for $lang (debug=$isDebugBuild)", stations >= 0)
+                assertTrue("Stations must sit above About for $lang", stations < sections.indexOf(MenuSectionId.About))
+                assertEquals("Stations must follow Language for $lang", sections.indexOf(MenuSectionId.Language) + 1, stations)
+            }
+        }
+    }
+
+    @Test
     fun terms_consent_and_tutorial_completion_persist_across_recreation() {
         val prefs = InMemoryOnboardingStore()
 
