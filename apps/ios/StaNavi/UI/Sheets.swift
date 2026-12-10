@@ -68,7 +68,15 @@ struct StationSheet: View {
                 if let kind { detent = defaultDetent(for: kind) }
             }
             .onChange(of: kind) { _, next in
-                if let next { detent = defaultDetent(for: next) }
+                guard let next else { return }
+                // A trip that starts with arrival or a prompt already up skips the collapsed detent:
+                // the raise handler below may run before this one and see the old detent.
+                let base = defaultDetent(for: next)
+                let reason = Self.navRaiseReason(
+                    arrived: state.phase.navigation?.arrived == true,
+                    promptKind: state.phase.navigation?.nav?.prompt?.kind
+                )
+                detent = reason != nil && base == .height(navHeight) ? .medium : base
             }
             .onChange(of: requestedDialog(state), initial: true) { _, next in
                 var transaction = Transaction()
