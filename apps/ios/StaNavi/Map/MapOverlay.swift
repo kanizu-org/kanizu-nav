@@ -172,7 +172,7 @@ struct MapOverlay: View {
                 image = rendered
             }
 
-            let center = sideAdjustedCenter(anchor: at, size: image.size, label: label, degrade: degrade)
+            let center = info.isBuilding ? at : sideAdjustedCenter(anchor: at, size: image.size, label: label, degrade: degrade)
             out.append(
                 PreparedLabel(
                     label: label,
@@ -325,7 +325,8 @@ struct MapOverlay: View {
         }
 
         let haloPad: CGFloat = 3
-        let dotLead: CGFloat = degrade == MapFrame.degradeFull ? 11 : 0
+        let poiDot = degrade == MapFrame.degradeFull && !info.isBuilding
+        let dotLead: CGFloat = poiDot ? 11 : 0
         let canvasSize = CGSize(
             width: ceil(dotLead + textSize.width + haloPad * 2),
             height: ceil(textSize.height + haloPad * 2)
@@ -346,7 +347,7 @@ struct MapOverlay: View {
             cg.setLineJoin(.round)
             cg.setLineCap(.round)
 
-            if degrade == MapFrame.degradeFull {
+            if poiDot {
                 let dotCenter = CGPoint(x: haloPad + 4, y: canvasSize.height / 2)
                 paperColor.setFill()
                 UIBezierPath(

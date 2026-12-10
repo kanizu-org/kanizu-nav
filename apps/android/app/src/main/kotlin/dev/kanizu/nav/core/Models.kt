@@ -561,7 +561,10 @@ data class LabelInfo(
     @SerialName("poi_id") val poiId: String? = null,
     val category: String? = null,
     @SerialName("stanavi_icon") val stanaviIcon: String? = null,
-)
+) {
+    /** A building's name around the station: centred on its point, with no POI dot. */
+    val isBuilding: Boolean get() = kind == "building"
+}
 
 @Serializable
 data class LabelCatalog(val labels: List<LabelInfo> = emptyList())

@@ -583,7 +583,7 @@ export interface RustNavResponse {
 
 export interface RustLabelCatalogEntry {
   label_id: number;
-  kind: 'poi' | 'floor';
+  kind: 'poi' | 'floor' | 'building';
   floor: number;
   tier: number;
   poi_id?: string;
@@ -593,6 +593,10 @@ export interface RustLabelCatalogEntry {
   icon_id?: string | null;
   stanavi_icon?: string;
   accessible?: boolean;
+  /** `kind: "building"`: what it names, its logo's package path, and its roof height. */
+  building_kind?: 'building' | 'station';
+  logo?: string | null;
+  height_m?: number | null;
 }
 
 export interface RustPickHit {

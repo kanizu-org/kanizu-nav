@@ -71,6 +71,10 @@ impl EnuProjector {
         self.frame
     }
 
+    pub fn anchor(&self) -> Anchor {
+        self.anchor
+    }
+
     pub fn to_enu(&self, lon: f64, lat: f64, z_m: f64) -> [f64; 3] {
         let [x, y, z] = wgs84_to_ecef(lon, lat, z_m);
         let (dx, dy, dz) = (x - self.origin[0], y - self.origin[1], z - self.origin[2]);

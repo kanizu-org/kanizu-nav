@@ -136,6 +136,11 @@
           "minLength": 1,
           "description": "Optional archive-relative path to the 2D background plan (e.g. 'context/plan.geojson', DEFLATE): an RFC 7946 FeatureCollection of Polygon / MultiPolygon outdoor surfaces with properties.surface_kind (alias kind), optional ordinal and elevation_m. Readers also find 'context/plan.geojson' when this entry is absent."
         },
+        "context_labels": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional archive-relative path to building name labels (e.g. 'context/labels.geojson', DEFLATE): a WGS84 Point FeatureCollection sorted by priority descending. Present only when the package has labels."
+        },
         "network_graph": { "type": "string" },
         "poi_index": { "type": "string" },
         "icon_atlas": { "type": "string" }

@@ -392,7 +392,7 @@ typedef struct KnzViewport {
 /* One label or marker to draw: exactly 20 bytes. Written by the library only. */
 typedef struct KnzLabelAnchor {
   uint16_t struct_size; /* 20 */
-  uint8_t tier;         /* 0 landmark, 1 facility, 2 tenant; with KNZ_LABEL_MARKER, KNZ_MARKER_* */
+  uint8_t tier;         /* 0 landmark, 1 facility, 2 tenant, 3-4 building name; with KNZ_LABEL_MARKER, KNZ_MARKER_* */
   uint8_t flags;        /* KNZ_LABEL_* */
   uint32_t label_id;    /* index into the "map.labels_catalog" array; with KNZ_LABEL_MARKER, the marker's id */
   float x_pt;           /* points from the left edge of the view */
@@ -609,11 +609,17 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            controls frame the station or a focused place again, as a new padding does.
  *                            Added without an ABI bump: an older core answers "unknown_method".
  *   "map.labels_catalog"     —                                     → {package_generation, labels: [{label_id,
- *                                                                     kind: "poi" | "floor", floor, level_id, tier,
- *                                                                     name: {ja, en}, poi_id?, category?, icon_id?,
- *                                                                     accessible?}]}
+ *                                                                     kind: "poi" | "floor" | "building", floor,
+ *                                                                     level_id, tier, name: {ja, en}, poi_id?,
+ *                                                                     category?, icon_id?, accessible?,
+ *                                                                     building_kind?, logo?, height_m?}]}
  *                            Fetch once per map: `labels` is indexed by KnzLabelAnchor.label_id and does not
- *                            change for the life of the package.
+ *                            change for the life of the package. A "building" label is a building's name
+ *                            around the station (tier 3, or 4 over the station's own storeys): draw it
+ *                            centred on its anchor, in `name[lang]` (each language already falls back to
+ *                            the other), with its logo to the left of the name when `logo` is set.
+ *   "map.label_logo"         {label_id}                            → {logo: null | {path, mime, base64}}  a
+ *                            building label's logo (PNG or SVG), checked against the package checksum.
  *   "map.set_markers"        {markers: [{id, class, level_id | floor, east_m, north_m, priority?}]}
  *                            → {markers}  replaces the host's markers; [] clears them. `class` is
  *                            "designated_point", "transition_next", "transition_back", "result_pin" or

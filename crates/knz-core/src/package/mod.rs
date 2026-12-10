@@ -12,6 +12,7 @@
 //! 130 MiB archive is never copied to the heap; out of a source they are
 //! copied in one entry at a time, as they are read.
 
+pub mod context_labels;
 pub mod l10n;
 pub mod levels;
 pub mod manifest;
@@ -195,6 +196,7 @@ pub struct LoadedPackage {
     spatial: SpatialIndex,
     projector: EnuProjector,
     portal_nodes: Vec<Option<NodeIdx>>,
+    building_labels: Vec<context_labels::BuildingLabel>,
     alignment: AlignmentReport,
     verification: VerificationReport,
     warnings: Vec<String>,
@@ -443,6 +445,28 @@ impl LoadedPackage {
             }
         }
 
+        // Building name labels are background context: a file that will not
+        // parse costs the labels, never the package. A checksum miss is
+        // integrity, so it fails the open, as for the level names above.
+        let mut building_labels = Vec::new();
+        if let Some(path) = manifest.entries.context_labels.as_deref() {
+            let parsed = match verifier.read_json(path, checksums) {
+                Err(error @ PackageError::ChecksumMismatch { .. }) => return Err(error),
+                other => other.map_err(|e| e.to_string()).and_then(|bytes| {
+                    context_labels::parse(
+                        &bytes,
+                        &projector,
+                        |logo| archive.get(logo).is_some() && (checksums.is_empty() || checksums.contains_key(logo)),
+                        &mut warnings,
+                    )
+                }),
+            };
+            match parsed {
+                Ok(labels) => building_labels = labels,
+                Err(error) => warnings.push(format!("{path}: no building labels ({error})")),
+            }
+        }
+
         // Mesh references must resolve to zero-copy GLBs; a missing mesh
         // degrades rendering but not routing, so it is a warning.
         let mut meshes: Vec<&str> = levels.groups().iter().map(|g| g.glb_path.as_str()).filter(|p| !p.is_empty()).collect();
@@ -517,6 +541,7 @@ impl LoadedPackage {
             spatial,
             projector,
             portal_nodes,
+            building_labels,
             alignment,
             verification,
             warnings,
@@ -654,6 +679,30 @@ impl LoadedPackage {
             Some(path) => self.archive.get(path).is_some().then_some(path),
             None => self.archive.get(CONTEXT_PLAN_ENTRY).is_some().then_some(CONTEXT_PLAN_ENTRY),
         }
+    }
+
+    /// The building name labels of `entries.context_labels`, highest priority
+    /// first; empty without the entry.
+    pub fn building_labels(&self) -> &[context_labels::BuildingLabel] {
+        &self.building_labels
+    }
+
+    /// The bytes of a building label's logo, hashed against the manifest's
+    /// checksum whatever [`Verify`] mode the package was opened with: a logo
+    /// reaches a shell as is, so a tampered one must not. Only a path a
+    /// [`building_labels`](Self::building_labels) entry names is served.
+    pub fn label_logo(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, PackageError> {
+        if !self.building_labels.iter().any(|label| label.logo.as_deref() == Some(path)) {
+            return Err(PackageError::MissingEntry(path.to_owned()));
+        }
+        let bytes = self.archive.read(self.backing.data(), path, self.max_json_bytes)?;
+        if let Some(expected) = self.manifest.checksums.get(path) {
+            let actual = sha256_tag(&bytes);
+            if *expected != actual {
+                return Err(PackageError::ChecksumMismatch { name: path.to_owned(), expected: expected.clone(), actual });
+            }
+        }
+        Ok(bytes)
     }
 
     /// Where the outdoor context props JSON is: `entries.context_props`, else

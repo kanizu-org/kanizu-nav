@@ -541,6 +541,9 @@ pub struct Entries {
     pub context_plan_geojson: Option<String>,
     /// Optional outdoor streetscape props JSON (`context/props.json`).
     pub context_props: Option<String>,
+    /// Optional building name labels (`context/labels.geojson`), present only
+    /// when the package has some; see [`crate::package::context_labels`].
+    pub context_labels: Option<String>,
     pub network_graph: String,
     pub poi_index: String,
     pub icon_atlas: Option<String>,
@@ -748,7 +751,7 @@ struct RawFloor {
     bbox_wgs84: Option<[f64; 4]>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct RawEntries {
     imdf_manifest: Option<String>,
     pmtiles_2d: Option<String>,
@@ -762,9 +765,64 @@ struct RawEntries {
     context_ground_glb: Option<String>,
     context_plan_geojson: Option<String>,
     context_props: Option<String>,
+    context_labels: Option<String>,
     network_graph: String,
     poi_index: String,
     icon_atlas: Option<String>,
+}
+
+/// Hand-written rather than `#[derive(Deserialize)]`, whose 16-field visitor
+/// expands to ~16 KiB at `opt-level = 3`.
+impl<'de> Deserialize<'de> for RawEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawEntries;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an entries map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<RawEntries, A::Error> {
+                let mut out = RawEntries::default();
+                let mut network_graph: Option<String> = None;
+                let mut poi_index: Option<String> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match &*key {
+                        "network_graph" => network_graph = Some(map.next_value()?),
+                        "poi_index" => poi_index = Some(map.next_value()?),
+                        key => {
+                            let slot = match key {
+                                "imdf_manifest" => Some(&mut out.imdf_manifest),
+                                "pmtiles_2d" => Some(&mut out.pmtiles_2d),
+                                "tileset_3d" => Some(&mut out.tileset_3d),
+                                "circulation_glb" => Some(&mut out.circulation_glb),
+                                "circulation_spec" => Some(&mut out.circulation_spec),
+                                "connector_views" => Some(&mut out.connector_views),
+                                "circulation_fallback_glb" => Some(&mut out.circulation_fallback_glb),
+                                "prop_instances" => Some(&mut out.prop_instances),
+                                "context_glb" => Some(&mut out.context_glb),
+                                "context_ground_glb" => Some(&mut out.context_ground_glb),
+                                "context_plan_geojson" => Some(&mut out.context_plan_geojson),
+                                "context_props" => Some(&mut out.context_props),
+                                "context_labels" => Some(&mut out.context_labels),
+                                "icon_atlas" => Some(&mut out.icon_atlas),
+                                _ => None,
+                            };
+                            match slot {
+                                Some(slot) => *slot = map.next_value()?,
+                                None => {
+                                    map.next_value::<serde::de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+                    }
+                }
+                out.network_graph = network_graph.ok_or_else(|| serde::de::Error::missing_field("network_graph"))?;
+                out.poi_index = poi_index.ok_or_else(|| serde::de::Error::missing_field("poi_index"))?;
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
 }
 
 #[derive(Deserialize)]
@@ -893,6 +951,7 @@ impl Manifest {
             ("context_ground_glb", &raw.entries.context_ground_glb),
             ("context_plan_geojson", &raw.entries.context_plan_geojson),
             ("context_props", &raw.entries.context_props),
+            ("context_labels", &raw.entries.context_labels),
         ] {
             if path.as_deref().is_some_and(|p| !is_safe_entry_path(p)) {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("entries.{field}: must be a relative archive path")));
@@ -960,6 +1019,7 @@ impl Manifest {
                 context_ground_glb: raw.entries.context_ground_glb,
                 context_plan_geojson: raw.entries.context_plan_geojson,
                 context_props: raw.entries.context_props,
+                context_labels: raw.entries.context_labels,
                 network_graph: raw.entries.network_graph,
                 poi_index: raw.entries.poi_index,
                 icon_atlas: raw.entries.icon_atlas,
@@ -1004,6 +1064,7 @@ impl Manifest {
                 &e.context_ground_glb,
                 &e.context_plan_geojson,
                 &e.context_props,
+                &e.context_labels,
                 &e.icon_atlas,
             ]
             .into_iter()

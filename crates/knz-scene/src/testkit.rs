@@ -423,17 +423,20 @@ pub struct StationOptions {
     /// `3d/context_ground.glb` ([`GROUND_TILES`]) and `context/plan.geojson`
     /// ([`context_plan_geojson`]), with `manifest.context_ground`.
     pub ground: bool,
+    /// Ship building name labels: `context/labels.geojson`
+    /// ([`context_labels_geojson`]) and its logo ([`LABEL_LOGO_PATH`]).
+    pub labels: bool,
 }
 
 impl StationOptions {
     /// v1.2 with all three size layers: parametric circulation, instanced
     /// props, and meshopt-compressed 20-byte interleaved meshes.
     pub fn v1_2() -> Self {
-        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true, ground: false }
+        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true, ground: false, labels: false }
     }
 
     pub fn legacy() -> Self {
-        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false, ground: false }
+        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false, ground: false, labels: false }
     }
 
     fn author(&self) -> GlbAuthor {
@@ -998,6 +1001,51 @@ pub fn context_plan_geojson() -> Vec<u8> {
     serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson")
 }
 
+/// Where [`StationOptions::labels`] puts the building labels.
+pub const CONTEXT_LABELS_PATH: &str = "context/labels.geojson";
+/// The one logo of [`context_labels_geojson`], named by content as an exporter names it.
+pub const LABEL_LOGO_PATH: &str = "context/logos/0123456789abcdef.svg";
+/// A placeholder logo: a rounded square.
+pub const LABEL_LOGO_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" rx="6" fill="#286"/></svg>"##;
+
+/// `context/labels.geojson`, highest priority first: the station over its
+/// own footprint, three labels on the neighbour buildings of
+/// [`context_plan_geojson`] (one with a logo, one English only), and a
+/// Japanese-only label 3 m from the tallest one, which a collision hides at
+/// any overview zoom.
+pub fn context_labels_geojson() -> Vec<u8> {
+    let geo = knz_core::testkit::Geo::default();
+    let point = |east: f64, north: f64, props: Value| {
+        let (lon, lat) = geo.lon_lat(east, north);
+        json!({ "type": "Feature", "geometry": { "type": "Point", "coordinates": [lon, lat] }, "properties": props })
+    };
+    let features = vec![
+        point(
+            0.0,
+            0.0,
+            json!({ "name_ja": "サンプル総合駅", "name_en": "Sample Interchange", "kind": "station", "source": "station", "priority": 900000.0, "height_m": 18.0, "building_id": "building-main" }),
+        ),
+        point(
+            155.0,
+            -115.0,
+            json!({ "name_ja": "東タワー", "name_en": "East Tower", "kind": "building", "source": "manual", "priority": 90000.0, "area_m2": 2500.0, "height_m": 36.0, "logo": LABEL_LOGO_PATH, "plateau_ids": ["bldg_synthetic_e"] }),
+        ),
+        point(
+            -155.0,
+            -115.0,
+            json!({ "name_ja": "西ホール", "name_en": "West Hall", "kind": "building", "source": "plateau", "priority": 60000.0, "area_m2": 2500.0, "height_m": 24.0 }),
+        ),
+        point(
+            107.0,
+            36.0,
+            json!({ "name_en": "North Annex", "kind": "building", "source": "plateau", "priority": 30000.0, "area_m2": 1216.0, "height_m": 28.0 }),
+        ),
+        point(158.0, -115.0, json!({ "name_ja": "東別館", "kind": "building", "source": "plateau", "priority": 500.0, "area_m2": 50.0 })),
+    ];
+    serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson")
+}
+
 /// `context/props.json`: stylized outdoor streetscape props along the synthetic
 /// south sidewalk, west plaza, and north-west park (cleanly outside the station core).
 pub fn context_props_json() -> Vec<u8> {
@@ -1388,6 +1436,11 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         blobs.push(("3d/context_ground.glb".to_owned(), context_ground_glb(options)));
         texts.push(("context/plan.geojson".to_owned(), context_plan_geojson()));
         texts.push(("context/props.json".to_owned(), context_props_json()));
+    }
+    if options.labels {
+        entries["context_labels"] = json!(CONTEXT_LABELS_PATH);
+        texts.push((CONTEXT_LABELS_PATH.to_owned(), context_labels_geojson()));
+        texts.push((LABEL_LOGO_PATH.to_owned(), LABEL_LOGO_SVG.to_vec()));
     }
     let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
     let mut manifest = json!({

@@ -1125,3 +1125,30 @@ fn landing_ghost_reloads_evicted_destination_floor_on_approach() {
     assert!(!map.evicted_3d_floors.contains(&target_floor));
     assert!(map.landing_reload_pending.is_none());
 }
+
+#[test]
+fn building_labels_reach_the_catalog_with_both_names_and_serve_their_logo() {
+    use knz_scene::testkit::{LABEL_LOGO_PATH, LABEL_LOGO_SVG};
+    let package = package(&StationOptions { ground: true, labels: true, ..StationOptions::v1_2() });
+    let mut map = Map::new(&package, None).expect("map");
+    let catalog: serde_json::Value = serde_json::from_str(&map.call("map.labels_catalog", b"").expect("catalog")).expect("json");
+    let labels = catalog["labels"].as_array().expect("labels");
+    let buildings: Vec<_> = labels.iter().filter(|l| l["kind"] == "building").collect();
+    assert_eq!(buildings.len(), 5);
+    let tower = buildings.iter().find(|l| l["name"]["en"] == "East Tower").expect("the tower");
+    assert_eq!(
+        (&tower["name"]["ja"], &tower["building_kind"], &tower["logo"], &tower["tier"]),
+        (&json!("東タワー"), &json!("building"), &json!(LABEL_LOGO_PATH), &json!(3))
+    );
+    // One name only: the other language falls back to it.
+    let annex = buildings.iter().find(|l| l["name"]["en"] == "North Annex").expect("the annex");
+    assert_eq!((&annex["name"]["ja"], &annex["logo"]), (&json!("North Annex"), &serde_json::Value::Null));
+    assert_eq!(buildings.iter().find(|l| l["building_kind"] == "station").expect("the station")["tier"], 4);
+
+    let mut logo = |label: &serde_json::Value| map.call("map.label_logo", format!(r#"{{"label_id":{}}}"#, label["label_id"]).as_bytes());
+    let served: serde_json::Value = serde_json::from_str(&logo(tower).expect("logo")).expect("json");
+    assert_eq!(served["logo"], json!({ "path": LABEL_LOGO_PATH, "mime": "image/svg+xml", "base64": crate::api::base64(LABEL_LOGO_SVG) }));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&logo(annex).expect("no logo")).expect("json"), json!({ "logo": null }));
+    let poi = labels.iter().find(|l| l["kind"] == "poi").expect("a POI");
+    assert_eq!(logo(poi).expect_err("not a building").code, "invalid_request");
+}

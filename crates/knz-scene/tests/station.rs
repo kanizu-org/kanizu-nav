@@ -640,6 +640,7 @@ fn label_anchors_follow_floor_visibility_and_declutter() {
                     assert_eq!(assets.floor_of_level(pkg.pois().get(poi).level), Some(source.floor));
                 }
             }
+            LabelKind::Building(_) => unreachable!("the fixture has no building labels"),
         }
     }
     assert!(shown_pois >= 3, "{shown_pois} POI labels survived");
