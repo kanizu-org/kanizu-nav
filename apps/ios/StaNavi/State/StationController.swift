@@ -1494,6 +1494,14 @@ final class StationController: SensorCollectorDelegate {
         )
     }
 
+    /// Place detail → ここから出発: the place becomes the route's start, and search opens for where to go,
+    /// as on a dropped pin or a saved spot. It never moves the traveller; the demo teleport is the
+    /// Menu's "move start point" instead.
+    func startFromHere(_ poi: Poi) {
+        replanPreview(RoutePreview(origin: .place(poi), destination: .currentLocation, profile: .fastest, preferIndoor: state.preferIndoor))
+        editEndpoint(.destination)
+    }
+
     func setProfile(_ profile: RouteProfile) {
         guard var preview = state.phase.preview else { return }
         preview.profile = profile
@@ -3222,10 +3230,6 @@ final class StationController: SensorCollectorDelegate {
     func resetHome() {
         guard let home = state.homePoiId else { return }
         if pin(at: ["poi_id": home]) { toast(Str.startPointResetToast) }
-    }
-
-    func startFromHere(_ poi: Poi) {
-        if pin(at: ["poi_id": poi.poiId]) { toast(Str.teleportedToast) }
     }
 
     /// Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does.
