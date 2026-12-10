@@ -302,6 +302,23 @@ final class StationControllerTests: XCTestCase {
         XCTAssertFalse(controller.back())
     }
 
+    func testStartHereOnAPlaceMakesItTheRouteOriginWithoutMovingTheTraveller() throws {
+        let pins = session.count("position.pin")
+        let here = controller.state.here
+        controller.selectPoi(cafe.poiId)
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        controller.startFromHere(cafe)
+        guard case .search(_, _, .pickEndpoint(let slot, let returnTo)) = controller.state.phase else {
+            return XCTFail("expected to pick a destination, got \(controller.state.phase)")
+        }
+        XCTAssertEqual(slot, .destination)
+        XCTAssertEqual(returnTo.origin, .place(cafe))
+        XCTAssertEqual(returnTo.destination, .currentLocation)
+        XCTAssertEqual(session.count("position.pin"), pins, "no teleport")
+        XCTAssertEqual(controller.state.here, here)
+        XCTAssertNil(controller.state.toast)
+    }
+
     func testATapSelectsAPoiOrMovesTheTravellerWhenArmed() throws {
         map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"#
         controller.onMapTap(x: 100, y: 200)

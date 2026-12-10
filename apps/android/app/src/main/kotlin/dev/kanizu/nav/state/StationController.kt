@@ -1388,6 +1388,16 @@ class StationController(
         )
     }
 
+    /**
+     * Place detail → ここから出発: the place becomes the route's start, and search opens for where to go,
+     * as on a dropped pin or a saved spot. It never moves the traveller; the demo teleport is the
+     * Menu's "move start point" instead.
+     */
+    fun startFromHere(poi: Poi) {
+        replanPreview(Phase.Preview(RouteEndpoint.Place(poi), RouteEndpoint.CurrentLocation, RouteProfile.Fastest, state.value.preferIndoor))
+        editEndpoint(RouteEndpointSlot.Destination)
+    }
+
     fun setProfile(profile: RouteProfile) {
         val phase = state.value.phase as? Phase.Preview ?: return
         val updated = phase.copy(profile = profile)
@@ -3187,10 +3197,6 @@ class StationController(
             }
         }
         return true
-    }
-
-    fun startFromHere(poi: Poi) {
-        if (pinAt(buildJsonObject { put("poi_id", poi.poiId) })) toast(Str.teleportedToast)
     }
 
     fun consumeToast(id: Int) {

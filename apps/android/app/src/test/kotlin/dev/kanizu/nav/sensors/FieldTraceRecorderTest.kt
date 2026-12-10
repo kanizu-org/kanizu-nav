@@ -575,7 +575,7 @@ class FieldTraceRecorderTest {
 
         // Tier-0 user fixes in Explore mode must emit user_fix lines.
         monoMs += 300L
-        controller.startFromHere(pois.first())
+        controller.resetHome()
         monoMs += 300L
         controller.confirmArrivedFloor("level-1f")
         monoMs += 300L

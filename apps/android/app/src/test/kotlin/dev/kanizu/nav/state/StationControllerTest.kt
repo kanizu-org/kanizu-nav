@@ -764,6 +764,23 @@ class StationControllerTest {
     }
 
     @Test
+    fun start_here_on_a_place_makes_it_the_route_origin_without_moving_the_traveller() {
+        val pins = session.count("position.pin")
+        val here = controller.state.value.here
+        controller.selectPoi(cafe.poiId)
+        assertEquals(Phase.Detail(cafe), controller.state.value.phase)
+        controller.startFromHere(cafe)
+        val search = controller.state.value.phase as Phase.Search
+        val purpose = search.purpose as SearchPurpose.PickEndpoint
+        assertEquals(RouteEndpointSlot.Destination, purpose.slot)
+        assertEquals(RouteEndpoint.Place(cafe), purpose.returnTo.origin)
+        assertEquals(RouteEndpoint.CurrentLocation, purpose.returnTo.destination)
+        assertEquals("no teleport", pins, session.count("position.pin"))
+        assertEquals(here, controller.state.value.here)
+        assertNull(controller.state.value.toast)
+    }
+
+    @Test
     fun the_selected_point_feeds_a_route_either_way() {
         map.pickJson = spotJson
         controller.onMapTap(120f, 300f)

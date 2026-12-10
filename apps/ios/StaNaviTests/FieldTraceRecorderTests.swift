@@ -454,9 +454,7 @@ final class FieldTraceRecorderTests: XCTestCase {
         XCTAssertEqual(session.count("position.sensors"), 1)
 
         monoMs += 300
-        if let firstPoi = pois.first {
-            controller.startFromHere(firstPoi)
-        }
+        controller.resetHome()
         monoMs += 300
         controller.confirmArrivedFloor("level-1f")
         monoMs += 300
