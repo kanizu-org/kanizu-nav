@@ -60,8 +60,11 @@ function git(gitArgs) {
 
 /** Input files, repo-relative. Prefers git (honours .gitignore); falls back to a walk. */
 function listInputs() {
-  const listed = git(['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...INPUT_PATHS]);
-  if (listed !== null) return listed.split('\0').filter(Boolean);
+  const listed = git(['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...INPUT_PATHS])
+    ?.split('\0')
+    .filter(Boolean);
+  // An empty listing (e.g. a tree inside a parent repo that ignores it) would hash no sources.
+  if (listed?.includes('Cargo.toml')) return listed;
   const out = [];
   const walk = (rel) => {
     const abs = path.join(REPO_ROOT, rel);
@@ -73,6 +76,7 @@ function listInputs() {
     }
   };
   INPUT_PATHS.forEach(walk);
+  if (!out.includes('Cargo.toml')) throw new Error(`[build-wasm] no Cargo.toml under ${REPO_ROOT}; cannot fingerprint the sources`);
   return out;
 }
 
@@ -101,12 +105,21 @@ function readStamp(dir) {
   }
 }
 
-function writeStamp(dir, stamp) {
-  fs.writeFileSync(path.join(dir, STAMP), `${JSON.stringify(stamp, null, 2)}\n`);
+const sha256 = (abs) => crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+
+// The stamp also records each output's hash, so outputs replaced behind its back
+// (crates/knz-ffi/web/build.sh run directly) no longer match it.
+function writeStamp(dir, stamp, files) {
+  const hashes = Object.fromEntries(files.map((f) => [f, sha256(path.join(dir, f))]));
+  fs.writeFileSync(path.join(dir, STAMP), `${JSON.stringify({ ...stamp, files: hashes }, null, 2)}\n`);
 }
 
 const hasAll = (dir, files) => files.every((f) => fs.existsSync(path.join(dir, f)));
-const isFresh = (dir, files, stamp) => hasAll(dir, files) && readStamp(dir)?.fingerprint === stamp.fingerprint;
+function isFresh(dir, files, stamp) {
+  if (!hasAll(dir, files)) return false;
+  const prev = readStamp(dir);
+  return prev?.fingerprint === stamp.fingerprint && files.every((f) => prev.files?.[f] === sha256(path.join(dir, f)));
+}
 
 function run(cmd, cmdArgs, cwd = REPO_ROOT) {
   const res = spawnSync(cmd, cmdArgs, { cwd, env, stdio: 'inherit' });
@@ -130,13 +143,19 @@ if (staleBackends.length > 0) {
   for (const b of staleBackends) {
     const pkgDir = path.join(FFI_WEB_DIR, `pkg-${b}`);
     const prev = readStamp(pkgDir);
-    const why = force ? '--force' : prev ? `built from ${describe(prev)}` : 'no build stamp';
+    const why = force
+      ? '--force'
+      : !prev
+        ? 'no build stamp'
+        : prev.fingerprint === stamp.fingerprint
+          ? 'outputs changed since their build stamp'
+          : `built from ${describe(prev)}`;
     console.log(`[build-wasm] pkg-${b} is stale (${why}); rebuilding…`);
     // A failed build must not leave an old stamp next to half-written outputs.
     fs.rmSync(path.join(pkgDir, STAMP), { force: true });
   }
   run('sh', [path.join(FFI_WEB_DIR, 'build.sh'), ...staleBackends]);
-  for (const b of staleBackends) writeStamp(path.join(FFI_WEB_DIR, `pkg-${b}`), stamp);
+  for (const b of staleBackends) writeStamp(path.join(FFI_WEB_DIR, `pkg-${b}`), stamp, PKG_FILES);
 }
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -166,5 +185,5 @@ if (force || !syntheticFresh) {
   fs.writeFileSync(syntheticStamp, `${stamp.fingerprint}\n`);
 }
 
-writeStamp(OUT_DIR, stamp);
+writeStamp(OUT_DIR, stamp, PUBLIC_FILES);
 console.log(`[build-wasm] Ready: ${path.relative(REPO_ROOT, OUT_DIR)} with wasm ${describe(stamp)}`);
