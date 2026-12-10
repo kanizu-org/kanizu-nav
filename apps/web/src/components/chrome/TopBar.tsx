@@ -26,6 +26,7 @@ import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
 import { formatStr, pickL10n, useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
+import { DEV_TOOLS } from '../../state/devTools.ts';
 import { getCueAnnouncement, getRustNavState, subscribeCueAnnouncement, subscribeRustNavState } from '../../state/nav.ts';
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import type { RustNavGlyph, RustTransitionState } from '../../wasm/types.ts';
@@ -72,6 +73,8 @@ function CornerChrome() {
   const { elevators, down } = useElevatorStatus();
   const stationLabel = useStationLabel();
   const hasStations = demoBundles.length > 0;
+  // Without dev tools the popover holds only the station switcher.
+  const canOpenOps = hasStations || DEV_TOOLS;
   const stationAriaParts = [stationLabel];
   if (elevators.length > 0) {
     stationAriaParts.push(down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk'));
@@ -103,10 +106,10 @@ function CornerChrome() {
         <button
           type="button"
           className="sn-station-pill sn-material sn-hit"
-          aria-expanded={opsOpen}
-          aria-haspopup="dialog"
+          aria-expanded={canOpenOps ? opsOpen : undefined}
+          aria-haspopup={canOpenOps ? 'dialog' : undefined}
           aria-label={stationAriaLabel}
-          onClick={() => setOpsOpen(!opsOpen)}
+          onClick={() => canOpenOps && setOpsOpen(!opsOpen)}
         >
           <span className="sn-brandmark" aria-hidden="true" />
           <span className="sn-station-pill__name sn-clamp-1">{stationLabel}</span>
@@ -116,12 +119,12 @@ function CornerChrome() {
               <EvStatus down={down.length} />
             </>
           )}
-          {(elevators.length > 0 || hasStations) && (
+          {canOpenOps && (
             <ChevronDown size={13} strokeWidth={2.5} className="sn-chev" data-open={opsOpen} aria-hidden />
           )}
         </button>
 
-        {opsOpen && (
+        {opsOpen && canOpenOps && (
           <div className="sn-ops-popover sn-swap sn-swap--down" role="dialog" aria-label={hasStations ? t('switchStation') : t('opsDemo')}>
             <div className="flex items-center justify-between gap-2 pb-1.5">
               <div className="sn-row__title">{hasStations ? t('switchStation') : t('opsDemo')}</div>
@@ -132,14 +135,22 @@ function CornerChrome() {
             {hasStations && (
               <>
                 <StationSwitcher onSelect={() => setOpsOpen(false)} />
-                <div className="sn-popover-sep" aria-hidden="true" />
-                <div className="sn-sec__title mb-1">{t('opsDemo')}</div>
+                {DEV_TOOLS && (
+                  <>
+                    <div className="sn-popover-sep" aria-hidden="true" />
+                    <div className="sn-sec__title mb-1">{t('opsDemo')}</div>
+                  </>
+                )}
               </>
             )}
-            <OpsPanel />
-            <div className="sn-popover-sep" aria-hidden="true" />
-            <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
-            <DemoWalkPanel onAction={() => setOpsOpen(false)} />
+            {DEV_TOOLS && (
+              <>
+                <OpsPanel />
+                <div className="sn-popover-sep" aria-hidden="true" />
+                <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
+                <DemoWalkPanel onAction={() => setOpsOpen(false)} />
+              </>
+            )}
           </div>
         )}
       </div>
