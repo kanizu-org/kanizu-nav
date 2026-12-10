@@ -1620,7 +1620,8 @@ fn push_building_labels(pkg: &LoadedPackage, floors: &[FloorAsset], labels: &mut
         let [east, north] = label.xy;
         let position = vec3(east, label.height_m.unwrap_or(0.0), -north);
         let over_station = floors.iter().any(|f| {
-            !f.bounds.is_empty() && (f.bounds.min.x..=f.bounds.max.x).contains(&position.x) && (f.bounds.min.z..=f.bounds.max.z).contains(&position.z)
+            let sb = f.slab_bounds();
+            !sb.is_empty() && (sb.min.x..=sb.max.x).contains(&position.x) && (sb.min.z..=sb.max.z).contains(&position.z)
         });
         labels.push(LabelSource {
             kind: LabelKind::Building(i as u32),

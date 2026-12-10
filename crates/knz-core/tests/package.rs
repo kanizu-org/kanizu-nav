@@ -318,6 +318,11 @@ fn tampered_building_labels_or_logos_are_refused() {
     let pkg = open(&broken);
     assert!(pkg.building_labels().is_empty());
     assert!(pkg.warnings().iter().any(|w| w.contains(LABELS)), "{:?}", pkg.warnings());
+    // A logo larger than the 256 KiB cap is refused when read.
+    let mut oversized = labelled();
+    oversized.texts.iter_mut().find(|(name, _)| name == LOGO).unwrap().1 = vec![b'x'; knz_core::package::context_labels::MAX_LOGO_BYTES as usize + 1];
+    let pkg = open(&oversized);
+    assert!(matches!(pkg.label_logo(LOGO), Err(PackageError::EntryTooLarge { .. })));
 }
 
 /// Rewrites an archive member by member, without touching the manifest.

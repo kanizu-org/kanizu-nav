@@ -130,3 +130,31 @@ fn in_three_d_a_name_floats_over_its_roof_whatever_storeys_are_on_show() {
     assert!((drawn.x - roof.x).abs() < 0.5 && (drawn.y - roof.y).abs() < 0.5, "{drawn:?} {roof:?}");
     assert!(roof.y < ground.y - 5.0, "lifted above its footprint on screen: {roof:?} {ground:?}");
 }
+
+#[test]
+fn tapping_a_building_label_passes_through_to_station_content_underneath() {
+    use knz_scene::PickOptions;
+    let mut scene = scene(&labelled());
+    look(&mut scene, 0.0, 0.0, 700.0);
+    // Pick a visible unit on the active floor, then fabricate a visible building label right on top of it:
+    // `pick_with_labels` must pass through the building label instead of swallowing the tap as a floor tag.
+    let floor = &scene.assets().floors[F1];
+    let center = floor.slab_bounds().center();
+    let pt = scene.camera().snapshot(scene.explode()).project(knz_scene::math::vec3(center.x, floor.y, center.z));
+    let baseline = scene.pick_with(pt.x, pt.y, &PickOptions { hit_radius_pt: 0.0, ..PickOptions::default() }).expect("unit under center");
+    let building_src = scene.assets().labels.iter().position(|s| matches!(s.kind, LabelKind::Building(_))).expect("building label source") as u32;
+    let fake_drawn = [VisibleLabel {
+        source: building_src,
+        x: pt.x,
+        y: pt.y,
+        depth: pt.depth,
+        tier: TIER_CONTEXT_OVER_STATION,
+        degrade: knz_scene::labels::DegradeLevel::Full,
+        side: knz_scene::labels::LabelSide::Right,
+        leaving: false,
+    }];
+    let through = scene
+        .pick_among(pt.x, pt.y, &PickOptions { hit_radius_pt: 24.0, ..PickOptions::default() }, &fake_drawn)
+        .expect("tap must pass through building label to underlying unit");
+    assert_eq!(through.unit_id, baseline.unit_id);
+}

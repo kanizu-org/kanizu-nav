@@ -329,6 +329,7 @@ export function MarkersLayer() {
         const themeKey = dark ? 'dark' : 'light';
         const loc = s.locale;
         const dprKey = Math.round(dpr * 100);
+        let shouldWake = false;
         void labelLogo(gen, entry, (labelId) => knzRuntime.mapCall<LabelLogoReply>('map.label_logo', { label_id: labelId }))
           .then((logo) => renderBuildingLabelBitmap({ text, logo, station: entry.building_kind === 'station', dpr, dark }))
           .then((rendered) => {
@@ -336,14 +337,16 @@ export function MarkersLayer() {
             const activeCache = labelCacheRef.current;
             if (!activeCache || !activeCache.matchesContext(gen, themeKey, loc, dprKey)) {
               rendered.bitmap.close();
+              shouldWake = true;
               return;
             }
             activeCache.set(cacheKey, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
-            knzRuntime.wake();
+            shouldWake = true;
           })
           .catch(() => {})
           .finally(() => {
             pendingBitmapsRef.current.delete(cacheKey);
+            if (shouldWake) knzRuntime.wake();
           });
         continue;
       }

@@ -14,6 +14,15 @@ use crate::geo::EnuProjector;
 /// Where a label's logo may live inside the archive.
 pub const LOGO_DIR: &str = "context/logos/";
 
+/// Upper bound on a single building logo file, in bytes (256 KiB per spec).
+pub const MAX_LOGO_BYTES: u64 = 256 * 1024;
+
+fn is_logo_path(path: &str) -> bool {
+    path.starts_with(LOGO_DIR)
+        && super::manifest::is_safe_entry_path(path)
+        && path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("svg"))
+}
+
 /// What a label names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildingLabelKind {
@@ -93,11 +102,10 @@ fn parse_inner(bytes: &[u8], projector: &EnuProjector, has_entry: &dyn Fn(&str) 
         };
         let number = |key: &str| props.get(key).and_then(Value::as_f64).filter(|v| v.is_finite());
         let logo = props.get("logo").and_then(Value::as_str).filter(|p| !p.is_empty()).and_then(|path| {
-            let safe = path.starts_with(LOGO_DIR) && super::manifest::is_safe_entry_path(path);
-            if safe && has_entry(path) {
+            if is_logo_path(path) && has_entry(path) {
                 Some(path.to_owned())
             } else {
-                warnings.push(format!("context labels: logo {path} is not in {LOGO_DIR} of the archive; the name is kept"));
+                warnings.push(format!("context labels: logo {path} is not a PNG/SVG in {LOGO_DIR} of the archive; the name is kept"));
                 None
             }
         });
@@ -106,8 +114,8 @@ fn parse_inner(bytes: &[u8], projector: &EnuProjector, has_entry: &dyn Fn(&str) 
             name_ja,
             name_en,
             kind,
-            priority: number("priority").unwrap_or(0.0) as f32,
-            height_m: number("height_m").filter(|&h| h >= 0.0).map(|h| h as f32),
+            priority: number("priority").map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(0.0),
+            height_m: number("height_m").map(|h| h as f32).filter(|h| h.is_finite() && *h >= 0.0),
             logo,
             xy: [x as f32, y as f32],
         });
@@ -183,5 +191,23 @@ mod tests {
         let labels = parse(file.to_string().as_bytes(), &proj, |_| true, &mut Vec::new()).expect("parses");
         let [expected_x, expected_y, _] = proj.to_enu(lon, lat, anchor.elev_m);
         assert_eq!(labels[0].xy, [expected_x as f32, expected_y as f32]);
+    }
+
+    #[test]
+    fn validates_logo_extensions_case_insensitively_and_rejects_f32_overflow() {
+        let file = json!({ "type": "FeatureCollection", "features": [
+            feature(json!({ "name_en": "Upper SVG", "priority": 20, "logo": "context/logos/icon.SVG" }), json!([139.0, 35.0])),
+            feature(json!({ "name_en": "Upper PNG", "priority": 15, "logo": "context/logos/icon.PNG" }), json!([139.0, 35.0])),
+            feature(json!({ "name_en": "Bad Ext", "priority": 10, "logo": "context/logos/script.html" }), json!([139.0, 35.0])),
+            feature(json!({ "name_en": "Overflow", "priority": 1e308, "height_m": 1e308 }), json!([139.0, 35.0])),
+        ]});
+        let mut warnings = Vec::new();
+        let labels = parse(file.to_string().as_bytes(), &projector(), |_| true, &mut warnings).expect("parses");
+        assert_eq!(labels.len(), 4);
+        assert_eq!(labels[0].logo.as_deref(), Some("context/logos/icon.SVG"));
+        assert_eq!(labels[1].logo.as_deref(), Some("context/logos/icon.PNG"));
+        assert_eq!((labels[2].name(false), labels[2].logo.as_deref()), ("Bad Ext", None));
+        assert_eq!((labels[3].name(false), labels[3].priority, labels[3].height_m), ("Overflow", 0.0, None));
+        assert_eq!(warnings.len(), 1, "bad extension emits one warning: {warnings:?}");
     }
 }

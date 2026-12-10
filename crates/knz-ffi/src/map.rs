@@ -2913,7 +2913,7 @@ impl Map {
         };
         let Some(path) = building.logo.as_deref() else { return Ok(json!({ "logo": null })) };
         let bytes = self.package.label_logo(path).map_err(ApiError::from)?;
-        let mime = if path.ends_with(".svg") { "image/svg+xml" } else { "image/png" };
+        let mime = if path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("svg")) { "image/svg+xml" } else { "image/png" };
         Ok(json!({ "logo": { "path": path, "mime": mime, "base64": crate::api::base64(&bytes) } }))
     }
 

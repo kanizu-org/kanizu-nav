@@ -695,7 +695,7 @@ impl LoadedPackage {
         if !self.building_labels.iter().any(|label| label.logo.as_deref() == Some(path)) {
             return Err(PackageError::MissingEntry(path.to_owned()));
         }
-        let bytes = self.archive.read(self.backing.data(), path, self.max_json_bytes)?;
+        let bytes = self.archive.read(self.backing.data(), path, self.max_json_bytes.min(context_labels::MAX_LOGO_BYTES))?;
         if let Some(expected) = self.manifest.checksums.get(path) {
             let actual = sha256_tag(&bytes);
             if *expected != actual {

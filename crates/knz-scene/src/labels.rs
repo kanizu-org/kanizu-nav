@@ -1708,8 +1708,11 @@ fn drop_floor_tags(sources: &[LabelSource], candidates: &mut Vec<(usize, f32, f3
 /// Landmarks claim their space first; ties go to the authored priority, then to stable order.
 fn claim_order(sources: &[LabelSource], options: &LabelOptions, a: usize, b: usize) -> std::cmp::Ordering {
     // Navigation's pinned landmarks claim their room first, in the order they were pinned.
+    // Building context tiers (3 and 4) compete on priority once both are in zoom range,
+    // while still ranking strictly below every POI tier (0..=2).
     let pinned = |i: usize| options.nav_pinned.rank(sources[i].kind).unwrap_or(MAX_PINNED);
-    pinned(a).cmp(&pinned(b)).then(sources[a].tier.cmp(&sources[b].tier)).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
+    let tier = |i: usize| sources[i].tier.min(TIER_CONTEXT);
+    pinned(a).cmp(&pinned(b)).then(tier(a).cmp(&tier(b))).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
 }
 
 /// Projects and declutters. `floor_state(floor)` returns `Some(y_offset)` —
@@ -2366,6 +2369,9 @@ mod tests {
             project_labels(sources, &cam, |_| Some(0.0), &[], &options).iter().map(|a| a.visible).collect::<Vec<_>>()
         };
         assert_eq!(on_show(&[building(0, 0.0, 0.0, TIER_CONTEXT, 1.0e9), source(0, 0.0, 0.0, 0, 0, 0.0)]), [false, true]);
+        // At far overview zoom both context tiers compete on priority rather than tier number.
+        let cross_tier = [building(0, 0.0, 0.0, TIER_CONTEXT, 100.0), building(1, 1.0, 0.0, TIER_CONTEXT_OVER_STATION, 500.0)];
+        assert_eq!(shown(800.0, &cross_tier), [false, true]);
     }
 
     #[test]

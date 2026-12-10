@@ -36,6 +36,17 @@ export function buildingSpriteSize(textWidthPt: number, hasLogo: boolean, fontSi
   return [Math.ceil(textWidthPt + logo + PAD_PT * 2), Math.ceil(Math.max(fontSize * 1.35, hasLogo ? LOGO_PT : 0) + PAD_PT * 2)];
 }
 
+/** Aspect-fits a source image of `naturalWidth × naturalHeight` centered inside a `box × box` square. */
+export function fitLogoBox(naturalWidth: number, naturalHeight: number, box: number): { x: number; y: number; w: number; h: number } {
+  if (!(naturalWidth > 0 && naturalHeight > 0 && Number.isFinite(naturalWidth) && Number.isFinite(naturalHeight))) {
+    return { x: 0, y: 0, w: box, h: box };
+  }
+  const scale = Math.min(box / naturalWidth, box / naturalHeight);
+  const w = naturalWidth * scale;
+  const h = naturalHeight * scale;
+  return { x: (box - w) * 0.5, y: (box - h) * 0.5, w, h };
+}
+
 type Rendered = { bitmap: ImageBitmap; bytes: number; widthPt: number; heightPt: number };
 
 /**
@@ -63,12 +74,16 @@ export async function renderBuildingLabelBitmap(opts: {
   ctx.scale(dpr, dpr);
   let x = PAD_PT;
   if (opts.logo) {
-    ctx.drawImage(opts.logo, x, (heightPt - LOGO_PT) * 0.5, LOGO_PT, LOGO_PT);
+    const srcW = 'naturalWidth' in opts.logo ? opts.logo.naturalWidth : opts.logo.width;
+    const srcH = 'naturalHeight' in opts.logo ? opts.logo.naturalHeight : opts.logo.height;
+    const fit = fitLogoBox(srcW, srcH, LOGO_PT);
+    ctx.drawImage(opts.logo, x + fit.x, (heightPt - LOGO_PT) * 0.5 + fit.y, fit.w, fit.h);
     x += LOGO_PT + LOGO_GAP_PT;
   }
   ctx.font = font;
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
   ctx.lineWidth = 3.2;
   ctx.strokeStyle = opts.dark ? '#171A1F' : '#F4F4F0';
   ctx.fillStyle = opts.dark ? '#C9CED6' : opts.station ? '#2E343C' : '#5B6470';

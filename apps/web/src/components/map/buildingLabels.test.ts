@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildingLabelText, buildingSpriteSize, labelLogo, LOGO_GAP_PT, LOGO_PT } from './buildingLabels.ts';
+import { buildingLabelText, buildingSpriteSize, fitLogoBox, labelLogo, LOGO_GAP_PT, LOGO_PT } from './buildingLabels.ts';
 
 test('a building name follows the app language and falls back to the other name', () => {
   const both = { label_id: 0, name: { ja: '東タワー', en: 'East Tower' } };
@@ -19,6 +19,13 @@ test('the logo sits to the left of the name and widens the sprite by its edge an
   const [withLogo, hLogo] = buildingSpriteSize(80, true, 11.5);
   assert.equal(withLogo - bare, LOGO_PT + LOGO_GAP_PT);
   assert.ok(hLogo >= h && hLogo >= LOGO_PT);
+});
+
+test('non-square logos aspect-fit centered inside the logo box', () => {
+  assert.deepEqual(fitLogoBox(32, 32, 16), { x: 0, y: 0, w: 16, h: 16 });
+  assert.deepEqual(fitLogoBox(64, 32, 16), { x: 0, y: 4, w: 16, h: 8 });
+  assert.deepEqual(fitLogoBox(20, 40, 16), { x: 4, y: 0, w: 8, h: 16 });
+  assert.deepEqual(fitLogoBox(0, 0, 16), { x: 0, y: 0, w: 16, h: 16 });
 });
 
 test('a label without a logo never asks the package for one', async () => {

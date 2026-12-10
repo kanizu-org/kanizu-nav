@@ -1151,4 +1151,23 @@ fn building_labels_reach_the_catalog_with_both_names_and_serve_their_logo() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&logo(annex).expect("no logo")).expect("json"), json!({ "logo": null }));
     let poi = labels.iter().find(|l| l["kind"] == "poi").expect("a POI");
     assert_eq!(logo(poi).expect_err("not a building").code, "invalid_request");
+
+    // Case-insensitive `.SVG` extension still serves `image/svg+xml`.
+    let mut upper_fixture = knz_scene::testkit::synthetic_station(&StationOptions { ground: true, labels: true, ..StationOptions::v1_2() });
+    let upper_logo = LABEL_LOGO_PATH.replace(".svg", ".SVG");
+    for (name, bytes) in &mut upper_fixture.texts {
+        if name == LABEL_LOGO_PATH {
+            *name = upper_logo.clone();
+        } else if name == knz_scene::testkit::CONTEXT_LABELS_PATH {
+            *bytes = String::from_utf8(bytes.clone()).unwrap().replace(LABEL_LOGO_PATH, &upper_logo).into_bytes();
+        }
+    }
+    let upper_pkg = Package::from_vec(upper_fixture.build(), Verify::Full).expect("upper pkg");
+    let mut upper_map = Map::new(&upper_pkg, None).expect("upper map");
+    let upper_catalog: serde_json::Value = serde_json::from_str(&upper_map.call("map.labels_catalog", b"").expect("catalog")).expect("json");
+    let upper_tower = upper_catalog["labels"].as_array().unwrap().iter().find(|l| l["name"]["en"] == "East Tower").unwrap();
+    let upper_served: serde_json::Value =
+        serde_json::from_str(&upper_map.call("map.label_logo", format!(r#"{{"label_id":{}}}"#, upper_tower["label_id"]).as_bytes()).expect("upper logo"))
+            .expect("json");
+    assert_eq!(upper_served["logo"]["mime"], json!("image/svg+xml"));
 }
