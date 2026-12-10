@@ -819,10 +819,11 @@ export function DetailBody() {
                 {t('serves')}: <span className="sn-sign">{poi.serves?.map((id) => floorShort(station, id)).join(' · ')}</span>
               </div>
             </div>
-            {/* discreet ops hook: lets a demo take this lift out of service from where it stands */}
-            {DEV_TOOLS && (
+            {/* discreet ops hook: lets a demo take this lift out of service from where it stands;
+                anyone can put back a lift they reported blocked during navigation */}
+            {(DEV_TOOLS || blocked) && (
               <>
-                <span className="sn-sub">{t('opsDemoShort')}</span>
+                {DEV_TOOLS && <span className="sn-sub">{t('opsDemoShort')}</span>}
                 <Switch checked={blocked} onChange={() => toggleBlocked(poi.connectorId!)} label={`${poi.connectorId} ${t('outOfService')}`} />
               </>
             )}
