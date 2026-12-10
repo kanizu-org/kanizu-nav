@@ -17,6 +17,22 @@ final class OnboardingAndAboutTests: XCTestCase {
         }
     }
 
+    func testStationSwitcherShipsInEveryBuildAboveAbout() {
+        for lang in Lang.allCases {
+            for isDebugBuild in [false, true] {
+                let sections = AboutContent.menuSections(isDebugBuild: isDebugBuild, lang: lang).sections
+                guard let stations = sections.firstIndex(of: .stations),
+                      let about = sections.firstIndex(of: .about),
+                      let language = sections.firstIndex(of: .language) else {
+                    XCTFail("Stations, About and Language must all be present for \(lang) (debug=\(isDebugBuild))")
+                    continue
+                }
+                XCTAssertLessThan(stations, about, "Stations must sit above About for \(lang)")
+                XCTAssertEqual(stations, language + 1, "Stations must follow Language for \(lang)")
+            }
+        }
+    }
+
     @MainActor
     func testTermsConsentAndTutorialCompletionPersistAcrossRecreation() {
         let suiteName = "dev.kanizu.nav.tests.onboarding.\(UUID().uuidString)"
