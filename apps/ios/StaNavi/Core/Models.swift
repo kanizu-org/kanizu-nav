@@ -1313,6 +1313,9 @@ struct LabelInfo: Decodable, Equatable {
     var category: String?
     var stanaviIcon: String?
 
+    /// A building's name around the station: centred on its point, with no POI dot.
+    var isBuilding: Bool { kind == "building" }
+
     enum CodingKeys: String, CodingKey { case labelId, kind, floor, levelId, tier, name, poiId, category, stanaviIcon }
 
     init(from decoder: Decoder) throws {

@@ -45,7 +45,21 @@ pub enum LabelKind {
     Poi(PoiIdx),
     /// The name tag of a floor slab (index into the scene's floors).
     Floor(usize),
+    /// A building's name, background context around the station (index
+    /// into the package's [`building_labels`](knz_core::LoadedPackage::building_labels)).
+    /// Not bound to a storey: its `position` is the point on the roof, and
+    /// it shows only zoomed out (see [`TIER_CONTEXT`]).
+    Building(u32),
 }
+
+/// Tier of a building label beside the station: shown while the view is
+/// zoomed out past [`LabelOptions::tier2_max_mpp`], where tenants appear, and
+/// claiming its room after every POI and floor tag.
+pub const TIER_CONTEXT: u8 = 3;
+/// Tier of a building label over the station's own footprint: shown only
+/// zoomed out past [`LabelOptions::tier1_max_mpp`], so it never covers the
+/// active floor plan once facilities are on show.
+pub const TIER_CONTEXT_OVER_STATION: u8 = 4;
 
 /// Something that can carry a label.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -186,7 +200,7 @@ impl PinnedSet {
     pub fn rank(&self, kind: LabelKind) -> Option<usize> {
         match kind {
             LabelKind::Poi(poi) => self.as_slice().iter().position(|&p| p == poi),
-            LabelKind::Floor(_) => None,
+            LabelKind::Floor(_) | LabelKind::Building(_) => None,
         }
     }
 }
@@ -1149,6 +1163,19 @@ fn tier_allowed(tier: u8, mpp: f32, prev_shown: bool, options: &LabelOptions) ->
     }
 }
 
+/// A building label is the inverse of a POI one: it shows zoomed *out*, past
+/// the band where tenants ([`TIER_CONTEXT`]) or facilities
+/// ([`TIER_CONTEXT_OVER_STATION`]) appear, with the same hysteresis.
+fn context_allowed(tier: u8, mpp: f32, prev_shown: bool, options: &LabelOptions) -> bool {
+    let h = options.degrade_hysteresis.clamp(0.0, 0.45);
+    let limit = if tier >= TIER_CONTEXT_OVER_STATION { options.tier1_max_mpp } else { options.tier2_max_mpp };
+    if prev_shown {
+        mpp >= limit * (1.0 - h)
+    } else {
+        mpp >= limit
+    }
+}
+
 /// Shortest signed angular difference `a - b` in `[-pi, pi]`.
 fn angle_diff(a: f32, b: f32) -> f32 {
     let mut d = (a - b) % std::f32::consts::TAU;
@@ -1248,6 +1275,19 @@ fn collect_route_keep_clear(
     }
 }
 
+/// Where a building name goes: centred on its point, logo and all, never
+/// shrunk to an icon or a dot, so it shows whole or not at all, and clear of
+/// the route ahead.
+fn place_context(x: f32, y: f32, em_cells: f32, options: &LabelOptions, grid: &Grid, route_segs: &[[f32; 4]]) -> Option<(DegradeLevel, LabelSide, [f32; 4])> {
+    let w = if em_cells > 0.0 && em_cells.is_finite() {
+        (em_cells * 11.5 + 16.0).clamp(48.0_f32.min(options.box_pt[0]), (options.box_pt[0] * 2.0).max(options.box_pt[0]))
+    } else {
+        options.box_pt[0]
+    };
+    let rect = side_rect(x, y, [w, options.box_pt[1]], LabelSide::Right, true);
+    (grid.can_insert(rect) && !rect_near_route(rect, route_segs)).then_some((DegradeLevel::Full, LabelSide::Right, rect))
+}
+
 /// Tries to find the highest-detail `(DegradeLevel, LabelSide, rect)` starting at
 /// `start_level` (down to `Dot`) that fits in `grid` and stays clear of `route_segs`.
 /// For text levels (`Full`/`Name`), tries `preferred_side` first, then alternate sides,
@@ -1331,7 +1371,8 @@ fn place<'a>(
     wanted: &impl Fn(&LabelSource) -> bool,
     was_under_chrome: bool,
 ) -> Option<Placed> {
-    let y_offset = floor_state(source.floor)?;
+    // A building stands on the ground whatever storeys are on show or how far they are spread.
+    let y_offset = if matches!(source.kind, LabelKind::Building(_)) { 0.0 } else { floor_state(source.floor)? };
     let [w, h] = camera.viewport;
     let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
     let p = camera.project(world);
@@ -1355,11 +1396,15 @@ fn place<'a>(
     // across the whole height (a floor rail is a short column), so labels beside it stay.
     let [_, top, _, bottom] = camera.free_area();
     let (half, slack) = (options.box_pt[1] * 0.5, if was_under_chrome { CHROME_HYSTERESIS_PT } else { 0.0 });
-    placed.under_chrome = matches!(source.kind, LabelKind::Poi(_))
+    placed.under_chrome = matches!(source.kind, LabelKind::Poi(_) | LabelKind::Building(_))
         && options.pinned != Some(source.kind)
         && ((top > 0.0 && py - half < top + slack) || (bottom < h && py + half > bottom - slack));
     let pinned = options.pinned == Some(source.kind) || options.nav_pinned.rank(source.kind).is_some();
-    let tier_ok = pinned || matches!(source.kind, LabelKind::Floor(_)) || tier_allowed(source.tier, mpp, prev_shown, options);
+    let tier_ok = match source.kind {
+        LabelKind::Floor(_) => true,
+        LabelKind::Building(_) => context_allowed(source.tier, mpp, prev_shown, options),
+        LabelKind::Poi(_) => pinned || tier_allowed(source.tier, mpp, prev_shown, options),
+    };
     let in_bounds = hull_used || (px >= x0 && px <= x1 && py >= y0 && py <= y1);
     if wanted(source) && tier_ok && in_depth_range && in_bounds {
         // A floor tag names its storey from the slab's perimeter and stays up while the
@@ -1663,8 +1708,11 @@ fn drop_floor_tags(sources: &[LabelSource], candidates: &mut Vec<(usize, f32, f3
 /// Landmarks claim their space first; ties go to the authored priority, then to stable order.
 fn claim_order(sources: &[LabelSource], options: &LabelOptions, a: usize, b: usize) -> std::cmp::Ordering {
     // Navigation's pinned landmarks claim their room first, in the order they were pinned.
+    // Building context tiers (3 and 4) compete on priority once both are in zoom range,
+    // while still ranking strictly below every POI tier (0..=2).
     let pinned = |i: usize| options.nav_pinned.rank(sources[i].kind).unwrap_or(MAX_PINNED);
-    pinned(a).cmp(&pinned(b)).then(sources[a].tier.cmp(&sources[b].tier)).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
+    let tier = |i: usize| sources[i].tier.min(TIER_CONTEXT);
+    pinned(a).cmp(&pinned(b)).then(tier(a).cmp(&tier(b))).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
 }
 
 /// Projects and declutters. `floor_state(floor)` returns `Some(y_offset)` —
@@ -1734,7 +1782,12 @@ pub(crate) fn project_labels_where(
         let em = em_widths.get(i).copied().unwrap_or(0.0);
         let start_level = if is_floor || is_pinned { DegradeLevel::Full } else { zoom_degrade };
         let covered = options.pinned != Some(sources[i].kind) && under_a_control(x, y, options.box_pt[1], camera, 0.0);
-        if let Some((_, _, rect)) = find_best_placement(x, y, em, start_level, LabelSide::Right, is_floor, is_pinned, options, &grid, &[]) {
+        let fit = if matches!(sources[i].kind, LabelKind::Building(_)) {
+            place_context(x, y, em, options, &grid, &[])
+        } else {
+            find_best_placement(x, y, em, start_level, LabelSide::Right, is_floor, is_pinned, options, &grid, &[])
+        };
+        if let Some((_, _, rect)) = fit {
             grid.insert(rect);
             anchors[i].visible = under_chrome.binary_search(&i).is_err() && !covered;
         }
@@ -1991,11 +2044,17 @@ pub(crate) fn project_visible_labels_with_hulls<'a>(
         let zoom_target = if is_floor || is_pinned { DegradeLevel::Full } else { zoom_target_degrade(mpp, prev, options) };
 
         // Determine desired placement for this frame.
-        let desired = find_best_placement(x, y, em, zoom_target, preferred_side, is_floor, is_pinned, options, grid, route_segs);
+        let is_building = matches!(sources[i].kind, LabelKind::Building(_));
+        let desired = if is_building {
+            place_context(x, y, em, options, grid, route_segs)
+        } else {
+            find_best_placement(x, y, em, zoom_target, preferred_side, is_floor, is_pinned, options, grid, route_segs)
+        };
 
         // Apply hysteresis, instant downgrade, 180 ms upgrade dwell, anti-bounce cooldown,
         // and motion/rotation freeze for non-pinned, non-floor POI labels on ticked frames.
-        let chosen = if is_floor || is_pinned || !use_stateful_dwell {
+        // A building name has one level only: it is placed or it is not.
+        let chosen = if is_floor || is_pinned || is_building || !use_stateful_dwell {
             states[i].upgrade_dwell_ms = 0.0;
             states[i].dwell_target = None;
             desired
@@ -2281,6 +2340,38 @@ mod tests {
 
     fn source(i: u32, x: f32, north: f32, floor: usize, tier: u8, priority: f32) -> LabelSource {
         LabelSource { kind: LabelKind::Poi(i), position: vec3(x, 0.0, -north), floor, tier, priority }
+    }
+
+    fn building(i: u32, x: f32, north: f32, tier: u8, priority: f32) -> LabelSource {
+        LabelSource { kind: LabelKind::Building(i), position: vec3(x, 30.0, -north), floor: 0, tier, priority }
+    }
+
+    #[test]
+    fn building_names_show_zoomed_out_only_and_give_way_to_every_poi() {
+        let options = LabelOptions::default();
+        // Every storey cut away: a building stands on the ground whatever storeys are on show.
+        let shown = |span: f32, sources: &[LabelSource]| {
+            let cam = camera(span);
+            project_labels(sources, &cam, |_| None, &[], &options).iter().map(|a| a.visible).collect::<Vec<_>>()
+        };
+        let apart = [building(0, -60.0, 0.0, TIER_CONTEXT, 1.0), building(1, 60.0, 0.0, TIER_CONTEXT_OVER_STATION, 1.0)];
+        // 800 m: 1 m/pt, both bands passed. 400 m: beside the station only. 160 m: the tenants' zoom, none.
+        assert_eq!(shown(800.0, &apart), [true, true]);
+        assert_eq!(shown(400.0, &apart), [true, false]);
+        assert_eq!(shown(160.0, &apart), [false, false]);
+        // On one spot the higher priority of two names wins, and a POI label beats any name.
+        let stack = [building(0, 0.0, 0.0, TIER_CONTEXT, 10.0), building(1, 1.0, 0.0, TIER_CONTEXT, 1.0e9)];
+        assert_eq!(shown(800.0, &stack), [false, true]);
+        let poi = LabelSource { position: vec3(0.0, -30.0, 0.0), floor: 0, ..source(0, 0.0, 0.0, 0, 0, 0.0) };
+        assert_eq!(shown(800.0, &[building(0, 0.0, 0.0, TIER_CONTEXT, 1.0e9), poi]), [true, false], "with the POI's storey cut away, the name takes its spot");
+        let on_show = |sources: &[LabelSource]| {
+            let cam = camera(800.0);
+            project_labels(sources, &cam, |_| Some(0.0), &[], &options).iter().map(|a| a.visible).collect::<Vec<_>>()
+        };
+        assert_eq!(on_show(&[building(0, 0.0, 0.0, TIER_CONTEXT, 1.0e9), source(0, 0.0, 0.0, 0, 0, 0.0)]), [false, true]);
+        // At far overview zoom both context tiers compete on priority rather than tier number.
+        let cross_tier = [building(0, 0.0, 0.0, TIER_CONTEXT, 100.0), building(1, 1.0, 0.0, TIER_CONTEXT_OVER_STATION, 500.0)];
+        assert_eq!(shown(800.0, &cross_tier), [false, true]);
     }
 
     #[test]

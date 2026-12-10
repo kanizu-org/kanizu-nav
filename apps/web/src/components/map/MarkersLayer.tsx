@@ -27,6 +27,7 @@ import {
   SIDE,
   type FrameSnapshot,
 } from '../../wasm/runtime.ts';
+import { buildingLabelText, labelLogo, renderBuildingLabelBitmap, type LabelLogoReply } from './buildingLabels.ts';
 import { dotColor, LabelBitmapCache, renderHaloLabelBitmap } from './labelCache.ts';
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT, POS_STALE } from '../../wasm/types.ts';
 
@@ -311,6 +312,44 @@ export function MarkersLayer() {
       }
       const entry = snap.catalog[rec.labelId];
       if (!entry) continue;
+
+      // A building's name: background context, centred on its point (Rust placed it so).
+      if (entry.kind === 'building') {
+        if (!cache || !labelCtx) continue;
+        const cacheKey = `building:${s.lang}:${rec.labelId}`;
+        const cached = cache.getEntry(cacheKey);
+        if (cached) {
+          labelCtx.drawImage(cached.bitmap, rec.x - cached.widthPt * 0.5, rec.y - cached.heightPt * 0.5, cached.widthPt, cached.heightPt);
+          continue;
+        }
+        const text = buildingLabelText(entry, s.lang);
+        if (!text || pendingBitmapsRef.current.has(cacheKey)) continue;
+        pendingBitmapsRef.current.add(cacheKey);
+        const gen = snap.frameOut.packageGeneration;
+        const themeKey = dark ? 'dark' : 'light';
+        const loc = s.locale;
+        const dprKey = Math.round(dpr * 100);
+        let shouldWake = false;
+        void labelLogo(gen, entry, (labelId) => knzRuntime.mapCall<LabelLogoReply>('map.label_logo', { label_id: labelId }))
+          .then((logo) => renderBuildingLabelBitmap({ text, logo, station: entry.building_kind === 'station', dpr, dark }))
+          .then((rendered) => {
+            if (!rendered) return;
+            const activeCache = labelCacheRef.current;
+            if (!activeCache || !activeCache.matchesContext(gen, themeKey, loc, dprKey)) {
+              rendered.bitmap.close();
+              shouldWake = true;
+              return;
+            }
+            activeCache.set(cacheKey, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
+            shouldWake = true;
+          })
+          .catch(() => {})
+          .finally(() => {
+            pendingBitmapsRef.current.delete(cacheKey);
+            if (shouldWake) knzRuntime.wake();
+          });
+        continue;
+      }
 
       if (rec.flags & LABEL_FLOOR_TAG) {
         if (!showSlabs) continue;

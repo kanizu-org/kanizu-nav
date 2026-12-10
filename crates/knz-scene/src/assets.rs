@@ -19,7 +19,7 @@ use crate::connector_views::ConnectorViews;
 use crate::error::SceneError;
 use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart};
 use crate::label_text::{capped_em_width, FULL_LABEL_MAX_CELLS};
-use crate::labels::{tier_of, LabelKind, LabelSource, SlabHull, SlabMask};
+use crate::labels::{tier_of, LabelKind, LabelSource, SlabHull, SlabMask, TIER_CONTEXT, TIER_CONTEXT_OVER_STATION};
 use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
 use crate::outdoor_props::{OutdoorPropCatalog, OutdoorProps};
@@ -625,6 +625,8 @@ pub struct Context3dDecoded {
     pub host_building_meta: Vec<HostBuildingMeta>,
     /// Chunks of `3d/context_ground.glb`, after every part's and building's.
     pub ground: Vec<MeshChunk>,
+    /// Exact extruded roof elevation (`base_y + height_m`) per building label, when matched.
+    pub label_roof_y: Vec<Option<f32>>,
     pub warnings: Vec<String>,
 }
 
@@ -841,6 +843,7 @@ impl SceneAssets {
                 label_em_widths.push(capped_em_width(&floor.short_name, FULL_LABEL_MAX_CELLS));
             }
         }
+        push_building_labels(pkg, &floors, &mut labels, &mut label_em_widths);
 
         let mut unit_pois: HashMap<(usize, u32), PoiIdx> = HashMap::new();
         let poi_units = link_units(all_pois.iter().map(|poi| poi.unit_id.as_deref()), &floors);
@@ -1086,6 +1089,7 @@ impl SceneAssets {
         let buildings = extruded.neighbors;
         let host_buildings = extruded.hosts;
         let host_building_meta = extruded.host_meta;
+        let label_roof_y = extruded.label_roof_y;
         let ground = match entries.context_ground_glb.as_deref() {
             Some(path) => decode(path)?.map_or_else(Vec::new, |glb| ground_chunks(glb.parts)),
             None => Vec::new(),
@@ -1102,7 +1106,7 @@ impl SceneAssets {
             });
             out.push((target, part.chunks, bounds));
         }
-        Ok(Some(Context3dDecoded { parts: out, buildings, host_buildings, host_building_meta, ground, warnings }))
+        Ok(Some(Context3dDecoded { parts: out, buildings, host_buildings, host_building_meta, ground, label_roof_y, warnings }))
     }
 
     /// Stage 2 decode for instanced props (`instances.json` + `context/props.json`).
@@ -1233,6 +1237,7 @@ impl SceneAssets {
         }
         self.ground_meshes = ground_start..self.meshes.len() as u32;
         self.outdoor_bounds = outdoor_bounds;
+        apply_building_label_roofs(&mut self.labels, &decoded.label_roof_y);
         self.recompute_bounds();
         start..self.meshes.len() as u32
     }
@@ -1385,6 +1390,7 @@ impl SceneAssets {
         meshes.iter().for_each(|m| bounds.union(&m.bounds));
         let mut outdoor_bounds = Aabb::EMPTY;
         buildings.neighbors.iter().chain(&ground).for_each(|m| outdoor_bounds.union(&m.bounds));
+        let label_roof_y = buildings.label_roof_y;
         let building_meshes = meshes.len() as u32..(meshes.len() + buildings.neighbors.len()) as u32;
         meshes.extend(buildings.neighbors);
         let host_building_meshes = meshes.len() as u32..(meshes.len() + buildings.hosts.len()) as u32;
@@ -1422,6 +1428,8 @@ impl SceneAssets {
                 label_em_widths.push(capped_em_width(&floor.short_name, FULL_LABEL_MAX_CELLS));
             }
         }
+        push_building_labels(pkg, &floors, &mut labels, &mut label_em_widths);
+        apply_building_label_roofs(&mut labels, &label_roof_y);
 
         // A tap on a unit resolves to the most prominent visible POI that names it.
         let mut unit_pois: HashMap<(usize, u32), PoiIdx> = HashMap::new();
@@ -1596,6 +1604,50 @@ impl SceneAssets {
 pub fn street_floor(ordinals: impl Iterator<Item = i32> + Clone) -> Option<usize> {
     let lowest_above = ordinals.clone().enumerate().filter(|&(_, o)| o > 0).min_by_key(|&(_, o)| o).map(|(i, _)| i);
     ordinals.clone().position(|o| o == 0).or(lowest_above)
+}
+
+/// Maximum em-width cells budgeted for a building name label (building names are not truncated).
+const BUILDING_LABEL_MAX_CELLS: f32 = 18.0;
+/// Extra em-width cells reserved when a building label carries a logo + gap to its left.
+const BUILDING_LOGO_EM_CELLS: f32 = 2.0;
+
+/// One label source per building name of `entries.context_labels`, after the
+/// POIs and floor tags: lifted onto the roof (the ground when the height is
+/// unknown), and held back to the far overview when it stands over a storey
+/// of the station, so it never sits on the floor plan being read.
+fn push_building_labels(pkg: &LoadedPackage, floors: &[FloorAsset], labels: &mut Vec<LabelSource>, em_widths: &mut Vec<f32>) {
+    for (i, label) in pkg.building_labels().iter().enumerate() {
+        let [east, north] = label.xy;
+        let position = vec3(east, label.height_m.unwrap_or(0.0), -north);
+        let over_station = floors.iter().any(|f| {
+            let sb = f.slab_bounds();
+            !sb.is_empty() && (sb.min.x..=sb.max.x).contains(&position.x) && (sb.min.z..=sb.max.z).contains(&position.z)
+        });
+        labels.push(LabelSource {
+            kind: LabelKind::Building(i as u32),
+            position,
+            floor: 0,
+            tier: if over_station { TIER_CONTEXT_OVER_STATION } else { TIER_CONTEXT },
+            priority: label.priority,
+        });
+        let logo_cells = if label.logo.is_some() { BUILDING_LOGO_EM_CELLS } else { 0.0 };
+        em_widths
+            .push(capped_em_width(label.name(true), BUILDING_LABEL_MAX_CELLS).max(capped_em_width(label.name(false), BUILDING_LABEL_MAX_CELLS)) + logo_cells);
+    }
+}
+
+/// Snaps heighted building label anchors onto their exact extruded roof elevation (`base_y + height_m`).
+fn apply_building_label_roofs(labels: &mut [LabelSource], roofs: &[Option<f32>]) {
+    if roofs.is_empty() {
+        return;
+    }
+    for label in labels {
+        if let LabelKind::Building(idx) = label.kind {
+            if let Some(&Some(roof_y)) = roofs.get(idx as usize) {
+                label.position.y = roof_y;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

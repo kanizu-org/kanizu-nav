@@ -1764,8 +1764,8 @@ impl Session {
 }
 
 /// Standard base64 with padding: image bytes inside a JSON reply.
-#[cfg(not(target_arch = "wasm32"))]
-fn base64(bytes: &[u8]) -> String {
+#[cfg(any(not(target_arch = "wasm32"), feature = "map"))]
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

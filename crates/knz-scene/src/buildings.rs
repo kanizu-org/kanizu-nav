@@ -101,6 +101,9 @@ pub struct ExtrudedBuildings {
     /// `neighbor_building` polygons not extruded because they lie inside the
     /// station's above-ground floors (see [`STATION_INTERIOR_SKIP_FRACTION`]).
     pub skipped_inside_station: usize,
+    /// Exact extruded roof elevation (`base_y + height_m`) for each heighted
+    /// building label whose point falls inside an extruded building polygon.
+    pub label_roof_y: Vec<Option<f32>>,
 }
 
 /// Union of the station's above-ground (`ordinal >= 0`) IMDF level outlines in
@@ -500,6 +503,8 @@ struct BuildingAccumulator {
     cell_size_m: f64,
     outline: StationOutline,
     skipped_inside_station: usize,
+    label_xz: Vec<[f64; 2]>,
+    label_roof_y: Vec<Option<f32>>,
     buckets: Vec<(BucketKey, f32, BuildingBucket)>,
     shape: Shape,
     ring: Vec<[f64; 2]>,
@@ -508,15 +513,27 @@ struct BuildingAccumulator {
     triangles: Vec<u32>,
 }
 
+/// True when `p` lies inside (or on an edge of) the 2D triangle `(a, b, c)`.
+fn point_in_tri(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let cross = |u: [f64; 2], v: [f64; 2]| (v[0] - u[0]) * (p[1] - u[1]) - (v[1] - u[1]) * (p[0] - u[0]);
+    let (d0, d1, d2) = (cross(a, b), cross(b, c), cross(c, a));
+    let has_neg = d0 < 0.0 || d1 < 0.0 || d2 < 0.0;
+    let has_pos = d0 > 0.0 || d1 > 0.0 || d2 > 0.0;
+    !(has_neg && has_pos)
+}
+
 impl BuildingAccumulator {
-    fn new(projector: EnuProjector, datum_elev_m: f64, cell_size_m: f64, outline: StationOutline) -> Self {
+    fn new(projector: EnuProjector, datum_elev_m: f64, cell_size_m: f64, outline: StationOutline, label_xz: Vec<[f64; 2]>) -> Self {
         let cell_size_m = if cell_size_m.is_finite() && cell_size_m >= 20.0 { cell_size_m } else { DEFAULT_BUILDING_CHUNK_SIZE_M };
+        let label_roof_y = vec![None; label_xz.len()];
         Self {
             projector,
             datum_elev_m,
             cell_size_m,
             outline,
             skipped_inside_station: 0,
+            label_xz,
+            label_roof_y,
             buckets: Vec::new(),
             shape: Shape::default(),
             ring: Vec::new(),
@@ -590,9 +607,28 @@ impl BuildingAccumulator {
             let outer_end = self.starts.get(1).copied().unwrap_or(self.ring.len());
             let outer = &self.ring[self.starts[0]..outer_end];
             let (mut sum_x, mut sum_z) = (0.0, 0.0);
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
             for &[x, z] in outer {
                 sum_x += x;
                 sum_z += z;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+            }
+            if !self.label_xz.is_empty() {
+                let roof_y = base_y + height_m;
+                for (i, &p) in self.label_xz.iter().enumerate() {
+                    if p[0] >= min_x
+                        && p[0] <= max_x
+                        && p[1] >= min_z
+                        && p[1] <= max_z
+                        && self.triangles.chunks_exact(3).any(|t| point_in_tri(p, self.ring[t[0] as usize], self.ring[t[1] as usize], self.ring[t[2] as usize]))
+                    {
+                        self.label_roof_y[i] = Some(self.label_roof_y[i].map_or(roof_y, |prev| prev.max(roof_y)));
+                    }
+                }
             }
             let inv_n = 1.0 / (outer.len() as f64);
             let cx = sum_x * inv_n;
@@ -719,7 +755,8 @@ impl BuildingAccumulator {
     }
 
     fn finish(self) -> ExtrudedBuildings {
-        let mut out = ExtrudedBuildings { skipped_inside_station: self.skipped_inside_station, ..ExtrudedBuildings::default() };
+        let mut out =
+            ExtrudedBuildings { skipped_inside_station: self.skipped_inside_station, label_roof_y: self.label_roof_y, ..ExtrudedBuildings::default() };
         for (key, cut_base_z_m, bucket) in self.buckets {
             if key.is_host {
                 let meta = HostBuildingMeta { host_floor_max_ordinal: key.max_ordinal, cut_base_z_m };
@@ -754,7 +791,7 @@ pub fn extrude_station_buildings_geojson(
     datum_elev_m: f64,
     chunk_size_m: f64,
 ) -> ExtrudedBuildings {
-    let mut acc = BuildingAccumulator::new(projector, datum_elev_m, chunk_size_m, outline);
+    let mut acc = BuildingAccumulator::new(projector, datum_elev_m, chunk_size_m, outline, Vec::new());
     let mut scanner = FeatureStreamScanner::new();
     if feed_chunk(&mut scanner, &mut acc, json).is_err() || scanner.finish().is_err() {
         return ExtrudedBuildings::default();
@@ -783,7 +820,10 @@ pub fn build_station_buildings(pkg: &LoadedPackage) -> ExtrudedBuildings {
     let manifest = pkg.manifest();
     let chunk_size_m =
         manifest.context_ground.as_ref().map(|g| g.chunk_size_m).filter(|&s| s.is_finite() && s >= 20.0).unwrap_or(DEFAULT_BUILDING_CHUNK_SIZE_M);
-    let mut acc = BuildingAccumulator::new(*pkg.projector(), manifest.anchor.elev_m, chunk_size_m, StationOutline::from_package(pkg));
+    // Unheighted labels keep `f64::NAN` so they stay on the ground per spec.
+    let label_xz =
+        pkg.building_labels().iter().map(|l| if l.height_m.is_some() { [f64::from(l.xy[0]), -f64::from(l.xy[1])] } else { [f64::NAN, f64::NAN] }).collect();
+    let mut acc = BuildingAccumulator::new(*pkg.projector(), manifest.anchor.elev_m, chunk_size_m, StationOutline::from_package(pkg), label_xz);
     let mut scanner = FeatureStreamScanner::new();
     let read = pkg.stream_text_entry(path, |chunk| feed_chunk(&mut scanner, &mut acc, chunk));
     if read.is_err() || scanner.finish().is_err() {

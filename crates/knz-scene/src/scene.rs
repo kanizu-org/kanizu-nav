@@ -2733,6 +2733,9 @@ impl Scene {
             .filter(|label| !label.leaving)
             .filter_map(|label| {
                 let source = *self.assets.labels.get(label.source as usize)?;
+                if matches!(source.kind, LabelKind::Building(_)) {
+                    return None;
+                }
                 let d2 = (label.x - px).powi(2) + (label.y - py).powi(2);
                 (d2 <= reach).then_some((d2, source))
             })

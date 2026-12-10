@@ -2802,7 +2802,7 @@ impl Map {
                 .enumerate()
                 .filter_map(|(floor, slot)| slot.as_ref().filter(|_| floor != active).map(|(_, touched)| (*touched, floor)))
                 .collect();
-            candidates.sort_unstable_by_key(|&(touched, floor)| (touched, floor));
+            knz_core::sort::insertion_sort_by(&mut candidates, |a, b| a.cmp(b));
             for (_, floor) in candidates {
                 if let Some((pages, _)) = self.resident_3d_floors.get_mut(floor).and_then(Option::take) {
                     freed_bytes += pages.gpu_bytes();
@@ -2900,6 +2900,24 @@ impl Map {
         Ok(())
     }
 
+    /// The logo of a building label, checked against the manifest's checksum
+    /// (parsed via `serde_json::Value` to avoid `Deserialize` monomorphization bloat).
+    #[inline(never)]
+    fn label_logo(&self, payload: &[u8]) -> Result<Value, ApiError> {
+        let bad = || invalid("invalid map.label_logo params");
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let label_id = root.get("label_id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(bad)?;
+        let building = match self.scene.assets().labels.get(label_id as usize).map(|s| s.kind) {
+            Some(LabelKind::Building(index)) => &self.package.building_labels()[index as usize],
+            _ => return Err(invalid("label is not a building label")),
+        };
+        let Some(path) = building.logo.as_deref() else { return Ok(json!({ "logo": null })) };
+        let bytes = self.package.label_logo(path).map_err(ApiError::from)?;
+        let mime = if path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("svg")) { "image/svg+xml" } else { "image/png" };
+        Ok(json!({ "logo": { "path": path, "mime": mime, "base64": crate::api::base64(&bytes) } }))
+    }
+
+    #[inline(never)]
     fn labels_catalog(&self) -> Value {
         let assets = self.scene.assets();
         let (levels, pois) = (self.package.levels(), self.package.pois());
@@ -2926,6 +2944,15 @@ impl Map {
                         out["kind"] = json!("floor");
                         out["level_id"] = json!(floor.map(|f| levels.get(f.level).level_id.as_str()));
                         out["name"] = json!(floor.map(|f| json!({ "ja": f.short_name, "en": f.short_name })));
+                    }
+                    LabelKind::Building(index) => {
+                        // Each language falls back to the other, so a shell picks `name[lang]` and is done.
+                        let label = &self.package.building_labels()[index as usize];
+                        out["kind"] = json!("building");
+                        out["building_kind"] = json!(label.kind.name());
+                        out["name"] = json!({ "ja": label.name(true), "en": label.name(false) });
+                        out["logo"] = json!(label.logo);
+                        out["height_m"] = json!(label.height_m);
                     }
                 }
                 out
@@ -2954,7 +2981,8 @@ impl Map {
     /// | `map.clear_selection` | — | view state; no unit highlighted, no label flagged selected |
     /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead, shown at the centre of the free area as the padding changes; during a trip the nav camera director leads it heading-up, turns the exit axis up while orienting and changes one axis at a time across storeys |
     /// | `map.set_obstacles` | `{rects: [{x, y, w, h}]}` (viewport points, at most 8; `[]` clears) | view state; the controls floating over the map replace the last set: no label is drawn under one (the selected one is), and framing keeps clear of those at an edge of the free area, framing the station or a focused place again |
-    /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
+    /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}`; a `kind: "building"` label carries `name: {ja, en}` (each falling back to the other), `building_kind`, `logo` (package path or null) and `height_m` |
+    /// | `map.label_logo` | `{label_id}` (a building label) | `{logo: null \| {path, mime, base64}}`: the logo's bytes, checked against the manifest's checksum |
     /// | `map.set_markers` | `{markers: [{id, class, level_id \| floor, east_m, north_m, priority?}]}` (at most 64, unique ids; `[]` clears) | `{markers}`: how many are set; more than 64 is refused, changing nothing |
     /// | `map.set_result_set` | `{poi_ids: [...]}` (`[]` clears) | `{count, active}`: matching POIs project as `KNZ_MARKER_RESULT_PIN` (with catalog `label_id`) while non-matching regular labels go quiet |
     /// | `map.route_floors` | — | `{floors: [{leg_index, level_id, floor_index, short_name, next_anchor?, prev_anchor?}]}`; each anchor `{east_m, north_m, to_level_id, to_floor_index, connector}`; `[]` without a route |
@@ -3114,6 +3142,7 @@ impl Map {
                 self.view_json()
             }
             "map.labels_catalog" => self.labels_catalog(),
+            "map.label_logo" => self.label_logo(payload)?,
             "map.set_markers" => {
                 self.set_markers(parse(payload)?)?;
                 json!({ "markers": self.scene.markers().len() })

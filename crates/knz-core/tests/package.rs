@@ -260,6 +260,71 @@ fn a_tampered_level_file_fails_index_verification() {
     }
 }
 
+const LABELS: &str = "context/labels.geojson";
+const LOGO: &str = "context/logos/00ff00ff00ff00ff.svg";
+
+/// The demo station with two building labels, one of them with a logo.
+fn labelled() -> Fixture {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let geo = knz_core::testkit::Geo::default();
+    let point = |east, north, props: serde_json::Value| {
+        let (lon, lat) = geo.lon_lat(east, north);
+        json!({ "type": "Feature", "geometry": { "type": "Point", "coordinates": [lon, lat] }, "properties": props })
+    };
+    let labels = json!({ "type": "FeatureCollection", "features": [
+        point(120.0, 0.0, json!({ "name_ja": "東ビル", "name_en": "East Building", "kind": "building", "source": "manual", "priority": 2000, "height_m": 30, "logo": LOGO })),
+        point(-120.0, 0.0, json!({ "name_en": "West Building", "kind": "building", "source": "plateau", "priority": 1000 })),
+    ]});
+    fixture.manifest["entries"]["context_labels"] = json!(LABELS);
+    fixture.texts.push((LABELS.to_owned(), serde_json::to_vec(&labels).unwrap()));
+    fixture.texts.push((LOGO.to_owned(), b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec()));
+    fixture
+}
+
+#[test]
+fn building_labels_are_read_with_their_logos_and_fall_back_between_languages() {
+    assert!(demo().building_labels().is_empty(), "no entry, no labels");
+    let pkg = open(&labelled());
+    let labels = pkg.building_labels();
+    assert_eq!(labels.iter().map(|l| (l.name(true), l.name(false))).collect::<Vec<_>>(), [("東ビル", "East Building"), ("West Building", "West Building")]);
+    assert_eq!((labels[0].height_m, labels[0].logo.as_deref(), labels[1].logo.as_deref()), (Some(30.0), Some(LOGO), None));
+    assert!((labels[0].xy[0] - 120.0).abs() < 0.5 && labels[0].xy[1].abs() < 0.5, "{:?}", labels[0].xy);
+    assert_eq!(&*pkg.label_logo(LOGO).expect("the logo"), b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    // Only a path a label names is served.
+    assert!(matches!(pkg.label_logo(LABELS), Err(PackageError::MissingEntry(_))));
+}
+
+/// The labels are parsed, so even an index-only reopen hashes them; a logo is
+/// hashed when it is served, whatever the open verified.
+#[test]
+fn tampered_building_labels_or_logos_are_refused() {
+    let flip = |target: &'static str| {
+        move |name: &str, bytes: &mut Vec<u8>| {
+            if name == target {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+        }
+    };
+    let index = OpenOptions { verify: Verify::Index, ..OpenOptions::default() };
+    match LoadedPackage::from_bytes(labelled().build_with(flip(LABELS)).into(), &index) {
+        Err(PackageError::ChecksumMismatch { name, .. }) => assert_eq!(name, LABELS),
+        other => panic!("expected ChecksumMismatch, got {:?}", other.map(|_| ())),
+    }
+    let pkg = LoadedPackage::from_bytes(labelled().build_with(flip(LOGO)).into(), &index).expect("index-only open");
+    assert!(matches!(pkg.label_logo(LOGO), Err(PackageError::ChecksumMismatch { .. })));
+    // An unreadable file costs the labels, never the package.
+    let mut broken = labelled();
+    broken.texts.iter_mut().find(|(name, _)| name == LABELS).unwrap().1 = b"{\"features\": [".to_vec();
+    let pkg = open(&broken);
+    assert!(pkg.building_labels().is_empty());
+    assert!(pkg.warnings().iter().any(|w| w.contains(LABELS)), "{:?}", pkg.warnings());
+    // A logo larger than the 256 KiB cap is refused when read.
+    let mut oversized = labelled();
+    oversized.texts.iter_mut().find(|(name, _)| name == LOGO).unwrap().1 = vec![b'x'; knz_core::package::context_labels::MAX_LOGO_BYTES as usize + 1];
+    let pkg = open(&oversized);
+    assert!(matches!(pkg.label_logo(LOGO), Err(PackageError::EntryTooLarge { .. })));
+}
+
 /// Rewrites an archive member by member, without touching the manifest.
 /// Connectors nobody named keep working, and the package says so in a form
 /// a host can act on: a server overlay has no id to report their outages by.

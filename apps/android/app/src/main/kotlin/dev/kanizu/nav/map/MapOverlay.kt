@@ -131,7 +131,7 @@ fun MapOverlay(
 
             val halfW = entry.widthPx / 2f
             val halfH = entry.heightPx / 2f
-            val center = sideAdjustedCenter(at, entry.widthPx.toFloat(), entry.heightPx.toFloat(), label, degrade, density)
+            val center = if (info.isBuilding) at else sideAdjustedCenter(at, entry.widthPx.toFloat(), entry.heightPx.toFloat(), label, degrade, density)
             if (dot != null && !label.selected && boxNearPoint(center.x, center.y, halfW, halfH, dot.x, dot.y, dotClearance)) continue
 
             val topLeft = IntOffset((center.x - halfW).roundToInt(), (center.y - halfH).roundToInt())
@@ -261,7 +261,8 @@ private fun rasterizeLabelBitmap(
 
     val haloStroke = 3f * density
     val haloPad = haloStroke
-    val dotLead = if (degrade == MapFrame.DEGRADE_FULL) 11f * density else 0f
+    val poiDot = degrade == MapFrame.DEGRADE_FULL && !info.isBuilding
+    val dotLead = if (poiDot) 11f * density else 0f
     val w = ceil(dotLead + textW + haloPad * 2f).toInt().coerceAtLeast(1)
     val h = ceil(textH + haloPad * 2f).toInt().coerceAtLeast(1)
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -269,7 +270,7 @@ private fun rasterizeLabelBitmap(
     val baseline = haloPad - fm.ascent
     val textX = haloPad + dotLead
 
-    if (degrade == MapFrame.DEGRADE_FULL) {
+    if (poiDot) {
         val dotCy = h / 2f
         val dotCx = haloPad + 4f * density
         val dotR = 3.5f * density

@@ -109,7 +109,7 @@ pub const KNZ_FLOOR_NONE: u8 = 0xff;
 pub struct KnzLabelAnchor {
     /// 20, written by the library.
     pub struct_size: u16,
-    /// `0` landmark, `1` facility, `2` tenant; a marker's class (`KNZ_MARKER_*`).
+    /// `0` landmark, `1` facility, `2` tenant, `3`-`4` building name; a marker's class (`KNZ_MARKER_*`).
     pub tier: u8,
     /// `KNZ_LABEL_*` bits.
     pub flags: u8,
