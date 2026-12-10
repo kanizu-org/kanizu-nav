@@ -210,7 +210,8 @@ struct StationScreen: View {
                             )
                             Spacer(minLength: 0)
                         }
-                        .padding(.bottom, pickOnMap == nil ? 176 : SnSpace.s6)
+                        // Just above the sheet's actual top, as the PiP does, not a fixed guess at its height.
+                        .padding(.bottom, pickOnMap == nil ? max(store.mapHost.frames.bottomInsetPt, 0) + SnSpace.s2 : SnSpace.s6)
                     }
                 }
             }

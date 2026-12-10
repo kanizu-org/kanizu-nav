@@ -466,6 +466,10 @@ fun StaNaviApp(vm: StationViewModel) {
                             heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
                         )
                         is Phase.Navigating -> {
+                            val raiseReason = navRaiseReason(phase)
+                            LaunchedEffect(raiseReason) {
+                                if (raiseReason != null && !sheet.expanded) sheet.expand()
+                            }
                             val destPoi = (phase.destination as? RouteEndpoint.Place)?.poi
                             val destPoint = (phase.destination as? RouteEndpoint.Picked)?.point
                             val destSavedSpot = when {
