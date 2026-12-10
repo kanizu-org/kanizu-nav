@@ -80,6 +80,16 @@ enum class SheetKind {
     }
 }
 
+/**
+ * The nav sheet's raise rule. Collapsed, the nav sheet only has room for the turn strip. When the
+ * trip shows something the traveller must act on (any urgent prompt such as `wrong_floor`,
+ * `reroute_offer` or `step_free_blocked`, or the arrival card), a collapsed sheet rises to medium,
+ * which fits that content. It rises once per new reason, and the traveller can drag it back down.
+ * Returns that reason, or null when the collapsed sheet is enough. Mirrors iOS `StationSheet.navRaiseReason`.
+ */
+internal fun navRaiseReason(phase: Phase.Navigating): String? =
+    if (phase.arrived) "arrived" else phase.nav?.prompt?.kind?.takeIf { it.isNotEmpty() }
+
 /** The heights a sheet rests at, in pixels, lowest first; the lowest is where a phase opens. */
 internal data class Detents(val kind: SheetKind, val heights: List<Float>, val medium: Float, val large: Float, val flingPx: Float)
 

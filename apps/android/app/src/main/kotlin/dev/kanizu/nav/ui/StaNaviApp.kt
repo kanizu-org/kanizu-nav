@@ -466,6 +466,13 @@ fun StaNaviApp(vm: StationViewModel) {
                             heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
                         )
                         is Phase.Navigating -> {
+                            val raiseReason = navRaiseReason(phase)
+                            // Saved, so a recreated activity doesn't re-raise a sheet the user dragged down.
+                            var raisedFor by rememberSaveable { mutableStateOf<String?>(null) }
+                            LaunchedEffect(raiseReason) {
+                                if (raiseReason != null && raiseReason != raisedFor && !sheet.expanded) sheet.expand()
+                                raisedFor = raiseReason
+                            }
                             val destPoi = (phase.destination as? RouteEndpoint.Place)?.poi
                             val destPoint = (phase.destination as? RouteEndpoint.Picked)?.point
                             val destSavedSpot = when {

@@ -68,15 +68,26 @@ struct StationSheet: View {
                 if let kind { detent = defaultDetent(for: kind) }
             }
             .onChange(of: kind) { _, next in
-                if let next { detent = defaultDetent(for: next) }
+                guard let next else { return }
+                // A trip that starts with arrival or a prompt already up skips the collapsed detent:
+                // the raise handler below may run before this one and see the old detent.
+                let base = defaultDetent(for: next)
+                let reason = Self.navRaiseReason(
+                    arrived: state.phase.navigation?.arrived == true,
+                    promptKind: state.phase.navigation?.nav?.prompt?.kind
+                )
+                detent = reason != nil && base == .height(navHeight) ? .medium : base
             }
             .onChange(of: requestedDialog(state), initial: true) { _, next in
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { shownDialog = next }
             }
-            .onChange(of: state.phase.navigation?.nav?.prompt?.kind) { prev, next in
-                if prev == nil && next != nil && detent == .height(navHeight) {
+            .onChange(of: Self.navRaiseReason(
+                arrived: state.phase.navigation?.arrived == true,
+                promptKind: state.phase.navigation?.nav?.prompt?.kind
+            )) { _, reason in
+                if reason != nil && detent == .height(navHeight) {
                     detent = .medium
                 }
             }
@@ -221,6 +232,17 @@ struct StationSheet: View {
                 identifier: "dialog.clearPosition"
             )
         }
+    }
+
+    /// The nav sheet's raise rule. Collapsed (`navHeight`), the nav sheet only has room for the turn strip.
+    /// When the trip shows something the traveller must act on (any urgent prompt such as `wrong_floor`,
+    /// `reroute_offer` or `step_free_blocked`, or the arrival card), a collapsed sheet rises to `.medium`,
+    /// which fits that content. It rises once per new reason, and the traveller can drag it back down.
+    /// Returns that reason, or nil when the collapsed sheet is enough. Mirrors Android `navRaiseReason`.
+    static func navRaiseReason(arrived: Bool, promptKind: String?) -> String? {
+        if arrived { return "arrived" }
+        guard let promptKind, !promptKind.isEmpty else { return nil }
+        return promptKind
     }
 
     private func detents(for kind: SheetKind) -> Set<PresentationDetent> {
