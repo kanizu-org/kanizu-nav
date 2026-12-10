@@ -23,6 +23,7 @@ import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx'
 import { FixLocationDialog, SnAlertDialog, SnChoiceDialog, SnConfirmDialog } from './components/ui/Dialog.tsx';
 import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
+import { DEV_TOOLS } from './state/devTools.ts';
 import { storeSections } from './data/placeContent.ts';
 import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
@@ -240,7 +241,7 @@ export function App() {
         s.back();
         return;
       }
-      if (!isDevBuild() || !s.termsAccepted || s.tutorialOpen) return;
+      if (!DEV_TOOLS || !s.termsAccepted || s.tutorialOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey || isEditable(e.target)) return;
       if (e.defaultPrevented || e.repeat) return;
       if (e.key === ' ' && s.mode === 'nav') {

@@ -11,6 +11,7 @@ import type { Lang, LockerInfo, Poi } from '../../domain/types.ts';
 import { Picto } from '../../icons/index.tsx';
 import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL, type StrKey } from '../../i18n/strings.ts';
+import { DEV_TOOLS } from '../../state/devTools.ts';
 import { floorShort, mapPinName, useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
 import { MAX_SPOT_NAME_LEN, MY_SPOTS_LIMIT_MESSAGE, sanitizeSpotName } from '../../state/mySpots.ts';
 import { useApp } from '../../state/store.ts';
@@ -818,9 +819,14 @@ export function DetailBody() {
                 {t('serves')}: <span className="sn-sign">{poi.serves?.map((id) => floorShort(station, id)).join(' · ')}</span>
               </div>
             </div>
-            {/* discreet ops hook: lets a demo take this lift out of service from where it stands */}
-            <span className="sn-sub">{t('opsDemoShort')}</span>
-            <Switch checked={blocked} onChange={() => toggleBlocked(poi.connectorId!)} label={`${poi.connectorId} ${t('outOfService')}`} />
+            {/* discreet ops hook: lets a demo take this lift out of service from where it stands;
+                anyone can put back a lift they reported blocked during navigation */}
+            {(DEV_TOOLS || blocked) && (
+              <>
+                {DEV_TOOLS && <span className="sn-sub">{t('opsDemoShort')}</span>}
+                <Switch checked={blocked} onChange={() => toggleBlocked(poi.connectorId!)} label={`${poi.connectorId} ${t('outOfService')}`} />
+              </>
+            )}
           </div>
         </section>
       )}
@@ -920,17 +926,19 @@ export function DetailBody() {
             >
               {t('startHere')}
             </Button>
-            <Button
-              variant="soft"
-              className="flex-1"
-              onClick={() => {
-                useApp.getState().teleportHere(poi.nodeId);
-                toast(t('teleportedToast'));
-              }}
-            >
-              <MapPin size={15} strokeWidth={2.3} aria-hidden />
-              {t('teleportHere')}
-            </Button>
+            {DEV_TOOLS && (
+              <Button
+                variant="soft"
+                className="flex-1"
+                onClick={() => {
+                  useApp.getState().teleportHere(poi.nodeId);
+                  toast(t('teleportedToast'));
+                }}
+              >
+                <MapPin size={15} strokeWidth={2.3} aria-hidden />
+                {t('teleportHere')}
+              </Button>
+            )}
           </div>
           {poi.outsideStation && (
             <Button variant="soft" block onClick={() => toast(t('externalMapToast'))}>
