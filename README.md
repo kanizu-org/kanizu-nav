@@ -2,6 +2,14 @@
 
 Native 2D/3D indoor station navigation architecture, Rust workspace, web prototypes, and package contract for stations authored and exported by [**`dmalmq/kanizu`**](https://github.com/dmalmq/kanizu). The user-facing native iOS/Android application is **`Sta.Navi` (ステナビ)**, while this repository remains `kanizu-nav` and the package format remains `.knznav`.
 
+## Internal builds
+
+Target PRs at `main`. A push never publishes the app. Run the CI, Android APK or iOS workflow
+manually on `main` with `source_commit` set to the full SHA of a tested main commit. Each job
+verifies that commit and records it in its summary. Leave the input blank for an ordinary run
+on the selected branch. Android and iOS previews are internal artifacts. Store distribution
+requires a separate signing and release process.
+
 ## Overview
 
 `kanizu` handles station authoring, GIS/CAD/Illustrator/Revit conversion, 3D architectural massing, multi-flight stair modeling, and indoor walking-network synthesis. `kanizu-nav` implements the **downstream consumer side**:

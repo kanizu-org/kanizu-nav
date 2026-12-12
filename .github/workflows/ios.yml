@@ -11,6 +11,11 @@ name: iOS
 
 on:
   workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Optional full SHA from main for a pinned test build
+        required: false
+        type: string
 
 # One run per ref. A manual milestone build is never cancelled by a later one.
 concurrency:
@@ -35,6 +40,15 @@ jobs:
       XCODE_STEPS: "true"
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ inputs.source_commit && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned main commit
+        if: inputs.source_commit != ''
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: bash scripts/checkout-release.sh
 
       - name: Toolchains
         run: |
@@ -205,7 +219,7 @@ jobs:
       - uses: actions/upload-artifact@v5
         if: env.XCODE_STEPS == 'true'
         with:
-          name: KanizuNav-unsigned-ipa
+          name: KanizuNav-unsigned-ipa-${{ inputs.source_commit || github.sha }}
           path: apps/ios/build/ipa/KanizuNav-unsigned.ipa
           if-no-files-found: error
           retention-days: 14

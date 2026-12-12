@@ -17,6 +17,11 @@ name: Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Optional full SHA from main for a pinned test build
+        required: false
+        type: string
 
 # One run per ref; a run already building an APK is not cancelled.
 concurrency:
@@ -39,6 +44,15 @@ jobs:
       CARGO_NDK_VERSION: "4.1.2"
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ inputs.source_commit && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned main commit
+        if: inputs.source_commit != ''
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: bash scripts/checkout-release.sh
 
       - name: Rust toolchain
         run: |
@@ -74,7 +88,7 @@ jobs:
           echo "Preinstalled NDKs:"; ls -1 "$sdk/ndk" 2>/dev/null || true
           echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}  ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-}"
           if [ ! -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
-            sdkmanager=$(ls "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)
+            sdkmanager=$(printf '%s\n' "$sdk"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1 || true)
             [ -x "$sdkmanager" ] || { echo "no sdkmanager under $sdk/cmdline-tools" >&2; exit 1; }
             yes | "$sdkmanager" --licenses > /dev/null || true
             "$sdkmanager" --install "ndk;$KNZ_NDK_VERSION" > /dev/null
@@ -83,9 +97,11 @@ jobs:
           [ -x "$clang" ] || { echo "NDK $KNZ_NDK_VERSION has no clang at $clang" >&2; exit 1; }
           "$clang" --version | head -1
           # build-native.sh and cargo-ndk both read ANDROID_NDK_HOME.
-          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+          } >> "$GITHUB_ENV"
 
       - name: Build the debug APK (with knzNative)
         working-directory: apps/android
@@ -120,7 +136,7 @@ jobs:
           done
           [ "$fail" -eq 0 ]
           sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
-          apksigner=$(ls "$sdk"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)
+          apksigner=$(printf '%s\n' "$sdk"/build-tools/*/apksigner | sort -V | tail -1 || true)
           [ -x "$apksigner" ] || { echo "no apksigner under $sdk/build-tools" >&2; exit 1; }
           "$apksigner" verify --verbose "$apk"
           kib() { echo "$(( ($1 + 512) / 1024 )) KiB"; }
@@ -147,7 +163,7 @@ jobs:
 
       - uses: actions/upload-artifact@v5
         with:
-          name: KanizuNav-android-apk
+          name: KanizuNav-android-apk-${{ inputs.source_commit || github.sha }}
           path: dist/KanizuNav-arm64.apk
           if-no-files-found: error
           retention-days: 30

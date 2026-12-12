@@ -22,6 +22,16 @@ Respect the project's pinned toolchain. If the workspace has no pin and rustup h
 
 If a custom Cargo `build-dir` puts intermediates outside the managed target directory, MrBoxington can report `absolute path has no stable cache mapping` and skip caching. In that case, run the command from the Rust workspace root with the build directory set to the managed target. For example, run `CARGO_BUILD_BUILD_DIR="$PWD/target" mbx check --locked` on Linux. Keep this override local to the build.
 
+## Work on main
+
+Use `main` as the only permanent development branch. Start isolated tasks from current `origin/main`, use short-lived branches or worktrees for parallel work, and target PRs at `main`.
+
+A merge never authorizes a release. Pin development builds, tester previews and stable releases to a full commit SHA. Record check results and compatibility evidence for that commit. Get explicit approval for the channel, version and commit before publishing. Roll back by releasing a known good commit under a higher version.
+
+## Keep test data offline
+
+Use delivered Kanizu data only for local work and tests. Keep it outside the checkout. Never commit, upload or publish it, including archives, exports, screenshots, logs and other outputs that contain it. Use synthetic fixtures for shared tests. On the Linux workstation, `kanizu-test` runs `mbx test --locked` with private paths from `~/.config/kanizu/testdata.sh`.
+
 ## Handle pull requests
 
 Check conflicts, reviews and CI. Fix straightforward issues within scope. Get explicit user authorization before merging, force-pushing or sending messages unless the user has already authorized that action.
