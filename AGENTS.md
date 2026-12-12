@@ -16,7 +16,11 @@ Use Astra, Opus and Neon as the default candidates and cross-judge pool. Exclude
 
 ## Build Rust with MrBoxington
 
-Use MrBoxington (`mbx`) for all Rust builds, checks, tests and Clippy runs. Run `mbx build`, `mbx check`, `mbx test` or `mbx clippy` with the project's usual flags. For scripts that invoke Cargo, use `mbx doctor` to verify the Cargo shim is active first. Respect the project's pinned toolchain. If the workspace has no pin and rustup has no default, use `mbx +<installed-toolchain> <command>`.
+Use MrBoxington (`mbx`) for every Rust build, check, test and Clippy run. Run `mbx build`, `mbx check`, `mbx test` or `mbx clippy` with the project's usual flags. Before running scripts that invoke Cargo, use `mbx doctor` to verify the Cargo shim is active.
+
+Respect the project's pinned toolchain. If the workspace has no pin and rustup has no default, set `RUSTUP_TOOLCHAIN` to a compatible installed version for the command.
+
+If a custom Cargo `build-dir` puts intermediates outside the managed target directory, MrBoxington can report `absolute path has no stable cache mapping` and skip caching. In that case, run the command from the Rust workspace root with the build directory set to the managed target. For example, run `CARGO_BUILD_BUILD_DIR="$PWD/target" mbx check --locked` on Linux. Keep this override local to the build.
 
 ## Handle pull requests
 
