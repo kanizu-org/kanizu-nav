@@ -268,15 +268,16 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Persists an offline `overlay.json` for the current station and applies it to the live session. */
+    /**
+     * Applies an offline `overlay.json` to the live session and saves it, only when it is for this
+     * station and provably newer than the stored overlay. Returns true once it is saved; false
+     * when it was rejected or, rarely, applied but not saved (it is offered again on next open).
+     */
     fun applyOfflineOverlay(overlayJson: String): Boolean {
         val active = loaded ?: return false
-        return runCatching {
-            active.dispatcher.call("overlay.apply", overlayJson)
-            sideloadStore.saveOverlay(active.stationId, overlayJson)
-            mapHost.requestRender()
-            true
-        }.getOrDefault(false)
+        val outcome = sideloadStore.acceptOverlay(active.stationId, overlayJson, active.dispatcher)
+        if (outcome != SideloadStore.OverlayOutcome.Rejected) mapHost.requestRender()
+        return outcome == SideloadStore.OverlayOutcome.Saved
     }
 
     /** Debug reset for sticky Vulkan -> GLES fallback. */
@@ -381,9 +382,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
-            // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
-            sideloadStore.ingestSideloadedOverlay(info.stationId, entry.title, sidecarDirs())
-            sideloadStore.reapplyOverlay(info.stationId, session)
+            // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
+            sideloadStore.openOverlay(info.stationId, entry.title, sidecarDirs(), session)
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
             val catalog = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", "")).labels
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")

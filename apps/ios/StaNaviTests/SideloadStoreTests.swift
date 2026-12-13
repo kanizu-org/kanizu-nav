@@ -97,14 +97,6 @@ final class SideloadStoreTests: XCTestCase {
         data.append(UInt8((v >> 24) & 0xFF))
     }
 
-    private final class FakeSession: JSONCaller {
-        var calls: [(String, String)] = []
-        func call(_ method: String, _ payload: String) throws -> String {
-            calls.append((method, payload))
-            return #"{"applied":1}"#
-        }
-    }
-
     private struct SimulatedCorruptOpenError: Error {}
 
     func testAtomicContentAddressedInstallNeverOverwritesInPlace() throws {
@@ -213,28 +205,328 @@ final class SideloadStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: r3.url.path))
     }
 
-    func testOfflineOverlayPersistsPerStationIdAndReappliesOnReopen() throws {
+    /// Answers `overlay.apply` the way core does: malformed JSON and another station's overlay are
+    /// errors; `overlay_seq` orders two overlays when both carry one, otherwise `generated_at` does,
+    /// and an overlay that cannot be ordered is let in. `mask` is the overlay in force.
+    private final class FakeOverlayCore: JSONCaller, @unchecked Sendable {
+        struct Rejected: Error {}
+        let stationId: String
+        private(set) var mask: String?
+        private(set) var payloads: [String] = []
+        var afterApply: (String) -> Void = { _ in }
+        private var seq: Int?
+        private var generatedAt: Date?
+
+        init(stationId: String = "station-alpha") { self.stationId = stationId }
+
+        private static func date(_ text: String) -> Date? {
+            let plain = ISO8601DateFormatter()
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return fractional.date(from: text) ?? plain.date(from: text)
+        }
+
+        func call(_ method: String, _ payload: String) throws -> String {
+            XCTAssertEqual(method, "overlay.apply")
+            payloads.append(payload)
+            guard let overlay = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else { throw Rejected() }
+            if let station = overlay["station_id"] as? String, station != stationId { throw Rejected() }
+            let nextSeq = overlay["overlay_seq"] as? Int
+            let nextAt = try (overlay["generated_at"] as? String).map { text -> Date in
+                guard let date = Self.date(text) else { throw Rejected() }
+                return date
+            }
+            let newer: Bool
+            if mask == nil {
+                newer = true
+            } else if let seq, let nextSeq {
+                newer = nextSeq > seq
+            } else if let generatedAt, let nextAt {
+                newer = nextAt > generatedAt
+            } else {
+                newer = true
+            }
+            guard newer else { return #"{"applied":false,"changed":false}"# }
+            seq = nextSeq
+            generatedAt = nextAt
+            mask = payload
+            afterApply(payload)
+            return #"{"applied":true,"changed":true}"#
+        }
+    }
+
+    /// An overlay whose outages default to one asset named after `seq`.
+    private func overlay(_ seq: Int?, station: String? = "station-alpha", generatedAt: String? = nil, outages: [String]? = nil) -> String {
+        var fields: [String] = []
+        if let station { fields.append(#""station_id":"\#(station)""#) }
+        if let generatedAt { fields.append(#""generated_at":"\#(generatedAt)""#) }
+        if let seq { fields.append(#""overlay_seq":\#(seq)"#) }
+        let ids = outages ?? ["ev-\(seq.map(String.init) ?? "null")"]
+        fields.append(#""outages":["# + ids.map { #"{"asset_id":"\#($0)"}"# }.joined(separator: ",") + "]")
+        return "{" + fields.joined(separator: ",") + "}"
+    }
+
+    private func sidecarDir(_ name: String, _ text: String) throws -> URL {
+        let dir = work.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: dir.appendingPathComponent(name))
+        return dir
+    }
+
+    private func assertNoTemps(_ store: SideloadStore, file: StaticString = #filePath, line: UInt = #line) {
+        let dir = store.overlayURL(for: "station-alpha").deletingLastPathComponent()
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        XCTAssertEqual(names.filter { $0.hasSuffix(".tmp") }, [], file: file, line: line)
+    }
+
+    func testAcceptedOverlayPersistsPerStationAndIsRestoredOnReopen() {
         let store = SideloadStore(root: root)
-        let overlayA = #"{"station_id":"station-alpha","outages":[{"asset_id":"ev-a"}]}"#
-        let overlayB = #"{"station_id":"station-beta","outages":[{"asset_id":"ev-b"}]}"#
+        let alpha = overlay(5)
+        let beta = overlay(2, station: "station-beta")
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: alpha, session: FakeOverlayCore()), .saved)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-beta", overlayJSON: beta, session: FakeOverlayCore(stationId: "station-beta")), .saved)
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), alpha)
+        XCTAssertEqual(store.loadOverlay(stationId: "station-beta"), beta)
 
-        try store.saveOverlay(stationId: "station-alpha", overlayJSON: overlayA)
-        try store.saveOverlay(stationId: "station-beta", overlayJSON: overlayB)
+        let reopened = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [], session: reopened)
+        XCTAssertEqual(reopened.mask, alpha)
 
-        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlayA)
-        XCTAssertEqual(store.loadOverlay(stationId: "station-beta"), overlayB)
-        XCTAssertNil(store.loadOverlay(stationId: "station-gamma"))
+        let other = FakeOverlayCore(stationId: "station-gamma")
+        store.openOverlay(stationId: "station-gamma", entryTitle: "Gamma", searchDirs: [], session: other)
+        XCTAssertNil(other.mask)
+        XCTAssertTrue(other.payloads.isEmpty)
+    }
 
-        let session = FakeSession()
-        XCTAssertTrue(store.reapplyOverlay(stationId: "station-alpha", session: session))
-        XCTAssertEqual(session.calls.count, 1)
-        XCTAssertEqual(session.calls.first?.0, "overlay.apply")
-        XCTAssertEqual(session.calls.first?.1, overlayA)
-        XCTAssertFalse(store.reapplyOverlay(stationId: "station-gamma", session: session))
+    /// Payloads that core accepts, or would accept over an undated overlay, but must not replace stored closures.
+    private var unsafeUpdates: [(String, String)] {
+        [
+            ("empty object", "{}"),
+            ("outages only", #"{"outages":[]}"#),
+            ("station only", #"{"station_id":"station-alpha"}"#),
+            ("undated all-clear", overlay(nil, outages: [])),
+            ("undated closures", overlay(nil, outages: ["ev-x"])),
+            ("no outages list", #"{"station_id":"station-alpha","overlay_seq":9}"#),
+            ("no station", overlay(9, station: nil)),
+            ("truncated", String(overlay(9).dropLast(7))),
+            ("wrong station", overlay(9, station: "station-beta")),
+            ("older sequence", overlay(4)),
+            ("same sequence", overlay(5).replacingOccurrences(of: "ev-5", with: "ev-other")),
+            ("dated, stored has only a sequence", overlay(nil, generatedAt: "2099-01-01T00:00:00Z", outages: [])),
+            ("bad timestamp", overlay(9, generatedAt: "yesterday")),
+            ("not an object", "[]"),
+        ]
+    }
 
-        store.clearOverlay(stationId: "station-alpha")
-        XCTAssertNil(store.loadOverlay(stationId: "station-alpha"))
-        XCTAssertEqual(store.loadOverlay(stationId: "station-beta"), overlayB)
+    func testColdRestartWithUnsafeSidecarKeepsLastAcceptedOverlay() throws {
+        let good = overlay(5)
+        for (label, text) in unsafeUpdates {
+            let store = SideloadStore(root: root.appendingPathComponent(UUID().uuidString, isDirectory: true))
+            XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: good, session: FakeOverlayCore()), .saved)
+
+            let restarted = FakeOverlayCore()
+            let sidecars = try sidecarDir("station-alpha.overlay.json", text)
+            store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [sidecars], session: restarted)
+
+            XCTAssertEqual(restarted.mask, good, "\(label): mask")
+            XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), good, "\(label): storage")
+            XCTAssertEqual(restarted.payloads, [good], "\(label): only the stored overlay reaches core")
+            assertNoTemps(store)
+        }
+    }
+
+    func testDirectApplyOfUnsafeUpdateKeepsLastAcceptedOverlay() {
+        let good = overlay(5)
+        for (label, text) in unsafeUpdates {
+            let store = SideloadStore(root: root.appendingPathComponent(UUID().uuidString, isDirectory: true))
+            let session = FakeOverlayCore()
+            XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: good, session: session), .saved)
+
+            XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: text, session: session), .rejected, label)
+
+            XCTAssertEqual(session.mask, good, "\(label): mask")
+            XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), good, "\(label): storage")
+            assertNoTemps(store)
+        }
+    }
+
+    func testExplicitNewerAllClearReplacesClosuresAndSurvivesRestart() throws {
+        let store = SideloadStore(root: root)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: FakeOverlayCore()), .saved)
+        let allClear = overlay(6, outages: [])
+
+        let restarted = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [try sidecarDir("Alpha.overlay.json", allClear)], session: restarted)
+        XCTAssertEqual(restarted.mask, allClear)
+
+        let again = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [], session: again)
+        XCTAssertEqual(again.payloads, [allClear])
+        XCTAssertEqual(again.mask, allClear)
+    }
+
+    func testTimestampsOrderUpdatesWithoutSequenceNumbers() {
+        let store = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        let first = overlay(nil, generatedAt: "2026-12-04T08:16:11.250Z", outages: ["ev-first"])
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: first, session: session), .saved)
+
+        // The same instant in JST, and an earlier one, are not newer.
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(nil, generatedAt: "2026-12-04T17:16:11.250+09:00", outages: []), session: session), .rejected)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(nil, generatedAt: "2026-12-04T08:16:11Z", outages: []), session: session), .rejected)
+        // A sequence-only update cannot be ordered against a timestamp-only overlay.
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(7, outages: []), session: session), .rejected)
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), first)
+
+        let later = overlay(nil, generatedAt: "2026-12-04T08:16:11.251Z", outages: [])
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: later, session: session), .saved)
+        XCTAssertEqual(session.mask, later)
+
+        // With both stamps stored, an update that carries only a later timestamp is ordered by it, as in core.
+        let both = overlay(3, generatedAt: "2026-12-05T00:00:00Z")
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: both, session: session), .saved)
+        let dated = overlay(nil, generatedAt: "2026-12-05T00:00:01Z", outages: ["ev-dated"])
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: dated, session: session), .saved)
+
+        let restarted = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [], session: restarted)
+        XCTAssertEqual(restarted.mask, dated)
+    }
+
+    func testLegacyUndatedStoredOverlayStillLoadsAndYieldsOnlyToLaterDatedUpdates() throws {
+        let store = SideloadStore(root: root)
+        let legacy = #"{"outages":[{"asset_id":"ev-legacy"}]}"#
+        let url = store.overlayURL(for: "station-alpha")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(legacy.utf8).write(to: url)
+        let storedAt = Date(timeIntervalSince1970: 1_780_272_000) // 2026-06-01T00:00:00Z
+        try FileManager.default.setAttributes([.modificationDate: storedAt], ofItemAtPath: url.path)
+
+        let restarted = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [], session: restarted)
+        XCTAssertEqual(restarted.mask, legacy)
+
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(9), session: restarted), .rejected)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(9, generatedAt: "2026-05-31T23:59:59Z"), session: restarted), .rejected)
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), legacy)
+
+        let newer = overlay(9, generatedAt: "2026-06-01T00:00:01Z")
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: newer, session: restarted), .saved)
+        XCTAssertEqual(restarted.mask, newer)
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), newer)
+    }
+
+    func testFreshSidecarReplacesStoredOverlayAfterRestore() throws {
+        let store = SideloadStore(root: root)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: FakeOverlayCore()), .saved)
+
+        let restarted = FakeOverlayCore()
+        let sidecars = try sidecarDir("Alpha.overlay.json", overlay(6))
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [nil, sidecars], session: restarted)
+
+        XCTAssertEqual(restarted.payloads, [overlay(5), overlay(6)])
+        XCTAssertEqual(restarted.mask, overlay(6))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(6))
+        assertNoTemps(store)
+    }
+
+    func testColdStartWithoutStoredOverlayIngestsSidecar() throws {
+        let store = SideloadStore(root: root)
+        let sidecars = try sidecarDir("station-alpha.overlay.json", overlay(1))
+        let session = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [sidecars], session: session)
+        XCTAssertEqual(session.mask, overlay(1))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(1))
+    }
+
+    func testAcceptOverlayRespectsAppliedFalse() throws {
+        let store = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: session), .saved)
+        // A newer overlay held only by the session (for example from the network) outranks the update.
+        _ = try session.call("overlay.apply", overlay(8))
+
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(6), session: session), .rejected)
+
+        XCTAssertEqual(session.mask, overlay(8))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(5))
+        assertNoTemps(store)
+    }
+
+    func testFailedWriteLeavesSessionAndStorageOnLastAcceptedOverlay() throws {
+        let store = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: session), .saved)
+        let overlays = store.overlayURL(for: "station-alpha").deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: overlays.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: overlays.path) }
+
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(6), session: session), .rejected)
+
+        XCTAssertEqual(session.payloads, [overlay(5)])
+        XCTAssertEqual(session.mask, overlay(5))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(5))
+    }
+
+    func testFailedRenameIsReportedAndRecoveredOnColdRestart() throws {
+        let fm = FileManager.default
+        let store = SideloadStore(root: root)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: FakeOverlayCore()), .saved)
+        let target = store.overlayURL(for: "station-alpha")
+        // A non-empty directory in the target's place makes the final rename fail.
+        try fm.removeItem(at: target)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: target.appendingPathComponent("blocker"))
+
+        let session = FakeOverlayCore()
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(6), session: session), .appliedNotSaved)
+        XCTAssertEqual(session.mask, overlay(6))
+
+        try fm.removeItem(at: target)
+        try Data(overlay(5).utf8).write(to: target)
+        let restarted = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [], session: restarted)
+        XCTAssertEqual(restarted.payloads, [overlay(5), overlay(6)])
+        XCTAssertEqual(restarted.mask, overlay(6))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(6))
+        assertNoTemps(store)
+    }
+
+    func testConcurrentUpdatesLeaveTheNewestStored() {
+        let store = SideloadStore(root: root)
+        let other = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: session), .saved)
+
+        // While overlay 6 sits between core and its rename, overlay 7 arrives through another store.
+        let racerDone = DispatchSemaphore(value: 0)
+        let seven = overlay(7)
+        session.afterApply = { [overlay6 = overlay(6)] payload in
+            guard payload == overlay6 else { return }
+            DispatchQueue.global().async {
+                other.acceptOverlay(stationId: "station-alpha", overlayJSON: seven, session: session)
+                racerDone.signal()
+            }
+            if racerDone.wait(timeout: .now() + 0.3) == .success { racerDone.signal() }
+        }
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(6), session: session), .saved)
+        racerDone.wait()
+
+        XCTAssertEqual(session.mask, overlay(7))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(7))
+        assertNoTemps(store)
+    }
+
+    func testTimestampParsingMatchesCore() {
+        XCTAssertEqual(OverlayStamp.parseRFC3339("1970-01-01T00:00:00Z"), 0)
+        XCTAssertEqual(OverlayStamp.parseRFC3339("2000-03-01T00:00:00Z"), 951_868_800_000)
+        XCTAssertEqual(OverlayStamp.parseRFC3339("2026-12-04T17:16:11+09:00"), 1_796_372_171_000)
+        XCTAssertEqual(OverlayStamp.parseRFC3339("2026-12-04T08:16:11.250Z"), 1_796_372_171_250)
+        XCTAssertEqual(OverlayStamp.parseRFC3339("2026-12-04T08:16:11.5Z"), 1_796_372_171_500)
+        XCTAssertEqual(OverlayStamp.parseRFC3339("2026-12-04 08:16:11z"), 1_796_372_171_000)
+        for bad in ["2026-12-04", "2026-12-04T08:16:11", "2026-13-04T08:16:11Z", "2026-12-04T08:16:11.Z", "2026-12-04T08:16:11+0900"] {
+            XCTAssertNil(OverlayStamp.parseRFC3339(bad), bad)
+        }
     }
 
     func testThermalTierScaleCapAndFrameRateRanges() {
