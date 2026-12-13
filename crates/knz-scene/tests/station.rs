@@ -1603,7 +1603,7 @@ fn zoom_sliding_3d_floor_tags_stay_visible_on_zoom_and_cap_at_six() {
             level: i as u16,
             levels: vec![i as u16],
             short_name: format!("{}F", i + 1),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal: i as i32,
             y,
             meshes: 0..0,
@@ -1647,4 +1647,69 @@ fn escalator_comb_plates_are_brushed_metal_at_landings() {
         .filter(|v| v.feature[0] == esc_a && v.feature[1] == knz_scene::mesh::MaterialClass::Metal as u16)
         .count();
     assert!(metal_verts >= 16, "expected brushed-metal comb plates & side rails on esc-a, got {metal_verts} vertices");
+}
+
+/// The synthetic station plus three groups of storeys below it, each 1.5 m
+/// or more from the others:
+/// - B3F and B2F stacked 0.5 m apart, B2F's GLB shared by three buildings,
+///   one of them B3F's own;
+/// - C2F, a GLB shared by two buildings, beside W2F, a wing 0.6 m lower in a
+///   building of its own, and under M2F, a mezzanine 1.0 m up in one of C2F's
+///   buildings;
+/// - EB3, a disconnected storey with B3F's ordinal at another elevation.
+///
+/// `rank` picks which member of each shared GLB sorts first (its canonical level).
+fn basement_cluster(rank: usize) -> Arc<SceneAssets> {
+    let mut fixture = synthetic_station(&StationOptions::v1_2());
+    let glb = fixture.blobs.iter().find(|(path, _)| path == "3d/floors/b1f.glb").expect("b1f mesh").1.clone();
+    let floor = |level: &str, building: &str, ordinal: i32, short: &str, z_m: f64, path: &str| serde_json::json!({ "level_id": level, "building_id": building, "ordinal": ordinal, "short_name": short, "name": { "ja": short, "en": short }, "z_m": z_m, "glb_path": format!("3d/floors/{path}.glb") });
+    // Level ids order the members of one elevation, so `rank` moves each
+    // building through its shared GLB's member order.
+    let mut b2 = ["syn-b2-1", "syn-b2-2", "syn-b2-3"];
+    b2.swap(0, rank % 3);
+    let mut c2 = ["syn-c2-1", "syn-c2-2"];
+    c2.swap(0, rank % 2);
+    fixture.manifest["floors"].as_array_mut().unwrap().extend([
+        floor("syn-b3", "bldg-a", -3, "B3F", -13.0, "syn-b3"),
+        floor(b2[0], "bldg-a", -2, "B2F", -12.5, "syn-b2"),
+        floor(b2[1], "bldg-b", -2, "B2F", -12.5, "syn-b2"),
+        floor(b2[2], "bldg-c", -2, "B2F", -12.5, "syn-b2"),
+        floor(c2[0], "bldg-f", -5, "C2F", -30.0, "syn-c2"),
+        floor(c2[1], "bldg-g", -5, "C2F", -30.0, "syn-c2"),
+        floor("syn-w2", "bldg-h", -5, "W2F", -30.6, "syn-w2"),
+        floor("syn-m2", "bldg-g", -4, "M2F", -29.0, "syn-m2"),
+        floor("syn-eb3", "bldg-e", -3, "EB3", -20.0, "syn-eb3"),
+    ]);
+    for path in ["syn-b3", "syn-b2", "syn-c2", "syn-w2", "syn-m2", "syn-eb3"] {
+        fixture.blobs.push((format!("3d/floors/{path}.glb"), glb.clone()));
+    }
+    let pkg = Arc::new(knz_core::LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("cluster opens"));
+    Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("scene assets"))
+}
+
+#[test]
+fn stacked_storeys_sharing_a_building_stay_distinct_whatever_the_member_order() {
+    for rank in 0..6 {
+        let assets = basement_cluster(rank);
+        let name = |f: usize| assets.floors[f].short_name.as_str();
+        let datum = assets.floors.iter().find(|f| f.short_name == "1F").expect("1F").y;
+        let by_name = |short: &str| assets.floors.iter().position(|f| f.short_name == short).unwrap_or_else(|| panic!("{short}"));
+        let [b3, b2, c2, w2, m2, eb3] = ["B3F", "B2F", "C2F", "W2F", "M2F", "EB3"].map(by_name);
+        let cluster = [b3, b2, c2, w2, m2, eb3];
+        for (floor, z_m) in [(b3, -13.0), (b2, -12.5), (c2, -30.0), (w2, -30.6), (m2, -29.0), (eb3, -20.0)] {
+            assert_eq!(assets.floors[floor].y - datum, z_m, "rank {rank}: {} keeps its manifest elevation", name(floor));
+        }
+        for (active, expected) in [(b3, vec![b3]), (b2, vec![b2]), (c2, vec![c2, w2]), (w2, vec![c2, w2]), (m2, vec![m2]), (eb3, vec![eb3])] {
+            for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+                let mut scene = Scene::new(assets.clone(), 1280, 800);
+                scene.set_mode(mode);
+                scene.set_cutaway_mode(CutawayMode::SingleFloor);
+                assert!(scene.set_active_floor(active));
+                scene.settle();
+                let shown: Vec<&str> = cluster.into_iter().filter(|&f| scene.is_floor_shown(f)).map(name).collect();
+                let expected: Vec<&str> = cluster.into_iter().filter(|f| expected.contains(f)).map(name).collect();
+                assert_eq!(shown, expected, "rank {rank}, {mode:?}, {} selected", name(active));
+            }
+        }
+    }
 }

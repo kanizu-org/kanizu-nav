@@ -91,16 +91,18 @@ pub const SIBLING_ELEV_TOLERANCE_M: f32 = 1.5;
 /// True when two distinct storeys belong to sibling wings at the same physical elevation (`|z_a - z_b| <= 1.5 m`).
 ///
 /// Multi-building stations often number wings differently (`1F` vs `GF`, ordinal `0` vs `1`) or sit on
-/// sloped terrain where two wings share an ordinal yet differ by a full storey in `z_m`. When both floors
-/// declare a `building_id`, elevation proximity aligns different buildings and keeps same-building floors
-/// strictly distinct. When `building_id` is absent (legacy single-building packages), matching ordinals
-/// still require elevation proximity so mismatched wings never merge falsely.
+/// sloped terrain where two wings share an ordinal yet differ by a full storey in `z_m`. When both storeys
+/// declare buildings, elevation proximity aligns storeys of disjoint buildings, and a storey sharing any
+/// building with the other is stacked over or under it, however close: a mezzanine, or one of the
+/// storeys a GLB shared by several buildings stands for. When buildings are absent (legacy
+/// single-building packages), matching ordinals still require elevation proximity so mismatched wings
+/// never merge falsely.
 pub fn floors_are_siblings(a: &crate::assets::FloorAsset, b: &crate::assets::FloorAsset) -> bool {
     let same_elev = (a.y - b.y).abs() <= SIBLING_ELEV_TOLERANCE_M;
-    match (&a.building_id, &b.building_id) {
-        (Some(ba), Some(bb)) => ba != bb && same_elev,
-        _ => a.ordinal == b.ordinal && same_elev,
+    if a.buildings.is_empty() || b.buildings.is_empty() {
+        return a.ordinal == b.ordinal && same_elev;
     }
+    same_elev && !a.buildings.iter().any(|building| b.buildings.contains(building))
 }
 /// The floor spread a new scene asks for: what "All floors" opens at.
 pub const DEFAULT_EXPLODE: f32 = 1.4;
@@ -3078,7 +3080,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: format!("{}F", ordinal + 1),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal,
             y: 0.0,
             meshes: 0..0,
@@ -3191,7 +3193,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: "1F".to_owned(),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,
@@ -3238,7 +3240,7 @@ mod tests {
             level: idx,
             levels: vec![idx],
             short_name: format!("{}F", idx + 1),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal: i32::from(idx),
             y,
             meshes: 0..0,
@@ -3335,7 +3337,7 @@ mod tests {
             level: idx,
             levels: vec![idx],
             short_name: format!("{}F", idx + 1),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal: i32::from(idx),
             y,
             meshes: 0..0,
@@ -3416,7 +3418,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: "1F".into(),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,
@@ -3451,7 +3453,7 @@ mod tests {
             level: 0,
             levels: vec![0],
             short_name: "1F".into(),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,
@@ -3509,7 +3511,7 @@ mod tests {
             level: idx,
             levels: vec![idx],
             short_name: short.to_owned(),
-            building_id: Some(building.to_owned()),
+            buildings: vec![building.to_owned()],
             ordinal,
             y,
             meshes: 0..0,
@@ -3566,7 +3568,7 @@ mod tests {
             level: idx,
             levels: vec![idx],
             short_name: short.to_owned(),
-            building_id: None,
+            buildings: Vec::new(),
             ordinal,
             y,
             meshes: 0..0,

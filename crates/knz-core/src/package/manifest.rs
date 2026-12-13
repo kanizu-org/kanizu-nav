@@ -481,6 +481,9 @@ pub enum ElevationSource {
     Unknown,
     Estimated,
     Surveyed,
+    /// Read from the altitudes of the source network's links (schema 1.4):
+    /// neither surveyed nor estimated by the producer.
+    SourceNetwork,
 }
 
 impl ElevationSource {
@@ -489,6 +492,7 @@ impl ElevationSource {
         match raw.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("estimated") => Self::Estimated,
             Some(s) if s.eq_ignore_ascii_case("surveyed") || s.eq_ignore_ascii_case("measured") || s.eq_ignore_ascii_case("blueprint") => Self::Surveyed,
+            Some(s) if s.eq_ignore_ascii_case("source_network") => Self::SourceNetwork,
             _ => Self::Unknown,
         }
     }
@@ -1287,7 +1291,8 @@ mod elevation_source_tests {
                 { "level_id": "1f",  "ordinal":  0, "short_name": "1F",  "z_m": 0.0,  "glb_path": "3d/1f.glb" },
                 { "level_id": "2f",  "ordinal":  1, "short_name": "2F",  "z_m": 5.0,  "elevation_source": "measured", "glb_path": "3d/2f.glb" },
                 { "level_id": "3f",  "ordinal":  2, "short_name": "3F",  "z_m": 10.0, "elevation_source": "blueprint", "glb_path": "3d/3f.glb" },
-                { "level_id": "4f",  "ordinal":  3, "short_name": "4F",  "z_m": 15.0, "elevation_source": "other_future", "glb_path": "3d/4f.glb" }
+                { "level_id": "4f",  "ordinal":  3, "short_name": "4F",  "z_m": 15.0, "elevation_source": "other_future", "glb_path": "3d/4f.glb" },
+                { "level_id": "5f",  "ordinal":  4, "short_name": "5F",  "z_m": 20.0, "elevation_source": "Source_Network", "glb_path": "3d/5f.glb" }
             ],
             "entries": { "network_graph": "g.json", "poi_index": "p.json" }
         }"#;
@@ -1306,6 +1311,7 @@ mod elevation_source_tests {
         check("2f", ElevationSource::Surveyed, false);
         check("3f", ElevationSource::Surveyed, false);
         check("4f", ElevationSource::Unknown, false);
+        check("5f", ElevationSource::SourceNetwork, false);
 
         // Omitted elevation_source stays omitted in serialized output (zero churn for v1.0/v1.1).
         let f1_json = serde_json::to_value(levels.get(levels.index_of("1f").unwrap())).unwrap();
