@@ -1723,4 +1723,76 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(fromPayload.double("y") ?? -1.0, 0.0, accuracy: 0.01, "Demo Walk Undo must re-plan from original resolved origin (0,0)")
         XCTAssertEqual(restored.walk.progressM, 25.0, accuracy: 0.01)
     }
+
+    // MARK: Route freshness and replacement (audit findings 1, 2, 4)
+
+    private var elevatorBGuidanceJSON: String { guidanceJSON.replacingOccurrences(of: "Turn right, walk 40 m", with: "Take elevator B") }
+
+    func testAFloorTheCoreCannotPlaceTheTravellerOnLeavesTheMapAndOpensTheFixSheet() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        let before = try XCTUnwrap(navigation)
+        session.confirmFloorErrorCode = "no_node_nearby"
+
+        controller.confirmFloor("level-b1f")
+
+        XCTAssertEqual(session.count("nav.confirm_floor"), 1)
+        XCTAssertFalse(map.calls.contains { $0.method == "map.set_floor" && ($0.payload?["level_id"] as? String) == "level-b1f" })
+        XCTAssertTrue(controller.state.fixSheetOpen)
+        XCTAssertEqual(navigation?.plan, before.plan)
+    }
+
+    func testAStalePreviewTheCoreRefusesDoesNotStartNavigation() {
+        controller.directions(to: cafe, profile: .stepFree)
+        session.navStartJSON = #"{"nav":null,"outcome":"step_free_blocked_by_outage","refusal":{},"route_revision":2}"#
+        controller.startNav()
+
+        XCTAssertEqual(session.count("nav.start"), 1)
+        XCTAssertNil(navigation)
+        XCTAssertNotNil(preview)
+        XCTAssertEqual(controller.state.toast?.text, Str.stepFreeBlockedNav)
+    }
+
+    func testAStalePreviewTheCoreReplansStartsOnTheNewGuidance() throws {
+        controller.directions(to: cafe, profile: .stepFree)
+        session.navStartJSON = #"{"nav":null,"outcome":"route","guidance":\#(elevatorBGuidanceJSON),"route_revision":3}"#
+        controller.startNav()
+
+        let started = try XCTUnwrap(navigation)
+        XCTAssertEqual(started.plan.guidance?.steps[2].instruction.en, "Take elevator B")
+        XCTAssertEqual(started.routeRevision, 3)
+    }
+
+    func testASilentRerouteOnAFixReplacesTheGuidanceEveryViewReads() throws {
+        controller.directions(to: cafe)
+        session.navStartJSON = #"{"nav":null,"route_revision":1}"#
+        controller.startNav()
+        session.navStartJSON = nil
+        XCTAssertEqual(navigation?.routeRevision, 1)
+
+        session.scrubExtraJSON = #","route_revision":2,"guidance":\#(elevatorBGuidanceJSON)"#
+        controller.navStepNext()
+
+        let after = try XCTUnwrap(navigation)
+        XCTAssertEqual(after.routeRevision, 2)
+        XCTAssertEqual(after.plan.guidance?.steps[2].instruction.en, "Take elevator B")
+        XCTAssertEqual(session.count("nav.guidance"), 0)
+    }
+
+    func testARevisionThatMovedElsewhereIsCaughtUpThroughNavGuidance() throws {
+        controller.directions(to: cafe)
+        session.navStartJSON = #"{"nav":null,"route_revision":1}"#
+        controller.startNav()
+        session.navStartJSON = nil
+
+        // An overlay refresh replaced the route; this fix only reports the new revision.
+        session.navGuidanceJSON = #"{"guidance":\#(elevatorBGuidanceJSON),"route_revision":4}"#
+        session.scrubExtraJSON = #","route_revision":4"#
+        controller.navStepNext()
+
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        let after = try XCTUnwrap(navigation)
+        XCTAssertEqual(after.routeRevision, 4)
+        XCTAssertEqual(after.plan.guidance?.steps[2].instruction.en, "Take elevator B")
+    }
 }

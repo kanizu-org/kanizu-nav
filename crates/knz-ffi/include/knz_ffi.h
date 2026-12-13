@@ -139,6 +139,10 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "asset.block"              {asset_id}                          → {asset_id, blocked, fence}
  *   "asset.unblock"            {asset_id}                          → {asset_id, blocked, fence}
  *   "asset.clear_user_blocks"  —                                   → {fence}
+ *                              "overlay.apply" and the three "asset.*" calls also replan an active trip
+ *                              whose route crosses an asset now out of service (or one whose direction an
+ *                              overlay sets) from the traveller's position, and then add
+ *                              {nav, outcome, guidance? | refusal?} as "nav.set_options" does.
  *   "route.plan"               {from, to, profile, now_unix_ms, prefer_indoor?, min_width_m?,
  *                               fare_policy?, guidance?, labels?}
  *                              → {outcome: "route" | "step_free_blocked_by_outage" | "no_route",
@@ -240,7 +244,11 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.confirm_zone"      {zone?: "inside"|"outside", paid?: bool, zone_id?, timestamp_ms} → {estimate}  1-tap fare-zone confirmation
  *
  * Active navigation state machine (`knz-nav::Trip`):
- *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, lang?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}
+ *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, lang?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav, outcome?, guidance? | refusal?}
+ *                                A preview planned before the package or overlay last changed, or under another profile or
+ *                                prefer_indoor, is planned again end to end under the trip's constraints first. Then
+ *                                "outcome": "route" comes with the new "guidance", and a refusal comes with "nav": null,
+ *                                "refusal" and no trip: the preview's guidance is cleared, as a refused "route.plan" clears it.
  *                                `locale` / `lang` accept any of the five BCP-47 languages ("ja" | "en" | "zh-Hant" | "zh-Hans" | "ko";
  *                                zh-TW/zh-HK → zh-Hant, other zh → zh-Hans, unknown → "en").
  *   "nav.state"                  —                                 → {nav}  compact snapshot (<= 2 KB, no step list)
@@ -249,13 +257,27 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "nav.resume"                 {now_ms?}                         → {nav}
  *   "nav.end"                    {now_ms?}                         → {nav}  5 s undo_end window
  *   "nav.undo_end"               {now_ms?}                         → {nav}
- *   "nav.reroute.accept"         {now_ms?}                         → {nav, guidance?}
+ *   "nav.reroute.accept"         {now_ms?}                         → {nav, outcome?, guidance? | refusal?}
+ *                                An offer planned before the package or overlay last changed is not taken as offered: the
+ *                                reroute is planned again from the traveller's position under the trip's constraints.
  *   "nav.reroute.decline"        {now_ms?}                         → {nav}
  *   "nav.step_through.next"      {now_ms?}                         → {nav}
  *   "nav.step_through.prev"      {now_ms?}                         → {nav}
- *   "nav.confirm_floor"          {level_id, now_ms?, pressure_hpa?} → {nav}
+ *   "nav.confirm_floor"          {level_id, now_ms?, pressure_hpa?} → {nav, outcome?, guidance? | refusal?}
+ *                                Moves the position onto the floor first ("position.set_floor"). When that fails
+ *                                ("no_node_nearby", "position_unknown") the call fails with its error and the position,
+ *                                the trip and the route are unchanged. Otherwise a floor off the route replans from it.
+ *   "nav.guidance"               —                                 → {guidance, route_revision}  the active guidance, or null
  *   "nav.confirm_arrival"        {now_ms?}                         → {nav}
  *   "nav.set_options"            {mode?, locale?, lang?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav, outcome?, guidance?, refusal?}
+ *
+ * Route revision: the session counts every replacement or clearing of the active guidance in "route_revision",
+ * apart from the fence (a reroute changes neither the package nor the overlay). Every "nav.*" reply, every
+ * "position.*" reply while guidance is active, and any other reply that replaced or cleared the route carry it.
+ * A reply that replaced the route also carries the new "guidance"; a "position.*" reply then measures its
+ * "route_progress" along the new route, and its "nav" agrees with it. A host keeps the revision of the guidance
+ * it shows: when a reply names another revision without "guidance" (the replacement came in a reply the host
+ * did not read, such as an overlay refresh), "nav.guidance" returns what to show.
  *
  * An estimate is null until a position is fixed, else
  *   {fence, seq, timestamp_ms, tier: "manual" | "anchor" | "sensor" | "radio", xyz: [east, north, up],

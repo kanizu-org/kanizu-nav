@@ -101,7 +101,7 @@ impl DemoTimeline {
                 heading_confidence: 0.0,
                 speed_mps: Some(0.0),
                 motion: MotionState::Stationary,
-                node_id: route.steps.first().map_or(0, |s| s.from_node_id),
+                node_id: route.steps.first().map(|s| s.from_node_id),
                 edge_id: None,
                 baro_altitude_m: p.map(|pt| pt.xyz[2]),
                 baro_quarantined: false,
@@ -143,7 +143,7 @@ impl DemoTimeline {
             heading_confidence: 0.9,
             speed_mps: Some(speed_mps),
             motion,
-            node_id,
+            node_id: Some(node_id),
             edge_id,
             baro_altitude_m: Some(xyz[2]),
             baro_quarantined: false,
@@ -453,9 +453,15 @@ impl Trip {
     }
 
     /// Matched node ID for replanning from the traveller's current spot.
+    ///
+    /// The estimate's node counts only while it stands on the estimate's
+    /// storey: a floor confirmation that moved the estimate clears the node,
+    /// and the origin is then snapped on the confirmed storey.
     pub fn current_origin_node(&self, pkg: &LoadedPackage) -> Option<NodeIdx> {
         if let Some(est) = self.last_estimate {
-            if let Some(node) = pkg.graph().node_index(est.node_id) {
+            let graph = pkg.graph();
+            let on_floor = |node: NodeIdx| est.level.is_some_and(|level| pkg.levels().same_floor(graph.node_level(node), level));
+            if let Some(node) = est.node_id.and_then(|id| graph.node_index(id)).filter(|&node| on_floor(node)) {
                 return Some(node);
             }
             if let Some(level) = est.level {
@@ -815,7 +821,7 @@ impl Trip {
                 if let Some(ref mut est) = self.last_estimate {
                     if !est.level.is_some_and(|l| pkg.levels().same_floor(l, confirmed)) {
                         est.level = Some(confirmed);
-                        est.node_id = 0;
+                        est.node_id = None;
                         est.edge_id = None;
                     }
                 }
@@ -942,11 +948,16 @@ impl Trip {
     }
 
     /// Emits a `StepFreeBlocked` warning cue (ADR-05) without dropping the current route.
+    /// A reroute offer still on the table is withdrawn: no step-free route to the
+    /// destination remains for it to describe.
     #[inline(never)]
     pub fn record_step_free_blocked(&mut self, pkg: &LoadedPackage, now_ms: i64) -> &NavState {
         let now_ms = now_ms.max(self.last_now_ms);
         self.last_now_ms = now_ms;
         self.reroute_needed = false;
+        if self.pending_offer.take().is_some() && matches!(self.state.phase, TripPhase::OffRoute { offer: Some(_) }) {
+            self.state.phase = TripPhase::OffRoute { offer: None };
+        }
         self.state.prompt = Some(Prompt::StepFreeBlocked);
         let spoken = self.phrase0(Phrase::StepFreeBlocked);
         self.emit_cue(CueKind::StepFreeBlocked, None, Some(Haptic::StepFreeBlocked), Some(spoken), VoiceLevel::Alerts, None, now_ms);
@@ -1032,6 +1043,19 @@ impl Trip {
             start_level,
             (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0,
         );
+        &self.state
+    }
+
+    /// Measures `estimate` again, along the route that replaced the one it was
+    /// first measured on, keeping the cues already raised for it (the
+    /// `RouteUpdated` announcement among them). Call it after a fix whose
+    /// reroute was applied silently, so the trip's progress is that fix's
+    /// position on the new route, not the route's start.
+    pub fn remeasure(&mut self, pkg: &LoadedPackage, estimate: &PositionEstimateView) -> &NavState {
+        let raised = std::mem::take(&mut self.state.cues);
+        self.on_estimate(pkg, estimate);
+        let mut later = std::mem::replace(&mut self.state.cues, raised);
+        self.state.cues.append(&mut later);
         &self.state
     }
 
@@ -1645,8 +1669,8 @@ impl Trip {
                 return false;
             }
         }
-        if est.node_id != 0 {
-            if let Some(node) = graph.node_index(est.node_id) {
+        if let Some(node_id) = est.node_id {
+            if let Some(node) = graph.node_index(node_id) {
                 if graph.node_zone(node) != self.destination_zone {
                     return false;
                 }
@@ -1661,7 +1685,7 @@ impl Trip {
             if let Some(i) = graph.edge_index(eid) {
                 let edge = graph.edge(i);
                 if edge.fare_gate {
-                    return est.node_id == self.destination_node_id && remaining_m <= 1.5 && progress.distance_from_route_m <= 1.5;
+                    return est.node_id == Some(self.destination_node_id) && remaining_m <= 1.5 && progress.distance_from_route_m <= 1.5;
                 }
                 if edge.zone != self.destination_zone {
                     return false;
@@ -1670,13 +1694,13 @@ impl Trip {
                     return true;
                 }
                 let touches_dest = edge.from == self.route.destination || edge.to == self.route.destination;
-                return touches_dest && est.node_id == self.destination_node_id && progress.distance_from_route_m <= 1.5;
+                return touches_dest && est.node_id == Some(self.destination_node_id) && progress.distance_from_route_m <= 1.5;
             }
             return self.destination_edge_ids.contains(&eid);
         }
         // Explicit node id without edge_id.
-        if est.node_id != 0 {
-            if est.node_id == self.destination_node_id || self.destination_from_node_id == Some(est.node_id) {
+        if let Some(node_id) = est.node_id {
+            if node_id == self.destination_node_id || self.destination_from_node_id == Some(node_id) {
                 return progress.distance_from_route_m <= 2.5;
             }
             return false;

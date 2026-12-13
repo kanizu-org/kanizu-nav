@@ -138,8 +138,9 @@ pub struct PositionEstimateView {
     /// Instantaneous speed when reported by the positioning source (`m/s`).
     pub speed_mps: Option<f32>,
     pub motion: MotionState,
-    /// External graph node ID nearest the estimate (0 if unavailable).
-    pub node_id: u32,
+    /// External graph node ID nearest the estimate; `None` when the estimate
+    /// has no node. Every `u32`, `0` included, is a valid node ID.
+    pub node_id: Option<u32>,
     /// External graph edge ID the estimate lies on, when snapped to an edge.
     pub edge_id: Option<u32>,
     /// Filtered barometric height in the package frame, when calibrated.
@@ -191,7 +192,7 @@ impl Default for PositionEstimateView {
             heading_confidence: 0.0,
             speed_mps: None,
             motion: MotionState::Unknown,
-            node_id: 0,
+            node_id: None,
             edge_id: None,
             baro_altitude_m: None,
             baro_quarantined: false,

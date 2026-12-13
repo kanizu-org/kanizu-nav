@@ -75,6 +75,14 @@ class FakeSession(
     var noActiveRoute: Boolean = false,
     /** Where live sensors (`position.sensors`) put the traveller, instead of on the route. */
     var sensorFix: Pair<Double, Double>? = null,
+    /** `nav.confirm_floor` fails with this error code, as the core does when it cannot place the traveller. */
+    var confirmFloorErrorCode: String? = null,
+    /** Replaces the `nav.start` reply (a stale preview the core replanned or refused). */
+    var navStartJson: String? = null,
+    /** Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`. */
+    var scrubExtraJson: String = "",
+    /** The `nav.guidance` reply. */
+    var navGuidanceJson: String = """{"guidance":$GUIDANCE_JSON,"route_revision":1}""",
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
@@ -157,7 +165,7 @@ class FakeSession(
                 navStep = if (p < 30.0) 1 else if (p < 70.0) 2 else 3
                 val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
                 val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F", estimateHeadingDeg) else estimateJson(x, y, ++seq, headingDeg = estimateHeadingDeg)
-                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
+                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}$scrubExtraJson}"""
             }
             "position.scan_anchor" -> scanAnchorJson ?: throw IllegalStateException("unknown_anchor")
             "position.confirm_floor" -> {
@@ -173,7 +181,7 @@ class FakeSession(
                 navProgressM = 0.0
                 navStep = 1
                 body?.get("locale")?.jsonPrimitive?.content?.let { navLocale = it }
-                """{"nav":${navJson()}}"""
+                navStartJson ?: """{"nav":${navJson()}}"""
             }
             "nav.state", "nav.tick" -> """{"nav":${navJson()}}"""
             "nav.pause" -> {
@@ -199,7 +207,13 @@ class FakeSession(
                 navProgressM = if (navStep == 1) 0.0 else 30.0
                 """{"nav":${navJson()}}"""
             }
-            "nav.confirm_floor" -> """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+            "nav.confirm_floor" -> {
+                confirmFloorErrorCode?.let { code ->
+                    throw KnzException(KnzException.ERROR, """{"code":"$code","message":"simulated $code"}""".toByteArray())
+                }
+                """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+            }
+            "nav.guidance" -> navGuidanceJson
             "nav.reroute.accept" -> """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
             "nav.reroute.decline" -> """{"nav":${navJson()}}"""
             "nav.confirm_arrival" -> {
