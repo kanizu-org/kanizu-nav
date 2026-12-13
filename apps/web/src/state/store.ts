@@ -360,7 +360,8 @@ export interface AppState {
   declineNavReroute(): void;
   confirmNavArrival(): void;
   setMidTripProfile(p: RouteProfile): 'route' | 'step_free_blocked_by_outage' | 'no_route' | null;
-  rerouteAround(connectorId: string, fromNodeId: number, prevElevators?: string[]): void;
+  /** Closes `connectorId` ahead of the trip; the core detours around it or withdraws the route. */
+  rerouteAround(connectorId: string, prevElevators?: string[]): void;
   rerouteFromNode(fromNodeId: number, coord?: NodeCoord): void;
 
   toggleBlocked(id: string, prevElevators?: string[]): void;
@@ -1802,32 +1803,14 @@ export const useApp = create<AppState>((set, get) => ({
     return res.outcome ?? 'route';
   },
 
-  rerouteAround(connectorId, fromNodeId, prevElevators) {
+  rerouteAround(connectorId, prevElevators) {
     cancelPendingOffRoute();
     const s = get();
-    const node = s.station.nodeCoords[fromNodeId];
-    const priorHere = s.routeTo === 'here' ? s.station.nodeCoords[s.hereNodeId] : undefined;
-    const preserveDest = priorHere
-      ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
-      : {};
-    const restart =
-      !s.positionAvailable && node
-        ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
-        : { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom };
     const nextBlocked = s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId];
+    // The core revalidates the trip on the closure: the route sync shows the detour it found, or the
+    // block it withdrew the route for (ADR-05). The trip, its origin and the traveller's place stay.
     knzRuntime.syncBlockedAssets(nextBlocked);
-    set({
-      ...preserveDest,
-      ...restart,
-      blocked: nextBlocked,
-      activeNavRoute: null,
-      navSessionId: s.navSessionId + 1,
-      stepIndex: 1,
-      playing: s.mode === 'nav' && s.playing,
-      navOverview: false,
-      rerouteNote: { blockedId: connectorId, prevElevators },
-      allowStairsPreview: false,
-    });
+    set({ blocked: nextBlocked, rerouteNote: { blockedId: connectorId, prevElevators }, allowStairsPreview: false });
   },
   rerouteFromNode(fromNodeId, coord) {
     cancelPendingOffRoute();

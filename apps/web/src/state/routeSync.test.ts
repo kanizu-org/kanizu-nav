@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 import type { GuidedRoute } from '../domain/guidance.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import type { RustGuidedRoute, RustNavState } from '../wasm/types.ts';
+import { useActiveRoute, useNavRouteLost, useRouteSet } from './derived.ts';
 import { getRustNavState, navState } from './nav.ts';
 import { routeSyncStep } from './routeSync.ts';
 import { startNavTrip, useApp } from './store.ts';
@@ -18,14 +21,18 @@ function reply(method: string, ...replies: Reply[]) {
 }
 
 const runtime = knzRuntime as unknown as { session: unknown; map: unknown; running: boolean };
-runtime.session = {
-  call(method: string) {
-    calls.push(method);
-    const next = script[method]?.shift();
-    if (!next) throw new Error(`unscripted ${method}`);
-    return JSON.stringify(next);
-  },
+/** A fresh session per test: no user blocks yet, as the core opens one. */
+const openSession = () => {
+  runtime.session = {
+    call(method: string) {
+      calls.push(method);
+      const next = script[method]?.shift();
+      if (!next) throw new Error(`unscripted ${method}`);
+      return JSON.stringify(next);
+    },
+  };
 };
+openSession();
 runtime.map = {};
 runtime.running = true; // no render loop in node
 
@@ -64,7 +71,9 @@ function startedTrip() {
 beforeEach(() => {
   calls = [];
   script = {};
-  useApp.setState({ mode: 'route', activeNavRoute: null, playing: false, toastMessage: null });
+  openSession();
+  planFinds = 'route';
+  useApp.setState({ mode: 'route', activeNavRoute: null, playing: false, toastMessage: null, blocked: [], rerouteNote: null });
 });
 
 /* ───────────── pure decision ───────────── */
@@ -168,4 +177,133 @@ test('ending a blocked trip clears the core route and offers no undo', () => {
   assert.equal(s.mode, 'route');
   assert.equal(s.activeNavRoute, null);
   assert.equal(s.endedNavSnapshot, null);
+});
+
+/* ───────────── closures while navigating (ADR-05) ───────────── */
+
+/** Renders `hook` as the app renders it, on the store's live state (the server snapshot is its initial state). */
+function render<T>(hook: () => T): T {
+  Object.assign(useApp.getInitialState(), useApp.getState());
+  let out: T | undefined;
+  renderToString(createElement(() => ((out = hook()), null)));
+  return out as T;
+}
+
+/** The preview's planner: a route on every profile (or none), guided for the one the map shows (tag 1). */
+let planFinds: 'route' | 'no_route' = 'route';
+knzRuntime.planRoute = (opts) => {
+  calls.push('route.plan');
+  if (planFinds === 'no_route') {
+    return { outcome: { outcome: 'no_route', origin_node_id: 1, destination_node_id: 2 }, guided: null } as unknown as ReturnType<typeof knzRuntime.planRoute>;
+  }
+  const outcome = { outcome: 'route', origin_node_id: 1, destination_node_id: 2, distance_m: 20, duration_s: 15, hops: [] };
+  const guided = opts.guidance ? ({ ...knzRuntime.adaptGuidance(guidance(1))!, path: { edgeIds: [], costM: 20, lengthM: 20, seconds: 15 } } as GuidedRoute) : null;
+  return { outcome, guided } as unknown as ReturnType<typeof knzRuntime.planRoute>;
+};
+/** A trip started from a planned preview, from map pin node 1 (not the traveller's later position). */
+function tripFromPreview() {
+  useApp.setState({
+    routeFrom: 'map',
+    fromMapPin: { nodeId: 1, levelId: 'L1', x: 0, y: 0, z: 0 },
+    routeTo: 'map',
+    toMapPin: { nodeId: 2, levelId: 'L1', x: 20, y: 0, z: 0 },
+    hereNodeId: 1,
+    profile: 'stepfree',
+  });
+  render(useRouteSet);
+  startedTrip();
+  assert.equal((render(useActiveRoute)?.route as unknown as { tag: number }).tag, 1, 'the trip walks the planned route');
+  calls = [];
+}
+
+const tripKept = (before: ReturnType<typeof useApp.getState>) => {
+  const s = useApp.getState();
+  assert.equal(s.mode, 'nav');
+  assert.equal(s.navSessionId, before.navSessionId, 'the trip is not started again');
+  assert.equal(s.routeFrom, before.routeFrom, 'the origin stays');
+  assert.equal(s.hereNodeId, before.hereNodeId, 'the position stays');
+  assert.equal(s.profile, before.profile);
+  assert.equal(render(useNavRouteLost), false, 'the app stays in navigation');
+};
+
+test('a blocked trip stays in navigation with its prompt and no route', () => {
+  tripFromPreview();
+  reply('nav.tick', { nav: blocked, route_revision: 2, guidance: null });
+  knzRuntime.navTick();
+  assert.equal(render(useActiveRoute), null, 'no route is shown');
+  assert.equal(render(useNavRouteLost), false);
+  assert.equal(getRustNavState()?.prompt?.kind, 'step_free_blocked');
+  assert.ok(!calls.includes('route.plan'), 'the preview is not planned over the trip');
+});
+
+test('a trip restarted where no route is left leaves navigation for the planner', () => {
+  tripFromPreview();
+  planFinds = 'no_route';
+  useApp.getState().rerouteFromNode(1, { id: 1, levelId: 'L1', x: 0, y: 0, z: 0 });
+  assert.equal(render(useActiveRoute), null);
+  assert.ok(calls.includes('route.plan'), 'a restart plans from the new origin');
+  assert.equal(render(useNavRouteLost), true);
+});
+
+test('closing a lift from the guidance leaves the core to withdraw the route, and reopening it from the outage panel restores one', () => {
+  tripFromPreview();
+  const before = useApp.getState();
+  reply('asset.block', { asset_id: 'ev-b', blocked: true, nav: blocked, outcome: 'step_free_blocked_by_outage', guidance: null, route_revision: 2 });
+  useApp.getState().rerouteAround('ev-b', ['ev-b']);
+  assert.deepEqual(calls, ['asset.block'], 'one block, no reopen of the others, no replanned preview');
+  tripKept(before);
+  const s = useApp.getState();
+  assert.equal(s.activeNavRoute, 'withdrawn');
+  assert.deepEqual(s.blocked, ['ev-b']);
+  assert.deepEqual(s.rerouteNote, { blockedId: 'ev-b', prevElevators: ['ev-b'] });
+  render(useRouteSet);
+  assert.ok(!calls.includes('route.plan'));
+
+  calls = [];
+  reply('asset.unblock', { asset_id: 'ev-b', blocked: false, nav: guiding, outcome: 'route', guidance: guidance(5), route_revision: 3 });
+  useApp.getState().toggleBlocked('ev-b');
+  render(useRouteSet);
+  assert.deepEqual(calls, ['asset.unblock']);
+  tripKept(before);
+  assert.equal(routeTag(), 5, 'the core\'s recovered route is shown');
+  assert.equal(navState.route, shownRoute());
+});
+
+test('closures from the outage panel during a trip block one asset at a time and never replan the preview', () => {
+  tripFromPreview();
+  const before = useApp.getState();
+  // Off the route: the core keeps the trip as it is.
+  reply('asset.block', { asset_id: 'esc-1', blocked: true, fence: {} });
+  useApp.getState().toggleBlocked('esc-1');
+  render(useRouteSet);
+  assert.deepEqual(calls, ['asset.block']);
+  tripKept(before);
+  assert.equal(useApp.getState().activeNavRoute, null, 'still the planned route');
+
+  // On the route: the core detours.
+  calls = [];
+  reply('asset.block', { asset_id: 'ev-b', blocked: true, nav: guiding, outcome: 'route', guidance: guidance(3), route_revision: 2 });
+  useApp.getState().toggleBlocked('ev-b');
+  render(useRouteSet);
+  assert.deepEqual(calls, ['asset.block']);
+  assert.equal(routeTag(), 3);
+
+  // The last lift, from the guidance: blocked, without reopening the escalator or the first lift on the way.
+  calls = [];
+  reply('asset.block', { asset_id: 'ev-a', blocked: true, nav: blocked, outcome: 'step_free_blocked_by_outage', guidance: null, route_revision: 3 });
+  useApp.getState().rerouteAround('ev-a', ['ev-a']);
+  render(useRouteSet);
+  assert.deepEqual(calls, ['asset.block']);
+  tripKept(before);
+  assert.equal(useApp.getState().activeNavRoute, 'withdrawn');
+  assert.deepEqual(useApp.getState().blocked, ['esc-1', 'ev-b', 'ev-a']);
+
+  // Reopened from the outage panel: the core finds the lift route again.
+  calls = [];
+  reply('asset.unblock', { asset_id: 'ev-a', blocked: false, nav: guiding, outcome: 'route', guidance: guidance(4), route_revision: 4 });
+  useApp.getState().toggleBlocked('ev-a');
+  render(useRouteSet);
+  assert.deepEqual(calls, ['asset.unblock']);
+  tripKept(before);
+  assert.equal(routeTag(), 4);
 });
