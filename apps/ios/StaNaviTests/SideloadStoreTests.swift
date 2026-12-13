@@ -97,14 +97,6 @@ final class SideloadStoreTests: XCTestCase {
         data.append(UInt8((v >> 24) & 0xFF))
     }
 
-    private final class FakeSession: JSONCaller {
-        var calls: [(String, String)] = []
-        func call(_ method: String, _ payload: String) throws -> String {
-            calls.append((method, payload))
-            return #"{"applied":1}"#
-        }
-    }
-
     private struct SimulatedCorruptOpenError: Error {}
 
     func testAtomicContentAddressedInstallNeverOverwritesInPlace() throws {
@@ -213,28 +205,141 @@ final class SideloadStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: r3.url.path))
     }
 
-    func testOfflineOverlayPersistsPerStationIdAndReappliesOnReopen() throws {
+    /// Answers `overlay.apply` the way core does: malformed JSON and another station's overlay are
+    /// errors, and an overlay whose sequence is not newer than the applied one returns `applied=false`.
+    /// `mask` is the overlay currently in force.
+    private final class FakeOverlayCore: JSONCaller {
+        struct Rejected: Error {}
+        let stationId: String
+        private(set) var mask: String?
+        private(set) var payloads: [String] = []
+        private var seq: Int?
+
+        init(stationId: String = "station-alpha") { self.stationId = stationId }
+
+        func call(_ method: String, _ payload: String) throws -> String {
+            XCTAssertEqual(method, "overlay.apply")
+            payloads.append(payload)
+            guard let overlay = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else { throw Rejected() }
+            if let station = overlay["station_id"] as? String, station != stationId { throw Rejected() }
+            let next = overlay["overlay_seq"] as? Int
+            if let current = seq, let next, next <= current { return #"{"applied":false,"changed":false}"# }
+            seq = next
+            mask = payload
+            return #"{"applied":true,"changed":true}"#
+        }
+    }
+
+    private func overlay(_ seq: Int, station: String = "station-alpha") -> String {
+        #"{"station_id":"\#(station)","overlay_seq":\#(seq),"outages":[{"asset_id":"ev-\#(seq)"}]}"#
+    }
+
+    private func sidecarDir(_ name: String, _ text: String) throws -> URL {
+        let dir = work.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: dir.appendingPathComponent(name))
+        return dir
+    }
+
+    private func assertNoTemps(_ store: SideloadStore, file: StaticString = #filePath, line: UInt = #line) {
+        let dir = store.overlayURL(for: "station-alpha").deletingLastPathComponent()
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        XCTAssertEqual(names.filter { $0.hasSuffix(".tmp") }, [], file: file, line: line)
+    }
+
+    func testAcceptedOverlayPersistsPerStationAndIsRestoredOnReopen() {
         let store = SideloadStore(root: root)
-        let overlayA = #"{"station_id":"station-alpha","outages":[{"asset_id":"ev-a"}]}"#
-        let overlayB = #"{"station_id":"station-beta","outages":[{"asset_id":"ev-b"}]}"#
+        let alpha = overlay(5)
+        let beta = overlay(2, station: "station-beta")
+        XCTAssertTrue(store.acceptOverlay(stationId: "station-alpha", overlayJSON: alpha, session: FakeOverlayCore()))
+        XCTAssertTrue(store.acceptOverlay(stationId: "station-beta", overlayJSON: beta, session: FakeOverlayCore(stationId: "station-beta")))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), alpha)
+        XCTAssertEqual(store.loadOverlay(stationId: "station-beta"), beta)
 
-        try store.saveOverlay(stationId: "station-alpha", overlayJSON: overlayA)
-        try store.saveOverlay(stationId: "station-beta", overlayJSON: overlayB)
+        let reopened = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [], session: reopened)
+        XCTAssertEqual(reopened.mask, alpha)
 
-        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlayA)
-        XCTAssertEqual(store.loadOverlay(stationId: "station-beta"), overlayB)
-        XCTAssertNil(store.loadOverlay(stationId: "station-gamma"))
+        let other = FakeOverlayCore(stationId: "station-gamma")
+        store.openOverlay(stationId: "station-gamma", entryTitle: "Gamma", searchDirs: [], session: other)
+        XCTAssertNil(other.mask)
+        XCTAssertEqual(other.payloads, [])
+    }
 
-        let session = FakeSession()
-        XCTAssertTrue(store.reapplyOverlay(stationId: "station-alpha", session: session))
-        XCTAssertEqual(session.calls.count, 1)
-        XCTAssertEqual(session.calls.first?.0, "overlay.apply")
-        XCTAssertEqual(session.calls.first?.1, overlayA)
-        XCTAssertFalse(store.reapplyOverlay(stationId: "station-gamma", session: session))
+    func testRestartWithBadSidecarKeepsLastAcceptedOverlay() throws {
+        let good = overlay(5)
+        let bad: [(String, String)] = [
+            ("truncated", String(good.dropLast(7))),
+            ("wrong station", overlay(9, station: "station-beta")),
+            ("older sequence", overlay(4)),
+            ("same sequence", overlay(5).replacingOccurrences(of: "ev-5", with: "ev-other")),
+            ("not an object", "[]"),
+        ]
+        for (label, text) in bad {
+            let store = SideloadStore(root: root.appendingPathComponent(UUID().uuidString, isDirectory: true))
+            XCTAssertTrue(store.acceptOverlay(stationId: "station-alpha", overlayJSON: good, session: FakeOverlayCore()))
 
-        store.clearOverlay(stationId: "station-alpha")
-        XCTAssertNil(store.loadOverlay(stationId: "station-alpha"))
-        XCTAssertEqual(store.loadOverlay(stationId: "station-beta"), overlayB)
+            let sidecars = try sidecarDir("station-alpha.overlay.json", text)
+            let restarted = FakeOverlayCore()
+            store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [sidecars], session: restarted)
+
+            XCTAssertEqual(restarted.mask, good, "\(label): mask")
+            XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), good, "\(label): storage")
+            XCTAssertEqual(restarted.payloads.first, good, "\(label): restored before the sidecar")
+            assertNoTemps(store)
+        }
+    }
+
+    func testFreshSidecarReplacesStoredOverlayAfterRestore() throws {
+        let store = SideloadStore(root: root)
+        XCTAssertTrue(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: FakeOverlayCore()))
+
+        let sidecars = try sidecarDir("Alpha.overlay.json", overlay(6))
+        let restarted = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [nil, sidecars], session: restarted)
+
+        XCTAssertEqual(restarted.payloads, [overlay(5), overlay(6)])
+        XCTAssertEqual(restarted.mask, overlay(6))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(6))
+        assertNoTemps(store)
+    }
+
+    func testColdStartWithoutStoredOverlayIngestsSidecar() throws {
+        let store = SideloadStore(root: root)
+        let sidecars = try sidecarDir("station-alpha.overlay.json", overlay(1))
+        let session = FakeOverlayCore()
+        store.openOverlay(stationId: "station-alpha", entryTitle: "Alpha", searchDirs: [sidecars], session: session)
+        XCTAssertEqual(session.mask, overlay(1))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(1))
+    }
+
+    func testAcceptOverlayRespectsAppliedFalse() {
+        let store = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        XCTAssertTrue(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: session))
+
+        XCTAssertFalse(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(4), session: session))
+        XCTAssertFalse(store.acceptOverlay(stationId: "station-alpha", overlayJSON: #"{"station_id":"#, session: session))
+        XCTAssertFalse(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(9, station: "station-beta"), session: session))
+
+        XCTAssertEqual(session.mask, overlay(5))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(5))
+        assertNoTemps(store)
+    }
+
+    func testFailedWriteLeavesSessionAndStorageOnLastAcceptedOverlay() throws {
+        let store = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        XCTAssertTrue(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: session))
+        let overlays = store.overlayURL(for: "station-alpha").deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: overlays.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: overlays.path) }
+
+        XCTAssertFalse(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(6), session: session))
+
+        XCTAssertEqual(session.payloads, [overlay(5)])
+        XCTAssertEqual(session.mask, overlay(5))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(5))
     }
 
     func testThermalTierScaleCapAndFrameRateRanges() {

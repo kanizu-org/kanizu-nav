@@ -167,13 +167,13 @@ final class StationStore {
         mapHost.requestRender()
     }
 
-    /// Persists an offline `overlay.json` for the current station and applies it to the live session.
+    /// Applies an offline `overlay.json` to the live session and persists it, only when core accepts
+    /// it as newer than the overlay in force. Returns false and keeps the current mask otherwise.
     @discardableResult
     func applyOfflineOverlay(_ overlayJSON: String) -> Bool {
-        guard let active = loaded else { return false }
-        guard (try? active.sessionQueue.call("overlay.apply", overlayJSON)) != nil else { return false }
-        if let store = try? SideloadStore.defaultStore() {
-            try? store.saveOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON)
+        guard let active = loaded, let store = try? SideloadStore.defaultStore(),
+              store.acceptOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON, session: active.sessionQueue) else {
+            return false
         }
         mapHost.requestRender()
         return true
@@ -396,11 +396,8 @@ final class StationStore {
                 let m = try Knz.Map(package: package, session: s)
                 map = m
                 let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))
-                // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
-                if let store {
-                    store.ingestSideloadedOverlay(stationId: info.stationId, entryTitle: entry.title, searchDirs: Sidecars.searchDirs())
-                    store.reapplyOverlay(stationId: info.stationId, session: s)
-                }
+                // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
+                store?.openOverlay(stationId: info.stationId, entryTitle: entry.title, searchDirs: Sidecars.searchDirs(), session: s)
                 let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
                 let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }

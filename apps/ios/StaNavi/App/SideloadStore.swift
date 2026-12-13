@@ -13,7 +13,7 @@ import Foundation
 /// - Tracks `active` + `previous` hashes in an atomically replaced `active.json` pointer
 ///   for 1-step automatic rollback if opening the newly activated bundle fails.
 /// - Defers garbage collection (`gc`) until after the caller closes the previous map/session.
-/// - Persists active offline `overlay.json` per `station_id` for automatic re-apply on reopen.
+/// - Persists the last accepted offline `overlay.json` per `station_id` and restores it on reopen.
 final class SideloadStore: @unchecked Sendable {
     struct Pointer: Codable, Equatable {
         let active: String
@@ -230,17 +230,7 @@ final class SideloadStore: @unchecked Sendable {
         overlaysRoot.appendingPathComponent("\(Self.sanitizeKey(stationId)).overlay.json")
     }
 
-    /// Persists `overlayJSON` atomically (`tmp` + `fsync` + atomic `rename`) for `stationId`.
-    func saveOverlay(stationId: String, overlayJSON: String) throws {
-        try createProtectedDirectory(overlaysRoot)
-        let tmp = overlaysRoot.appendingPathComponent(".overlay.\(UUID().uuidString).tmp")
-        defer { try? fileManager.removeItem(at: tmp) }
-        try writeDataFsync(Data(overlayJSON.utf8), to: tmp)
-        protect(tmp)
-        try atomicRename(from: tmp, to: overlayURL(for: stationId))
-    }
-
-    /// Loads the persisted offline `overlay.json` for `stationId`, or nil if none is stored.
+    /// Loads the last accepted offline `overlay.json` for `stationId`, or nil if none is stored.
     func loadOverlay(stationId: String) -> String? {
         let url = overlayURL(for: stationId)
         guard let text = try? String(contentsOf: url, encoding: .utf8),
@@ -255,16 +245,40 @@ final class SideloadStore: @unchecked Sendable {
         try? fileManager.removeItem(at: overlayURL(for: stationId))
     }
 
-    /// Re-applies the persisted offline `overlay.json` for `stationId` to `session` via `overlay.apply`.
+    /// Applies `overlayJSON` to `session` and stores it as the station's last accepted overlay.
+    ///
+    /// Core validates the payload, the station and the sequence; only a report with
+    /// `applied == true` replaces the stored file. The replacement is staged (`tmp` + `fsync`)
+    /// before core sees it, so a failed write leaves both the session and storage on the last
+    /// accepted overlay. Returns true when core accepted the overlay.
     @discardableResult
-    func reapplyOverlay(stationId: String, session: JSONCaller) -> Bool {
-        guard let json = loadOverlay(stationId: stationId) else { return false }
-        return (try? session.call("overlay.apply", json)) != nil
+    func acceptOverlay(stationId: String, overlayJSON: String, session: JSONCaller) -> Bool {
+        let tmp = overlaysRoot.appendingPathComponent(".overlay.\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: tmp) }
+        do {
+            try createProtectedDirectory(overlaysRoot)
+            try writeDataFsync(Data(overlayJSON.utf8), to: tmp)
+        } catch {
+            return false
+        }
+        protect(tmp)
+        guard let report = try? session.call("overlay.apply", overlayJSON),
+              (try? JSONDecoder().decode(OverlayReport.self, from: Data(report.utf8)))?.applied == true else {
+            return false
+        }
+        // Core now holds this overlay; a failed rename leaves the previous file for the next launch.
+        try? atomicRename(from: tmp, to: overlayURL(for: stationId))
+        return true
     }
 
-    /// Checks `searchDirs` for a sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json`
-    /// and persists it atomically into the store.
-    func ingestSideloadedOverlay(stationId: String, entryTitle: String, searchDirs: [URL?]) {
+    /// Restores the last accepted overlay for `stationId` into a freshly opened `session`, then
+    /// offers a sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json` from
+    /// `searchDirs`. Restoring first lets core reject a sidecar that is older than, or not for,
+    /// the overlay already in force, so a bad sidecar never displaces it.
+    func openOverlay(stationId: String, entryTitle: String, searchDirs: [URL?], session: JSONCaller) {
+        if let stored = loadOverlay(stationId: stationId) {
+            _ = try? session.call("overlay.apply", stored)
+        }
         let candidates = ["\(stationId).overlay.json", "\(entryTitle).overlay.json"]
         for case let dir? in searchDirs {
             for name in candidates {
@@ -272,14 +286,17 @@ final class SideloadStore: @unchecked Sendable {
                 guard let attrs = try? fileManager.attributesOfItem(atPath: candidate.path),
                       let size = (attrs[.size] as? NSNumber)?.int64Value,
                       size >= 2, size <= Self.maxOverlayBytes,
-                      let text = try? String(contentsOf: candidate, encoding: .utf8),
-                      text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") else {
+                      let text = try? String(contentsOf: candidate, encoding: .utf8) else {
                     continue
                 }
-                try? saveOverlay(stationId: stationId, overlayJSON: text)
-                return
+                if acceptOverlay(stationId: stationId, overlayJSON: text, session: session) { return }
             }
         }
+    }
+
+    /// The part of core's `overlay.apply` report that decides whether to persist.
+    private struct OverlayReport: Decodable {
+        let applied: Bool
     }
 
     // MARK: Helpers

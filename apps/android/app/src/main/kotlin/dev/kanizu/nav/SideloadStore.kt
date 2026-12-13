@@ -3,6 +3,9 @@ package dev.kanizu.nav
 import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzJson
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
@@ -23,7 +26,7 @@ import java.util.zip.ZipFile
  * - Tracks `active` + `previous` hashes in an atomically replaced `active.json` pointer
  *   for 1-step automatic rollback if opening the newly activated bundle fails.
  * - Defers garbage collection ([gc]) until after the caller closes the previous map/session.
- * - Persists active offline `overlay.json` per `station_id` for automatic re-apply on reopen.
+ * - Persists the last accepted offline `overlay.json` per `station_id` and restores it on reopen.
  */
 class SideloadStore(private val root: File) {
     @Serializable
@@ -200,20 +203,7 @@ class SideloadStore(private val root: File) {
 
     fun overlayFile(stationId: String): File = File(overlaysRoot, "${sanitizeKey(stationId)}.overlay.json")
 
-    /** Persists [overlayJson] atomically (`tmp` + `fsync` + atomic rename) for [stationId]. */
-    fun saveOverlay(stationId: String, overlayJson: String) {
-        val dir = overlaysRoot.apply { mkdirs() }
-        val tmp = File(dir, ".overlay-${UUID.randomUUID()}.tmp")
-        try {
-            writeBytesFsync(tmp, overlayJson.encodeToByteArray())
-            atomicMove(tmp, overlayFile(stationId))
-        } catch (e: Throwable) {
-            tmp.delete()
-            throw e
-        }
-    }
-
-    /** Reads the persisted offline `overlay.json` for [stationId], or null if none is stored. */
+    /** Reads the last accepted offline `overlay.json` for [stationId], or null if none is stored. */
     fun loadOverlay(stationId: String): String? {
         val f = overlayFile(stationId)
         if (!f.isFile) return null
@@ -226,34 +216,43 @@ class SideloadStore(private val root: File) {
     }
 
     /**
-     * Re-applies the persisted offline `overlay.json` for [stationId] to [session] via
-     * `overlay.apply`. Returns true when an overlay was present and accepted by core.
+     * Applies [overlayJson] to [session] and stores it as the station's last accepted overlay.
+     *
+     * Core validates the payload, the station and the sequence; only a report with
+     * `applied=true` replaces the stored file. The replacement is staged (`tmp` + `fsync`)
+     * before core sees it, so a failed write leaves both the session and storage on the last
+     * accepted overlay. Returns true when core accepted the overlay.
      */
-    fun reapplyOverlay(stationId: String, session: JsonCaller): Boolean {
-        val json = loadOverlay(stationId) ?: return false
-        return runCatching {
-            session.call("overlay.apply", json)
-            true
-        }.getOrDefault(false)
+    fun acceptOverlay(stationId: String, overlayJson: String, session: JsonCaller): Boolean {
+        val dir = overlaysRoot.apply { mkdirs() }
+        val tmp = File(dir, ".overlay-${UUID.randomUUID()}.tmp")
+        try {
+            if (runCatching { writeBytesFsync(tmp, overlayJson.encodeToByteArray()) }.isFailure) return false
+            if (!isApplied(runCatching { session.call("overlay.apply", overlayJson) }.getOrNull())) return false
+            // Core now holds this overlay; a failed rename leaves the previous file for the next launch.
+            runCatching { atomicMove(tmp, overlayFile(stationId)) }
+            return true
+        } finally {
+            tmp.delete()
+        }
     }
 
     /**
-     * Checks [searchDirs] for a sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json`
-     * and persists it atomically into the store before offline re-apply.
+     * Restores the last accepted overlay for [stationId] into a freshly opened [session], then
+     * offers a sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json` from
+     * [searchDirs]. Restoring first lets core reject a sidecar that is older than, or not for,
+     * the overlay already in force, so a bad sidecar never displaces it.
      */
-    fun ingestSideloadedOverlay(stationId: String, entryTitle: String, searchDirs: List<File?>) {
+    fun openOverlay(stationId: String, entryTitle: String, searchDirs: List<File?>, session: JsonCaller) {
+        loadOverlay(stationId)?.let { runCatching { session.call("overlay.apply", it) } }
         val candidates = listOf("$stationId.overlay.json", "$entryTitle.overlay.json")
         for (dir in searchDirs) {
             if (dir == null || !dir.isDirectory) continue
             for (name in candidates) {
                 val f = File(dir, name)
-                if (f.isFile && f.length() in 2..MAX_OVERLAY_BYTES) {
-                    val text = runCatching { f.readText() }.getOrNull() ?: continue
-                    if (text.trimStart().startsWith("{")) {
-                        runCatching { saveOverlay(stationId, text) }
-                        return
-                    }
-                }
+                if (!f.isFile || f.length() !in 2..MAX_OVERLAY_BYTES) continue
+                val text = runCatching { f.readText() }.getOrNull() ?: continue
+                if (acceptOverlay(stationId, text, session)) return
             }
         }
     }
@@ -312,6 +311,10 @@ class SideloadStore(private val root: File) {
             }
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
+
+        private fun isApplied(report: String?): Boolean = report != null && runCatching {
+            KnzJson.parseToJsonElement(report).jsonObject["applied"]?.jsonPrimitive?.booleanOrNull == true
+        }.getOrDefault(false)
 
         private fun writeBytesFsync(dest: File, bytes: ByteArray) {
             FileOutputStream(dest).use { fos ->

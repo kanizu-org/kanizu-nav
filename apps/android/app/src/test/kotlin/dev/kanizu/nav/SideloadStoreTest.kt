@@ -1,6 +1,10 @@
 package dev.kanizu.nav
 
 import dev.kanizu.nav.core.JsonCaller
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -155,31 +159,137 @@ class SideloadStoreTest {
         assertTrue(r3.file.isFile)
     }
 
-    @Test
-    fun offlineOverlayPersistsPerStationIdAndReappliesOnReopen() {
-        val store = SideloadStore(dir.newFolder("store-ov"))
-        val overlayA = """{"station_id":"station-alpha","outages":[{"asset_id":"ev-a"}]}"""
-        val overlayB = """{"station_id":"station-beta","outages":[{"asset_id":"ev-b"}]}"""
+    /**
+     * Answers `overlay.apply` the way core does: malformed JSON and another station's overlay are
+     * errors, and an overlay whose sequence is not newer than the applied one returns `applied=false`.
+     * [mask] is the overlay currently in force.
+     */
+    private class FakeOverlayCore(private val stationId: String = "station-alpha") : JsonCaller {
+        var mask: String? = null
+        val payloads = mutableListOf<String>()
+        private var seq: Long? = null
 
-        store.saveOverlay("station-alpha", overlayA)
-        store.saveOverlay("station-beta", overlayB)
-
-        assertEquals(overlayA, store.loadOverlay("station-alpha"))
-        assertEquals(overlayB, store.loadOverlay("station-beta"))
-        assertNull(store.loadOverlay("station-gamma"))
-
-        // Simulate offline reopen applying persisted overlay to a fresh session.
-        val applied = mutableListOf<Pair<String, String>>()
-        val fakeSession = JsonCaller { method, payload ->
-            applied += method to payload
-            """{"applied":1}"""
+        override fun call(method: String, payload: String): String {
+            assertEquals("overlay.apply", method)
+            payloads += payload
+            val overlay = Json.parseToJsonElement(payload).jsonObject
+            overlay["station_id"]?.jsonPrimitive?.content?.let { require(it == stationId) { "station mismatch" } }
+            val next = overlay["overlay_seq"]?.jsonPrimitive?.long
+            val current = seq
+            if (current != null && next != null && next <= current) return """{"applied":false,"changed":false}"""
+            seq = next
+            mask = payload
+            return """{"applied":true,"changed":true}"""
         }
-        assertTrue(store.reapplyOverlay("station-alpha", fakeSession))
-        assertEquals(listOf("overlay.apply" to overlayA), applied)
-        assertFalse(store.reapplyOverlay("station-gamma", fakeSession))
+    }
 
-        store.clearOverlay("station-alpha")
-        assertNull(store.loadOverlay("station-alpha"))
-        assertEquals(overlayB, store.loadOverlay("station-beta"))
+    private fun overlay(seq: Int, station: String = "station-alpha") =
+        """{"station_id":"$station","overlay_seq":$seq,"outages":[{"asset_id":"ev-$seq"}]}"""
+
+    private fun sidecarDir(name: String, text: String): File =
+        dir.newFolder().also { File(it, name).writeText(text) }
+
+    @Test
+    fun acceptedOverlayPersistsPerStationAndIsRestoredOnReopen() {
+        val store = SideloadStore(dir.newFolder("store-ov"))
+        val alpha = overlay(5)
+        val beta = overlay(2, station = "station-beta")
+        assertTrue(store.acceptOverlay("station-alpha", alpha, FakeOverlayCore()))
+        assertTrue(store.acceptOverlay("station-beta", beta, FakeOverlayCore("station-beta")))
+        assertEquals(alpha, store.loadOverlay("station-alpha"))
+        assertEquals(beta, store.loadOverlay("station-beta"))
+
+        val reopened = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", emptyList(), reopened)
+        assertEquals(alpha, reopened.mask)
+
+        val other = FakeOverlayCore("station-gamma")
+        store.openOverlay("station-gamma", "Gamma", emptyList(), other)
+        assertNull(other.mask)
+        assertTrue(other.payloads.isEmpty())
+    }
+
+    @Test
+    fun restartWithBadSidecarKeepsLastAcceptedOverlay() {
+        val good = overlay(5)
+        val bad = mapOf(
+            "truncated" to good.dropLast(7),
+            "wrong station" to overlay(9, station = "station-beta"),
+            "older sequence" to overlay(4),
+            "same sequence" to overlay(5).replace("ev-5", "ev-other"),
+            "not an object" to "[]",
+        )
+        for ((label, text) in bad) {
+            val store = SideloadStore(dir.newFolder())
+            assertTrue(store.acceptOverlay("station-alpha", good, FakeOverlayCore()))
+
+            val restarted = FakeOverlayCore()
+            store.openOverlay("station-alpha", "Alpha", listOf(sidecarDir("station-alpha.overlay.json", text)), restarted)
+
+            assertEquals("$label: mask", good, restarted.mask)
+            assertEquals("$label: storage", good, store.loadOverlay("station-alpha"))
+            assertEquals("$label: restored before the sidecar", good, restarted.payloads.first())
+            assertNoTemps(store)
+        }
+    }
+
+    @Test
+    fun freshSidecarReplacesStoredOverlayAfterRestore() {
+        val store = SideloadStore(dir.newFolder("store-fresh"))
+        assertTrue(store.acceptOverlay("station-alpha", overlay(5), FakeOverlayCore()))
+
+        val restarted = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", listOf(null, sidecarDir("Alpha.overlay.json", overlay(6))), restarted)
+
+        assertEquals(listOf(overlay(5), overlay(6)), restarted.payloads)
+        assertEquals(overlay(6), restarted.mask)
+        assertEquals(overlay(6), store.loadOverlay("station-alpha"))
+        assertNoTemps(store)
+    }
+
+    @Test
+    fun coldStartWithoutStoredOverlayIngestsSidecar() {
+        val store = SideloadStore(dir.newFolder("store-cold"))
+        val session = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", listOf(sidecarDir("station-alpha.overlay.json", overlay(1))), session)
+        assertEquals(overlay(1), session.mask)
+        assertEquals(overlay(1), store.loadOverlay("station-alpha"))
+    }
+
+    @Test
+    fun acceptOverlayRespectsAppliedFalse() {
+        val store = SideloadStore(dir.newFolder("store-stale"))
+        val session = FakeOverlayCore()
+        assertTrue(store.acceptOverlay("station-alpha", overlay(5), session))
+
+        assertFalse(store.acceptOverlay("station-alpha", overlay(4), session))
+        assertFalse(store.acceptOverlay("station-alpha", "{\"station_id\":", session))
+        assertFalse(store.acceptOverlay("station-alpha", overlay(9, station = "station-beta"), session))
+
+        assertEquals(overlay(5), session.mask)
+        assertEquals(overlay(5), store.loadOverlay("station-alpha"))
+        assertNoTemps(store)
+    }
+
+    @Test
+    fun failedWriteLeavesSessionAndStorageOnLastAcceptedOverlay() {
+        val store = SideloadStore(dir.newFolder("store-ro"))
+        val session = FakeOverlayCore()
+        assertTrue(store.acceptOverlay("station-alpha", overlay(5), session))
+        val overlays = store.overlayFile("station-alpha").parentFile!!
+        assertTrue(overlays.setWritable(false))
+        try {
+            assertFalse(store.acceptOverlay("station-alpha", overlay(6), session))
+        } finally {
+            overlays.setWritable(true)
+        }
+        assertEquals(listOf(overlay(5)), session.payloads)
+        assertEquals(overlay(5), session.mask)
+        assertEquals(overlay(5), store.loadOverlay("station-alpha"))
+    }
+
+    private fun assertNoTemps(store: SideloadStore) {
+        val overlays = store.overlayFile("station-alpha").parentFile!!
+        assertEquals(emptyList<String>(), overlays.list()!!.filter { it.endsWith(".tmp") })
     }
 }

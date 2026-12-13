@@ -268,15 +268,15 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Persists an offline `overlay.json` for the current station and applies it to the live session. */
+    /**
+     * Applies an offline `overlay.json` to the live session and persists it, only when core accepts
+     * it as newer than the overlay in force. Returns false and keeps the current mask otherwise.
+     */
     fun applyOfflineOverlay(overlayJson: String): Boolean {
         val active = loaded ?: return false
-        return runCatching {
-            active.dispatcher.call("overlay.apply", overlayJson)
-            sideloadStore.saveOverlay(active.stationId, overlayJson)
-            mapHost.requestRender()
-            true
-        }.getOrDefault(false)
+        if (!sideloadStore.acceptOverlay(active.stationId, overlayJson, active.dispatcher)) return false
+        mapHost.requestRender()
+        return true
     }
 
     /** Debug reset for sticky Vulkan -> GLES fallback. */
@@ -381,9 +381,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
-            // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
-            sideloadStore.ingestSideloadedOverlay(info.stationId, entry.title, sidecarDirs())
-            sideloadStore.reapplyOverlay(info.stationId, session)
+            // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
+            sideloadStore.openOverlay(info.stationId, entry.title, sidecarDirs(), session)
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
             val catalog = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", "")).labels
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
