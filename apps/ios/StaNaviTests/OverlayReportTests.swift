@@ -183,6 +183,24 @@ final class OverlayReportTests: XCTestCase {
         XCTAssertEqual(alerts, ["haptic:step_free_blocked", "announce:\(AnnouncePriority.assertive):Step-free route is blocked"])
     }
 
+    func testADetourWithANewWarningAnnouncesItOnceBeforeTheRouteAlert() throws {
+        let controller = try stepFreeTrip(makeController(voice: .auto, screenReader: true))
+        session.widthUnverified = true
+
+        controller.applyOverlayReport(detourReport(3))
+
+        let announced = events.filter { $0.hasPrefix("announce:") }
+        XCTAssertEqual(announced.count, 2)
+        XCTAssertFalse(announced.first?.hasSuffix("Route updated") ?? true, "the warning describes the route adopted first")
+        XCTAssertTrue(announced.last?.hasSuffix("Route updated") ?? false)
+        XCTAssertEqual(controller.state.phase.navigation?.warnings.widthUnverified, true)
+
+        // Reading the same route again announces nothing new.
+        controller.applyOverlayReport(detourReport(3))
+        controller.refreshRouteWarnings()
+        XCTAssertEqual(events.filter { $0.hasPrefix("announce:") }, announced)
+    }
+
     func testAReportThatLeftTheRouteAloneChangesNothing() throws {
         let controller = try stepFreeTrip(makeController())
         let before = try XCTUnwrap(controller.state.phase.navigation)

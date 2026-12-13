@@ -7,6 +7,7 @@ import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.VoicePreference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -186,6 +187,26 @@ class OverlayReportTest {
             events.filter { it != "cancel" },
         )
         assertEquals("Step-free route is blocked", c.state.value.screenReaderCue?.text)
+    }
+
+    @Test
+    fun a_detour_with_a_new_warning_announces_it_once_before_the_route_alert() {
+        val c = stepFreeTrip(controller(voice = VoicePreference.AUTO, screenReader = true))
+        session.widthUnverified = true
+
+        c.applyOverlayReport(detourReport(3))
+
+        val announced = events.filter { it.startsWith("announce:") }
+        assertEquals(2, announced.size)
+        assertFalse("the warning describes the route adopted first", announced[0].endsWith("Route updated"))
+        assertTrue(announced[1].endsWith("Route updated"))
+        assertEquals("the alert is what stays on screen", "Route updated", c.state.value.screenReaderCue?.text)
+        assertTrue(c.navigating.warnings.widthUnverified)
+
+        // Reading the same route again announces nothing new.
+        c.applyOverlayReport(detourReport(3))
+        c.refreshRouteWarnings()
+        assertEquals(announced, events.filter { it.startsWith("announce:") })
     }
 
     @Test

@@ -2175,17 +2175,7 @@ final class StationController: SensorCollectorDelegate {
             navTickAccumS += max(0, dt)
             if navTickAccumS >= StationController.navTickIntervalS {
                 navTickAccumS = 0
-                let ticked = navCall("nav.tick", ["now_ms": timestamp()])
-                syncRouteRevision(ticked?.routeRevision, guidance: ticked?.guidance, progressM: ticked?.nav?.progressM)
-                if let nextNav = ticked?.nav {
-                    let significant = navChangedSignificantly(liveNav, nextNav)
-                    liveNav = nextNav
-                    if significant, var nav = state.phase.navigation {
-                        nav.nav = nextNav
-                        state.phase = .navigating(nav)
-                    }
-                    dispatchCues(from: nextNav)
-                }
+                navHeartbeat()
             }
             return
         }
@@ -2196,6 +2186,21 @@ final class StationController: SensorCollectorDelegate {
             || nextWalk.playing != curWalk.playing
             || hudPublishAccumS >= StationController.hudPublishIntervalS
         scrub(to: nextWalk.progressM, forcePublish: forcePublish)
+    }
+
+    /// `nav.tick`: the trip's time-driven state, and the route revision the core holds now.
+    private func navHeartbeat() {
+        let ticked = navCall("nav.tick", ["now_ms": timestamp()])
+        syncRouteRevision(ticked?.routeRevision, guidance: ticked?.guidance, progressM: ticked?.nav?.progressM)
+        if let nextNav = ticked?.nav {
+            let significant = navChangedSignificantly(liveNav, nextNav)
+            liveNav = nextNav
+            if significant, var nav = state.phase.navigation {
+                nav.nav = nextNav
+                state.phase = .navigating(nav)
+            }
+            dispatchCues(from: nextNav)
+        }
     }
 
     /// Plays or pauses the walk; playing after arrival walks the route again from the start.
@@ -3269,7 +3274,17 @@ final class StationController: SensorCollectorDelegate {
     private func scrub(to progressM: Double, forcePublish: Bool) {
         guard state.isDemo else { return }
         let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
-        guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
+        let result: PositionResult
+        do {
+            result = try KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload))
+        } catch let error as KnzError where error.code == "no_active_route" {
+            // The core withdrew the route in a reply this controller never read (a blocked trip):
+            // catch up now, or a playing walk would keep scrubbing a route that is gone.
+            navHeartbeat()
+            return
+        } catch {
+            return
+        }
         applyPositionResult(result, forcePublish: forcePublish, synthetic: true)
     }
 

@@ -54,12 +54,13 @@ final class BlockedTripRestartTests: XCTestCase {
         return controller
     }
 
-    /// The core blocked the trip on an overlay refresh this controller never read; a fix catches up.
+    /// The core blocked the trip on an overlay refresh this controller never read. The next demo
+    /// scrub finds no route, and the controller catches up through `nav.tick`.
     private func blockOnNextFix(_ controller: StationController, prompt: String = "step_free_blocked") throws {
         session.navStateOverrideJSON = blockedNavJSON(prompt: prompt)
         session.navGuidanceJSON = #"{"guidance":null,"route_revision":5}"#
-        session.scrubExtraJSON = #","route_revision":5"#
-        // As the core: with the route withdrawn, `route.warnings` and `nav.start` find no route.
+        session.navTickExtraJSON = #","route_revision":5"#
+        // As the core: with the route withdrawn, `position.scrub`, `route.warnings` and `nav.start` find no route.
         session.noActiveRoute = true
         session.navStartErrorCode = "no_active_route"
         controller.scrubDemoProgress(25)

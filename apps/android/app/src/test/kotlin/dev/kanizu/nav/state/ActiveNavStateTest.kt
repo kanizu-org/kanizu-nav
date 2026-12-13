@@ -639,38 +639,93 @@ class ActiveNavStateTest {
         return controller
     }
 
-    @Test
-    fun a_fix_after_a_missed_blocking_reply_withdraws_the_route_and_keeps_the_trip() {
-        val session = FakeSession()
-        val controller = startStepFree(session)
-        val destination = navigating(controller).destination
-        controller.setPlaying(true)
-
-        // Both lifts closed through an overlay refresh this controller never read.
+    /** Both lifts closed through an overlay refresh this controller never read: the core withdrew the route at [revision]. */
+    private fun withdrawUnseen(session: FakeSession, revision: Long) {
         session.navStateOverrideJson = blockedNavJson
-        session.navGuidanceJson = """{"guidance":null,"route_revision":5}"""
-        session.scrubExtraJson = ""","route_revision":5"""
-        // As the core: with the route withdrawn, a fix measures no progress along it.
+        session.navGuidanceJson = """{"guidance":null,"route_revision":$revision}"""
+        session.navTickExtraJson = ""","route_revision":$revision"""
+        session.fixExtraJson = ""","route_revision":$revision"""
+        // As the core answers then: no step to page to, no route to scrub along or measure progress on.
         session.noActiveRoute = true
-        controller.navStepNext()
+    }
 
+    private fun assertBlockedWithoutRoute(controller: StationController, revision: Long, destination: RouteEndpoint) {
         val blocked = navigating(controller)
-        assertEquals(1, session.count("nav.guidance"))
         assertNull("no stale steps or directions", blocked.plan.guidance)
-        assertNull(blocked.progress)
-        assertEquals(5L, blocked.routeRevision)
+        assertNull("no progress along the withdrawn route", blocked.progress)
+        assertEquals(revision, blocked.routeRevision)
         assertFalse("the walk stops on the withdrawn route", blocked.walk.playing)
         assertFalse("never shown as arrived", blocked.arrived)
         assertTrue(blocked.nav!!.phase.isBlocked)
         assertEquals("step_free_blocked", blocked.nav!!.prompt!!.kind)
         assertEquals(destination, blocked.destination)
+    }
 
-        // Later fixes at the same revision neither catch up again nor revive the route.
-        controller.navStepNext()
-        assertEquals(1, session.count("nav.guidance"))
-        assertNull(navigating(controller).plan.guidance)
+    @Test
+    fun a_rejected_step_and_scrub_after_a_missed_blocking_reply_catch_up_on_the_next_tick() {
+        val session = FakeSession()
+        val controller = startStepFree(session)
+        val destination = navigating(controller).destination
         controller.setPlaying(true)
-        assertFalse(navigating(controller).walk.playing)
+        withdrawUnseen(session, revision = 5)
+        val scrubs = session.count("position.scrub")
+        val ticks = session.count("nav.tick")
+
+        // The core refuses to page a blocked trip: nothing it said is applied yet.
+        controller.navStepNext()
+        assertEquals(1, session.count("nav.step_through.next"))
+        assertEquals(0, session.count("nav.guidance"))
+        assertTrue(navigating(controller).walk.playing)
+
+        // The playing walk's scrub finds no route; the controller catches up instead of walking on.
+        controller.tick(1.0)
+        assertEquals(scrubs + 1, session.count("position.scrub"))
+        assertEquals(ticks + 1, session.count("nav.tick"))
+        assertEquals(1, session.count("nav.guidance"))
+        assertBlockedWithoutRoute(controller, revision = 5, destination = destination)
+
+        // Later ticks, steps and taps at the same revision neither catch up again nor revive the route.
+        controller.navStepNext()
+        controller.tick(1.0)
+        controller.setPlaying(true)
+        controller.tick(1.0)
+        assertEquals(1, session.count("nav.guidance"))
+        assertEquals("a stopped walk scrubs no more", scrubs + 1, session.count("position.scrub"))
+        assertBlockedWithoutRoute(controller, revision = 5, destination = destination)
+    }
+
+    @Test
+    fun a_fix_after_a_missed_blocking_reply_withdraws_the_route_until_a_fix_reopens_one() {
+        val session = FakeSession()
+        val (controller, _, map) = newController(session)
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" }, RouteProfile.StepFree)
+        controller.startNav()
+        val destination = navigating(controller).destination
+        controller.pinByHand(map)
+        assertNotNull(navigating(controller).progress)
+        withdrawUnseen(session, revision = 5)
+
+        // A fix succeeds on a blocked trip: it carries the revision, and no `route_progress`.
+        controller.pinByHand(map)
+        assertEquals(1, session.count("nav.guidance"))
+        assertBlockedWithoutRoute(controller, revision = 5, destination = destination)
+        controller.pinByHand(map)
+        assertEquals(1, session.count("nav.guidance"))
+        assertBlockedWithoutRoute(controller, revision = 5, destination = destination)
+
+        // A fix where a route opens again: the core replans and measures the fix along the new route.
+        session.noActiveRoute = false
+        session.navStateOverrideJson = null
+        session.fixExtraJson = ""","route_revision":6,"guidance":$GUIDANCE_JSON"""
+        controller.pinByHand(map)
+        val resumed = navigating(controller)
+        assertEquals(1, session.count("nav.guidance"))
+        assertEquals(6L, resumed.routeRevision)
+        assertNotNull(resumed.plan.guidance)
+        assertEquals(42.0, resumed.progress!!.progressM, 1e-9)
+        assertFalse(resumed.nav!!.phase.isBlocked)
+        controller.setPlaying(true)
+        assertTrue("a replacement route can be walked again", navigating(controller).walk.playing)
     }
 
     @Test

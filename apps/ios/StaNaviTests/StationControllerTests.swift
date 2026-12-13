@@ -1808,36 +1808,95 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(navigation?.routeRevision, 1)
     }
 
-    func testAFixAfterAMissedBlockingReplyWithdrawsTheRouteAndKeepsTheTrip() throws {
+    /// Both lifts closed through an overlay refresh this controller never read: the core withdrew the route at `revision`.
+    private func withdrawUnseen(revision: Int) {
+        session.navStateOverrideJSON = blockedNavJSON
+        session.navGuidanceJSON = #"{"guidance":null,"route_revision":\#(revision)}"#
+        session.navTickExtraJSON = #","route_revision":\#(revision)"#
+        session.fixExtraJSON = #","route_revision":\#(revision)"#
+        // As the core answers then: no step to page to, no route to scrub along or measure progress on.
+        session.noActiveRoute = true
+    }
+
+    private func assertBlockedWithoutRoute(revision: Int64, destination: RouteEndpoint, file: StaticString = #filePath, line: UInt = #line) throws {
+        let blocked = try XCTUnwrap(navigation, file: file, line: line)
+        XCTAssertNil(blocked.plan.guidance, "no stale steps or directions", file: file, line: line)
+        XCTAssertNil(blocked.progress, "no progress along the withdrawn route", file: file, line: line)
+        XCTAssertEqual(blocked.routeRevision, revision, file: file, line: line)
+        XCTAssertFalse(blocked.walk.playing, "the walk stops on the withdrawn route", file: file, line: line)
+        XCTAssertFalse(blocked.arrived, "never shown as arrived", file: file, line: line)
+        XCTAssertEqual(blocked.nav?.phase.isBlocked, true, file: file, line: line)
+        XCTAssertEqual(blocked.nav?.prompt?.kind, "step_free_blocked", file: file, line: line)
+        XCTAssertEqual(blocked.destination, destination, file: file, line: line)
+    }
+
+    func testARejectedStepAndScrubAfterAMissedBlockingReplyCatchUpOnTheNextTick() throws {
         startStepFree()
         let destination = try XCTUnwrap(navigation).destination
         controller.setPlaying(true)
+        withdrawUnseen(revision: 5)
+        let scrubs = session.count("position.scrub")
+        let ticks = session.count("nav.tick")
 
-        // Both lifts closed through an overlay refresh this controller never read.
-        session.navStateOverrideJSON = blockedNavJSON
-        session.navGuidanceJSON = #"{"guidance":null,"route_revision":5}"#
-        session.scrubExtraJSON = #","route_revision":5"#
-        // As the core: with the route withdrawn, a fix measures no progress along it.
-        session.noActiveRoute = true
+        // The core refuses to page a blocked trip: nothing it said is applied yet.
         controller.navStepNext()
+        XCTAssertEqual(session.count("nav.step_through.next"), 1)
+        XCTAssertEqual(session.count("nav.guidance"), 0)
+        XCTAssertEqual(navigation?.walk.playing, true)
 
-        let blocked = try XCTUnwrap(navigation)
+        // The playing walk's scrub finds no route; the controller catches up instead of walking on.
+        controller.tick(1.0)
+        XCTAssertEqual(session.count("position.scrub"), scrubs + 1)
+        XCTAssertEqual(session.count("nav.tick"), ticks + 1)
         XCTAssertEqual(session.count("nav.guidance"), 1)
-        XCTAssertNil(blocked.plan.guidance, "no stale steps or directions")
-        XCTAssertNil(blocked.progress)
-        XCTAssertEqual(blocked.routeRevision, 5)
-        XCTAssertFalse(blocked.walk.playing, "the walk stops on the withdrawn route")
-        XCTAssertFalse(blocked.arrived, "never shown as arrived")
-        XCTAssertEqual(blocked.nav?.phase.isBlocked, true)
-        XCTAssertEqual(blocked.nav?.prompt?.kind, "step_free_blocked")
-        XCTAssertEqual(blocked.destination, destination)
+        try assertBlockedWithoutRoute(revision: 5, destination: destination)
 
-        // Later fixes at the same revision neither catch up again nor revive the route.
+        // Later ticks, steps and taps at the same revision neither catch up again nor revive the route.
         controller.navStepNext()
-        XCTAssertEqual(session.count("nav.guidance"), 1)
-        XCTAssertNil(navigation?.plan.guidance)
+        controller.tick(1.0)
         controller.setPlaying(true)
-        XCTAssertEqual(navigation?.walk.playing, false)
+        controller.tick(1.0)
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        XCTAssertEqual(session.count("position.scrub"), scrubs + 1, "a stopped walk scrubs no more")
+        try assertBlockedWithoutRoute(revision: 5, destination: destination)
+    }
+
+    func testAFixAfterAMissedBlockingReplyWithdrawsTheRouteUntilAFixReopensOne() throws {
+        controller.directions(to: cafe, profile: .stepFree)
+        controller.startNav()
+        let destination = try XCTUnwrap(navigation).destination
+        pinByHand()
+        XCTAssertNotNil(navigation?.progress)
+        withdrawUnseen(revision: 5)
+
+        // A fix succeeds on a blocked trip: it carries the revision, and no `route_progress`.
+        pinByHand()
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        try assertBlockedWithoutRoute(revision: 5, destination: destination)
+        pinByHand()
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        try assertBlockedWithoutRoute(revision: 5, destination: destination)
+
+        // A fix where a route opens again: the core replans and measures the fix along the new route.
+        session.noActiveRoute = false
+        session.navStateOverrideJSON = nil
+        session.fixExtraJSON = #","route_revision":6,"guidance":\#(guidanceJSON)"#
+        pinByHand()
+        let resumed = try XCTUnwrap(navigation)
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        XCTAssertEqual(resumed.routeRevision, 6)
+        XCTAssertNotNil(resumed.plan.guidance)
+        XCTAssertEqual(try XCTUnwrap(resumed.progress).progressM, 42, accuracy: 1e-9)
+        XCTAssertNotEqual(resumed.nav?.phase.isBlocked, true)
+        controller.setPlaying(true)
+        XCTAssertEqual(navigation?.walk.playing, true, "a replacement route can be walked again")
+    }
+
+    /// A fix the traveller gives themselves: a pin dropped on the map.
+    private func pinByHand() {
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[12.0,5.0,0.0]}}"#
+        controller.armTeleport()
+        controller.onMapTap(x: 10, y: 20)
     }
 
     func testAHeartbeatTickCatchesUpOnAWithdrawnRoute() {

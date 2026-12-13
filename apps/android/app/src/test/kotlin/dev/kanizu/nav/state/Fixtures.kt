@@ -71,7 +71,11 @@ class FakeSession(
     /** What every route (`route.plan`) and the active one (`route.warnings`) cannot vouch for. */
     var staleOverlay: Boolean = false,
     var widthUnverified: Boolean = false,
-    /** The core has dropped the route: `route.warnings` answers `no_active_route`, and position replies measure no `route_progress`. */
+    /**
+     * The core has withdrawn the route under a blocked trip, as it answers then: `route.warnings`
+     * and `position.scrub` fail with `no_active_route`, `nav.step_through.*` with `invalid_state`,
+     * and fixes measure no `route_progress`.
+     */
     var noActiveRoute: Boolean = false,
     /** Where live sensors (`position.sensors`) put the traveller, instead of on the route. */
     var sensorFix: Pair<Double, Double>? = null,
@@ -83,6 +87,8 @@ class FakeSession(
     var navStartErrorCode: String? = null,
     /** Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`. */
     var scrubExtraJson: String = "",
+    /** Extra members for `position.pin` and `position.sensors` replies, such as the trip's `route_revision`. */
+    var fixExtraJson: String = "",
     /** Replaces the `nav.reroute.accept` reply ("Try again" on a blocked trip). */
     var navRerouteAcceptJson: String? = null,
     /** Extra members for `nav.tick` replies, such as a `route_revision` moved elsewhere. */
@@ -122,12 +128,14 @@ class FakeSession(
         return when (method) {
             "position.pin" -> {
                 val s = ++seq
-                if (navActive) {
+                if (navActive && noActiveRoute) {
+                    """{"estimate":${estimateJson(0.0, 0.0, s)},"nav":${navJson()}$fixExtraJson}"""
+                } else if (navActive) {
                     val p = pinProgressM
                     navProgressM = p
                     val (x, y) = if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
                     val rem = (70.0 - p).coerceAtLeast(0.0)
-                    """{"estimate":${estimateJson(x, y, s)},"route_progress":{"progress_m":$p,"remaining_m":$rem,"remaining_s":${rem / 1.2},"step_index":2,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
+                    """{"estimate":${estimateJson(x, y, s)},"route_progress":{"progress_m":$p,"remaining_m":$rem,"remaining_s":${rem / 1.2},"step_index":2,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}$fixExtraJson}"""
                 } else {
                     """{"estimate":${estimateJson(0.0, 0.0, s)}}"""
                 }
@@ -166,13 +174,13 @@ class FakeSession(
                 """{"stale_overlay_warning":$staleOverlay,"width_unverified":$widthUnverified}"""
             }
             "position.scrub" -> {
+                if (noActiveRoute) throw KnzException(KnzException.ERROR, """{"code":"no_active_route","message":"there is no active guidance to scrub along"}""".toByteArray())
                 val p = body!!["progress_m"]!!.jsonPrimitive.content.toDouble()
                 navProgressM = p
                 navStep = if (p < 30.0) 1 else if (p < 70.0) 2 else 3
                 val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
                 val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F", estimateHeadingDeg) else estimateJson(x, y, ++seq, headingDeg = estimateHeadingDeg)
-                val progress = if (noActiveRoute) "" else """"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"""
-                """{"estimate":$estimate,$progress"nav":${navJson()}$scrubExtraJson}"""
+                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}$scrubExtraJson}"""
             }
             "position.scan_anchor" -> scanAnchorJson ?: throw IllegalStateException("unknown_anchor")
             "position.confirm_floor" -> {
@@ -208,12 +216,13 @@ class FakeSession(
                 navPaused = false
                 """{"nav":${navJson(phaseJson = """{"kind":"ended"}""")}}"""
             }
-            "nav.step_through.next" -> {
+            "nav.step_through.next", "nav.step_through.prev" -> if (noActiveRoute) {
+                throw KnzException(KnzException.ERROR, """{"code":"invalid_state","message":"a blocked trip has no step to page to"}""".toByteArray())
+            } else if (method == "nav.step_through.next") {
                 navStep = (navStep + 1).coerceAtMost(3)
                 navProgressM = if (navStep == 2) 30.0 else 70.0
                 """{"nav":${navJson()}}"""
-            }
-            "nav.step_through.prev" -> {
+            } else {
                 navStep = (navStep - 1).coerceAtLeast(1)
                 navProgressM = if (navStep == 1) 0.0 else 30.0
                 """{"nav":${navJson()}}"""
@@ -262,7 +271,8 @@ class FakeSession(
                 val p = navProgressM
                 val (x, y) = sensorFix ?: if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
                 val estimate = estimateJson(x, y, s, headingDeg = estimateHeadingDeg)
-                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
+                val progress = if (noActiveRoute) "" else ""","route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]}"""
+                """{"estimate":$estimate$progress,"nav":${navJson()}$fixExtraJson}"""
             }
             "search.categories" -> categoriesJson
             "search.query" -> searchHitsJson ?: """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"""

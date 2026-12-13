@@ -2049,20 +2049,7 @@ class StationController(
             navTickAccumS += dtS.coerceAtLeast(0.0)
             if (navTickAccumS >= NAV_TICK_INTERVAL_S) {
                 navTickAccumS = 0.0
-                val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
-                val nextNav = ticked?.nav
-                syncRouteRevision(ticked?.routeRevision, ticked?.guidance, progressM = nextNav?.progressM)
-                if (nextNav != null) {
-                    val significant = navChangedSignificantly(liveNav, nextNav)
-                    liveNav = nextNav
-                    if (significant) {
-                        _state.update { s ->
-                            val cur = s.phase as? Phase.Navigating ?: return@update s
-                            s.copy(phase = cur.copy(nav = nextNav))
-                        }
-                    }
-                    dispatchCues(nextNav)
-                }
+                navHeartbeat()
             }
             return
         }
@@ -2073,6 +2060,24 @@ class StationController(
             nextWalk.playing != curWalk.playing ||
             hudPublishAccumS >= HUD_PUBLISH_INTERVAL_S
         scrub(nextWalk.progressM, forcePublish = forcePublish)
+    }
+
+    /** `nav.tick`: the trip's time-driven state, and the route revision the core holds now. */
+    private fun navHeartbeat() {
+        val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
+        val nextNav = ticked?.nav
+        syncRouteRevision(ticked?.routeRevision, ticked?.guidance, progressM = nextNav?.progressM)
+        if (nextNav != null) {
+            val significant = navChangedSignificantly(liveNav, nextNav)
+            liveNav = nextNav
+            if (significant) {
+                _state.update { s ->
+                    val cur = s.phase as? Phase.Navigating ?: return@update s
+                    s.copy(phase = cur.copy(nav = nextNav))
+                }
+            }
+            dispatchCues(nextNav)
+        }
     }
 
     /** Plays or pauses the walk; playing after arrival walks the route again from the start. */
@@ -3174,12 +3179,19 @@ class StationController(
     /** Moves the demo traveller along the route: a made-up fix, so never in live mode. */
     private fun scrub(progressM: Double, forcePublish: Boolean) {
         if (!state.value.isDemo) return
-        val result = runCatching {
+        val result = try {
             decode<PositionResult>(mirrored("position.scrub", buildJsonObject {
                 put("progress_m", progressM)
                 put("timestamp_ms", timestamp())
             }))
-        }.getOrNull() ?: return
+        } catch (e: KnzException) {
+            // The core withdrew the route in a reply this controller never read (a blocked trip):
+            // catch up now, or a playing walk would keep scrubbing a route that is gone.
+            if (e.code == "no_active_route") navHeartbeat()
+            return
+        } catch (e: Exception) {
+            return
+        }
         applyPositionResult(result, forcePublish, synthetic = true)
     }
 
