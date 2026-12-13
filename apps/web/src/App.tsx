@@ -29,7 +29,7 @@ import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
 import { useWakeLock } from './lib/useWakeLock.ts';
 import { knzRuntime } from './wasm/runtime.ts';
-import { useActiveRoute } from './state/derived.ts';
+import { useActiveRoute, useNavRouteLost } from './state/derived.ts';
 import { DEMO_SPEED_MULTIPLIERS, getRustNavState, navState, subscribeRustNavState } from './state/nav.ts';
 import { useApp, type SheetMode } from './state/store.ts';
 
@@ -124,9 +124,11 @@ export function App() {
   const setDetent = useApp((s) => s.setDetent);
   const contentKey = useApp((s) => `${s.mode}:${s.selectedPoiId ?? ''}:${s.selectedMapPoint?.savedSpotId ?? s.selectedMapPoint?.x ?? ''}:${s.category ?? ''}:${s.routeTo ?? ''}:${s.profile}`);
   const active = useActiveRoute();
+  const navRouteLost = useNavRouteLost();
   const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
   const arrived = rustNav?.phase.kind === 'arrived';
-  useWakeLock(mode === 'nav' && Boolean(active) && !arrived);
+  // A blocked trip keeps the screen on too: its prompt is what to do now.
+  useWakeLock(mode === 'nav' && !navRouteLost && !arrived);
   const wide = useWide();
   const collapsed = useApp((s) => s.sidebarCollapsed);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
@@ -157,11 +159,11 @@ export function App() {
     document.documentElement.dataset.style = stylePreset;
   }, [stylePreset]);
 
-  // Guidance can never outlive its route: if an outage removes it, fall back to the planner,
-  // which explains why — it never quietly swaps in a different kind of route.
+  // Guidance can never outlive its route: fall back to the planner, which explains why — it never quietly
+  // swaps in a different kind of route. A blocked trip keeps its prompt, Try again and End.
   useEffect(() => {
-    if (mode === 'nav' && !active) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
-  }, [mode, active]);
+    if (navRouteLost) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
+  }, [navRouteLost]);
 
   // Startup bundle discovery, auto-preload (dev/preview), and deep links (?bundle=<slug|synthetic>, ?poi=<uuid>).
   useEffect(() => {

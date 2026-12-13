@@ -19,7 +19,6 @@ import {
   headingToCameraAzimuth,
   levelAtProgress,
   navState,
-  nearestNodeAtProgress,
   nextNavNowMs,
   pointAt,
   remainingAtProgress,
@@ -172,11 +171,10 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
       toast(t('noOutageAhead'));
       return;
     }
-    const fromNodeId = nearestNodeAtProgress(station, active.route, progress);
     const prevElevators = active.route.summary.connectors
       .filter((c) => c.kind === 'elevator' && c.connectorId)
       .map((c) => c.connectorId!);
-    rerouteAround(nextOutageStep.connectorId, fromNodeId, prevElevators);
+    rerouteAround(nextOutageStep.connectorId, prevElevators);
     onAction?.();
     toast(formatStr('simOutageToast', lang, { id: nextOutageStep.connectorId }));
   };

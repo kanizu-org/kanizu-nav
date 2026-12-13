@@ -804,7 +804,7 @@ export function NavBody() {
     const prevElevators = active.route.summary.connectors
       .filter((c) => c.kind === 'elevator' && c.connectorId)
       .map((c) => c.connectorId!);
-    rerouteAround(step.connectorId!, step.fromNodeId, prevElevators);
+    rerouteAround(step.connectorId!, prevElevators);
     toast(formatStr('reroutingAroundToast', lang, { id: step.connectorId! }));
   };
 

@@ -253,6 +253,8 @@ class KnzWebRuntime {
   private openSeq = 0;
   private routeEpoch = 0;
   private routeSyncListener: ((method: string, reply: RustRouteSyncReply) => void) | null = null;
+  /** The user blocks this session has been given; a session opens with none. */
+  private userBlocks: { session: KnzSession; ids: Set<string> } | null = null;
   private lastRouteFramed: boolean | null = null;
   private activeOpenController: AbortController | null = null;
 
@@ -1213,11 +1215,22 @@ class KnzWebRuntime {
     }
   }
 
+  /**
+   * Gives the session exactly `blockedIds` as user blocks, by changing only what differs: each change
+   * revalidates the trip's route, so clearing and blocking all again would reopen what stays closed.
+   * Reopenings go first, so a swap never leaves the trip without a route on the way.
+   */
   public syncBlockedAssets(blockedIds: readonly string[]): void {
-    if (!this.session) return;
-    this.sessionCall('asset.clear_user_blocks');
-    for (const id of blockedIds) {
-      this.sessionCall('asset.block', { asset_id: id });
+    const session = this.session;
+    if (!session) return;
+    if (this.userBlocks?.session !== session) this.userBlocks = { session, ids: new Set() };
+    const synced = this.userBlocks.ids;
+    const next = new Set(blockedIds);
+    for (const id of [...synced]) {
+      if (!next.has(id) && this.sessionCall('asset.unblock', { asset_id: id })) synced.delete(id);
+    }
+    for (const id of next) {
+      if (!synced.has(id) && this.sessionCall('asset.block', { asset_id: id })) synced.add(id);
     }
   }
 
