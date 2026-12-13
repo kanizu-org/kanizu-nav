@@ -689,12 +689,33 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        liveNav = started?.nav
+        if (started == null || started.refused) {
+            closeTripToPreview(started, nav)
+            return
+        }
+        liveNav = started.nav
         _state.update { st ->
             val cur = st.phase as? Phase.Navigating ?: return@update st
             st.copy(phase = cur.copy(walk = walk, progress = null, nav = liveNav))
         }
+        val replanned = started.guidance
+        if (replanned != null) {
+            adoptGuidance(replanned, started.routeRevision, progressM = 0.0)
+        } else {
+            syncRouteRevision(started.routeRevision, guidance = null, progressM = 0.0)
+        }
+        refreshRouteWarnings(announceAdded = true)
         dispatchCues(liveNav)
+    }
+
+    /**
+     * `nav.start` on a trip already open (live mode took over, or a replay) started nothing: the
+     * core found no route left under the trip's constraints, or could not start one. The trip
+     * closes and its preview shows why, as [startNav] does for a stale preview.
+     */
+    private fun closeTripToPreview(started: NavResponse?, trip: Phase.Navigating) {
+        teardownNavigation(liveHere ?: state.value.here)
+        refuseStaleStart(started, Phase.Preview(trip.origin, trip.destination, trip.profile, trip.preferIndoor))
     }
 
     /** Handles runtime location/activity permission grant or denial when turning Live Sensors ON. */
@@ -1962,11 +1983,11 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        if (started?.refused == true) {
+        if (started == null || started.refused) {
             refuseStaleStart(started, phase)
             return
         }
-        liveNav = started?.nav
+        liveNav = started.nav
 
         val resolvedOrigin = resolveNavOrigin(phase.origin, s.here)
         _state.update {
@@ -1974,17 +1995,17 @@ class StationController(
                 phase = Phase.Navigating(
                     destination = phase.destination,
                     profile = phase.profile,
-                    plan = started?.guidance?.let { replanned -> plan.copy(guidance = replanned) } ?: plan,
+                    plan = started.guidance?.let { replanned -> plan.copy(guidance = replanned) } ?: plan,
                     walk = walk,
                     nav = liveNav,
                     preferIndoor = phase.preferIndoor,
                     origin = phase.origin,
                     resolvedOrigin = resolvedOrigin,
-                    routeRevision = started?.routeRevision,
+                    routeRevision = started.routeRevision,
                 ),
             )
         }
-        started?.guidance?.let { adoptGuidance(it, started?.routeRevision, progressM = 0.0) }
+        started.guidance?.let { adoptGuidance(it, started.routeRevision, progressM = 0.0) }
         refreshRouteWarnings(announceAdded = false)
         dispatchCues(liveNav)
         setMode(threeD = true)
@@ -2067,19 +2088,17 @@ class StationController(
                 put("demo_speed", s.walkSpeed.toDouble())
                 put("now_ms", timestamp())
             })
-            if (started?.nav != null) liveNav = started.nav
+            if (started == null || started.refused) {
+                closeTripToPreview(started, phase)
+                return
+            }
+            started.nav?.let { liveNav = it }
             _state.update { st ->
                 val cur = st.phase as? Phase.Navigating ?: return@update st
                 st.copy(phase = cur.copy(walk = walk, nav = liveNav, following = cur.following || replay))
             }
-            if (started?.refused == true) {
-                pulseStepFreeBlocked()
-                toast(Str.stepFreeBlockedNav)
-                endNav()
-                return
-            }
-            syncRouteRevision(started?.routeRevision, started?.guidance, progressM = 0.0)
-            dispatchCues(started?.nav)
+            syncRouteRevision(started.routeRevision, started.guidance, progressM = 0.0)
+            dispatchCues(started.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = null
             if (state.value.isDemo) scrub(0.0, forcePublish = true) else follow()
@@ -2788,10 +2807,10 @@ class StationController(
      * `nav.start` replanned a preview that had gone stale (an outage, or other constraints) and
      * found no route: stay in the preview, say why, and show the refusal the planner gives now.
      */
-    private fun refuseStaleStart(started: NavResponse, preview: Phase.Preview) {
+    private fun refuseStaleStart(started: NavResponse?, preview: Phase.Preview) {
         liveWalk = null
         liveNav = null
-        if (started.outcome == "step_free_blocked_by_outage") {
+        if (started?.outcome == "step_free_blocked_by_outage") {
             pulseStepFreeBlocked()
             toast(Str.stepFreeBlockedNav)
         }
@@ -2948,7 +2967,20 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        liveNav = started?.nav ?: if (mustRebase) null else snap.nav
+        if (started == null || started.refused) {
+            // The core found no route to restore, or could not start it: nothing is left to undo to.
+            liveWalk = null
+            liveProgress = null
+            liveNav = null
+            liveHere = null
+            clearRoute()
+            syncMarkers()
+            val blocked = started?.outcome == "step_free_blocked_by_outage"
+            if (blocked) pulseStepFreeBlocked()
+            toast(if (blocked) Str.stepFreeBlockedNav else Str.noRouteGeneric)
+            return
+        }
+        liveNav = started.nav ?: if (mustRebase) null else snap.nav
 
         val restoredPhase = snap.phase.copy(
             plan = replanned,
@@ -2959,7 +2991,7 @@ class StationController(
             resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
         )
         _state.update { it.copy(phase = restoredPhase, toast = null) }
-        syncRouteRevision(started?.routeRevision, started?.guidance, progressM = started?.nav?.progressM)
+        syncRouteRevision(started.routeRevision, started.guidance, progressM = started.nav?.progressM)
         refreshRouteWarnings(announceAdded = false)
         setMode(threeD = true)
         syncMarkers()

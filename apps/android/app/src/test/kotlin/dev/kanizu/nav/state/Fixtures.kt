@@ -79,6 +79,8 @@ class FakeSession(
     var confirmFloorErrorCode: String? = null,
     /** Replaces the `nav.start` reply (a stale preview the core replanned or refused). */
     var navStartJson: String? = null,
+    /** `nav.start` fails with this error code, as the core does when no route is active. */
+    var navStartErrorCode: String? = null,
     /** Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`. */
     var scrubExtraJson: String = "",
     /** The `nav.guidance` reply. */
@@ -176,6 +178,9 @@ class FakeSession(
             "position.confirm_zone" -> """{"estimate":${estimateJson(0.0, 0.0, ++seq)}}"""
             "position.reset" -> "{}"
             "nav.start" -> {
+                navStartErrorCode?.let { code ->
+                    throw KnzException(KnzException.ERROR, """{"code":"$code","message":"simulated $code"}""".toByteArray())
+                }
                 navActive = true
                 navPaused = false
                 navProgressM = 0.0

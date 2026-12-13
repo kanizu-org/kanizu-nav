@@ -75,6 +75,8 @@ final class FakeSession: JSONCaller {
     var confirmFloorErrorCode: String? = nil
     /// Replaces the `nav.start` reply (a stale preview the core replanned or refused).
     var navStartJSON: String? = nil
+    /// `nav.start` fails with this error code, as the core does when no route is active.
+    var navStartErrorCode: String? = nil
     /// Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`.
     var scrubExtraJSON = ""
     /// The `nav.guidance` reply.
@@ -180,6 +182,7 @@ final class FakeSession: JSONCaller {
         case "position.reset":
             return "{}"
         case "nav.start":
+            if let code = navStartErrorCode { throw KnzError(code: code, message: "simulated \(code)") }
             navActive = true
             navPaused = false
             navStepIndex = 1
