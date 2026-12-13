@@ -316,6 +316,10 @@ final class MySpotStoreTests: XCTestCase {
         controller.load(info: info, pois: pois, lang: .en)
         controller.setLiveSensorsEnabled(true)
         controller.setTripRecordingEnabled(true)
+        // Live mode drops the demo start point: the traveller pins where they are.
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[12.0,5.0,0.0]}}"#
+        controller.armTeleport()
+        controller.onMapTap(x: 10, y: 20)
 
         let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
         controller.directions(to: cafe)

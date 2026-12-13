@@ -440,7 +440,8 @@ final class FieldTraceRecorderTests: XCTestCase {
             sensorCollector: sensors,
             fieldTraceRecorder: recorder
         )
-        controller.map = FakeMap()
+        let map = FakeMap()
+        controller.map = map
         controller.load(info: info, pois: pois, lang: .en)
 
         controller.setLiveSensorsEnabled(true)
@@ -454,7 +455,10 @@ final class FieldTraceRecorderTests: XCTestCase {
         XCTAssertEqual(session.count("position.sensors"), 1)
 
         monoMs += 300
-        controller.resetHome()
+        // A pin the traveller drops by hand (Reset start point is a demo control, off in live mode).
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[12.0,5.0,0.0]}}"#
+        controller.armTeleport()
+        controller.onMapTap(x: 10, y: 20)
         monoMs += 300
         controller.confirmArrivedFloor("level-1f")
         monoMs += 300

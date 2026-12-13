@@ -1527,10 +1527,12 @@ private struct PreviewContent: View {
             .accessibilityIdentifier("preview.preferIndoor")
 
             if preview.needsOrigin {
+                let slot: RouteEndpointSlot = preview.origin == .currentLocation ? .origin : .destination
                 OriginNeededNotice(
+                    slot: slot,
                     lang: lang,
                     onPickWhereIAm: onPickWhereIAm,
-                    onChooseStart: { onEditEndpoint(.origin) }
+                    onChooseEndpoint: { onEditEndpoint(slot) }
                 )
             } else if preview.sameEndpoints {
                 SameEndpointsNotice(lang: lang)
@@ -1545,6 +1547,10 @@ private struct PreviewContent: View {
                         .accessibilityIdentifier("preview.summary")
                     if selected.stepFree {
                         Tag(text: "♿ " + Str.noStairs.get(lang), background: SnColor.stepfreeSoft, foreground: SnColor.stepfreeInk)
+                            .padding(.horizontal, SnSpace.s4)
+                    }
+                    if !selected.warnings.isEmpty {
+                        RouteWarningTags(warnings: selected.warnings, lang: lang, identifier: "preview.warnings")
                             .padding(.horizontal, SnSpace.s4)
                     }
                     SnButton(Str.start.get(lang), .primary, action: onStart)
@@ -1612,20 +1618,22 @@ private struct EndpointRow: View {
     }
 }
 
+/// No position fix for the end of the route that is "current location": pick where I am, or choose that end.
 private struct OriginNeededNotice: View {
+    let slot: RouteEndpointSlot
     let lang: Lang
     let onPickWhereIAm: () -> Void
-    let onChooseStart: () -> Void
+    let onChooseEndpoint: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s2) {
-            Text(Str.originPrompt.get(lang))
+            Text((slot == .origin ? Str.originPrompt : Str.destinationPrompt).get(lang))
                 .font(SnText.callout.weight(.semibold))
                 .foregroundStyle(SnColor.warn)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: SnSpace.s2) {
                 SnButton(Str.pickWhereIAm.get(lang), .primary, small: true, action: onPickWhereIAm)
-                SnButton(Str.chooseStart.get(lang), .soft, small: true, action: onChooseStart)
+                SnButton((slot == .origin ? Str.chooseStart : Str.chooseDestination).get(lang), .soft, small: true, action: onChooseEndpoint)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1633,6 +1641,32 @@ private struct OriginNeededNotice: View {
         .background(SnColor.warnSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
         .padding(.horizontal, SnSpace.s4)
         .accessibilityIdentifier("preview.originNeeded")
+    }
+}
+
+/// What a route cannot vouch for, as warning tags: side by side, or stacked when they do not fit.
+/// VoiceOver reads them as one element.
+private struct RouteWarningTags: View {
+    let warnings: RouteWarnings
+    let lang: Lang
+    let identifier: String
+
+    var body: some View {
+        let texts = warnings.texts.map { $0.get(lang) }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: SnSpace.s2) { tags(texts) }
+            VStack(alignment: .leading, spacing: SnSpace.s1) { tags(texts) }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(texts.joined(separator: ", "))
+        .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder
+    private func tags(_ texts: [String]) -> some View {
+        ForEach(texts, id: \.self) { text in
+            Tag(text: text, background: SnColor.warnSoft, foreground: SnColor.warn)
+        }
     }
 }
 
@@ -1902,6 +1936,10 @@ private struct NavHud: View {
                     SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
                         .padding(.horizontal, SnSpace.s4)
                         .accessibilityIdentifier("nav.hud.zoneAmbiguous")
+                }
+                if !navigation.warnings.isEmpty {
+                    RouteWarningTags(warnings: navigation.warnings, lang: lang, identifier: "nav.hud.warnings")
+                        .padding(.horizontal, SnSpace.s4)
                 }
 
                 let showProgressBar = liveSensorsEnabled || showDemoControls

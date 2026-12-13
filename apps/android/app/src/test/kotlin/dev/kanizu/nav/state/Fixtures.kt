@@ -68,6 +68,13 @@ class FakeSession(
     var quickPickProgressM: Double = 35.0,
     var pinProgressM: Double = 42.0,
     var scanAnchorJson: String? = null,
+    /** What every route (`route.plan`) and the active one (`route.warnings`) cannot vouch for. */
+    var staleOverlay: Boolean = false,
+    var widthUnverified: Boolean = false,
+    /** The core has dropped the route: `route.warnings` answers `no_active_route`. */
+    var noActiveRoute: Boolean = false,
+    /** Where live sensors (`position.sensors`) put the traveller, instead of on the route. */
+    var sensorFix: Pair<Double, Double>? = null,
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
@@ -137,8 +144,12 @@ class FakeSession(
                 when {
                     noRouteRefused -> """{"outcome":"no_route","fence":{"package_generation":1,"overlay_revision":1}}"""
                     profile == "step_free" && stepFreeRefused -> """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"""
-                    else -> """{"outcome":"route","distance_m":$distance,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$guidance" else ""}}"""
+                    else -> """{"outcome":"route","distance_m":$distance,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"},"stale_overlay_warning":$staleOverlay,"width_unverified":$widthUnverified${if (guided) ",\"guidance\":$guidance" else ""}}"""
                 }
+            }
+            "route.warnings" -> {
+                if (noActiveRoute) throw KnzException(KnzException.ERROR, """{"code":"no_active_route","message":"no route is active"}""".toByteArray())
+                """{"stale_overlay_warning":$staleOverlay,"width_unverified":$widthUnverified}"""
             }
             "position.scrub" -> {
                 val p = body!!["progress_m"]!!.jsonPrimitive.content.toDouble()
@@ -224,7 +235,7 @@ class FakeSession(
             "position.sensors" -> {
                 val s = ++seq
                 val p = navProgressM
-                val (x, y) = if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
+                val (x, y) = sensorFix ?: if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
                 val estimate = estimateJson(x, y, s, headingDeg = estimateHeadingDeg)
                 """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
             }
@@ -279,6 +290,16 @@ const val ROUTE_FLOORS_JSON = """
   {"leg_index":1,"level_id":"level-b1f","floor_index":0,"short_name":"B1F",
    "prev_anchor":{"east_m":42.0,"north_m":30.0,"to_level_id":"level-1f","to_floor_index":1,"connector":"stairs"},"next_anchor":null}]}
 """
+
+/** What [FakeMap] answers for a pick on an empty stretch of 1F floor. */
+const val FLOOR_PICK_JSON = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[12.0,5.0,0.0]}}"""
+
+/** The traveller pins where they are by hand: a tap on the map with teleport armed. */
+fun StationController.pinByHand(map: FakeMap) {
+    map.pickJson = FLOOR_PICK_JSON
+    armTeleport()
+    onMapTap(10f, 20f)
+}
 
 /** Records map calls; answers picks with [pickJson], and any method in [responses] with its answer. */
 class FakeMap(var pickJson: String = """{"hit":null}""") : JsonCaller {

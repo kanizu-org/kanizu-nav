@@ -42,6 +42,9 @@ enum Str {
     static let chooseDestination = L10n("目的地を選択", "Choose destination", zhHant: "選擇目的地", zhHans: "选择目的地", ko: "목적지 선택")
     static let chooseStart = L10n("出発地を選択", "Choose start", zhHant: "選擇出發地", zhHans: "选择出发地", ko: "출발지 선택")
     static let originPrompt = L10n("現在地を取得できません。出発地を選んでください。", "Your location is unavailable. Choose where you start.", zhHant: "無法取得目前位置，請選擇出發地。", zhHans: "无法获取当前位置，请选择出发地。", ko: "현재 위치를 가져올 수 없습니다. 출발지를 선택해 주세요.")
+    static let destinationPrompt = L10n("現在地を取得できません。目的地を選んでください。", "Your location is unavailable. Choose where you are going.", zhHant: "無法取得目前位置，請選擇目的地。", zhHans: "无法获取当前位置，请选择目的地。", ko: "현재 위치를 가져올 수 없습니다. 목적지를 선택해 주세요.")
+    static let routeStaleOverlay = L10n("EV運転状況：未確認", "Elevator status unconfirmed", zhHant: "電梯運作狀態：未確認", zhHans: "电梯运行状态：未确认", ko: "엘리베이터 운행 상태: 미확인")
+    static let routeWidthUnverified = L10n("通路幅：未確認", "Path width unconfirmed", zhHant: "通道寬度：未確認", zhHans: "通道宽度：未确认", ko: "통로 폭: 미확인")
     static let noPosition = L10n("現在地を取得できません", "Location unavailable", zhHant: "無法取得目前位置", zhHans: "无法获取当前位置", ko: "현재 위치를 가져올 수 없습니다")
     static let profile = L10n("経路の種類", "Route type", zhHant: "路線類型", zhHans: "路线类型", ko: "경로 유형")
     static let fastest = L10n("最速", "Fastest", zhHant: "最快", zhHans: "最快", ko: "최단 시간")
@@ -297,6 +300,9 @@ enum Str {
         ("chooseDestination", chooseDestination),
         ("chooseStart", chooseStart),
         ("originPrompt", originPrompt),
+        ("destinationPrompt", destinationPrompt),
+        ("routeStaleOverlay", routeStaleOverlay),
+        ("routeWidthUnverified", routeWidthUnverified),
         ("noPosition", noPosition),
         ("profile", profile),
         ("fastest", fastest),
@@ -540,6 +546,9 @@ enum Str {
         "chooseDestination": [.zhHant, .zhHans, .ko],
         "chooseStart": [.zhHant, .zhHans, .ko],
         "originPrompt": [.zhHant, .zhHans, .ko],
+        "destinationPrompt": [.zhHant, .zhHans, .ko],
+        "routeStaleOverlay": [.zhHant, .zhHans, .ko],
+        "routeWidthUnverified": [.zhHant, .zhHans, .ko],
         "noPosition": [.zhHant, .zhHans, .ko],
         "profile": [.zhHant, .zhHans, .ko],
         "fastest": [.zhHant, .zhHans, .ko],

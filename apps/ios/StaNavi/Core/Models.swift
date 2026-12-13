@@ -393,11 +393,14 @@ struct RoutePlan: Decodable, Equatable {
     var profile: String
     var stepFree: Bool
     var staleOverlayWarning: Bool
+    /// A minimum width was asked for and some stretch of the route does not state its width.
+    var widthUnverified: Bool
     var guidance: Guidance?
 
     var isRoute: Bool { outcome == "route" }
+    var warnings: RouteWarnings { RouteWarnings(staleOverlay: staleOverlayWarning, widthUnverified: widthUnverified) }
 
-    enum CodingKeys: String, CodingKey { case outcome, distanceM, durationS, profile, stepFree, staleOverlayWarning, guidance }
+    enum CodingKeys: String, CodingKey { case outcome, distanceM, durationS, profile, stepFree, staleOverlayWarning, widthUnverified, guidance }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -407,7 +410,46 @@ struct RoutePlan: Decodable, Equatable {
         profile = try c.value(.profile, or: "")
         stepFree = try c.value(.stepFree, or: false)
         staleOverlayWarning = try c.value(.staleOverlayWarning, or: false)
+        widthUnverified = try c.value(.widthUnverified, or: false)
         guidance = try c.decodeIfPresent(Guidance.self, forKey: .guidance)
+    }
+}
+
+/// What a route cannot vouch for: outage data that is not provably fresh, and a required
+/// width some stretch does not state. Decoded from `route.warnings`, or taken from a plan.
+struct RouteWarnings: Decodable, Equatable {
+    var staleOverlay = false
+    var widthUnverified = false
+
+    var isEmpty: Bool { !staleOverlay && !widthUnverified }
+
+    /// The warning texts, in the order the UI shows them.
+    var texts: [L10n] {
+        (staleOverlay ? [Str.routeStaleOverlay] : []) + (widthUnverified ? [Str.routeWidthUnverified] : [])
+    }
+
+    /// The texts of warnings `self` raises that `previous` did not.
+    func added(since previous: RouteWarnings) -> [L10n] {
+        RouteWarnings(
+            staleOverlay: staleOverlay && !previous.staleOverlay,
+            widthUnverified: widthUnverified && !previous.widthUnverified
+        ).texts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case staleOverlay = "staleOverlayWarning"
+        case widthUnverified
+    }
+
+    init(staleOverlay: Bool = false, widthUnverified: Bool = false) {
+        self.staleOverlay = staleOverlay
+        self.widthUnverified = widthUnverified
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        staleOverlay = try c.value(.staleOverlay, or: false)
+        widthUnverified = try c.value(.widthUnverified, or: false)
     }
 }
 
