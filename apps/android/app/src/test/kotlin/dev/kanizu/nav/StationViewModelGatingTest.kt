@@ -11,6 +11,7 @@ import dev.kanizu.nav.sensors.TripRecording
 import dev.kanizu.nav.state.FakeMap
 import dev.kanizu.nav.state.FakeSession
 import dev.kanizu.nav.state.GuidancePrefsStore
+import dev.kanizu.nav.state.pinByHand
 import dev.kanizu.nav.state.PACKAGE_INFO_JSON
 import dev.kanizu.nav.state.POIS_JSON
 import dev.kanizu.nav.state.StationController
@@ -108,14 +109,17 @@ class StationViewModelGatingTest {
 
         // Build and install the first controller, then start live navigation + trip recording.
         val firstSession = FakeSession()
+        val firstMap = FakeMap()
         val first = create(firstSession).also {
-            it.map = FakeMap()
+            it.map = firstMap
             it.load(info, pois, Lang.En)
         }
         assertEquals("uninstalled load must not cancel speech", 0, speechCancels)
         assertEquals("uninstalled load must not request renders", 0, renders)
 
         activeFlow.value = first
+        // Live mode has no demo start point: the traveller pins where they are.
+        first.pinByHand(firstMap)
         val cafe = first.state.value.pois.first { it.poiId == "poi-cafe" }
         first.directions(cafe)
         first.startNav()
@@ -166,15 +170,17 @@ class StationViewModelGatingTest {
         val recorder = RecordingTrips()
         val prefs = MemoryPrefs(liveSensors = true, tripRecording = true)
 
+        val map = FakeMap()
         val controller = StationController(
             session = FakeSession(),
             prefs = prefs,
             sensorCollector = sensors,
             tripRecorder = recorder,
         ).also {
-            it.map = FakeMap()
+            it.map = map
             it.load(info, pois, Lang.En)
         }
+        controller.pinByHand(map)
 
         val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
         controller.directions(cafe)

@@ -5,6 +5,7 @@ import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.Estimate
 import dev.kanizu.nav.core.Guidance
 import dev.kanizu.nav.core.JsonCaller
+import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
@@ -23,6 +24,7 @@ import dev.kanizu.nav.core.RouteFloor
 import dev.kanizu.nav.core.RouteFloors
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.RouteProgress
+import dev.kanizu.nav.core.RouteWarnings
 import dev.kanizu.nav.core.SearchRecovery
 import dev.kanizu.nav.core.SearchResult
 import dev.kanizu.nav.guidance.AnnouncePriority
@@ -222,7 +224,7 @@ sealed interface Phase {
         val floors: List<RouteFloor> = emptyList(),
         /** The leg the 2D plan is paged to; null for the whole route. */
         val leg: Int? = null,
-        /** True when the preview needs an explicit starting point because no position fix exists. */
+        /** True when an end of the route is the current location and there is no position fix to stand for it. */
         val needsOrigin: Boolean = false,
     ) : Phase {
         val sameEndpoints: Boolean get() = !needsOrigin && origin.isSamePlaceAs(destination)
@@ -251,6 +253,8 @@ sealed interface Phase {
         val origin: RouteEndpoint = RouteEndpoint.CurrentLocation,
         /** Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`. */
         val resolvedOrigin: RouteEndpoint = origin,
+        /** What the active route cannot vouch for, refreshed while the trip is open (`route.warnings`). */
+        val warnings: RouteWarnings = plan.warnings,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -269,7 +273,7 @@ data class UiState(
     val phase: Phase = Phase.Browse,
     /** The traveller's position as the session last reported it. */
     val here: Estimate? = null,
-    /** The POI the demo traveller starts from until moved. */
+    /** The first exit: where the demo traveller starts, and where a live map first looks. */
     val homePoiId: String? = null,
     val preferIndoor: Boolean = false,
     val autoWalk: Boolean = true,
@@ -329,6 +333,8 @@ data class UiState(
     val screenReaderCue: ScreenReaderCue? = null,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null
+    /** Without live sensors the traveller is simulated: the demo walk and its start point move them. */
+    val isDemo: Boolean get() = !liveSensorsEnabled
     val positionStatus: PositionStatus get() = PositionStatus.of(here)
 }
 
@@ -344,6 +350,10 @@ data class Toast(
     val action: ToastAction? = null,
     val durationMs: Long = 2200L,
 )
+
+/** The warning texts, in the order the UI shows them. */
+val RouteWarnings.texts: List<L10n>
+    get() = listOfNotNull(Str.routeStaleOverlay.takeIf { staleOverlay }, Str.routeWidthUnverified.takeIf { widthUnverified })
 
 data class ScreenReaderCue(
     val id: Long,
@@ -452,6 +462,11 @@ class StationController(
     private var liveNav: NavState? = null
     private var hudPublishAccumS = 0.0
     private var navTickAccumS = 0.0
+    /**
+     * The position fix was made up by the demo (the start point, or the walk along the route),
+     * not given by the traveller or the sensors: live mode must not take it as where they are.
+     */
+    private var hereIsSynthetic = false
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -560,7 +575,10 @@ class StationController(
         returnToResults = null
         returnToMySpots = false
         endedNavSnapshot = null
-        home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
+        hereIsSynthetic = false
+        if (home != null) {
+            if (state.value.isDemo) seedDemoPosition(home.poiId) else frameCamera(home)
+        }
         syncMarkers()
         pendingAnchorUrl?.let { pending ->
             pendingAnchorUrl = null
@@ -629,21 +647,52 @@ class StationController(
     fun setLiveSensorsEnabled(enabled: Boolean) {
         prefs.setLiveSensorsEnabled(enabled)
         if (enabled) {
+            _state.update { it.copy(liveSensorsEnabled = true) }
             val nav = state.value.phase as? Phase.Navigating
-            if (nav != null && (liveWalk ?: nav.walk).playing) {
+            if (hereIsSynthetic) {
+                forgetPosition()
+                if (nav != null) restartTripWithoutDemoPosition(nav)
+            } else if (nav != null && (liveWalk ?: nav.walk).playing) {
                 val pausedWalk = (liveWalk ?: nav.walk).copy(playing = false)
                 liveWalk = pausedWalk
                 _state.update { s ->
-                    val cur = s.phase as? Phase.Navigating ?: return@update s.copy(liveSensorsEnabled = true)
-                    s.copy(liveSensorsEnabled = true, phase = cur.copy(walk = pausedWalk))
+                    val cur = s.phase as? Phase.Navigating ?: return@update s
+                    s.copy(phase = cur.copy(walk = pausedWalk))
                 }
-            } else {
-                _state.update { it.copy(liveSensorsEnabled = true) }
             }
         } else {
             _state.update { it.copy(liveSensorsEnabled = false) }
         }
         syncSensorsForNavigation()
+    }
+
+    /**
+     * Live mode took over a trip the demo was walking: the trip's progress and confidence came from
+     * made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
+     */
+    private fun restartTripWithoutDemoPosition(nav: Phase.Navigating) {
+        resetGuidance()
+        val walk = (liveWalk ?: nav.walk).copy(progressM = 0.0, playing = false)
+        liveWalk = walk
+        liveProgress = null
+        hudPublishAccumS = 0.0
+        navTickAccumS = 0.0
+        val s = state.value
+        val started = navCall("nav.start", buildJsonObject {
+            put("mode", "live")
+            put("locale", s.lang.code)
+            put("voice", effectiveVoiceMode())
+            put("profile", nav.profile.wire)
+            put("prefer_indoor", nav.preferIndoor)
+            put("demo_speed", s.walkSpeed.toDouble())
+            put("now_ms", timestamp())
+        })
+        liveNav = started?.nav
+        _state.update { st ->
+            val cur = st.phase as? Phase.Navigating ?: return@update st
+            st.copy(phase = cur.copy(walk = walk, progress = null, nav = liveNav))
+        }
+        dispatchCues(liveNav)
     }
 
     /** Handles runtime location/activity permission grant or denial when turning Live Sensors ON. */
@@ -1020,9 +1069,9 @@ class StationController(
      * row's minutes match the route preview); omitted when the app does not know where that is.
      */
     private fun JsonObjectBuilder.walkingRank(s: UiState) {
-        if (!s.canUseCurrentLocation) return
+        val from = endpointJson(RouteEndpoint.CurrentLocation, s) ?: return
         putJsonObject("rank_by_walking") {
-            putJsonObject("from") { endpoint(RouteEndpoint.CurrentLocation, s) }
+            put("from", from)
             put("profile", RouteProfile.Fastest.wire)
             put("prefer_indoor", s.preferIndoor)
         }
@@ -1429,7 +1478,8 @@ class StationController(
         returnToMySpots = false
         endedNavSnapshot = null
         val s = state.value
-        val needsOrigin = preview.origin is RouteEndpoint.CurrentLocation && !s.canUseCurrentLocation
+        val needsOrigin = (preview.origin is RouteEndpoint.CurrentLocation || preview.destination is RouteEndpoint.CurrentLocation) &&
+            !s.canUseCurrentLocation
         if (needsOrigin) {
             clearRoute()
             _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null, needsOrigin = true)) }
@@ -1834,9 +1884,11 @@ class StationController(
     ): RoutePlan? {
         val s = state.value
         val floorName = { levelId: String? -> s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—" }
+        val from = endpointJson(origin, s) ?: return null
+        val to = endpointJson(destination, s) ?: return null
         val payload = buildJsonObject {
-            putJsonObject("from") { endpoint(origin, s) }
-            putJsonObject("to") { endpoint(destination, s) }
+            put("from", from)
+            put("to", to)
             put("profile", profile.wire)
             put("prefer_indoor", preferIndoor)
             put("now_unix_ms", now())
@@ -1859,25 +1911,25 @@ class StationController(
         return runCatching { decode<RoutePlan>(mirrored("route.plan", payload)) }.getOrNull()
     }
 
-    private fun JsonObjectBuilder.endpoint(endpoint: RouteEndpoint, s: UiState) {
-        when (endpoint) {
-            RouteEndpoint.CurrentLocation -> {
-                val here = s.here
-                val xyz = here?.xyz
-                if (here != null && xyz != null && xyz.size >= 2 && here.levelId != null) {
-                    put("x", xyz[0])
-                    put("y", xyz[1])
-                    put("level_id", here.levelId)
-                } else {
-                    put("poi_id", s.homePoiId ?: "")
-                }
-            }
-            is RouteEndpoint.Place -> put("poi_id", endpoint.poi.poiId)
-            is RouteEndpoint.Picked -> {
-                put("x", endpoint.point.x)
-                put("y", endpoint.point.y)
-                put("level_id", endpoint.point.levelId)
-            }
+    /** Null for the current location without a position fix: no stand-in is routed from or to. */
+    private fun endpointJson(endpoint: RouteEndpoint, s: UiState): JsonObject? = when (endpoint) {
+        RouteEndpoint.CurrentLocation -> positionJson(s.here)
+        is RouteEndpoint.Place -> buildJsonObject { put("poi_id", endpoint.poi.poiId) }
+        is RouteEndpoint.Picked -> buildJsonObject {
+            put("x", endpoint.point.x)
+            put("y", endpoint.point.y)
+            put("level_id", endpoint.point.levelId)
+        }
+    }
+
+    private fun positionJson(here: Estimate?): JsonObject? {
+        val xyz = here?.xyz
+        val levelId = here?.levelId
+        if (xyz == null || xyz.size < 2 || levelId == null) return null
+        return buildJsonObject {
+            put("x", xyz[0])
+            put("y", xyz[1])
+            put("level_id", levelId)
         }
     }
 
@@ -1890,7 +1942,7 @@ class StationController(
         val plan = phase.selected?.takeIf { it.isRoute && it.guidance != null } ?: return
         endedNavSnapshot = null
         resetGuidance()
-        val demoPlaying = s.autoWalk && !s.liveSensorsEnabled
+        val demoPlaying = s.autoWalk && s.isDemo
         val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = demoPlaying, speed = s.walkSpeed)
         followedLevel = null
         hudPublishAccumS = 0.0
@@ -1925,11 +1977,13 @@ class StationController(
                 ),
             )
         }
+        refreshRouteWarnings(announceAdded = false)
         dispatchCues(liveNav)
         setMode(threeD = true)
         syncMarkers()
-        scrub(0.0, forcePublish = true)
-        if (!walk.playing && !s.liveSensorsEnabled && liveNav?.phase?.isArrived != true) {
+        // The demo traveller is put at the start; a live one stays where the sensors or their own fix put them.
+        if (s.isDemo) scrub(0.0, forcePublish = true) else follow()
+        if (!walk.playing && s.isDemo && liveNav?.phase?.isArrived != true) {
             navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })?.nav?.let { paused ->
                 liveNav = paused
                 _state.update { st ->
@@ -1988,7 +2042,9 @@ class StationController(
         val phase = state.value.phase as? Phase.Navigating ?: return
         val curWalk = liveWalk ?: phase.walk
         val replay = playing && (phase.arrived || curWalk.arrived)
-        val walk = if (replay) curWalk.copy(progressM = 0.0, playing = true) else curWalk.copy(playing = playing)
+        // The demo walk moves a made-up traveller: live mode never plays it.
+        val walkPlays = playing && state.value.isDemo
+        val walk = if (replay) curWalk.copy(progressM = 0.0, playing = walkPlays) else curWalk.copy(playing = walkPlays)
         liveWalk = walk
         hudPublishAccumS = 0.0
         if (replay) {
@@ -2011,7 +2067,7 @@ class StationController(
             dispatchCues(started?.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = null
-            scrub(0.0, forcePublish = true)
+            if (state.value.isDemo) scrub(0.0, forcePublish = true) else follow()
         } else {
             if (!playing) onCancelSpeech()
             val res = if (playing) {
@@ -2060,6 +2116,7 @@ class StationController(
 
     /** Scrubs the Demo Walk to [progressM] metres when opt-in developer demo controls are shown. */
     fun scrubDemoProgress(progressM: Double) {
+        if (!state.value.isDemo) return
         val phase = state.value.phase as? Phase.Navigating ?: return
         val curWalk = liveWalk ?: phase.walk
         val clamped = progressM.coerceIn(0.0, curWalk.totalM)
@@ -2188,9 +2245,14 @@ class StationController(
 
     /** Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly. */
     fun clearPosition() {
-        val payload = buildJsonObject {}
-        runCatching { mirrored("position.reset", payload) }
-        recordFieldTraceUserFix("clear", payload)
+        forgetPosition()
+        recordFieldTraceUserFix("clear", buildJsonObject {})
+    }
+
+    /** Drops the position fix without it being the traveller's doing. */
+    private fun forgetPosition() {
+        runCatching { mirrored("position.reset", buildJsonObject {}) }
+        hereIsSynthetic = false
         liveHere = null
         followedLevel = null
         _state.update { s ->
@@ -2212,7 +2274,7 @@ class StationController(
         }
         maybeRecordEngineSnapshot(force = true)
         val preview = state.value.phase as? Phase.Preview
-        if (preview != null && preview.origin is RouteEndpoint.CurrentLocation) {
+        if (preview != null && (preview.origin is RouteEndpoint.CurrentLocation || preview.destination is RouteEndpoint.CurrentLocation)) {
             replanPreview(preview)
         }
     }
@@ -2488,7 +2550,8 @@ class StationController(
             ?: phase.plan.guidance?.steps?.drop(nav?.stepIndex ?: 0)?.firstOrNull { !it.assetId.isNullOrBlank() }?.assetId
             ?: return
 
-        val here = liveHere ?: s.here
+        val from = positionJson(liveHere ?: s.here) ?: return
+        val to = endpointJson(phase.destination, s) ?: return
         val floorName = { levelId: String? ->
             s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—"
         }
@@ -2497,17 +2560,8 @@ class StationController(
         val payload = buildJsonObject {
             put("asset_id", assetId)
             putJsonObject("request") {
-                putJsonObject("from") {
-                    val xyz = here?.xyz
-                    if (here != null && xyz != null && xyz.size >= 2 && here.levelId != null) {
-                        put("x", xyz[0])
-                        put("y", xyz[1])
-                        put("level_id", here.levelId)
-                    } else {
-                        endpoint(RouteEndpoint.CurrentLocation, s)
-                    }
-                }
-                putJsonObject("to") { endpoint(phase.destination, s) }
+                put("from", from)
+                put("to", to)
                 put("profile", phase.profile.wire)
                 put("prefer_indoor", phase.preferIndoor)
                 put("now_unix_ms", now())
@@ -2634,7 +2688,38 @@ class StationController(
                 ),
             )
         }
+        refreshRouteWarnings(announceAdded = true)
         dispatchCues(nextNav)
+    }
+
+    /**
+     * Reads what the active route cannot vouch for (`route.warnings`) into the trip. With
+     * [announceAdded], a screen reader hears each warning the trip did not show before.
+     * The host calls it every [WARNINGS_REFRESH_INTERVAL_S] while a trip is open, so outage
+     * data going stale shows up whether or not anything else changes.
+     */
+    fun refreshRouteWarnings(announceAdded: Boolean = true) {
+        val cur = state.value.phase as? Phase.Navigating ?: return
+        val next = try {
+            decode<RouteWarnings>(session.call("route.warnings", buildJsonObject { put("now_unix_ms", now()) }.toString()))
+        } catch (e: KnzException) {
+            // The core has no route any more: nothing is left to warn about.
+            if (e.code == "no_active_route") RouteWarnings() else return
+        } catch (e: Exception) {
+            return
+        }
+        if (next == cur.warnings) return
+        _state.update { s ->
+            val phase = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = phase.copy(warnings = next))
+        }
+        if (!announceAdded || !isScreenReaderActive()) return
+        val lang = state.value.lang
+        for (text in next.addedSince(cur.warnings).texts) {
+            val spoken = text.get(lang)
+            _state.update { it.copy(screenReaderCue = ScreenReaderCue(++announceSeq, spoken, AnnouncePriority.POLITE)) }
+            onAnnounce(spoken, lang.code, AnnouncePriority.POLITE)
+        }
     }
 
     /** 全体 / 進行方向: the whole route, or back to following the traveller heading-up. */
@@ -2774,7 +2859,8 @@ class StationController(
         hudPublishAccumS = 0.0
         navTickAccumS = 0.0
         liveWalk = restoredWalk
-        liveHere = snap.here ?: s.here
+        // Live mode routes from where the traveller is now; the ended trip's fix may be older, or the demo's.
+        liveHere = if (s.liveSensorsEnabled) s.here else snap.here ?: s.here
         liveProgress = restoredProgress
 
         val started = navCall("nav.start", buildJsonObject {
@@ -2790,17 +2876,19 @@ class StationController(
 
         val restoredPhase = snap.phase.copy(
             plan = replanned,
+            warnings = replanned.warnings,
             walk = restoredWalk,
             progress = restoredProgress,
             nav = liveNav,
             resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
         )
         _state.update { it.copy(phase = restoredPhase, toast = null) }
+        refreshRouteWarnings(announceAdded = false)
         setMode(threeD = true)
         syncMarkers()
         syncResultSet()
-        scrub(restoredWalk.progressM, forcePublish = true)
-        if (!restoredWalk.playing && !s.liveSensorsEnabled && liveNav?.phase?.isArrived != true) {
+        if (s.isDemo) scrub(restoredWalk.progressM, forcePublish = true)
+        if (!restoredWalk.playing && s.isDemo && liveNav?.phase?.isArrived != true) {
             navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })?.nav?.let { paused ->
                 liveNav = paused
                 _state.update { st ->
@@ -2906,22 +2994,25 @@ class StationController(
         mapCall("map.frame_station", buildJsonObject { })
     }
 
+    /** Moves the demo traveller along the route: a made-up fix, so never in live mode. */
     private fun scrub(progressM: Double, forcePublish: Boolean) {
+        if (!state.value.isDemo) return
         val result = runCatching {
             decode<PositionResult>(mirrored("position.scrub", buildJsonObject {
                 put("progress_m", progressM)
                 put("timestamp_ms", timestamp())
             }))
         }.getOrNull() ?: return
-        applyPositionResult(result, forcePublish)
+        applyPositionResult(result, forcePublish, synthetic = true)
     }
 
-    private fun applyPositionResult(result: PositionResult, forcePublish: Boolean) {
+    private fun applyPositionResult(result: PositionResult, forcePublish: Boolean, synthetic: Boolean = false) {
         val prevHere = liveHere ?: state.value.here
         val incoming = result.estimate
         if (incoming != null && prevHere != null && incoming.seq < prevHere.seq) {
             return
         }
+        if (incoming != null) hereIsSynthetic = synthetic
         val prevProgress = liveProgress
         val prevNav = liveNav
 
@@ -3158,7 +3249,27 @@ class StationController(
 
     fun resetHome() {
         val home = state.value.homePoiId ?: return
-        if (pinAt(buildJsonObject { put("poi_id", home) })) toast(Str.startPointResetToast)
+        if (seedDemoPosition(home)) toast(Str.startPointResetToast)
+    }
+
+    /** Puts the demo traveller at [poiId]: a made-up fix, never one live mode keeps. */
+    private fun seedDemoPosition(poiId: String): Boolean {
+        if (!state.value.isDemo) return false
+        if (!pinAt(buildJsonObject { put("poi_id", poiId) })) return false
+        hereIsSynthetic = true
+        return true
+    }
+
+    /** Shows [poi] without claiming the traveller is there: its floor, centred. */
+    private fun frameCamera(poi: Poi) {
+        if (poi.levelId.isNotBlank()) mapCall("map.set_floor", buildJsonObject { put("level_id", poi.levelId) })
+        if (poi.xyz.size >= 2) {
+            mapCall("map.fly_to", buildJsonObject {
+                put("east", poi.xyz[0])
+                put("north", poi.xyz[1])
+                put("span_m", 60.0)
+            })
+        }
     }
 
     /** Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does. */
@@ -3183,6 +3294,7 @@ class StationController(
             maybeRecordEngineSnapshot(force = true)
             syncSensorsForNavigation()
         } else {
+            hereIsSynthetic = false
             liveHere = estimate
             _state.update { s ->
                 s.copy(
@@ -3254,6 +3366,8 @@ class StationController(
         const val HUD_PUBLISH_INTERVAL_S = 0.2
         /** Heartbeat interval (seconds) for time-driven `nav.tick` updates while stationary/paused. */
         const val NAV_TICK_INTERVAL_S = 0.25
+        /** How often an open trip reads its route warnings again, so outage data going stale shows up. */
+        const val WARNINGS_REFRESH_INTERVAL_S = 5.0
         /** Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`. */
         const val REST_AZIMUTH_3D = -0.42
         /** Minimum bearing offset (rad) before the Compass reset button appears. */

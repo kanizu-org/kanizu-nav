@@ -151,6 +151,10 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "route.reverse"            {from?, to?, profile?, prefer_indoor?, min_width_m?,
  *                               fare_policy?, now_unix_ms, guidance?, labels?}
  *                              → as "route.plan" (profile-safe A* in reverse; never polyline flip; guidance defaults true)
+ *   "route.warnings"           {now_unix_ms}                       → {stale_overlay_warning, width_unverified} for the
+ *                                                                    active guidance: outage freshness at now_unix_ms and
+ *                                                                    whether a required width is unstated on its route;
+ *                                                                    no_active_route without one
  *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
  *                                                                    leaves every map of the session
  *   "search.query"             {text?, lang?, locale?, level_id?, category?, step_free_only?,

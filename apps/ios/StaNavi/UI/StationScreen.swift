@@ -283,6 +283,15 @@ struct StationScreen: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
         }
+        .task(id: OpenTrip(controller: controller.map { ObjectIdentifier($0) }, open: navigation != nil && scenePhase == .active)) {
+            // An open trip reads its route warnings again now and then: outage data goes stale with time alone.
+            guard navigation != nil, scenePhase == .active else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(StationController.warningsRefreshIntervalS))
+                guard !Task.isCancelled else { return }
+                controller?.refreshRouteWarnings()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.refreshPackages() }
         }
@@ -302,6 +311,11 @@ struct StationScreen: View {
     private struct WalkClock: Equatable {
         var controller: ObjectIdentifier?
         var playing: Bool
+    }
+
+    private struct OpenTrip: Equatable {
+        var controller: ObjectIdentifier?
+        var open: Bool
     }
 
     /// The demo walk's clock while playing and in front: the map's display link, which moves the walk on

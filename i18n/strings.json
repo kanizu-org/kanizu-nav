@@ -1518,6 +1518,33 @@
       "ko": "현재 위치를 가져올 수 없습니다. 출발지를 선택해 주세요.",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "destinationPrompt": {
+      "targets": ["android", "ios"],
+      "ja": "現在地を取得できません。目的地を選んでください。",
+      "en": "Your location is unavailable. Choose where you are going.",
+      "zh-Hant": "無法取得目前位置，請選擇目的地。",
+      "zh-Hans": "无法获取当前位置，请选择目的地。",
+      "ko": "현재 위치를 가져올 수 없습니다. 목적지를 선택해 주세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "routeStaleOverlay": {
+      "targets": ["android", "ios"],
+      "ja": "EV運転状況：未確認",
+      "en": "Elevator status unconfirmed",
+      "zh-Hant": "電梯運作狀態：未確認",
+      "zh-Hans": "电梯运行状态：未确认",
+      "ko": "엘리베이터 운행 상태: 미확인",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "routeWidthUnverified": {
+      "targets": ["android", "ios"],
+      "ja": "通路幅：未確認",
+      "en": "Path width unconfirmed",
+      "zh-Hant": "通道寬度：未確認",
+      "zh-Hans": "通道宽度：未确认",
+      "ko": "통로 폭: 미확인",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "originHere": {
       "targets": ["web"],
       "ja": "現在地",

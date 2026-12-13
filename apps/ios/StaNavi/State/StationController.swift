@@ -153,7 +153,7 @@ struct RoutePreview: Equatable {
     var floors: [RouteFloor] = []
     /// The leg the 2D plan is paged to; nil for the whole route.
     var leg: Int?
-    /// True when the preview needs an explicit starting point because no position fix exists.
+    /// True when an end of the route is the current location and there is no position fix to stand for it.
     var needsOrigin = false
 
     var sameEndpoints: Bool { !needsOrigin && origin.isSamePlace(as: destination) }
@@ -179,6 +179,8 @@ struct Navigation: Equatable {
     var origin: RouteEndpoint = .currentLocation
     /// Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`.
     var resolvedOrigin: RouteEndpoint = .currentLocation
+    /// What the active route cannot vouch for, refreshed while the trip is open (`route.warnings`).
+    var warnings = RouteWarnings()
 
     var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
@@ -271,7 +273,7 @@ struct UiState: Equatable {
     var phase: Phase = .browse
     /// The traveller's position as the session last reported it.
     var here: Estimate?
-    /// The POI the demo traveller starts from until moved.
+    /// The first exit: where the demo traveller starts, and where a live map first looks.
     var homePoiId: String?
     var preferIndoor = false
     var autoWalk = true
@@ -329,6 +331,8 @@ struct UiState: Equatable {
     var placeContent = PlaceContent()
 
     var canUseCurrentLocation: Bool { here != nil }
+    /// Without live sensors the traveller is simulated: the demo walk and its start point move them.
+    var isDemo: Bool { !liveSensorsEnabled }
     var positionStatus: PositionStatus { PositionStatus.of(here) }
 }
 
@@ -357,6 +361,8 @@ final class StationController: SensorCollectorDelegate {
     static let hudPublishIntervalS = 0.2
     /// Heartbeat interval (seconds) for time-driven `nav.tick` updates while paused or stationary.
     static let navTickIntervalS = 0.25
+    /// How often an open trip reads its route warnings again, so outage data going stale shows up.
+    static let warningsRefreshIntervalS = 5.0
 
     private let session: JSONCaller
     private let requestRender: () -> Void
@@ -399,6 +405,9 @@ final class StationController: SensorCollectorDelegate {
     @ObservationIgnored private var liveNav: NavState?
     @ObservationIgnored private var hudPublishAccumS: Double = 0
     @ObservationIgnored private var navTickAccumS: Double = 0
+    /// The position fix was made up by the demo (the start point, or the walk along the route),
+    /// not given by the traveller or the sensors: live mode must not take it as where they are.
+    @ObservationIgnored private var hereIsSynthetic = false
     @ObservationIgnored private var reducedAccuracyHintShown = false
 
     private struct EndedNavSnapshot {
@@ -612,7 +621,14 @@ final class StationController: SensorCollectorDelegate {
         returnToResults = nil
         returnToMySpots = false
         endedNavSnapshot = nil
-        if let home { pin(at: ["poi_id": home.poiId]) }
+        hereIsSynthetic = false
+        if let home {
+            if next.isDemo {
+                seedDemoPosition(at: home.poiId)
+            } else {
+                frameCamera(on: home)
+            }
+        }
         syncMarkers()
         if let pending = pendingAnchorUrl {
             pendingAnchorUrl = nil
@@ -700,7 +716,10 @@ final class StationController: SensorCollectorDelegate {
 
         state.liveSensorsEnabled = true
         defaults.set(true, forKey: Self.keyLiveSensorsEnabled)
-        if var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
+        if hereIsSynthetic {
+            forgetPosition()
+            if let nav = state.phase.navigation { restartTripWithoutDemoPosition(nav) }
+        } else if var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
             var pausedWalk = liveWalk ?? nav.walk
             pausedWalk.playing = false
             liveWalk = pausedWalk
@@ -1117,9 +1136,9 @@ final class StationController: SensorCollectorDelegate {
     /// Ranks by walking time from where the traveller is (the route preview's profile and indoor
     /// preference, so a row's minutes match the preview); nil when the app does not know where that is.
     private func walkingRank(_ s: UiState) -> [String: Any]? {
-        guard s.canUseCurrentLocation else { return nil }
+        guard let from = endpointPayload(.currentLocation, s) else { return nil }
         return [
-            "from": endpointPayload(.currentLocation, s),
+            "from": from,
             "profile": RouteProfile.fastest.rawValue,
             "prefer_indoor": s.preferIndoor,
         ]
@@ -1537,7 +1556,7 @@ final class StationController: SensorCollectorDelegate {
         returnToResults = nil
         returnToMySpots = false
         endedNavSnapshot = nil
-        let needsOrigin = preview.origin == .currentLocation && !state.canUseCurrentLocation
+        let needsOrigin = (preview.origin == .currentLocation || preview.destination == .currentLocation) && !state.canUseCurrentLocation
         if needsOrigin {
             clearRoute()
             var empty = preview
@@ -1969,9 +1988,10 @@ final class StationController: SensorCollectorDelegate {
         let floorName = { (levelId: String?) -> String in
             s.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
         }
+        guard let from = endpointPayload(origin, s), let to = endpointPayload(destination, s) else { return nil }
         var payload: [String: Any] = [
-            "from": endpointPayload(origin, s),
-            "to": endpointPayload(destination, s),
+            "from": from,
+            "to": to,
             "profile": profile.rawValue,
             "prefer_indoor": preferIndoor,
             "now_unix_ms": now(),
@@ -1988,13 +2008,11 @@ final class StationController: SensorCollectorDelegate {
         return try? KnzJSON.decode(RoutePlan.self, mirrored("route.plan", payload))
     }
 
-    private func endpointPayload(_ endpoint: RouteEndpoint, _ s: UiState) -> [String: Any] {
+    /// Nil for the current location without a position fix: no stand-in is routed from or to.
+    private func endpointPayload(_ endpoint: RouteEndpoint, _ s: UiState) -> [String: Any]? {
         switch endpoint {
         case .currentLocation:
-            if let here = s.here, here.xyz.count >= 2, let level = here.levelId {
-                return ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
-            }
-            return ["poi_id": s.homePoiId ?? ""]
+            return positionPayload(s.here)
         case .place(let poi):
             return ["poi_id": poi.poiId]
         case .picked(let point):
@@ -2002,7 +2020,41 @@ final class StationController: SensorCollectorDelegate {
         }
     }
 
+    private func positionPayload(_ here: Estimate?) -> [String: Any]? {
+        guard let here, here.xyz.count >= 2, let level = here.levelId else { return nil }
+        return ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
+    }
+
     // MARK: Navigation
+
+    /// Live mode took over a trip the demo was walking: the trip's progress and confidence came from
+    /// made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
+    private func restartTripWithoutDemoPosition(_ navigation: Navigation) {
+        resetGuidance()
+        var walk = liveWalk ?? navigation.walk
+        walk.progressM = 0
+        walk.playing = false
+        liveWalk = walk
+        liveProgress = nil
+        hudPublishAccumS = 0
+        navTickAccumS = 0
+        let started = navCall("nav.start", [
+            "mode": "live",
+            "locale": state.lang.code,
+            "voice": effectiveVoiceMode(),
+            "profile": navigation.profile.rawValue,
+            "prefer_indoor": navigation.preferIndoor,
+            "demo_speed": state.walkSpeed,
+            "now_ms": timestamp(),
+        ])
+        liveNav = started?.nav
+        guard var nav = state.phase.navigation else { return }
+        nav.walk = walk
+        nav.progress = nil
+        nav.nav = liveNav
+        state.phase = .navigating(nav)
+        dispatchCues(from: liveNav)
+    }
 
     func startNav() {
         let s = state
@@ -2012,7 +2064,7 @@ final class StationController: SensorCollectorDelegate {
               let guidance = plan.guidance else { return }
         endedNavSnapshot = nil
         resetGuidance()
-        let demoPlaying = s.autoWalk && !s.liveSensorsEnabled
+        let demoPlaying = s.autoWalk && s.isDemo
         let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: demoPlaying, speed: s.walkSpeed)
         followedLevel = nil
         hudPublishAccumS = 0
@@ -2042,14 +2094,21 @@ final class StationController: SensorCollectorDelegate {
                 nav: liveNav,
                 preferIndoor: preview.preferIndoor,
                 origin: preview.origin,
-                resolvedOrigin: resolvedOrigin
+                resolvedOrigin: resolvedOrigin,
+                warnings: plan.warnings
             )
         )
+        refreshRouteWarnings(announceAdded: false)
         dispatchCues(from: liveNav)
         setMode(threeD: true)
         syncMarkers()
-        scrub(to: 0, forcePublish: true)
-        if !walk.playing && !s.liveSensorsEnabled && liveNav?.phase.isArrived != true {
+        // The demo traveller is put at the start; a live one stays where the sensors or their own fix put them.
+        if s.isDemo {
+            scrub(to: 0, forcePublish: true)
+        } else {
+            follow()
+        }
+        if !walk.playing && s.isDemo && liveNav?.phase.isArrived != true {
             if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
                 liveNav = paused
                 if var nav = state.phase.navigation {
@@ -2101,13 +2160,13 @@ final class StationController: SensorCollectorDelegate {
         guard var navigation = state.phase.navigation else { return }
         let curWalk = liveWalk ?? navigation.walk
         let replay = playing && (navigation.arrived || curWalk.arrived)
+        // The demo walk moves a made-up traveller: live mode never plays it.
+        let walkPlays = playing && state.isDemo
         var nextWalk = curWalk
         if replay {
             nextWalk.progressM = 0
-            nextWalk.playing = true
-        } else {
-            nextWalk.playing = playing
         }
+        nextWalk.playing = walkPlays
         liveWalk = nextWalk
         hudPublishAccumS = 0
         if replay {
@@ -2129,7 +2188,11 @@ final class StationController: SensorCollectorDelegate {
             dispatchCues(from: started?.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = nil
-            scrub(to: 0, forcePublish: true)
+            if state.isDemo {
+                scrub(to: 0, forcePublish: true)
+            } else {
+                follow()
+            }
         } else {
             if !playing { onCancelSpeech() }
             var updatedNav: NavState?
@@ -2182,7 +2245,7 @@ final class StationController: SensorCollectorDelegate {
 
     /// Scrubs the Demo Walk to `progressM` metres when opt-in developer demo controls are shown.
     func scrubDemoProgress(_ progressM: Double) {
-        guard let navigation = state.phase.navigation else { return }
+        guard state.isDemo, let navigation = state.phase.navigation else { return }
         let curWalk = liveWalk ?? navigation.walk
         let clamped = min(max(progressM, 0), curWalk.totalM)
         var nextWalk = curWalk
@@ -2305,9 +2368,14 @@ final class StationController: SensorCollectorDelegate {
 
     /// Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly.
     func clearPosition() {
-        let payload: [String: Any] = [:]
-        _ = try? mirrored("position.reset", payload)
-        recordFieldTraceUserFix(kind: "clear", payload: payload)
+        forgetPosition()
+        recordFieldTraceUserFix(kind: "clear", payload: [:])
+    }
+
+    /// Drops the position fix without it being the traveller's doing.
+    private func forgetPosition() {
+        _ = try? mirrored("position.reset", [:] as [String: Any])
+        hereIsSynthetic = false
         liveHere = nil
         followedLevel = nil
         var s = state
@@ -2336,7 +2404,7 @@ final class StationController: SensorCollectorDelegate {
         }
         state = s
         maybeRecordEngineSnapshot(force: true)
-        if let preview = state.phase.preview, preview.origin == .currentLocation {
+        if let preview = state.phase.preview, preview.origin == .currentLocation || preview.destination == .currentLocation {
             replanPreview(preview)
         }
     }
@@ -2590,13 +2658,8 @@ final class StationController: SensorCollectorDelegate {
         let assetId = nav?.transition?.assetId ?? steps.dropFirst(startIdx).first { ($0.assetId?.isBlank == false) }?.assetId
         guard let assetId else { return }
 
-        let here = liveHere ?? s.here
-        let from: [String: Any]
-        if let here, here.xyz.count >= 2, let level = here.levelId {
-            from = ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
-        } else {
-            from = endpointPayload(.currentLocation, s)
-        }
+        guard let from = positionPayload(liveHere ?? s.here),
+              let to = endpointPayload(navigation.destination, s) else { return }
         let floorName = { (levelId: String?) -> String in
             s.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
         }
@@ -2604,7 +2667,7 @@ final class StationController: SensorCollectorDelegate {
         let destLabel = navigation.destination.l10n(floorName: floorName)
         let request: [String: Any] = [
             "from": from,
-            "to": endpointPayload(navigation.destination, s),
+            "to": to,
             "profile": navigation.profile.rawValue,
             "prefer_indoor": navigation.preferIndoor,
             "now_unix_ms": now(),
@@ -2713,7 +2776,34 @@ final class StationController: SensorCollectorDelegate {
         if let n = res.nav { cur.nav = n }
         s.phase = .navigating(cur)
         state = s
+        refreshRouteWarnings(announceAdded: true)
         dispatchCues(from: res.nav)
+    }
+
+    /// Reads what the active route cannot vouch for (`route.warnings`) into the trip. With
+    /// `announceAdded`, a screen reader hears each warning the trip did not show before.
+    /// The screen calls it every `warningsRefreshIntervalS` while a trip is open, so outage
+    /// data going stale shows up whether or not anything else changes.
+    func refreshRouteWarnings(announceAdded: Bool = true) {
+        guard var navigation = state.phase.navigation else { return }
+        let next: RouteWarnings
+        do {
+            next = try KnzJSON.decode(RouteWarnings.self, session.call("route.warnings", KnzJSON.encode(["now_unix_ms": now()])))
+        } catch let error as KnzError where error.code == "no_active_route" {
+            // The core has no route any more: nothing is left to warn about.
+            next = RouteWarnings()
+        } catch {
+            return
+        }
+        guard next != navigation.warnings else { return }
+        let added = next.added(since: navigation.warnings)
+        navigation.warnings = next
+        state.phase = .navigating(navigation)
+        guard announceAdded, isScreenReaderActive() else { return }
+        let lang = state.lang
+        for text in added {
+            onAnnounce(text.get(lang), lang.code, .polite)
+        }
     }
 
     /// 全体 / 進行方向: the whole route, or back to following the traveller heading-up.
@@ -2845,7 +2935,8 @@ final class StationController: SensorCollectorDelegate {
         hudPublishAccumS = 0
         navTickAccumS = 0
         liveWalk = restoredWalk
-        liveHere = snap.here ?? s.here
+        // Live mode routes from where the traveller is now; the ended trip's fix may be older, or the demo's.
+        liveHere = s.liveSensorsEnabled ? s.here : snap.here ?? s.here
         liveProgress = restoredProgress
 
         let started = navCall("nav.start", [
@@ -2861,6 +2952,7 @@ final class StationController: SensorCollectorDelegate {
 
         var restored = snap.navigation
         restored.plan = restoredPlan
+        restored.warnings = restoredPlan.warnings
         restored.walk = restoredWalk
         restored.progress = restoredProgress
         restored.nav = liveNav
@@ -2872,12 +2964,15 @@ final class StationController: SensorCollectorDelegate {
         nextState.phase = .navigating(restored)
         nextState.toast = nil
         state = nextState
+        refreshRouteWarnings(announceAdded: false)
 
         setMode(threeD: true)
         syncMarkers()
         syncResultSet()
-        scrub(to: restoredWalk.progressM, forcePublish: true)
-        if !restoredWalk.playing && !s.liveSensorsEnabled && liveNav?.phase.isArrived != true {
+        if s.isDemo {
+            scrub(to: restoredWalk.progressM, forcePublish: true)
+        }
+        if !restoredWalk.playing && s.isDemo && liveNav?.phase.isArrived != true {
             if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
                 liveNav = paused
                 if var curNav = state.phase.navigation {
@@ -2988,17 +3083,21 @@ final class StationController: SensorCollectorDelegate {
         mapCall("map.frame_station", [:])
     }
 
+    /// Moves the traveller along the route: the demo walk, or the demo controls. The fix it makes is
+    /// synthetic, so never in live mode.
     private func scrub(to progressM: Double, forcePublish: Bool) {
+        guard state.isDemo else { return }
         let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
         guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
-        applyPositionResult(result, forcePublish: forcePublish)
+        applyPositionResult(result, forcePublish: forcePublish, synthetic: true)
     }
 
-    private func applyPositionResult(_ result: PositionResult, forcePublish: Bool) {
+    private func applyPositionResult(_ result: PositionResult, forcePublish: Bool, synthetic: Bool = false) {
         let prevHere = liveHere ?? state.here
         if let incoming = result.estimate, let prevHere, incoming.seq < prevHere.seq {
             return
         }
+        if result.estimate != nil { hereIsSynthetic = synthetic }
         let prevProgress = liveProgress
         let prevNav = liveNav
 
@@ -3229,7 +3328,23 @@ final class StationController: SensorCollectorDelegate {
 
     func resetHome() {
         guard let home = state.homePoiId else { return }
-        if pin(at: ["poi_id": home]) { toast(Str.startPointResetToast) }
+        if seedDemoPosition(at: home) { toast(Str.startPointResetToast) }
+    }
+
+    /// Puts the demo traveller at `poiId`: a made-up fix, never one live mode keeps.
+    @discardableResult
+    private func seedDemoPosition(at poiId: String) -> Bool {
+        guard state.isDemo, pin(at: ["poi_id": poiId]) else { return false }
+        hereIsSynthetic = true
+        return true
+    }
+
+    /// Shows `poi` without claiming the traveller is there: its floor, centred.
+    private func frameCamera(on poi: Poi) {
+        if !poi.levelId.isBlank { mapCall("map.set_floor", ["level_id": poi.levelId]) }
+        if poi.xyz.count >= 2 {
+            mapCall("map.fly_to", ["east": poi.xyz[0], "north": poi.xyz[1], "span_m": 60.0])
+        }
     }
 
     /// Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does.
@@ -3250,6 +3365,7 @@ final class StationController: SensorCollectorDelegate {
                 maybeRecordEngineSnapshot(force: true)
                 syncSensorsForNavigation()
             } else {
+                hereIsSynthetic = false
                 liveHere = estimate
                 var s = state
                 s.here = estimate
