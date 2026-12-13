@@ -155,6 +155,15 @@ impl DemoTimeline {
     }
 }
 
+/// A route [`Trip::block`] withdrew. The snapshot then shows none of it, so
+/// where the traveller stood on it is kept here for the replan.
+#[derive(Debug, Clone, Copy)]
+struct Withdrawn {
+    /// The replanning origin: where the traveller stood when the route was
+    /// withdrawn (the fix, or the step paged to), then each later fix.
+    origin: Option<NodeIdx>,
+}
+
 /// Active-navigation state machine.
 #[derive(Debug, Clone)]
 pub struct Trip {
@@ -221,6 +230,10 @@ pub struct Trip {
     wrong_floor_since_ms: Option<i64>,
     wrong_floor_observed: Option<LevelIdx>,
     wrong_floor_cue_emitted: bool,
+
+    // The route withdrawn by [`Trip::block`] until one replaces it. Outlives
+    // the `Blocked` phase through `Ended` / `UndoEnd`.
+    withdrawn: Option<Withdrawn>,
 
     // Pause / End undo state
     pre_pause_phase: Option<TripPhase>,
@@ -385,6 +398,7 @@ impl Trip {
             wrong_floor_since_ms: None,
             wrong_floor_observed: None,
             wrong_floor_cue_emitted: false,
+            withdrawn: None,
             pre_pause_phase: None,
             pause_on_route_start_m: None,
             paused_at_ms: None,
@@ -462,18 +476,15 @@ impl Trip {
     /// The estimate's node counts only while it stands on the estimate's
     /// storey: a floor confirmation that moved the estimate clears the node,
     /// and the origin is then snapped on the confirmed storey.
+    ///
+    /// Once the route is withdrawn ([`block`](Self::block)) the origin is the
+    /// one kept for it, never a step of the withdrawn route.
     pub fn current_origin_node(&self, pkg: &LoadedPackage) -> Option<NodeIdx> {
-        if let Some(est) = self.last_estimate {
-            let graph = pkg.graph();
-            let on_floor = |node: NodeIdx| est.level.is_some_and(|level| pkg.levels().same_floor(graph.node_level(node), level));
-            if let Some(node) = est.node_id.and_then(|id| graph.node_index(id)).filter(|&node| on_floor(node)) {
-                return Some(node);
-            }
-            if let Some(level) = est.level {
-                if let Some(snap) = pkg.snap_xy(est.xyz[0], est.xyz[1], level, LevelScope::Floor, 60.0) {
-                    return Some(snap.node);
-                }
-            }
+        if let Some(withdrawn) = self.withdrawn {
+            return withdrawn.origin;
+        }
+        if let Some(node) = self.estimate_origin(pkg) {
+            return Some(node);
         }
         if let Some(level) = self.nav_view.level {
             let step_node = self.route.steps.get(self.state.step_index as usize).map(|s| s.from_node);
@@ -484,6 +495,18 @@ impl Trip {
             }
         }
         self.route.steps.get(self.state.step_index as usize).map(|s| s.from_node)
+    }
+
+    /// The node the last fix places the traveller on, on its storey.
+    fn estimate_origin(&self, pkg: &LoadedPackage) -> Option<NodeIdx> {
+        let est = self.last_estimate?;
+        let graph = pkg.graph();
+        let level = est.level;
+        let on_floor = |node: NodeIdx| level.is_some_and(|level| pkg.levels().same_floor(graph.node_level(node), level));
+        if let Some(node) = est.node_id.and_then(|id| graph.node_index(id)).filter(|&node| on_floor(node)) {
+            return Some(node);
+        }
+        level.and_then(|level| pkg.snap_xy(est.xyz[0], est.xyz[1], level, LevelScope::Floor, 60.0)).map(|snap| snap.node)
     }
 
     /// Feeds one fresh [`PositionEstimateView`] into the state machine.
@@ -544,6 +567,9 @@ impl Trip {
 
         // Blocked: the fix moves the traveller, never along the withdrawn route.
         if self.is_blocked() {
+            if let Some(node) = self.estimate_origin(pkg) {
+                self.withdrawn = Some(Withdrawn { origin: Some(node) });
+            }
             self.state.seq += 1;
             self.rebuild_snapshot(pkg, now_ms, estimate.xyz, estimate.xyz, estimate.accuracy_m, estimate.level, estimate.floor_locked);
             return &self.state;
@@ -681,7 +707,8 @@ impl Trip {
                 self.confidence = Confidence::None;
                 self.pending_confidence = None;
                 self.high_since_ms = None;
-                if self.options.mode == NavMode::Live {
+                // A withdrawn route has no step to fall back to: the switch waits for the next route.
+                if self.options.mode == NavMode::Live && self.withdrawn.is_none() {
                     self.options.mode = NavMode::StepThrough;
                     self.auto_step_through = true;
                     if !self.blackout_cue_emitted {
@@ -748,7 +775,9 @@ impl Trip {
                 if matches!(self.state.phase, TripPhase::Ended | TripPhase::Arrived) {
                     return Err(NavError::InvalidState("cannot pause an ended or arrived trip".into()));
                 }
-                if !matches!(self.state.phase, TripPhase::Paused { .. }) {
+                // A blocked trip has no guidance to pause: it stays blocked, so that
+                // neither resuming nor a fix brings the withdrawn route back.
+                if !matches!(self.state.phase, TripPhase::Paused { .. } | TripPhase::Blocked { .. }) {
                     self.pre_pause_phase = Some(self.state.phase.clone());
                     self.pause_on_route_start_m = None;
                     self.paused_at_ms = Some(now_ms);
@@ -845,7 +874,15 @@ impl Trip {
                 }
                 let expected = self.expected_level_at(self.tracker.progress_m());
                 if self.is_blocked() {
-                    // No route to compare the floor with: the host plans again from it.
+                    // No route to compare the floor with: the host plans again from that
+                    // floor, from the origin kept while it is on it.
+                    let graph = pkg.graph();
+                    let kept = self.withdrawn.and_then(|w| w.origin).filter(|&node| pkg.levels().same_floor(graph.node_level(node), confirmed));
+                    let xyz = self.nav_view.raw_xyz;
+                    let origin = kept
+                        .or_else(|| self.estimate_origin(pkg))
+                        .or_else(|| pkg.snap_xy(xyz[0], xyz[1], confirmed, LevelScope::Floor, 60.0).map(|snap| snap.node));
+                    self.withdrawn = Some(Withdrawn { origin });
                 } else if pkg.levels().same_floor(confirmed, expected) {
                     if matches!(self.state.phase, TripPhase::WrongFloor { .. }) {
                         let man = next_decision_step(&self.route, &self.done_steps, self.tracker.progress_m(), self.config.maneuver_done_m);
@@ -872,7 +909,8 @@ impl Trip {
                     let spoken = self.arrived_spoken();
                     self.emit_cue(
                         CueKind::Arrived,
-                        Some(self.route.steps.len().saturating_sub(1) as u32),
+                        // A withdrawn route has no last step to name.
+                        self.withdrawn.is_none().then(|| self.route.steps.len().saturating_sub(1) as u32),
                         Some(Haptic::Arrival),
                         Some(spoken),
                         VoiceLevel::Alerts,
@@ -996,6 +1034,8 @@ impl Trip {
         self.state.cues.clear();
         let now_ms = now_ms.max(self.last_now_ms);
         self.last_now_ms = now_ms;
+        // Taken before the snapshot goes blank: the step paged to counts with no fix.
+        self.withdrawn = Some(Withdrawn { origin: self.current_origin_node(pkg) });
         self.reroute_needed = false;
         self.reroute_rate_limited_prompt = false;
         self.pending_offer = None;
@@ -1039,6 +1079,7 @@ impl Trip {
         self.landmarks = landmarks::select(pkg, &self.landmark_index, &guided);
         self.banks = landmarks::escalator_banks(pkg, &guided);
         self.route = guided;
+        self.withdrawn = None;
         self.tracker.reset();
         self.done_steps = vec![false; step_count];
         self.prepared_steps = vec![false; step_count];
@@ -1238,7 +1279,7 @@ impl Trip {
     }
 
     fn check_step_through_recovery(&mut self, now_ms: i64) {
-        if self.auto_step_through && self.options.mode == NavMode::StepThrough && self.confidence == Confidence::High {
+        if self.withdrawn.is_none() && self.auto_step_through && self.options.mode == NavMode::StepThrough && self.confidence == Confidence::High {
             if let Some(since) = self.high_since_ms {
                 if now_ms.saturating_sub(since) >= self.config.step_through_return_high_ms {
                     self.options.mode = NavMode::Live;
@@ -1942,8 +1983,8 @@ impl Trip {
         level: Option<LevelIdx>,
         floor_locked: bool,
     ) {
-        if let TripPhase::Blocked { step_free } = self.state.phase {
-            self.rebuild_blocked_snapshot(pkg.levels(), step_free, now_ms, raw_xyz, accuracy_m, level, floor_locked);
+        if self.withdrawn.is_some() {
+            self.rebuild_withdrawn_snapshot(pkg.levels(), now_ms, raw_xyz, accuracy_m, level, floor_locked);
             return;
         }
         let levels = pkg.levels();
@@ -2100,26 +2141,21 @@ impl Trip {
         };
     }
 
-    /// The snapshot of a blocked trip: nothing of the withdrawn route (no step,
-    /// strip, remaining distance, transition or landmark), the traveller where
-    /// the last fix put them, and the staff-assistance prompt.
-    #[allow(clippy::too_many_arguments)]
-    fn rebuild_blocked_snapshot(
-        &mut self,
-        levels: &Levels,
-        step_free: bool,
-        now_ms: i64,
-        raw_xyz: [f32; 3],
-        accuracy_m: f32,
-        level: Option<LevelIdx>,
-        floor_locked: bool,
-    ) {
+    /// The snapshot of a trip whose route was withdrawn, blocked or ended
+    /// since: nothing of that route (no step, strip, remaining distance,
+    /// transition or landmark), the traveller where the last fix put them, and
+    /// while blocked the staff-assistance prompt.
+    fn rebuild_withdrawn_snapshot(&mut self, levels: &Levels, now_ms: i64, raw_xyz: [f32; 3], accuracy_m: f32, level: Option<LevelIdx>, floor_locked: bool) {
         self.state.mode = self.options.mode;
         self.state.confidence = self.confidence;
         self.state.banner = self.build_banner(levels, 0.0, 0, None).0;
         self.state.hud = Hud { remaining_m: 0.0, remaining_s: 0.0, progress: 0.0, floor_changes_left: 0, strip: Vec::new(), strip_at: 0.0 };
         self.state.transition = None;
-        self.state.prompt = Some(if step_free { Prompt::StepFreeBlocked } else { Prompt::NoRoute });
+        self.state.prompt = match self.state.phase {
+            TripPhase::Blocked { step_free: true } => Some(Prompt::StepFreeBlocked),
+            TripPhase::Blocked { step_free: false } => Some(Prompt::NoRoute),
+            _ => None,
+        };
         self.state.arrival = None;
         self.state.step_index = 0;
         self.state.step_count = 0;
@@ -2135,7 +2171,7 @@ impl Trip {
             flags |= nav_view_flag::FLOOR_LOCKED;
         }
         self.nav_view = NavView {
-            active: true,
+            active: !matches!(self.state.phase, TripPhase::Ended),
             matched_xyz: raw_xyz,
             raw_xyz,
             accuracy_m,
@@ -2144,7 +2180,7 @@ impl Trip {
             speed_mps: self.speed_mps,
             progress_m: 0.0,
             to_maneuver_m: 0.0,
-            stage: nav_stage::BLOCKED,
+            stage: phase_to_stage_u8(&self.state.phase),
             ride_fraction: 0.0,
             exit_axis_deg: None,
             transition_index: u32::MAX,
