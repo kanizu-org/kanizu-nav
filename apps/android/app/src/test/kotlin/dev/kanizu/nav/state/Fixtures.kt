@@ -71,7 +71,7 @@ class FakeSession(
     /** What every route (`route.plan`) and the active one (`route.warnings`) cannot vouch for. */
     var staleOverlay: Boolean = false,
     var widthUnverified: Boolean = false,
-    /** The core has dropped the route: `route.warnings` answers `no_active_route`. */
+    /** The core has dropped the route: `route.warnings` answers `no_active_route`, and position replies measure no `route_progress`. */
     var noActiveRoute: Boolean = false,
     /** Where live sensors (`position.sensors`) put the traveller, instead of on the route. */
     var sensorFix: Pair<Double, Double>? = null,
@@ -171,7 +171,8 @@ class FakeSession(
                 navStep = if (p < 30.0) 1 else if (p < 70.0) 2 else 3
                 val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
                 val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F", estimateHeadingDeg) else estimateJson(x, y, ++seq, headingDeg = estimateHeadingDeg)
-                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}$scrubExtraJson}"""
+                val progress = if (noActiveRoute) "" else """"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"""
+                """{"estimate":$estimate,$progress"nav":${navJson()}$scrubExtraJson}"""
             }
             "position.scan_anchor" -> scanAnchorJson ?: throw IllegalStateException("unknown_anchor")
             "position.confirm_floor" -> {

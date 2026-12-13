@@ -650,6 +650,8 @@ class ActiveNavStateTest {
         session.navStateOverrideJson = blockedNavJson
         session.navGuidanceJson = """{"guidance":null,"route_revision":5}"""
         session.scrubExtraJson = ""","route_revision":5"""
+        // As the core: with the route withdrawn, a fix measures no progress along it.
+        session.noActiveRoute = true
         controller.navStepNext()
 
         val blocked = navigating(controller)

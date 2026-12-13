@@ -1817,6 +1817,8 @@ final class StationControllerTests: XCTestCase {
         session.navStateOverrideJSON = blockedNavJSON
         session.navGuidanceJSON = #"{"guidance":null,"route_revision":5}"#
         session.scrubExtraJSON = #","route_revision":5"#
+        // As the core: with the route withdrawn, a fix measures no progress along it.
+        session.noActiveRoute = true
         controller.navStepNext()
 
         let blocked = try XCTUnwrap(navigation)

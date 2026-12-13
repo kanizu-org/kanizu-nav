@@ -2032,6 +2032,14 @@ final class StationController: SensorCollectorDelegate {
     /// Live mode took over a trip the demo was walking: the trip's progress and confidence came from
     /// made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
     private func restartTripWithoutDemoPosition(_ navigation: Navigation) {
+        if navigation.plan.guidance == nil {
+            // The core withdrew the route (blocked): there is nothing to start, and the block was
+            // measured from the demo's made-up position. The preview plans again from a live fix.
+            let stepFree = (liveNav ?? navigation.nav)?.prompt?.kind == "step_free_blocked"
+            closeTripToPreview(NavResponse(outcome: stepFree ? "step_free_blocked_by_outage" : "no_route"), trip: navigation)
+            if !stepFree { toast(Str.noRouteGeneric) }
+            return
+        }
         resetGuidance()
         var walk = liveWalk ?? navigation.walk
         walk.progressM = 0
@@ -2872,15 +2880,17 @@ final class StationController: SensorCollectorDelegate {
         guard let revision, let navigation = state.phase.navigation, navigation.routeRevision != revision else { return }
         if let guidance {
             adoptGuidance(guidance, revision: revision, progressM: progressM)
-            return
-        }
-        // A failed read leaves what is shown; a null answer means the core withdrew the route.
-        guard let caughtUp = try? KnzJSON.decode(NavResponse.self, mirrored("nav.guidance", nil)) else { return }
-        if let replacement = caughtUp.guidance {
-            adoptGuidance(replacement, revision: revision, progressM: progressM)
         } else {
-            withdrawGuidance(revision: revision)
+            // A failed read leaves what is shown; a null answer means the core withdrew the route.
+            guard let caughtUp = try? KnzJSON.decode(NavResponse.self, mirrored("nav.guidance", nil)) else { return }
+            if let replacement = caughtUp.guidance {
+                adoptGuidance(replacement, revision: revision, progressM: progressM)
+            } else {
+                withdrawGuidance(revision: revision)
+            }
         }
+        // The warnings describe the route the core holds now: the replacement's, or none.
+        refreshRouteWarnings(announceAdded: true)
     }
 
     /// The core withdrew the route (ADR-05: the trip is `blocked`, no step-free way is left):

@@ -67,7 +67,7 @@ final class FakeSession: JSONCaller {
     /// What every route (`route.plan`) and the active one (`route.warnings`) cannot vouch for.
     var staleOverlay = false
     var widthUnverified = false
-    /// The core has dropped the route: `route.warnings` answers `no_active_route`.
+    /// The core has dropped the route: `route.warnings` answers `no_active_route`, and position replies measure no `route_progress`.
     var noActiveRoute = false
     /// Where live sensors (`position.sensors`) put the traveller, instead of on the route.
     var sensorFix: (Double, Double)? = nil
@@ -171,7 +171,8 @@ final class FakeSession: JSONCaller {
                 ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F", headingDeg: estimateHeadingDeg)
                 : estimateJSON(x, y, seq: seq, headingDeg: estimateHeadingDeg)
             let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
-            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)\#(scrubExtraJSON)}"#
+            let progressPart = noActiveRoute ? "" : #","route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}"#
+            return #"{"estimate":\#(estimate)\#(progressPart)\#(navPart)\#(scrubExtraJSON)}"#
         case "position.scan_anchor":
             if let scanAnchorJSON { return scanAnchorJSON }
             throw KnzError(code: "unknown_anchor", message: "unknown anchor")

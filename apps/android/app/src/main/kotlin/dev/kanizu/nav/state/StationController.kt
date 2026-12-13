@@ -673,6 +673,14 @@ class StationController(
      * made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
      */
     private fun restartTripWithoutDemoPosition(nav: Phase.Navigating) {
+        if (nav.plan.guidance == null) {
+            // The core withdrew the route (blocked): there is nothing to start, and the block was
+            // measured from the demo's made-up position. The preview plans again from a live fix.
+            val stepFree = (liveNav ?: nav.nav)?.prompt?.kind == "step_free_blocked"
+            closeTripToPreview(NavResponse(outcome = if (stepFree) "step_free_blocked_by_outage" else "no_route"), nav)
+            if (!stepFree) toast(Str.noRouteGeneric)
+            return
+        }
         resetGuidance()
         val walk = (liveWalk ?: nav.walk).copy(progressM = 0.0, playing = false)
         liveWalk = walk
@@ -2781,12 +2789,14 @@ class StationController(
         if (revision == null || current.routeRevision == revision) return
         if (guidance != null) {
             adoptGuidance(guidance, revision, progressM)
-            return
+        } else {
+            // A failed read leaves what is shown; a null answer means the core withdrew the route.
+            val caughtUp = runCatching { decode<NavResponse>(mirrored("nav.guidance", null)) }.getOrNull() ?: return
+            val replacement = caughtUp.guidance
+            if (replacement == null) withdrawGuidance(revision) else adoptGuidance(replacement, revision, progressM)
         }
-        // A failed read leaves what is shown; a null answer means the core withdrew the route.
-        val caughtUp = runCatching { decode<NavResponse>(mirrored("nav.guidance", null)) }.getOrNull() ?: return
-        val replacement = caughtUp.guidance
-        if (replacement == null) withdrawGuidance(revision) else adoptGuidance(replacement, revision, progressM)
+        // The warnings describe the route the core holds now: the replacement's, or none.
+        refreshRouteWarnings(announceAdded = true)
     }
 
     /**
