@@ -8,10 +8,10 @@ mod common;
 use common::{demo, edge_between, expect_route, fresh_session, node, open, request};
 use knz_core::guidance::{GuidedRoute, Labels, Maneuver};
 use knz_core::package::l10n::Lang;
-use knz_core::package::manifest::EscalatorStandSide;
+use knz_core::package::manifest::{ElevationSource, EscalatorStandSide};
 use knz_core::package::LoadedPackage;
 use knz_core::routing::Profile;
-use knz_core::testkit::{demo_station, DemoOptions, Fixture, GraphAuthor, LEVEL_1F, LEVEL_2F, NOW_MS};
+use knz_core::testkit::{demo_station, DemoOptions, Fixture, GraphAuthor, LEVEL_1F, LEVEL_1F_ANNEX, LEVEL_2F, LEVEL_B1, NOW_MS};
 use serde_json::{json, Value};
 
 fn guide(pkg: &std::sync::Arc<LoadedPackage>, from: u32, to: u32, profile: Profile) -> GuidedRoute {
@@ -220,4 +220,48 @@ fn manifest_conventions_escalator_stand_side() {
         let pkg = open(&fixture);
         assert_eq!(pkg.manifest().conventions.escalator_stand_side, expected);
     }
+}
+
+#[test]
+fn floor_elevation_provenance_and_building_membership() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.manifest["schema_version"] = json!("1.4");
+    fixture.graph["schema_version"] = json!("1.4");
+    fixture.manifest["buildings"] = json!([
+        { "building_id": "bldg-main", "name": { "ja": "本館", "en": "Main" } },
+        { "building_id": "bldg-annex", "name": { "ja": "別館", "en": "Annex" } },
+    ]);
+    for floor in fixture.manifest["floors"].as_array_mut().unwrap() {
+        let (source, building) = match floor["level_id"].as_str().unwrap() {
+            id if id == LEVEL_2F.0 => ("source_network", "bldg-main"),
+            id if id == LEVEL_1F.0 => ("surveyed", "bldg-main"),
+            id if id == LEVEL_1F_ANNEX.0 => ("estimated", "bldg-annex"),
+            _ => continue,
+        };
+        floor["elevation_source"] = json!(source);
+        floor["building_id"] = json!(building);
+    }
+    let pkg = open(&fixture);
+    let levels = pkg.levels();
+    let level = |id: &str| levels.get(levels.index_of(id).unwrap());
+
+    // Each provenance stays distinct; only `estimated` widens the height gates.
+    for (id, source, estimated) in [
+        (LEVEL_2F.0, ElevationSource::SourceNetwork, false),
+        (LEVEL_1F.0, ElevationSource::Surveyed, false),
+        (LEVEL_1F_ANNEX.0, ElevationSource::Estimated, true),
+        (LEVEL_B1.0, ElevationSource::Unknown, false),
+    ] {
+        assert_eq!((level(id).elevation_source, level(id).elevation_is_estimated()), (source, estimated), "{id}");
+    }
+    let manifest_floor = pkg.manifest().floors.iter().find(|f| f.level_id == LEVEL_2F.0).unwrap();
+    assert_eq!(serde_json::to_value(manifest_floor).unwrap()["elevation_source"], "source_network");
+    assert_eq!(serde_json::to_value(level(LEVEL_2F.0)).unwrap()["elevation_source"], "source_network");
+    assert!(serde_json::to_value(level(LEVEL_B1.0)).unwrap().get("elevation_source").is_none(), "unknown stays omitted");
+
+    // The shared 1F mesh stands for both buildings, whichever member is canonical.
+    let shared = levels.group_of(levels.index_of(LEVEL_1F.0).unwrap());
+    assert_eq!(shared.members.len(), 2);
+    assert_eq!(levels.buildings_of(shared), ["bldg-annex", "bldg-main"]);
+    assert_eq!(levels.buildings_of(levels.group_of(levels.index_of(LEVEL_B1.0).unwrap())), Vec::<String>::new());
 }

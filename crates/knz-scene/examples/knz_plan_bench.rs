@@ -82,7 +82,7 @@ fn storeys(pkg: &LoadedPackage) -> Vec<FloorAsset> {
             level: g.canonical_level,
             levels: g.members.clone(),
             short_name: String::new(),
-            building_id: levels.get(g.canonical_level).building_id.clone(),
+            buildings: levels.buildings_of(g),
             ordinal: levels.get(g.canonical_level).ordinal,
             y: 0.0,
             meshes: 0..0,

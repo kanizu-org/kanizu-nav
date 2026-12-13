@@ -209,6 +209,15 @@ impl Levels {
         &self.groups[self.levels[level as usize].group as usize]
     }
 
+    /// Every building the members of `group` declare, sorted and without
+    /// repeats: the storey's whole building membership, whichever member is canonical.
+    pub fn buildings_of(&self, group: &FloorGroup) -> Vec<String> {
+        let mut buildings: Vec<String> = group.members.iter().filter_map(|&m| self.levels[m as usize].building_id.clone()).collect();
+        buildings.sort_unstable();
+        buildings.dedup();
+        buildings
+    }
+
     /// The level whose GLB and display name stand for `level`'s storey.
     pub fn canonical(&self, level: LevelIdx) -> LevelIdx {
         self.group_of(level).canonical_level
