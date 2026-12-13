@@ -8,12 +8,13 @@ import type { CategoryId, Lang, Locale, LockerSize, NodeCoord, PoiId, RouteProfi
 import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
-import type { QuickPickItem, RustNavResponse, RustPositionEstimate, RustRouteFloor, ViewMode } from '../wasm/types.ts';
+import type { QuickPickItem, RustGuidedRoute, RustNavResponse, RustNavState, RustPositionEstimate, RustRouteFloor, RustRouteSyncReply, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
 import { cancelPendingOffRoute, clearCueAnnouncement, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 import { OnboardingController } from './onboarding.ts';
+import { routeSyncStep } from './routeSync.ts';
 import {
   MySpotStore,
   resolveMySpot,
@@ -192,8 +193,12 @@ export interface AppState {
   routeTo: RouteEndpoint | null;
   /** Route endpoints captured on `startNav()` so `endNav()` restores the planned route after mid-nav reroutes. */
   preNavEndpoints: NavEndpointsSnapshot | null;
-  /** Mid-trip current-position route geometry override returned by Rust `nav.set_options` / `nav.reroute.accept` / `nav.confirm_floor`. */
-  activeNavRoute: ActiveRoute | null;
+  /**
+   * The trip's route once the core replaced it mid-trip (a replanned start, `nav.set_options`, a reroute, a floor
+   * confirmation, an outage), or `'withdrawn'` while the core has withdrawn it (a blocked trip, ADR-05): no steps,
+   * ribbon or walk until a route replaces the block. Null follows the planned preview.
+   */
+  activeNavRoute: ActiveRoute | 'withdrawn' | null;
   /** Monotonic session counter incremented only when a fresh `nav.start` is required (not on mid-trip `nav.*` replans). */
   navSessionId: number;
   profile: RouteProfile;
@@ -391,9 +396,8 @@ function exitRouteView(s: AppState): Pick<AppState, 'viewMode' | 'preRouteViewMo
 
 /**
  * Applies a mid-trip Rust `nav.*` replan response (`nav.set_options`, `nav.reroute.accept`,
- * `nav.confirm_floor`) directly onto `activeNavRoute` and atomically rebases `navState.progress`
- * so `StationCanvas` walks the replacement current-position polyline without re-running `route.plan`
- * from origin or calling `nav.start` again.
+ * `nav.confirm_floor`). The route sync has already adopted any route it replaced (`syncNavRoute`);
+ * this applies the caller's own changes on top.
  */
 function applyNavReplan(
   set: (partial: Partial<AppState>) => void,
@@ -404,36 +408,138 @@ function applyNavReplan(
   if (!res) return;
   if (res.nav) setRustNavState(res.nav);
   const s = get();
-  const nextProfile = opts?.profile ?? s.profile;
-  const adapted = res.guidance ? knzRuntime.adaptGuidance(res.guidance) : null;
   const patch: Partial<AppState> = {};
-  if (opts?.profile) patch.profile = opts.profile;
+  if (opts?.profile) {
+    patch.profile = opts.profile;
+    navTripProfile = opts.profile;
+    if (res.guidance && typeof s.activeNavRoute === 'object' && s.activeNavRoute) {
+      patch.activeNavRoute = { ...s.activeNavRoute, profile: opts.profile, tone: opts.profile === 'stepfree' ? 'stepfree' : 'route' };
+    }
+  }
   if (opts?.activeLevel) patch.activeLevel = opts.activeLevel;
   if (opts?.clearRerouteNote) {
     patch.rerouteNote = null;
     patch.allowStairsPreview = false;
   }
   if (res.nav) patch.stepIndex = res.nav.step_index;
-
-  if (adapted) {
-    const total = adapted.cumulative[adapted.cumulative.length - 1] ?? 0;
-    const rebasedProgress = Math.min(total, Math.max(0, res.nav?.progress_m ?? 0));
-    navState.route = adapted;
-    navState.total = total;
-    navState.progress = rebasedProgress;
-    navState.easeTarget = null;
-    navState.hasHeading = false;
-    pointAt(adapted, rebasedProgress, navState);
-    navState.placed = true;
-    emitNavProgress();
-    patch.activeNavRoute = {
-      route: adapted,
-      profile: nextProfile,
-      stairsPreview: false,
-      tone: nextProfile === 'stepfree' ? 'stepfree' : 'route',
-    };
-  }
   if (Object.keys(patch).length > 0) set(patch);
+}
+
+/* ─────────────── route sync: the trip shows the route the core follows ─────────────── */
+
+/** The core's `route_revision` of the route the trip shows; null until `nav.start` names one. */
+let shownRouteRevision: number | null = null;
+/** The profile the trip started under, for the tone of a route the core replaces. */
+let navTripProfile: RouteProfile | null = null;
+
+/** Runs for every `nav.*`, `position.*`, `asset.*` and `overlay.*` reply that names a `route_revision`. */
+function syncNavRoute(method: string, reply: RustRouteSyncReply): void {
+  if (method === 'nav.start') shownRouteRevision = null;
+  let step = routeSyncStep(shownRouteRevision, reply);
+  if (step.kind === 'catch_up') {
+    const caught = knzRuntime.navGuidance();
+    // A failed read leaves what is shown; the next reply tries again.
+    if (!caught) return;
+    const revision = caught.route_revision ?? step.revision;
+    step = caught.guidance ? { kind: 'adopt', revision, guidance: caught.guidance } : { kind: 'withdraw', revision };
+  }
+  switch (step.kind) {
+    case 'none':
+      return;
+    case 'record':
+      shownRouteRevision = step.revision;
+      return;
+    case 'adopt':
+      if (adoptNavGuidance(step.guidance, reply.nav ?? null)) shownRouteRevision = step.revision;
+      return;
+    case 'withdraw':
+      withdrawNavGuidance(reply.nav ?? null);
+      shownRouteRevision = step.revision;
+      return;
+  }
+}
+knzRuntime.setRouteSyncListener(syncNavRoute);
+
+/** Puts the trip on `guidance`, with the dot where `nav` measured it along the new route. */
+function adoptNavGuidance(guidance: RustGuidedRoute, nav: RustNavState | null): boolean {
+  const adapted = knzRuntime.adaptGuidance(guidance);
+  if (!adapted) return false;
+  const s = useApp.getState();
+  const profile = navTripProfile ?? s.profile;
+  const total = adapted.cumulative[adapted.cumulative.length - 1] ?? 0;
+  const progress = Math.min(total, Math.max(0, nav?.progress_m ?? 0));
+  navState.route = adapted;
+  navState.total = total;
+  navState.progress = progress;
+  navState.easeTarget = null;
+  navState.hasHeading = false;
+  pointAt(adapted, progress, navState);
+  navState.placed = true;
+  useApp.setState({
+    activeNavRoute: { route: adapted, profile, stairsPreview: false, tone: profile === 'stepfree' ? 'stepfree' : 'route' },
+    ...(nav ? { stepIndex: nav.step_index } : {}),
+  });
+  if (nav) setRustNavState(nav);
+  emitNavProgress();
+  return true;
+}
+
+/**
+ * The core withdrew the route (ADR-05: no route to the destination is left, a step-free trip is never
+ * moved onto steps). Drop its steps and walk and silence what was being said about it; the trip, its
+ * destination and the traveller's position stay for the route that replaces the block.
+ */
+function withdrawNavGuidance(nav: RustNavState | null): void {
+  cancelPendingOffRoute();
+  cancelSpeech();
+  clearCueAnnouncement();
+  navState.route = null;
+  navState.total = 0;
+  navState.easeTarget = null;
+  useApp.setState({ activeNavRoute: 'withdrawn', playing: false, manualPeek: false, ...(nav ? { stepIndex: nav.step_index } : {}) });
+  // After the silence: the block's own warning cue is spoken.
+  if (nav) setRustNavState(nav);
+  emitNavProgress();
+}
+
+/**
+ * `nav.start` on the route the trip shows. Null when nothing started: the core found the preview
+ * stale and no route is left under the trip's constraints (or there was no route to start on).
+ * The app is then back in the preview, which is planned again to show why.
+ */
+export function startNavTrip(opts: Parameters<typeof knzRuntime.navStart>[0]): RustNavResponse | null {
+  navTripProfile = opts.profile ?? useApp.getState().profile;
+  const started = knzRuntime.navStart(opts);
+  if (started?.nav) return started;
+  cancelPendingOffRoute();
+  resetCueDispatcher();
+  navState.active = false;
+  navState.route = null;
+  navState.easeTarget = null;
+  navState.restoreProgressM = null;
+  navState.restoredNavSessionId = null;
+  setRustNavState(null);
+  // The core cleared the stale preview's guidance: plan it again.
+  knzRuntime.invalidateRoutes();
+  const s = useApp.getState();
+  useApp.setState({
+    ...(s.preNavEndpoints ?? {}),
+    mode: 'route',
+    detent: 'half',
+    playing: false,
+    preNavEndpoints: null,
+    activeNavRoute: null,
+    endedNavSnapshot: null,
+    navOverview: false,
+    navOptionsOpen: false,
+    manualPeek: false,
+  });
+  if (started?.outcome === 'step_free_blocked_by_outage') {
+    s.showToast(STR.navStepFreeBlocked[s.lang]);
+  } else if (started?.outcome === 'no_route') {
+    s.showToast(STR.noRouteGeneric[s.lang]);
+  }
+  return null;
 }
 
 const initialStation = emptyStation();
@@ -667,7 +773,8 @@ export const useApp = create<AppState>((set, get) => ({
     navState.easeTarget = null;
     if (res.route_progress) {
       navState.progress = res.route_progress.progress_m;
-      const activeRoute = s.activeNavRoute?.route ?? navState.route;
+      // The route sync has already put `navState.route` on any route this reply replaced.
+      const activeRoute = navState.route;
       if (activeRoute) {
         pointAt(activeRoute, navState.progress, navState);
         navState.placed = true;
@@ -726,7 +833,8 @@ export const useApp = create<AppState>((set, get) => ({
     navState.easeTarget = null;
     if (res.route_progress) {
       navState.progress = res.route_progress.progress_m;
-      const activeRoute = s.activeNavRoute?.route ?? navState.route;
+      // The route sync has already put `navState.route` on any route this reply replaced.
+      const activeRoute = navState.route;
       if (activeRoute) {
         pointAt(activeRoute, navState.progress, navState);
         navState.placed = true;
@@ -1353,14 +1461,16 @@ export const useApp = create<AppState>((set, get) => ({
     navState.restoredNavSessionId = null;
     const s = get();
     const wasNavigating = s.mode === 'nav';
-    const snapshot: EndedNavSnapshot | null = wasNavigating
+    const withdrawn = s.activeNavRoute === 'withdrawn';
+    // A blocked trip has no route to take up again: no Undo.
+    const snapshot: EndedNavSnapshot | null = wasNavigating && !withdrawn
       ? {
           routeFrom: s.routeFrom,
           routeTo: s.routeTo,
           fromMapPin: s.fromMapPin,
           toMapPin: s.toMapPin,
           preNavEndpoints: s.preNavEndpoints,
-          activeNavRoute: s.activeNavRoute,
+          activeNavRoute: s.activeNavRoute === 'withdrawn' ? null : s.activeNavRoute,
           profile: s.profile,
           stepIndex: s.stepIndex,
           playing: s.playing,
@@ -1381,7 +1491,7 @@ export const useApp = create<AppState>((set, get) => ({
       knzRuntime.navEnd(nextNavNowMs());
     }
     if (s.activeNavRoute !== null) {
-      // Mid-trip Rust replans replaced Rust's active route without bumping `routeEpoch`;
+      // Mid-trip Rust replans replaced (or withdrew) Rust's active route without bumping `routeEpoch`;
       // clear the stale shortened route and invalidate `routeMemo` so Preview re-plans cleanly.
       knzRuntime.clearRoute();
     }
@@ -1432,26 +1542,6 @@ export const useApp = create<AppState>((set, get) => ({
       pointAt(snap.activeNavRoute.route, snap.progressM, navState);
       navState.placed = true;
     }
-    if (knzRuntime.hasSession()) {
-      const started = knzRuntime.navStart({
-        mode: 'live',
-        locale: s.lang,
-        voice: resolveVoiceMode(s.voicePref),
-        profile: snap.profile,
-        demoSpeed: s.demoSpeed,
-        nowMs: nextNavNowMs(),
-      });
-      const scrubbed = knzRuntime.scrubPosition({ progress_m: snap.progressM });
-      let latestNav = scrubbed?.nav ?? started?.nav ?? null;
-      if (!snap.playing && latestNav && latestNav.phase.kind !== 'arrived') {
-        const paused = knzRuntime.navPause(nextNavNowMs());
-        if (paused?.nav) latestNav = paused.nav;
-      }
-      if (latestNav) setRustNavState(latestNav);
-      navState.restoredNavSessionId = nextNavSessionId;
-    } else {
-      navState.restoredNavSessionId = null;
-    }
     set({
       routeFrom: snap.routeFrom,
       routeTo: snap.routeTo,
@@ -1478,6 +1568,28 @@ export const useApp = create<AppState>((set, get) => ({
       hereNodeId: snap.hereNodeId,
       navSessionId: nextNavSessionId,
     });
+    // Started once the trip is back, so a route the core replans on start replaces the snapshot's.
+    if (knzRuntime.hasSession()) {
+      const started = startNavTrip({
+        mode: 'live',
+        locale: s.lang,
+        voice: resolveVoiceMode(s.voicePref),
+        profile: snap.activeNavRoute?.profile ?? snap.profile,
+        demoSpeed: s.demoSpeed,
+        nowMs: nextNavNowMs(),
+      });
+      if (!started) return;
+      const scrubbed = knzRuntime.scrubPosition({ progress_m: navState.progress });
+      let latestNav = scrubbed?.nav ?? started.nav;
+      if (!snap.playing && latestNav && latestNav.phase.kind !== 'arrived') {
+        const paused = knzRuntime.navPause(nextNavNowMs());
+        if (paused?.nav) latestNav = paused.nav;
+      }
+      if (latestNav) setRustNavState(latestNav);
+      navState.restoredNavSessionId = nextNavSessionId;
+    } else {
+      navState.restoredNavSessionId = null;
+    }
     emitNavProgress();
   },
   finishArrivalNav: (opts) => {
@@ -1556,6 +1668,8 @@ export const useApp = create<AppState>((set, get) => ({
   setStep: (stepIndex) => set({ stepIndex, follow: true, navOverview: false }),
   setPlaying: (playing) => {
     const s = get();
+    // A withdrawn route has nothing to walk until another replaces it.
+    if (playing && s.mode === 'nav' && s.activeNavRoute === 'withdrawn') return;
     if (!playing) cancelSpeech();
     set({ playing, follow: playing && !s.navOverview ? true : s.follow });
     if (s.mode === 'nav' && knzRuntime.hasSession()) {
@@ -1638,7 +1752,11 @@ export const useApp = create<AppState>((set, get) => ({
       });
     }
     const res = knzRuntime.navConfirmFloor(levelId, nextNavNowMs());
-    if (!res) return;
+    if (!res) {
+      // The core could not place the traveller on that floor: position, trip and route are unchanged.
+      get().openFixModal();
+      return;
+    }
     const s = get();
     const canon = s.station.levelAlias[levelId] ?? levelId;
     applyNavReplan(set, get, res, { activeLevel: canon });
@@ -1647,6 +1765,11 @@ export const useApp = create<AppState>((set, get) => ({
     if (!knzRuntime.hasSession()) return;
     const res = knzRuntime.navAcceptReroute(nextNavNowMs());
     applyNavReplan(set, get, res);
+    // "Try again" on a blocked trip that still finds no route: say so; the trip stays blocked.
+    if (res?.nav?.phase.kind === 'blocked' && res.outcome && res.outcome !== 'route') {
+      const { lang, showToast } = get();
+      showToast((res.outcome === 'step_free_blocked_by_outage' ? STR.navStepFreeBlocked : STR.noRouteGeneric)[lang]);
+    }
   },
   declineNavReroute() {
     if (!knzRuntime.hasSession()) return;

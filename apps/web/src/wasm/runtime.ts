@@ -107,6 +107,7 @@ import {
   type RustMapView,
   type RustMarkerInput,
   type RustNavMode,
+  type RustNavGuidanceResponse,
   type RustNavResponse,
   type RustPickHit,
   type RustPipParams,
@@ -114,6 +115,7 @@ import {
   type RustPositionResponse,
   type RustRouteFloor,
   type RustRouteOutcome,
+  type RustRouteSyncReply,
   type RustSearchResponse,
   type RustVoiceMode,
   type ViewMode,
@@ -250,6 +252,7 @@ class KnzWebRuntime {
   private lastTime = 0;
   private openSeq = 0;
   private routeEpoch = 0;
+  private routeSyncListener: ((method: string, reply: RustRouteSyncReply) => void) | null = null;
   private lastRouteFramed: boolean | null = null;
   private activeOpenController: AbortController | null = null;
 
@@ -1148,15 +1151,33 @@ class KnzWebRuntime {
 
   public sessionCall<T = unknown>(method: string, payload?: unknown): T | null {
     if (!this.session) return null;
+    let parsed: T;
     try {
       const raw = this.session.call(method, payload === undefined ? '' : JSON.stringify(payload));
-      const parsed = JSON.parse(raw) as T;
+      parsed = JSON.parse(raw) as T;
       this.wake();
-      return parsed;
     } catch (err) {
       console.warn(`[knz-web] session.call(${method}) failed:`, err);
       return null;
     }
+    // After the call returns: the listener may call the session again (`nav.guidance`).
+    if (this.routeSyncListener && ROUTE_SYNC_METHOD.test(method) && method !== 'nav.guidance' && isRouteSyncReply(parsed)) {
+      this.routeSyncListener(method, parsed);
+    }
+    return parsed;
+  }
+
+  /**
+   * Hears every `nav.*`, `position.*`, `asset.*` and `overlay.*` reply that names a `route_revision`,
+   * whichever caller made the call, so a replacement or withdrawal of the trip's route is never lost.
+   */
+  public setRouteSyncListener(fn: ((method: string, reply: RustRouteSyncReply) => void) | null): void {
+    this.routeSyncListener = fn;
+  }
+
+  /** `nav.guidance`: catches up on a route replaced or withdrawn in a reply nobody read. */
+  public navGuidance(): RustNavGuidanceResponse | null {
+    return this.sessionCall<RustNavGuidanceResponse>('nav.guidance');
   }
 
   /* ───────────────────── place content (sidecar .zip) ───────────────────── */
@@ -1231,9 +1252,14 @@ class KnzWebRuntime {
   }
 
   public clearRoute(): void {
+    this.invalidateRoutes();
+    this.sessionCall('route.clear');
+  }
+
+  /** Plans the preview again on its next read: the core no longer has the route it showed. */
+  public invalidateRoutes(): void {
     this.routeEpoch++;
     this.lastRouteFramed = null;
-    this.sessionCall('route.clear');
   }
 
   public searchPois(
@@ -1547,6 +1573,12 @@ class KnzWebRuntime {
   public showRouteFloor(legIndex: number): void {
     this.mapCall('map.show_route_floor', { leg_index: legIndex });
   }
+}
+
+const ROUTE_SYNC_METHOD = /^(nav|position|asset|overlay)\./;
+
+function isRouteSyncReply(reply: unknown): reply is RustRouteSyncReply {
+  return typeof reply === 'object' && reply !== null && typeof (reply as RustRouteSyncReply).route_revision === 'number';
 }
 
 export const knzRuntime = new KnzWebRuntime();

@@ -247,7 +247,7 @@ export function useRouteSet(): RouteSet | null {
   return useMemo(() => {
     if (!knzRuntime.hasSession() || !showing) return null;
     // During active nav with a mid-trip Rust `nav.*` replan override (`nav.set_options`,
-    // `nav.reroute.accept`, `nav.confirm_floor`), never invalidate or re-run `route.plan` from origin.
+    // `nav.reroute.accept`, `nav.confirm_floor`) or a withdrawn route, never invalidate or re-run `route.plan` from origin.
     if (mode === 'nav' && hasActiveNavRoute) return routeMemo?.value ?? null;
     if (unresolved(routeTo, hasPosition, toMapPin) || unresolved(routeFrom, hasPosition, fromMapPin)) return null;
 
@@ -321,7 +321,8 @@ export function useActiveRoute(): ActiveRoute | null {
   const allowStairsPreview = useApp((s) => s.allowStairsPreview);
   const showing = mode === 'route' || mode === 'nav';
   return useMemo(() => {
-    if (mode === 'nav' && activeNavRoute) return activeNavRoute;
+    // A blocked trip (ADR-05) shows no route, never the preview it started from.
+    if (mode === 'nav' && activeNavRoute) return activeNavRoute === 'withdrawn' ? null : activeNavRoute;
     if (!set || !showing) return null;
     const entry = set.routes[profile];
     if (entry?.guided) {
