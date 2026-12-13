@@ -5,6 +5,7 @@ import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.Estimate
 import dev.kanizu.nav.core.Guidance
 import dev.kanizu.nav.core.JsonCaller
+import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
@@ -646,22 +647,52 @@ class StationController(
     fun setLiveSensorsEnabled(enabled: Boolean) {
         prefs.setLiveSensorsEnabled(enabled)
         if (enabled) {
-            if (hereIsSynthetic && state.value.phase !is Phase.Navigating) forgetPosition()
+            _state.update { it.copy(liveSensorsEnabled = true) }
             val nav = state.value.phase as? Phase.Navigating
-            if (nav != null && (liveWalk ?: nav.walk).playing) {
+            if (hereIsSynthetic) {
+                forgetPosition()
+                if (nav != null) restartTripWithoutDemoPosition(nav)
+            } else if (nav != null && (liveWalk ?: nav.walk).playing) {
                 val pausedWalk = (liveWalk ?: nav.walk).copy(playing = false)
                 liveWalk = pausedWalk
                 _state.update { s ->
-                    val cur = s.phase as? Phase.Navigating ?: return@update s.copy(liveSensorsEnabled = true)
-                    s.copy(liveSensorsEnabled = true, phase = cur.copy(walk = pausedWalk))
+                    val cur = s.phase as? Phase.Navigating ?: return@update s
+                    s.copy(phase = cur.copy(walk = pausedWalk))
                 }
-            } else {
-                _state.update { it.copy(liveSensorsEnabled = true) }
             }
         } else {
             _state.update { it.copy(liveSensorsEnabled = false) }
         }
         syncSensorsForNavigation()
+    }
+
+    /**
+     * Live mode took over a trip the demo was walking: the trip's progress and confidence came from
+     * made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
+     */
+    private fun restartTripWithoutDemoPosition(nav: Phase.Navigating) {
+        resetGuidance()
+        val walk = (liveWalk ?: nav.walk).copy(progressM = 0.0, playing = false)
+        liveWalk = walk
+        liveProgress = null
+        hudPublishAccumS = 0.0
+        navTickAccumS = 0.0
+        val s = state.value
+        val started = navCall("nav.start", buildJsonObject {
+            put("mode", "live")
+            put("locale", s.lang.code)
+            put("voice", effectiveVoiceMode())
+            put("profile", nav.profile.wire)
+            put("prefer_indoor", nav.preferIndoor)
+            put("demo_speed", s.walkSpeed.toDouble())
+            put("now_ms", timestamp())
+        })
+        liveNav = started?.nav
+        _state.update { st ->
+            val cur = st.phase as? Phase.Navigating ?: return@update st
+            st.copy(phase = cur.copy(walk = walk, progress = null, nav = liveNav))
+        }
+        dispatchCues(liveNav)
     }
 
     /** Handles runtime location/activity permission grant or denial when turning Live Sensors ON. */
@@ -2011,7 +2042,9 @@ class StationController(
         val phase = state.value.phase as? Phase.Navigating ?: return
         val curWalk = liveWalk ?: phase.walk
         val replay = playing && (phase.arrived || curWalk.arrived)
-        val walk = if (replay) curWalk.copy(progressM = 0.0, playing = true) else curWalk.copy(playing = playing)
+        // The demo walk moves a made-up traveller: live mode never plays it.
+        val walkPlays = playing && state.value.isDemo
+        val walk = if (replay) curWalk.copy(progressM = 0.0, playing = walkPlays) else curWalk.copy(playing = walkPlays)
         liveWalk = walk
         hudPublishAccumS = 0.0
         if (replay) {
@@ -2083,6 +2116,7 @@ class StationController(
 
     /** Scrubs the Demo Walk to [progressM] metres when opt-in developer demo controls are shown. */
     fun scrubDemoProgress(progressM: Double) {
+        if (!state.value.isDemo) return
         val phase = state.value.phase as? Phase.Navigating ?: return
         val curWalk = liveWalk ?: phase.walk
         val clamped = progressM.coerceIn(0.0, curWalk.totalM)
@@ -2666,9 +2700,14 @@ class StationController(
      */
     fun refreshRouteWarnings(announceAdded: Boolean = true) {
         val cur = state.value.phase as? Phase.Navigating ?: return
-        val next = runCatching {
+        val next = try {
             decode<RouteWarnings>(session.call("route.warnings", buildJsonObject { put("now_unix_ms", now()) }.toString()))
-        }.getOrNull() ?: return
+        } catch (e: KnzException) {
+            // The core has no route any more: nothing is left to warn about.
+            if (e.code == "no_active_route") RouteWarnings() else return
+        } catch (e: Exception) {
+            return
+        }
         if (next == cur.warnings) return
         _state.update { s ->
             val phase = s.phase as? Phase.Navigating ?: return@update s
@@ -2820,7 +2859,8 @@ class StationController(
         hudPublishAccumS = 0.0
         navTickAccumS = 0.0
         liveWalk = restoredWalk
-        liveHere = snap.here ?: s.here
+        // Live mode routes from where the traveller is now; the ended trip's fix may be older, or the demo's.
+        liveHere = if (s.liveSensorsEnabled) s.here else snap.here ?: s.here
         liveProgress = restoredProgress
 
         val started = navCall("nav.start", buildJsonObject {
@@ -2954,7 +2994,9 @@ class StationController(
         mapCall("map.frame_station", buildJsonObject { })
     }
 
+    /** Moves the demo traveller along the route: a made-up fix, so never in live mode. */
     private fun scrub(progressM: Double, forcePublish: Boolean) {
+        if (!state.value.isDemo) return
         val result = runCatching {
             decode<PositionResult>(mirrored("position.scrub", buildJsonObject {
                 put("progress_m", progressM)
@@ -3212,6 +3254,7 @@ class StationController(
 
     /** Puts the demo traveller at [poiId]: a made-up fix, never one live mode keeps. */
     private fun seedDemoPosition(poiId: String): Boolean {
+        if (!state.value.isDemo) return false
         if (!pinAt(buildJsonObject { put("poi_id", poiId) })) return false
         hereIsSynthetic = true
         return true

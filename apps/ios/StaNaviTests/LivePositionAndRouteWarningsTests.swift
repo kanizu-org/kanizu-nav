@@ -140,6 +140,123 @@ final class LivePositionAndRouteWarningsTests: XCTestCase {
         XCTAssertNil(controller.state.phase.navigation)
     }
 
+    // MARK: Demo to live during a trip
+
+    /// A demo trip walked to 50 m: the demo traveller is at (20, 30), a made-up high-confidence fix.
+    private func demoTripWalkedHalfway() throws -> StationController {
+        let controller = try makeController(live: false)
+        controller.directions(to: cafe(controller))
+        controller.startNav()
+        controller.scrubDemoProgress(50)
+        XCTAssertEqual(controller.state.here?.xyz, [20, 30, 0])
+        return controller
+    }
+
+    func testGoingLiveMidTripDropsTheDemoPositionAndRestartsTheTrip() throws {
+        let controller = try demoTripWalkedHalfway()
+        let starts = session.count("nav.start")
+        controller.setLiveSensorsEnabled(true)
+        XCTAssertNil(controller.state.here, "the demo's fix is not where the traveller is")
+        XCTAssertEqual(session.count("position.reset"), 1)
+        XCTAssertEqual(session.count("nav.start"), starts + 1, "the trip starts again without the demo's progress")
+        let navigation = try XCTUnwrap(controller.state.phase.navigation)
+        XCTAssertNil(navigation.progress)
+        XCTAssertEqual(navigation.walk.progressM, 0, accuracy: 1e-9)
+        XCTAssertFalse(navigation.walk.playing)
+
+        controller.endNav()
+        XCTAssertNil(controller.state.here, "ending the trip does not bring the demo's fix back")
+        controller.directions(to: cafe(controller))
+        XCTAssertEqual(controller.state.phase.preview?.needsOrigin, true)
+        let fromDemo = session.calls.filter { $0.method == "route.plan" && $0.payload?.object("from")?.double("x") == 20 }
+        XCTAssertTrue(fromDemo.isEmpty, "no route is planned from the demo's position")
+    }
+
+    func testALiveFixAfterGoingLiveOutlastsTheTrip() throws {
+        session.sensorFix = (5, 6)
+        let controller = try demoTripWalkedHalfway()
+        controller.setLiveSensorsEnabled(true)
+        controller.onLiveSensorBatch(["timestamp_ms": 2_000])
+        XCTAssertEqual(controller.state.here?.xyz, [5, 6, 0])
+
+        controller.endNav()
+        XCTAssertEqual(controller.state.here?.xyz, [5, 6, 0])
+        controller.directions(to: cafe(controller))
+        controller.startNav()
+        XCTAssertEqual(try XCTUnwrap(session.last("route.plan")?.object("from")?.double("x")), 5, accuracy: 1e-9)
+        XCTAssertEqual(controller.state.here?.xyz, [5, 6, 0])
+    }
+
+    func testAPinAfterGoingLiveOutlastsArrival() throws {
+        let controller = try demoTripWalkedHalfway()
+        controller.setLiveSensorsEnabled(true)
+        pinByHand(controller)
+        let pinned = try XCTUnwrap(controller.state.here)
+        XCTAssertEqual(pinned.xyz, [12, 30, 0])
+        let scrubs = session.count("position.scrub")
+
+        controller.confirmArrival()
+        controller.endNav()
+        XCTAssertEqual(controller.state.here, pinned)
+        XCTAssertEqual(session.count("position.scrub"), scrubs)
+    }
+
+    func testLiveModeIgnoresTheDemoScrubberAndPlay() throws {
+        let controller = try makeController(live: true)
+        pinByHand(controller)
+        let fix = try XCTUnwrap(controller.state.here)
+        controller.directions(to: cafe(controller))
+        controller.startNav()
+
+        controller.scrubDemoProgress(50)
+        controller.setPlaying(true)
+        controller.tick(5)
+        XCTAssertEqual(session.count("position.scrub"), 0)
+        XCTAssertEqual(controller.state.here, fix)
+        XCTAssertEqual(controller.state.phase.navigation?.walk.playing, false)
+        XCTAssertEqual(try XCTUnwrap(controller.state.phase.navigation?.walk.progressM), 0, accuracy: 1e-9)
+    }
+
+    func testALiveReplayRestartsGuidanceWithoutWalkingTheDemo() throws {
+        let controller = try makeController(live: true)
+        pinByHand(controller)
+        controller.directions(to: cafe(controller))
+        controller.startNav()
+        controller.confirmArrival()
+        XCTAssertEqual(controller.state.phase.navigation?.arrived, true)
+
+        controller.setPlaying(true)
+        XCTAssertEqual(session.count("nav.start"), 2)
+        controller.tick(5)
+        XCTAssertEqual(session.count("position.scrub"), 0)
+        XCTAssertEqual(controller.state.phase.navigation?.walk.playing, false)
+    }
+
+    func testUndoInLiveModeRoutesFromTheCurrentFixNotTheDemoOne() throws {
+        let controller = try demoTripWalkedHalfway()
+        controller.endNav()
+        controller.setLiveSensorsEnabled(true)
+        XCTAssertNil(controller.state.here)
+        pinByHand(controller)
+        let pinned = try XCTUnwrap(controller.state.here)
+        let scrubs = session.count("position.scrub")
+
+        controller.undoEndNav()
+        let navigation = try XCTUnwrap(controller.state.phase.navigation)
+        XCTAssertEqual(controller.state.here, pinned)
+        guard case .picked(let origin) = navigation.resolvedOrigin else { return XCTFail("the trip starts from the pinned fix") }
+        XCTAssertEqual(origin.x, pinned.xyz[0], accuracy: 1e-9)
+        XCTAssertEqual(origin.y, pinned.xyz[1], accuracy: 1e-9)
+        XCTAssertEqual(session.count("position.scrub"), scrubs, "undo does not walk the demo traveller back")
+    }
+
+    func testResetStartPointIsADemoControl() throws {
+        let controller = try makeController(live: true)
+        controller.resetHome()
+        XCTAssertEqual(session.count("position.pin"), 0)
+        XCTAssertNil(controller.state.here)
+    }
+
     // MARK: Route warnings
 
     func testRouteWarningsDecodeAndDefaultToNone() throws {
@@ -190,5 +307,20 @@ final class LivePositionAndRouteWarningsTests: XCTestCase {
         controller.refreshRouteWarnings()
         XCTAssertEqual(controller.state.phase.navigation?.warnings, RouteWarnings(widthUnverified: true))
         XCTAssertEqual(announced.count, 2)
+    }
+
+    func testWarningsClearWhenTheCoreNoLongerHasTheRoute() throws {
+        screenReader = true
+        session.staleOverlay = true
+        session.widthUnverified = true
+        let controller = try makeController(live: false)
+        controller.directions(to: cafe(controller))
+        controller.startNav()
+        XCTAssertEqual(controller.state.phase.navigation?.warnings.isEmpty, false)
+
+        session.noActiveRoute = true
+        controller.refreshRouteWarnings()
+        XCTAssertEqual(controller.state.phase.navigation?.warnings, RouteWarnings())
+        XCTAssertTrue(announced.isEmpty, "clearing warnings announces nothing")
     }
 }

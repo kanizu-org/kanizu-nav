@@ -716,10 +716,10 @@ final class StationController: SensorCollectorDelegate {
 
         state.liveSensorsEnabled = true
         defaults.set(true, forKey: Self.keyLiveSensorsEnabled)
-        if hereIsSynthetic && state.phase.navigation == nil {
+        if hereIsSynthetic {
             forgetPosition()
-        }
-        if var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
+            if let nav = state.phase.navigation { restartTripWithoutDemoPosition(nav) }
+        } else if var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
             var pausedWalk = liveWalk ?? nav.walk
             pausedWalk.playing = false
             liveWalk = pausedWalk
@@ -2027,6 +2027,35 @@ final class StationController: SensorCollectorDelegate {
 
     // MARK: Navigation
 
+    /// Live mode took over a trip the demo was walking: the trip's progress and confidence came from
+    /// made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
+    private func restartTripWithoutDemoPosition(_ navigation: Navigation) {
+        resetGuidance()
+        var walk = liveWalk ?? navigation.walk
+        walk.progressM = 0
+        walk.playing = false
+        liveWalk = walk
+        liveProgress = nil
+        hudPublishAccumS = 0
+        navTickAccumS = 0
+        let started = navCall("nav.start", [
+            "mode": "live",
+            "locale": state.lang.code,
+            "voice": effectiveVoiceMode(),
+            "profile": navigation.profile.rawValue,
+            "prefer_indoor": navigation.preferIndoor,
+            "demo_speed": state.walkSpeed,
+            "now_ms": timestamp(),
+        ])
+        liveNav = started?.nav
+        guard var nav = state.phase.navigation else { return }
+        nav.walk = walk
+        nav.progress = nil
+        nav.nav = liveNav
+        state.phase = .navigating(nav)
+        dispatchCues(from: liveNav)
+    }
+
     func startNav() {
         let s = state
         guard let preview = s.phase.preview,
@@ -2131,13 +2160,13 @@ final class StationController: SensorCollectorDelegate {
         guard var navigation = state.phase.navigation else { return }
         let curWalk = liveWalk ?? navigation.walk
         let replay = playing && (navigation.arrived || curWalk.arrived)
+        // The demo walk moves a made-up traveller: live mode never plays it.
+        let walkPlays = playing && state.isDemo
         var nextWalk = curWalk
         if replay {
             nextWalk.progressM = 0
-            nextWalk.playing = true
-        } else {
-            nextWalk.playing = playing
         }
+        nextWalk.playing = walkPlays
         liveWalk = nextWalk
         hudPublishAccumS = 0
         if replay {
@@ -2216,7 +2245,7 @@ final class StationController: SensorCollectorDelegate {
 
     /// Scrubs the Demo Walk to `progressM` metres when opt-in developer demo controls are shown.
     func scrubDemoProgress(_ progressM: Double) {
-        guard let navigation = state.phase.navigation else { return }
+        guard state.isDemo, let navigation = state.phase.navigation else { return }
         let curWalk = liveWalk ?? navigation.walk
         let clamped = min(max(progressM, 0), curWalk.totalM)
         var nextWalk = curWalk
@@ -2756,10 +2785,17 @@ final class StationController: SensorCollectorDelegate {
     /// The screen calls it every `warningsRefreshIntervalS` while a trip is open, so outage
     /// data going stale shows up whether or not anything else changes.
     func refreshRouteWarnings(announceAdded: Bool = true) {
-        guard var navigation = state.phase.navigation,
-              let raw = try? session.call("route.warnings", KnzJSON.encode(["now_unix_ms": now()])),
-              let next = try? KnzJSON.decode(RouteWarnings.self, raw),
-              next != navigation.warnings else { return }
+        guard var navigation = state.phase.navigation else { return }
+        let next: RouteWarnings
+        do {
+            next = try KnzJSON.decode(RouteWarnings.self, session.call("route.warnings", KnzJSON.encode(["now_unix_ms": now()])))
+        } catch let error as KnzError where error.code == "no_active_route" {
+            // The core has no route any more: nothing is left to warn about.
+            next = RouteWarnings()
+        } catch {
+            return
+        }
+        guard next != navigation.warnings else { return }
         let added = next.added(since: navigation.warnings)
         navigation.warnings = next
         state.phase = .navigating(navigation)
@@ -2899,7 +2935,8 @@ final class StationController: SensorCollectorDelegate {
         hudPublishAccumS = 0
         navTickAccumS = 0
         liveWalk = restoredWalk
-        liveHere = snap.here ?? s.here
+        // Live mode routes from where the traveller is now; the ended trip's fix may be older, or the demo's.
+        liveHere = s.liveSensorsEnabled ? s.here : snap.here ?? s.here
         liveProgress = restoredProgress
 
         let started = navCall("nav.start", [
@@ -3046,8 +3083,10 @@ final class StationController: SensorCollectorDelegate {
         mapCall("map.frame_station", [:])
     }
 
-    /// Moves the traveller along the route: the demo walk, or the demo controls. The fix it makes is synthetic.
+    /// Moves the traveller along the route: the demo walk, or the demo controls. The fix it makes is
+    /// synthetic, so never in live mode.
     private func scrub(to progressM: Double, forcePublish: Bool) {
+        guard state.isDemo else { return }
         let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
         guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
         applyPositionResult(result, forcePublish: forcePublish, synthetic: true)
@@ -3295,7 +3334,7 @@ final class StationController: SensorCollectorDelegate {
     /// Puts the demo traveller at `poiId`: a made-up fix, never one live mode keeps.
     @discardableResult
     private func seedDemoPosition(at poiId: String) -> Bool {
-        guard pin(at: ["poi_id": poiId]) else { return false }
+        guard state.isDemo, pin(at: ["poi_id": poiId]) else { return false }
         hereIsSynthetic = true
         return true
     }

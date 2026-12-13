@@ -10,6 +10,7 @@ import dev.kanizu.nav.state.GuidancePrefsStore
 import dev.kanizu.nav.state.PACKAGE_INFO_JSON
 import dev.kanizu.nav.state.POIS_JSON
 import dev.kanizu.nav.state.StationController
+import dev.kanizu.nav.state.pinByHand
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.boolean
@@ -538,12 +539,13 @@ class FieldTraceRecorderTest {
         val session = FakeSession()
         val info = KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON)
         val pois = KnzJson.decodeFromString<List<Poi>>(POIS_JSON)
+        val map = FakeMap()
         val controller = StationController(
             session = session,
             sensorCollector = sensors,
             fieldTraceRecorder = recorder,
         ).also {
-            it.map = FakeMap()
+            it.map = map
             it.load(info, pois, Lang.En)
         }
 
@@ -575,7 +577,7 @@ class FieldTraceRecorderTest {
 
         // Tier-0 user fixes in Explore mode must emit user_fix lines.
         monoMs += 300L
-        controller.resetHome()
+        controller.pinByHand(map)
         monoMs += 300L
         controller.confirmArrivedFloor("level-1f")
         monoMs += 300L

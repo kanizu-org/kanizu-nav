@@ -7,9 +7,11 @@ import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.RouteWarnings
 import dev.kanizu.nav.i18n.Str
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -138,6 +140,134 @@ class LivePositionAndRouteWarningsTest {
         assertNull(c.navigating)
     }
 
+    // ── Demo to live during a trip ───────────────────────────────────────
+
+    /** A demo trip walked to 50 m: the demo traveller is at (20, 30), a made-up high-confidence fix. */
+    private fun demoTripWalkedHalfway(): StationController {
+        val c = controller(live = false)
+        c.directions(c.cafe())
+        c.startNav()
+        c.scrubDemoProgress(50.0)
+        assertEquals(listOf(20.0, 30.0, 0.0), c.state.value.here?.xyz)
+        return c
+    }
+
+    private fun liveBatch() = buildJsonObject { put("timestamp_ms", 2_000L) }
+
+    @Test
+    fun going_live_mid_trip_drops_the_demo_position_and_restarts_the_trip() {
+        val c = demoTripWalkedHalfway()
+        val starts = session.count("nav.start")
+        c.setLiveSensorsEnabled(true)
+        assertNull("the demo's fix is not where the traveller is", c.state.value.here)
+        assertEquals(1, session.count("position.reset"))
+        assertEquals("the trip starts again without the demo's progress", starts + 1, session.count("nav.start"))
+        val nav = c.navigating!!
+        assertNull(nav.progress)
+        assertEquals(0.0, nav.walk.progressM, 1e-9)
+        assertFalse(nav.walk.playing)
+
+        c.endNav()
+        assertNull("ending the trip does not bring the demo's fix back", c.state.value.here)
+        c.directions(c.cafe())
+        assertEquals(true, c.preview?.needsOrigin)
+        val fromDemo = session.calls.filter { (method, body) ->
+            method == "route.plan" && body?.get("from")?.jsonObject?.get("x")?.jsonPrimitive?.double == 20.0
+        }
+        assertTrue("no route is planned from the demo's position", fromDemo.isEmpty())
+    }
+
+    @Test
+    fun a_live_fix_after_going_live_outlasts_the_trip() {
+        session.sensorFix = 5.0 to 6.0
+        val c = demoTripWalkedHalfway()
+        c.setLiveSensorsEnabled(true)
+        c.onLiveSensorBatch(liveBatch())
+        assertEquals(listOf(5.0, 6.0, 0.0), c.state.value.here?.xyz)
+
+        c.endNav()
+        assertEquals(listOf(5.0, 6.0, 0.0), c.state.value.here?.xyz)
+        c.directions(c.cafe())
+        c.startNav()
+        assertEquals(5.0, session.last("route.plan")!!["from"]!!.jsonObject["x"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(listOf(5.0, 6.0, 0.0), c.state.value.here?.xyz)
+    }
+
+    @Test
+    fun a_pin_after_going_live_outlasts_arrival() {
+        val c = demoTripWalkedHalfway()
+        c.setLiveSensorsEnabled(true)
+        c.pinByHand(map)
+        val pinned = c.state.value.here!!
+        assertEquals(listOf(12.0, 30.0, 0.0), pinned.xyz)
+        val scrubs = session.count("position.scrub")
+
+        c.confirmArrival()
+        c.endNav()
+        assertEquals(pinned, c.state.value.here)
+        assertEquals(scrubs, session.count("position.scrub"))
+    }
+
+    @Test
+    fun live_mode_ignores_the_demo_scrubber_and_play() {
+        val c = controller(live = true)
+        c.pinByHand(map)
+        val fix = c.state.value.here!!
+        c.directions(c.cafe())
+        c.startNav()
+
+        c.scrubDemoProgress(50.0)
+        c.setPlaying(true)
+        c.tick(5.0)
+        assertEquals(0, session.count("position.scrub"))
+        assertEquals(fix, c.state.value.here)
+        assertFalse(c.navigating!!.walk.playing)
+        assertEquals(0.0, c.navigating!!.walk.progressM, 1e-9)
+    }
+
+    @Test
+    fun a_live_replay_restarts_guidance_without_walking_the_demo() {
+        val c = controller(live = true)
+        c.pinByHand(map)
+        c.directions(c.cafe())
+        c.startNav()
+        c.confirmArrival()
+        assertTrue(c.navigating!!.arrived)
+
+        c.setPlaying(true)
+        assertEquals(2, session.count("nav.start"))
+        c.tick(5.0)
+        assertEquals(0, session.count("position.scrub"))
+        assertFalse(c.navigating!!.walk.playing)
+    }
+
+    @Test
+    fun undo_in_live_mode_routes_from_the_current_fix_not_the_demo_one() {
+        val c = demoTripWalkedHalfway()
+        c.endNav()
+        c.setLiveSensorsEnabled(true)
+        assertNull(c.state.value.here)
+        c.pinByHand(map)
+        val pinned = c.state.value.here!!
+        val scrubs = session.count("position.scrub")
+
+        c.undoEndNav()
+        val nav = c.navigating!!
+        assertEquals(pinned, c.state.value.here)
+        val origin = nav.resolvedOrigin as RouteEndpoint.Picked
+        assertEquals(pinned.xyz[0], origin.point.x, 1e-9)
+        assertEquals(pinned.xyz[1], origin.point.y, 1e-9)
+        assertEquals("undo does not walk the demo traveller back", scrubs, session.count("position.scrub"))
+    }
+
+    @Test
+    fun reset_start_point_is_a_demo_control() {
+        val c = controller(live = true)
+        c.resetHome()
+        assertEquals(0, session.count("position.pin"))
+        assertNull(c.state.value.here)
+    }
+
     // ── Route warnings ───────────────────────────────────────────────────
 
     @Test
@@ -192,5 +322,21 @@ class LivePositionAndRouteWarningsTest {
         c.refreshRouteWarnings()
         assertEquals(RouteWarnings(widthUnverified = true), c.navigating?.warnings)
         assertEquals(2, announced.size)
+    }
+
+    @Test
+    fun warnings_clear_when_the_core_no_longer_has_the_route() {
+        screenReader = true
+        session.staleOverlay = true
+        session.widthUnverified = true
+        val c = controller(live = false)
+        c.directions(c.cafe())
+        c.startNav()
+        assertFalse(c.navigating!!.warnings.isEmpty)
+
+        session.noActiveRoute = true
+        c.refreshRouteWarnings()
+        assertEquals(RouteWarnings(), c.navigating?.warnings)
+        assertTrue("clearing warnings announces nothing", announced.isEmpty())
     }
 }
