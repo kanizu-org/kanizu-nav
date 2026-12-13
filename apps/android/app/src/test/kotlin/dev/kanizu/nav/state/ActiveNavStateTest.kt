@@ -7,6 +7,7 @@ import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.QuickPick
+import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.ui.SnSheet
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.addJsonObject
@@ -536,5 +537,90 @@ class ActiveNavStateTest {
         val azimuthRad = flyTo!!["azimuth_rad"]!!.jsonPrimitive.double
         val resolvedHeadingDeg = -Math.toDegrees(azimuthRad)
         assertEquals(liveHeading, resolvedHeadingDeg, 0.5)
+    }
+
+    // ── Route freshness and replacement (audit findings 1, 2, 4) ──────────────
+
+    private val elevatorBGuidance = GUIDANCE_JSON.replace("Turn right, walk 40 m", "Take elevator B")
+
+    private fun navigating(controller: StationController) = controller.state.value.phase as Phase.Navigating
+
+    @Test
+    fun a_floor_the_core_cannot_place_the_traveller_on_leaves_the_map_and_opens_the_fix_sheet() {
+        val (controller, session, map) = newController()
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" })
+        controller.startNav()
+        val before = navigating(controller)
+        session.confirmFloorErrorCode = "no_node_nearby"
+
+        controller.confirmFloor("level-b1f")
+
+        assertEquals(1, session.count("nav.confirm_floor"))
+        assertTrue(map.calls.none { (method, body) -> method == "map.set_floor" && body?.get("level_id")?.jsonPrimitive?.content == "level-b1f" })
+        assertTrue(controller.state.value.fixSheetOpen)
+        assertEquals(before.plan, navigating(controller).plan)
+    }
+
+    @Test
+    fun a_stale_preview_the_core_refuses_does_not_start_navigation() {
+        val (controller, session, _) = newController(FakeSession(navStartJson = """{"nav":null,"outcome":"step_free_blocked_by_outage","refusal":{},"route_revision":2}"""))
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" }, RouteProfile.StepFree)
+        controller.startNav()
+
+        assertEquals(1, session.count("nav.start"))
+        assertTrue(controller.state.value.phase is Phase.Preview)
+        assertEquals(Str.stepFreeBlockedNav, controller.state.value.toast?.text)
+    }
+
+    @Test
+    fun a_stale_preview_the_core_replans_starts_on_the_new_guidance() {
+        val session = FakeSession()
+        val (controller, _, _) = newController(session)
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" }, RouteProfile.StepFree)
+        session.navStartJson = """{"nav":null,"outcome":"route","guidance":$elevatorBGuidance,"route_revision":3}"""
+        controller.startNav()
+
+        val started = navigating(controller)
+        assertEquals("Take elevator B", started.plan.guidance!!.steps[2].instruction.en)
+        assertEquals(3L, started.routeRevision)
+    }
+
+    @Test
+    fun a_silent_reroute_on_a_fix_replaces_the_guidance_every_view_reads() {
+        val session = FakeSession()
+        val (controller, _, _) = newController(session)
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" })
+        session.navStartJson = """{"nav":null,"route_revision":1}"""
+        controller.startNav()
+        session.navStartJson = null
+        assertEquals(1L, navigating(controller).routeRevision)
+
+        session.scrubExtraJson = ""","route_revision":2,"guidance":$elevatorBGuidance"""
+        controller.navStepNext()
+
+        val after = navigating(controller)
+        assertEquals(2L, after.routeRevision)
+        assertEquals("Take elevator B", after.plan.guidance!!.steps[2].instruction.en)
+        assertEquals(0, session.count("nav.guidance"))
+    }
+
+    @Test
+    fun a_revision_that_moved_elsewhere_is_caught_up_through_nav_guidance() {
+        val session = FakeSession()
+        val (controller, _, _) = newController(session)
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" })
+        session.navStartJson = """{"nav":null,"route_revision":1}"""
+        controller.startNav()
+        session.navStartJson = null
+
+        // An overlay refresh replaced the route; this fix only reports the new revision.
+        session.navGuidanceJson = """{"guidance":$elevatorBGuidance,"route_revision":4}"""
+        session.scrubExtraJson = ""","route_revision":4"""
+        controller.navStepNext()
+
+        assertEquals(1, session.count("nav.guidance"))
+        val after = navigating(controller)
+        assertEquals(4L, after.routeRevision)
+        assertEquals("Take elevator B", after.plan.guidance!!.steps[2].instruction.en)
     }
 }

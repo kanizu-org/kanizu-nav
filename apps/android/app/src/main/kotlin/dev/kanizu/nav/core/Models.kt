@@ -344,6 +344,9 @@ data class PositionResult(
     val nav: NavState? = null,
     val anchor: AnchorResult? = null,
     val to: String? = null,
+    /** The active route's revision while guidance is active; [guidance] comes with it when this fix replaced the route. */
+    @SerialName("route_revision") val routeRevision: Long? = null,
+    val guidance: Guidance? = null,
 )
 
 // ── Active Navigation (`nav.*`) ────────────────────────────────────────────
@@ -518,7 +521,12 @@ data class NavResponse(
     val nav: NavState? = null,
     val outcome: String? = null,
     val guidance: Guidance? = null,
-)
+    /** Bumped by the core on every route replacement; the reply that made one carries [guidance]. */
+    @SerialName("route_revision") val routeRevision: Long? = null,
+) {
+    /** `nav.start` found the preview stale and no route is left under the trip's constraints. */
+    val refused: Boolean get() = outcome != null && outcome != "route"
+}
 
 // ── Map ────────────────────────────────────────────────────────────────────
 

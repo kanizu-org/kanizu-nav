@@ -251,6 +251,8 @@ sealed interface Phase {
         val origin: RouteEndpoint = RouteEndpoint.CurrentLocation,
         /** Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`. */
         val resolvedOrigin: RouteEndpoint = origin,
+        /** The core's `route_revision` that [plan]'s guidance belongs to. */
+        val routeRevision: Long? = null,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -1908,6 +1910,10 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
+        if (started?.refused == true) {
+            refuseStaleStart(started, phase)
+            return
+        }
         liveNav = started?.nav
 
         val resolvedOrigin = resolveNavOrigin(phase.origin, s.here)
@@ -1916,15 +1922,17 @@ class StationController(
                 phase = Phase.Navigating(
                     destination = phase.destination,
                     profile = phase.profile,
-                    plan = plan,
+                    plan = started?.guidance?.let { replanned -> plan.copy(guidance = replanned) } ?: plan,
                     walk = walk,
                     nav = liveNav,
                     preferIndoor = phase.preferIndoor,
                     origin = phase.origin,
                     resolvedOrigin = resolvedOrigin,
+                    routeRevision = started?.routeRevision,
                 ),
             )
         }
+        started?.guidance?.let { adoptGuidance(it, started?.routeRevision, progressM = 0.0) }
         dispatchCues(liveNav)
         setMode(threeD = true)
         syncMarkers()
@@ -2008,6 +2016,13 @@ class StationController(
                 val cur = st.phase as? Phase.Navigating ?: return@update st
                 st.copy(phase = cur.copy(walk = walk, nav = liveNav, following = cur.following || replay))
             }
+            if (started?.refused == true) {
+                pulseStepFreeBlocked()
+                toast(Str.stepFreeBlockedNav)
+                endNav()
+                return
+            }
+            syncRouteRevision(started?.routeRevision, started?.guidance, progressM = 0.0)
             dispatchCues(started?.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = null
@@ -2104,14 +2119,24 @@ class StationController(
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordConfirmFloor(levelId, ts)
         }
-        val res = navCall("nav.confirm_floor", buildJsonObject {
-            put("level_id", levelId)
-            put("now_ms", ts)
-        }) ?: return
+        val res = confirmNavFloor(levelId, ts) ?: return
         applyNavReplanResponse(res)
         mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
         followedLevel = levelId
     }
+
+    /**
+     * `nav.confirm_floor`, or null when the core could not place the traveller on that floor
+     * (no walkable node near them there, or no position at all). Position, trip and route are
+     * then unchanged, so neither is the map: the Fix sheet asks for a landmark or a new pin.
+     */
+    private fun confirmNavFloor(levelId: String, nowMs: Long): NavResponse? =
+        runCatching {
+            decode<NavResponse>(mirrored("nav.confirm_floor", buildJsonObject {
+                put("level_id", levelId)
+                put("now_ms", nowMs)
+            }))
+        }.onFailure { openFixSheet() }.getOrNull()
 
     /**
      * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or browse-mode `suggested_level_id`:
@@ -2134,12 +2159,8 @@ class StationController(
             maybeRecordEngineSnapshot(force = true)
         }
         if (state.value.phase is Phase.Navigating) {
-            navCall("nav.confirm_floor", buildJsonObject {
-                put("level_id", levelId)
-                put("now_ms", timestamp())
-            })?.let { res ->
-                applyNavReplanResponse(res)
-            }
+            val res = confirmNavFloor(levelId, timestamp()) ?: return
+            applyNavReplanResponse(res)
             mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
             followedLevel = levelId
             follow()
@@ -2631,10 +2652,65 @@ class StationController(
                     walk = updatedWalk,
                     nav = nextNav ?: cur.nav,
                     resolvedOrigin = replanOrigin ?: cur.resolvedOrigin,
+                    routeRevision = res.routeRevision?.takeIf { newGuidance != null } ?: cur.routeRevision,
                 ),
             )
         }
+        syncRouteRevision(res.routeRevision, guidance = null, progressM = nextNav?.progressM)
         dispatchCues(nextNav)
+    }
+
+    /**
+     * Keeps the plan's guidance on the route the core follows. Every reply that replaced the
+     * route carries its `guidance`; one whose revision moved without it (an overlay refresh
+     * read elsewhere) is caught up through `nav.guidance`.
+     */
+    private fun syncRouteRevision(revision: Long?, guidance: Guidance?, progressM: Double?) {
+        val current = state.value.phase as? Phase.Navigating ?: return
+        if (revision == null || current.routeRevision == revision) return
+        val replacement = guidance ?: runCatching { decode<NavResponse>(mirrored("nav.guidance", null)).guidance }.getOrNull()
+        if (replacement == null) {
+            _state.update { s ->
+                val cur = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = cur.copy(routeRevision = revision))
+            }
+            return
+        }
+        adoptGuidance(replacement, revision, progressM)
+    }
+
+    /**
+     * Swaps the trip's guidance for [guidance]: map ribbon, banner steps, follow heading and the
+     * "block this elevator" step all read the plan's guidance.
+     */
+    private fun adoptGuidance(guidance: Guidance, revision: Long?, progressM: Double?) {
+        val current = state.value.phase as? Phase.Navigating ?: return
+        val priorWalk = liveWalk ?: current.walk
+        val walk = DemoWalk(
+            progressM = (progressM ?: 0.0).coerceIn(0.0, guidance.totalM),
+            totalM = guidance.totalM,
+            playing = priorWalk.playing,
+            speed = priorWalk.speed,
+        )
+        liveWalk = walk
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(plan = cur.plan.copy(guidance = guidance), walk = walk, routeRevision = revision ?: cur.routeRevision))
+        }
+    }
+
+    /**
+     * `nav.start` replanned a preview that had gone stale (an outage, or other constraints) and
+     * found no route: stay in the preview, say why, and show the refusal the planner gives now.
+     */
+    private fun refuseStaleStart(started: NavResponse, preview: Phase.Preview) {
+        liveWalk = null
+        liveNav = null
+        if (started.outcome == "step_free_blocked_by_outage") {
+            pulseStepFreeBlocked()
+            toast(Str.stepFreeBlockedNav)
+        }
+        replanPreview(preview)
     }
 
     /** 全体 / 進行方向: the whole route, or back to following the traveller heading-up. */
@@ -2796,6 +2872,7 @@ class StationController(
             resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
         )
         _state.update { it.copy(phase = restoredPhase, toast = null) }
+        syncRouteRevision(started?.routeRevision, started?.guidance, progressM = started?.nav?.progressM)
         setMode(threeD = true)
         syncMarkers()
         syncResultSet()
@@ -2922,6 +2999,7 @@ class StationController(
         if (incoming != null && prevHere != null && incoming.seq < prevHere.seq) {
             return
         }
+        syncRouteRevision(result.routeRevision, result.guidance, progressM = result.nav?.progressM ?: result.routeProgress?.progressM)
         val prevProgress = liveProgress
         val prevNav = liveNav
 

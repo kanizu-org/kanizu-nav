@@ -71,7 +71,8 @@ fn make_fix(seq: u64, timestamp_ms: i64, xyz: [f32; 3], level: LevelIdx, accurac
         heading_confidence: 0.0,
         speed_mps: Some(1.25),
         motion: MotionState::Walking,
-        node_id,
+        // The demo station has no node 0: these tests pass 0 for "no node".
+        node_id: (node_id != 0).then_some(node_id),
         edge_id,
         baro_altitude_m: Some(xyz[2]),
         baro_quarantined: false,
