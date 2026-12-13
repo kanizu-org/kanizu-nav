@@ -79,6 +79,10 @@ final class FakeSession: JSONCaller {
     var navStartErrorCode: String? = nil
     /// Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`.
     var scrubExtraJSON = ""
+    /// Replaces the `nav.reroute.accept` reply ("Try again" on a blocked trip).
+    var navRerouteAcceptJSON: String? = nil
+    /// Extra members for `nav.tick` replies, such as a `route_revision` moved elsewhere.
+    var navTickExtraJSON = ""
     /// The `nav.guidance` reply.
     var navGuidanceJSON = #"{"guidance":\#(guidanceJSON),"route_revision":1}"#
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
@@ -190,8 +194,10 @@ final class FakeSession: JSONCaller {
             if let locale = body?.string("locale") { navLocale = locale }
             if let navStartJSON { return navStartJSON }
             return #"{"nav":\#(navStateJSON(phaseKind: "guiding", progressM: 0, stepIndex: 1))}"#
-        case "nav.state", "nav.tick":
+        case "nav.state":
             return #"{"nav":\#(navStateJSON())}"#
+        case "nav.tick":
+            return #"{"nav":\#(navStateJSON())\#(navTickExtraJSON)}"#
         case "nav.pause":
             navPaused = true
             return #"{"nav":\#(navStateJSON(phaseKind: "paused"))}"#
@@ -216,6 +222,7 @@ final class FakeSession: JSONCaller {
         case "nav.guidance":
             return navGuidanceJSON
         case "nav.confirm_floor", "nav.reroute.accept":
+            if method == "nav.reroute.accept", let navRerouteAcceptJSON { return navRerouteAcceptJSON }
             if method == "nav.confirm_floor", let code = confirmFloorErrorCode {
                 throw KnzError(code: code, message: "simulated \(code)")
             }

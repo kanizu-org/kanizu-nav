@@ -2529,6 +2529,26 @@
       "ko": "엘리베이터 운행 중단으로 계단 없는 경로로 변경할 수 없습니다",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "navNoRouteTripTitle": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "noRouteTripTitle", "ios": "noRouteTripTitle" },
+      "ja": "この経路は通行できません",
+      "en": "This route is closed",
+      "zh-Hant": "此路線無法通行",
+      "zh-Hans": "此路线无法通行",
+      "ko": "이 경로는 통행할 수 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navTryRouteAgain": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "tryRouteAgain", "ios": "tryRouteAgain" },
+      "ja": "もう一度探す",
+      "en": "Try again",
+      "zh-Hant": "重新搜尋",
+      "zh-Hans": "重新搜索",
+      "ko": "다시 찾기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "navDoorFront": {
       "targets": ["web", "android", "ios"],
       "symbols": { "android": "doorFront", "ios": "doorFront" },

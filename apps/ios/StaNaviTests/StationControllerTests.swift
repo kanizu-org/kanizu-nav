@@ -1795,4 +1795,85 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(after.routeRevision, 4)
         XCTAssertEqual(after.plan.guidance?.steps[2].instruction.en, "Take elevator B")
     }
+
+    // MARK: Withdrawn guidance (ADR-05: no step-free detour left)
+
+    private let blockedNavJSON = #"{"seq":90,"fence":{"package_generation":1,"overlay_revision":2},"mode":"live","phase":{"kind":"blocked","step_free":true},"confidence":"high","banner":{"glyph":"warning","approximate":false,"primary":{"text":"Step-free route is blocked. Ask station staff for assistance","lang":"en"},"tone":"attention","anchors":[null,null]},"hud":{"remaining_m":0.0,"remaining_s":0.0,"progress":0.0,"floor_changes_left":0,"strip":[],"strip_at":0.0},"prompt":{"kind":"step_free_blocked"},"cues":[],"step_index":0,"step_count":0,"progress_m":0.0,"locale":"en","voice":"mute"}"#
+
+    private func startStepFree() {
+        controller.directions(to: cafe, profile: .stepFree)
+        session.navStartJSON = #"{"nav":null,"route_revision":1}"#
+        controller.startNav()
+        session.navStartJSON = nil
+        XCTAssertEqual(navigation?.routeRevision, 1)
+    }
+
+    func testAFixAfterAMissedBlockingReplyWithdrawsTheRouteAndKeepsTheTrip() throws {
+        startStepFree()
+        let destination = try XCTUnwrap(navigation).destination
+        controller.setPlaying(true)
+
+        // Both lifts closed through an overlay refresh this controller never read.
+        session.navStateOverrideJSON = blockedNavJSON
+        session.navGuidanceJSON = #"{"guidance":null,"route_revision":5}"#
+        session.scrubExtraJSON = #","route_revision":5"#
+        controller.navStepNext()
+
+        let blocked = try XCTUnwrap(navigation)
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        XCTAssertNil(blocked.plan.guidance, "no stale steps or directions")
+        XCTAssertNil(blocked.progress)
+        XCTAssertEqual(blocked.routeRevision, 5)
+        XCTAssertFalse(blocked.walk.playing, "the walk stops on the withdrawn route")
+        XCTAssertFalse(blocked.arrived, "never shown as arrived")
+        XCTAssertEqual(blocked.nav?.phase.isBlocked, true)
+        XCTAssertEqual(blocked.nav?.prompt?.kind, "step_free_blocked")
+        XCTAssertEqual(blocked.destination, destination)
+
+        // Later fixes at the same revision neither catch up again nor revive the route.
+        controller.navStepNext()
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        XCTAssertNil(navigation?.plan.guidance)
+        controller.setPlaying(true)
+        XCTAssertEqual(navigation?.walk.playing, false)
+    }
+
+    func testAHeartbeatTickCatchesUpOnAWithdrawnRoute() {
+        startStepFree()
+        controller.setPlaying(false)
+        session.navStateOverrideJSON = blockedNavJSON
+        session.navGuidanceJSON = #"{"guidance":null,"route_revision":7}"#
+        session.navTickExtraJSON = #","route_revision":7"#
+
+        controller.tick(1.0)
+
+        XCTAssertEqual(session.count("nav.tick"), 1)
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+        XCTAssertNil(navigation?.plan.guidance)
+        XCTAssertEqual(navigation?.routeRevision, 7)
+    }
+
+    func testTryAgainOnABlockedTripReportsTheRefusalThenAdoptsTheDetour() throws {
+        startStepFree()
+        session.navStateOverrideJSON = blockedNavJSON
+        session.navGuidanceJSON = #"{"guidance":null,"route_revision":5}"#
+        session.scrubExtraJSON = #","route_revision":5"#
+        controller.navStepNext()
+        XCTAssertNil(navigation?.plan.guidance)
+
+        session.navRerouteAcceptJSON = #"{"nav":\#(blockedNavJSON),"outcome":"step_free_blocked_by_outage","refusal":{"blocking_asset_ids":["ev-a","ev-b"]},"route_revision":5}"#
+        controller.acceptReroute()
+        XCTAssertNil(navigation?.plan.guidance)
+        XCTAssertEqual(controller.state.toast?.text, Str.stepFreeBlockedNav)
+
+        // A lift reopened: the retry finds the detour, which replaces the block.
+        session.navStateOverrideJSON = nil
+        session.navRerouteAcceptJSON = nil
+        session.scrubExtraJSON = ""
+        controller.acceptReroute()
+        let resumed = try XCTUnwrap(navigation)
+        XCTAssertNotNil(resumed.plan.guidance)
+        XCTAssertEqual(resumed.nav?.phase.isBlocked, false)
+        XCTAssertEqual(session.count("nav.guidance"), 1)
+    }
 }

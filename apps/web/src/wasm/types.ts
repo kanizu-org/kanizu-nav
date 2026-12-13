@@ -372,7 +372,7 @@ export interface RustAnchorResult {
   to?: string | null;
 }
 
-export interface RustPositionResponse {
+export interface RustPositionResponse extends RustRouteSyncReply {
   estimate: RustPositionEstimate | null;
   route_progress?: RustRouteProgress;
   nav?: RustNavState;
@@ -450,6 +450,8 @@ export type RustTripPhase =
   | { kind: 'arriving' }
   | { kind: 'arrived' }
   | { kind: 'paused'; resume: 'manual_or_auto' | 'manual_only' }
+  /** ADR-05: no route to the destination is left; the core withdrew the guidance until one replaces it. */
+  | { kind: 'blocked'; step_free: boolean }
   | { kind: 'ended' };
 
 export interface RustBannerText {
@@ -524,7 +526,8 @@ export type RustNavPrompt =
   | { kind: 'fix_position' }
   | { kind: 'confirm_arrival' }
   | { kind: 'elevator_wait_alternative'; waited_s: number }
-  | { kind: 'step_free_blocked' };
+  | { kind: 'step_free_blocked' }
+  | { kind: 'no_route' };
 
 export interface RustNavArrival {
   arrived: boolean;
@@ -575,10 +578,28 @@ export interface RustNavState {
   voice: RustVoiceMode;
 }
 
-export interface RustNavResponse {
+/**
+ * The route-sync fields of a reply. `route_revision` counts every replacement or withdrawal of the
+ * active guidance. A reply that replaced the route carries the new `guidance`; one that withdrew it
+ * from a trip that goes on (blocked) carries `"guidance": null`.
+ */
+export interface RustRouteSyncReply {
+  nav?: RustNavState | null;
+  guidance?: RustGuidedRoute | null;
+  route_revision?: number;
+}
+
+export interface RustNavResponse extends RustRouteSyncReply {
   nav: RustNavState | null;
   outcome?: 'route' | 'step_free_blocked_by_outage' | 'no_route';
-  guidance?: RustGuidedRoute;
+  /** Why no route was found: with `outcome` other than `"route"`, or null when no origin could be placed. */
+  refusal?: Omit<RustStepFreeBlocked, 'outcome'> | Omit<RustNoRoute, 'outcome'> | null;
+}
+
+/** `nav.guidance`: the active guidance, or null when there is none (a blocked trip). */
+export interface RustNavGuidanceResponse {
+  guidance: RustGuidedRoute | null;
+  route_revision: number;
 }
 
 export interface RustLabelCatalogEntry {

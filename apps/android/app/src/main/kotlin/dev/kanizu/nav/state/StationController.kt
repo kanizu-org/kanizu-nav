@@ -2043,6 +2043,7 @@ class StationController(
                 navTickAccumS = 0.0
                 val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
                 val nextNav = ticked?.nav
+                syncRouteRevision(ticked?.routeRevision, ticked?.guidance, progressM = nextNav?.progressM)
                 if (nextNav != null) {
                     val significant = navChangedSignificantly(liveNav, nextNav)
                     liveNav = nextNav
@@ -2069,6 +2070,8 @@ class StationController(
     /** Plays or pauses the walk; playing after arrival walks the route again from the start. */
     fun setPlaying(playing: Boolean) {
         val phase = state.value.phase as? Phase.Navigating ?: return
+        // A withdrawn route has nothing to walk until another replaces it.
+        if (playing && phase.plan.guidance == null) return
         val curWalk = liveWalk ?: phase.walk
         val replay = playing && (phase.arrived || curWalk.arrived)
         // The demo walk moves a made-up traveller: live mode never plays it.
@@ -2515,10 +2518,14 @@ class StationController(
         liveWalk = curWalk.copy(progressM = nextProgressM, playing = false)
     }
 
+    /** Takes the reroute on offer; on a blocked trip, "Try again" from where the traveller is. */
     fun acceptReroute() {
         if (state.value.phase !is Phase.Navigating) return
         val res = navCall("nav.reroute.accept", buildJsonObject { put("now_ms", timestamp()) }) ?: return
         applyNavReplanResponse(res)
+        if (res.refused && res.nav?.phase?.isBlocked == true) {
+            toast(if (res.outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
+        }
     }
 
     fun dismissReroute() {
@@ -2772,15 +2779,32 @@ class StationController(
     private fun syncRouteRevision(revision: Long?, guidance: Guidance?, progressM: Double?) {
         val current = state.value.phase as? Phase.Navigating ?: return
         if (revision == null || current.routeRevision == revision) return
-        val replacement = guidance ?: runCatching { decode<NavResponse>(mirrored("nav.guidance", null)).guidance }.getOrNull()
-        if (replacement == null) {
-            _state.update { s ->
-                val cur = s.phase as? Phase.Navigating ?: return@update s
-                s.copy(phase = cur.copy(routeRevision = revision))
-            }
+        if (guidance != null) {
+            adoptGuidance(guidance, revision, progressM)
             return
         }
-        adoptGuidance(replacement, revision, progressM)
+        // A failed read leaves what is shown; a null answer means the core withdrew the route.
+        val caughtUp = runCatching { decode<NavResponse>(mirrored("nav.guidance", null)) }.getOrNull() ?: return
+        val replacement = caughtUp.guidance
+        if (replacement == null) withdrawGuidance(revision) else adoptGuidance(replacement, revision, progressM)
+    }
+
+    /**
+     * The core withdrew the route (ADR-05: the trip is `blocked`, no step-free way is left):
+     * drop its steps, directions and walk, and silence what was being said about it. The trip,
+     * its destination and the traveller's position stay for the route that replaces it.
+     */
+    private fun withdrawGuidance(revision: Long) {
+        val current = state.value.phase as? Phase.Navigating ?: return
+        // Stopped where it was, never "arrived": the walk belongs to the withdrawn route.
+        val walk = (liveWalk ?: current.walk).copy(playing = false)
+        liveWalk = walk
+        liveProgress = null
+        onCancelSpeech()
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(plan = cur.plan.copy(guidance = null), walk = walk, progress = null, routeRevision = revision, manualPeek = false))
+        }
     }
 
     /**

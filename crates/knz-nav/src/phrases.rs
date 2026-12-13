@@ -184,6 +184,7 @@ pub enum Phrase {
     Start,
     MovingWalkway,
     Ramp,
+    NoRoute,
 }
 
 const PHRASES: &[[&str; LOCALES]] = &[
@@ -329,6 +330,14 @@ const PHRASES: &[[&str; LOCALES]] = &[
     ["動く歩道に乗る", "Ride moving walkway", "搭乘電動步道", "乘坐自动步道", "무빙워크 탑승"],
     // Ramp
     ["スロープを進む", "Take the ramp", "走無障礙坡道", "走无障碍坡道", "경사로로 이동"],
+    // NoRoute
+    [
+        "このルートは通行できません。駅係員にお尋ねください",
+        "This route is closed. Ask station staff for assistance",
+        "此路線無法通行，請洽詢站務人員",
+        "此路线无法通行，请咨询站务人员",
+        "이 경로는 통행할 수 없습니다. 역무원에게 문의해 주세요",
+    ],
 ];
 
 /// The verb of a maneuver, slotted into [`Phrase::ActAt`] and friends.
@@ -533,7 +542,7 @@ mod tests {
 
     #[test]
     fn table_is_complete_and_respects_wording_rules() {
-        assert_eq!(PHRASES.len(), Phrase::Ramp as usize + 1);
+        assert_eq!(PHRASES.len(), Phrase::NoRoute as usize + 1);
         assert_eq!(ACTS.len(), Act::Straight as usize + 1);
         assert_eq!(SIDES.len(), Side::Right as usize + 1);
         for (idx, row) in PHRASES.iter().enumerate() {

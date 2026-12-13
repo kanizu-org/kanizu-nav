@@ -915,6 +915,8 @@ struct TripPhase: Decodable, Equatable {
     var isArrived: Bool { kind == "arrived" }
     var isPaused: Bool { kind == "paused" }
     var isEnded: Bool { kind == "ended" }
+    /// The core withdrew the route (ADR-05): no step to follow until a new route replaces it.
+    var isBlocked: Bool { kind == "blocked" }
 
     enum CodingKeys: String, CodingKey { case kind, maneuver, stage, transition, offer, observed, expected, resume }
 

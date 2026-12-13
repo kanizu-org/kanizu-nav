@@ -404,6 +404,8 @@ data class TripPhase(
     val isArrived: Boolean get() = kind == "arrived"
     val isPaused: Boolean get() = kind == "paused"
     val isEnded: Boolean get() = kind == "ended"
+    /** The core withdrew the route (ADR-05): no step to follow until a new route replaces it. */
+    val isBlocked: Boolean get() = kind == "blocked"
 }
 
 @Serializable

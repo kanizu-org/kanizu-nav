@@ -31,7 +31,7 @@ import {
   subscribeRustNavState,
   type DemoWalkSpeed,
 } from '../../state/nav.ts';
-import { useApp } from '../../state/store.ts';
+import { startNavTrip, useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Segmented } from '../ui/Segmented.tsx';
 import { Switch } from '../ui/Switch.tsx';
@@ -52,18 +52,22 @@ export function replayDemoWalk(route: GuidedRoute) {
   pointAt(route, 0, navState);
   navState.placed = true;
   resetCueDispatcher();
-  const started = knzRuntime.navStart({
+  const active = s.activeNavRoute;
+  const started = startNavTrip({
     mode: 'live',
     locale: s.lang,
     voice: resolveVoiceMode(s.voicePref),
-    profile: s.profile,
+    profile: active && active !== 'withdrawn' ? active.profile : s.profile,
     demoSpeed: s.demoSpeed,
     nowMs: nextNavNowMs(),
   });
+  // Refused: back in the preview, with nothing to walk.
+  if (!started) return;
+  const walked = navState.route ?? route;
   const scrubbed = knzRuntime.scrubPosition({ progress_m: 0 });
-  const latestNav = scrubbed?.nav ?? started?.nav ?? null;
+  const latestNav = scrubbed?.nav ?? started.nav;
   if (latestNav) setRustNavState(latestNav);
-  const firstLevel = route.steps[0]?.levelId ?? s.station.defaultLevelId;
+  const firstLevel = walked.steps[0]?.levelId ?? s.station.defaultLevelId;
   useApp.setState({
     stepIndex: latestNav?.step_index ?? 1,
     activeLevel: firstLevel,
