@@ -67,10 +67,28 @@ final class FakeSession: JSONCaller {
     /// What every route (`route.plan`) and the active one (`route.warnings`) cannot vouch for.
     var staleOverlay = false
     var widthUnverified = false
-    /// The core has dropped the route: `route.warnings` answers `no_active_route`.
+    /// The core has withdrawn the route under a blocked trip, as it answers then: `route.warnings`
+    /// and `position.scrub` fail with `no_active_route`, `nav.step_through.*` with `invalid_state`,
+    /// and fixes measure no `route_progress`.
     var noActiveRoute = false
     /// Where live sensors (`position.sensors`) put the traveller, instead of on the route.
     var sensorFix: (Double, Double)? = nil
+    /// `nav.confirm_floor` fails with this error code, as the core does when it cannot place the traveller.
+    var confirmFloorErrorCode: String? = nil
+    /// Replaces the `nav.start` reply (a stale preview the core replanned or refused).
+    var navStartJSON: String? = nil
+    /// `nav.start` fails with this error code, as the core does when no route is active.
+    var navStartErrorCode: String? = nil
+    /// Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`.
+    var scrubExtraJSON = ""
+    /// Extra members for `position.pin` and `position.sensors` replies, such as the trip's `route_revision`.
+    var fixExtraJSON = ""
+    /// Replaces the `nav.reroute.accept` reply ("Try again" on a blocked trip).
+    var navRerouteAcceptJSON: String? = nil
+    /// Extra members for `nav.tick` replies, such as a `route_revision` moved elsewhere.
+    var navTickExtraJSON = ""
+    /// The `nav.guidance` reply.
+    var navGuidanceJSON = #"{"guidance":\#(guidanceJSON),"route_revision":1}"#
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
     var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
@@ -111,11 +129,14 @@ final class FakeSession: JSONCaller {
         switch method {
         case "position.pin":
             seq += 1
+            if navActive && noActiveRoute {
+                return #"{"estimate":\#(estimateJSON(0, 0, seq: seq)),"nav":\#(navStateJSON(progressM: navProgressM))\#(fixExtraJSON)}"#
+            }
             if navActive {
                 let p = pinProgressM
                 navProgressM = p
                 let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
-                return #"{"estimate":\#(estimateJSON(x, y, seq: seq)),"route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":2,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]},"nav":\#(navStateJSON(progressM: p))}"#
+                return #"{"estimate":\#(estimateJSON(x, y, seq: seq)),"route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":2,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]},"nav":\#(navStateJSON(progressM: p))\#(fixExtraJSON)}"#
             }
             return #"{"estimate":\#(estimateJSON(0, 0, seq: seq))}"#
         case "position.quick_pick":
@@ -149,6 +170,7 @@ final class FakeSession: JSONCaller {
             if noActiveRoute { throw KnzError(code: "no_active_route", message: "no route is active") }
             return #"{"stale_overlay_warning":\#(staleOverlay),"width_unverified":\#(widthUnverified)}"#
         case "position.scrub":
+            if noActiveRoute { throw KnzError(code: "no_active_route", message: "there is no active guidance to scrub along") }
             let p = (body?["progress_m"] as? NSNumber)?.doubleValue ?? 0
             navProgressM = p
             let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
@@ -157,7 +179,7 @@ final class FakeSession: JSONCaller {
                 ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F", headingDeg: estimateHeadingDeg)
                 : estimateJSON(x, y, seq: seq, headingDeg: estimateHeadingDeg)
             let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
-            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
+            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)\#(scrubExtraJSON)}"#
         case "position.scan_anchor":
             if let scanAnchorJSON { return scanAnchorJSON }
             throw KnzError(code: "unknown_anchor", message: "unknown anchor")
@@ -172,14 +194,18 @@ final class FakeSession: JSONCaller {
         case "position.reset":
             return "{}"
         case "nav.start":
+            if let code = navStartErrorCode { throw KnzError(code: code, message: "simulated \(code)") }
             navActive = true
             navPaused = false
             navStepIndex = 1
             navProgressM = 0
             if let locale = body?.string("locale") { navLocale = locale }
+            if let navStartJSON { return navStartJSON }
             return #"{"nav":\#(navStateJSON(phaseKind: "guiding", progressM: 0, stepIndex: 1))}"#
-        case "nav.state", "nav.tick":
+        case "nav.state":
             return #"{"nav":\#(navStateJSON())}"#
+        case "nav.tick":
+            return #"{"nav":\#(navStateJSON())\#(navTickExtraJSON)}"#
         case "nav.pause":
             navPaused = true
             return #"{"nav":\#(navStateJSON(phaseKind: "paused"))}"#
@@ -193,6 +219,8 @@ final class FakeSession: JSONCaller {
         case "nav.undo_end":
             navActive = true
             return #"{"nav":\#(navStateJSON(phaseKind: "guiding"))}"#
+        case "nav.step_through.next" where noActiveRoute, "nav.step_through.prev" where noActiveRoute:
+            throw KnzError(code: "invalid_state", message: "a blocked trip has no step to page to")
         case "nav.step_through.next":
             navStepIndex = min(navStepIndex + 1, 3)
             navProgressM = navStepIndex >= 2 ? 30.0 : 0.0
@@ -201,7 +229,13 @@ final class FakeSession: JSONCaller {
             navStepIndex = max(navStepIndex - 1, 0)
             navProgressM = navStepIndex >= 2 ? 30.0 : 0.0
             return #"{"nav":\#(navStateJSON(progressM: navProgressM, stepIndex: navStepIndex))}"#
+        case "nav.guidance":
+            return navGuidanceJSON
         case "nav.confirm_floor", "nav.reroute.accept":
+            if method == "nav.reroute.accept", let navRerouteAcceptJSON { return navRerouteAcceptJSON }
+            if method == "nav.confirm_floor", let code = confirmFloorErrorCode {
+                throw KnzError(code: code, message: "simulated \(code)")
+            }
             return #"{"outcome":"route","nav":\#(navStateJSON(phaseKind: "guiding")),"guidance":\#(guidanceJSON)}"#
         case "nav.reroute.decline":
             return #"{"nav":\#(navStateJSON(phaseKind: "guiding"))}"#
@@ -241,7 +275,8 @@ final class FakeSession: JSONCaller {
             let (x, y) = sensorFix ?? (p <= 30 ? (0.0, p) : (p - 30, 30.0))
             let estimate = estimateJSON(x, y, seq: seq, headingDeg: estimateHeadingDeg)
             let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
-            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":\#(navStepIndex),"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
+            let progressPart = noActiveRoute ? "" : #","route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":\#(navStepIndex),"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}"#
+            return #"{"estimate":\#(estimate)\#(progressPart)\#(navPart)\#(fixExtraJSON)}"#
         case "search.categories":
             return categoriesJSON
         case "search.query":

@@ -181,6 +181,8 @@ struct Navigation: Equatable {
     var resolvedOrigin: RouteEndpoint = .currentLocation
     /// What the active route cannot vouch for, refreshed while the trip is open (`route.warnings`).
     var warnings = RouteWarnings()
+    /// The core's `route_revision` that `plan.guidance` belongs to.
+    var routeRevision: Int64?
 
     var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
@@ -2030,6 +2032,14 @@ final class StationController: SensorCollectorDelegate {
     /// Live mode took over a trip the demo was walking: the trip's progress and confidence came from
     /// made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
     private func restartTripWithoutDemoPosition(_ navigation: Navigation) {
+        if navigation.plan.guidance == nil {
+            // The core withdrew the route (blocked): there is nothing to start, and the block was
+            // measured from the demo's made-up position. The preview plans again from a live fix.
+            let stepFree = (liveNav ?? navigation.nav)?.prompt?.kind == "step_free_blocked"
+            closeTripToPreview(NavResponse(outcome: stepFree ? "step_free_blocked_by_outage" : "no_route"), trip: navigation)
+            if !stepFree { toast(Str.noRouteGeneric) }
+            return
+        }
         resetGuidance()
         var walk = liveWalk ?? navigation.walk
         walk.progressM = 0
@@ -2038,7 +2048,7 @@ final class StationController: SensorCollectorDelegate {
         liveProgress = nil
         hudPublishAccumS = 0
         navTickAccumS = 0
-        let started = navCall("nav.start", [
+        let reply = navCall("nav.start", [
             "mode": "live",
             "locale": state.lang.code,
             "voice": effectiveVoiceMode(),
@@ -2047,13 +2057,36 @@ final class StationController: SensorCollectorDelegate {
             "demo_speed": state.walkSpeed,
             "now_ms": timestamp(),
         ])
-        liveNav = started?.nav
+        guard let started = reply, !started.refused else {
+            closeTripToPreview(reply, trip: navigation)
+            return
+        }
+        liveNav = started.nav
         guard var nav = state.phase.navigation else { return }
         nav.walk = walk
         nav.progress = nil
         nav.nav = liveNav
         state.phase = .navigating(nav)
+        if let replanned = started.guidance {
+            adoptGuidance(replanned, revision: started.routeRevision, progressM: 0)
+        } else {
+            syncRouteRevision(started.routeRevision, guidance: nil, progressM: 0)
+        }
+        refreshRouteWarnings(announceAdded: true)
         dispatchCues(from: liveNav)
+    }
+
+    /// `nav.start` on a trip already open (live mode took over, or a replay) started nothing: the
+    /// core found no route left under the trip's constraints, or could not start one. The trip
+    /// closes and its preview shows why, as `startNav` does for a stale preview.
+    private func closeTripToPreview(_ started: NavResponse?, trip: Navigation) {
+        teardownNavigation(finalHere: liveHere ?? state.here)
+        refuseStaleStart(started, preview: RoutePreview(
+            origin: trip.origin,
+            destination: trip.destination,
+            profile: trip.profile,
+            preferIndoor: trip.preferIndoor
+        ))
     }
 
     func startNav() {
@@ -2073,7 +2106,7 @@ final class StationController: SensorCollectorDelegate {
         liveHere = s.here
         liveProgress = nil
 
-        let started = navCall("nav.start", [
+        let reply = navCall("nav.start", [
             "mode": "live",
             "locale": s.lang.code,
             "voice": effectiveVoiceMode(),
@@ -2082,22 +2115,30 @@ final class StationController: SensorCollectorDelegate {
             "demo_speed": s.walkSpeed,
             "now_ms": timestamp(),
         ])
-        liveNav = started?.nav
+        guard let started = reply, !started.refused else {
+            refuseStaleStart(reply, preview: preview)
+            return
+        }
+        liveNav = started.nav
+        var startedPlan = plan
+        if let replanned = started.guidance { startedPlan.guidance = replanned }
 
         let resolvedOrigin = resolveNavOrigin(preview.origin, here: s.here)
         state.phase = .navigating(
             Navigation(
                 destination: preview.destination,
                 profile: preview.profile,
-                plan: plan,
+                plan: startedPlan,
                 walk: walk,
                 nav: liveNav,
                 preferIndoor: preview.preferIndoor,
                 origin: preview.origin,
                 resolvedOrigin: resolvedOrigin,
-                warnings: plan.warnings
+                warnings: plan.warnings,
+                routeRevision: started.routeRevision
             )
         )
+        if let replanned = started.guidance { adoptGuidance(replanned, revision: started.routeRevision, progressM: 0) }
         refreshRouteWarnings(announceAdded: false)
         dispatchCues(from: liveNav)
         setMode(threeD: true)
@@ -2134,15 +2175,7 @@ final class StationController: SensorCollectorDelegate {
             navTickAccumS += max(0, dt)
             if navTickAccumS >= StationController.navTickIntervalS {
                 navTickAccumS = 0
-                if let nextNav = navCall("nav.tick", ["now_ms": timestamp()])?.nav {
-                    let significant = navChangedSignificantly(liveNav, nextNav)
-                    liveNav = nextNav
-                    if significant, var nav = state.phase.navigation {
-                        nav.nav = nextNav
-                        state.phase = .navigating(nav)
-                    }
-                    dispatchCues(from: nextNav)
-                }
+                navHeartbeat()
             }
             return
         }
@@ -2155,9 +2188,26 @@ final class StationController: SensorCollectorDelegate {
         scrub(to: nextWalk.progressM, forcePublish: forcePublish)
     }
 
+    /// `nav.tick`: the trip's time-driven state, and the route revision the core holds now.
+    private func navHeartbeat() {
+        let ticked = navCall("nav.tick", ["now_ms": timestamp()])
+        syncRouteRevision(ticked?.routeRevision, guidance: ticked?.guidance, progressM: ticked?.nav?.progressM)
+        if let nextNav = ticked?.nav {
+            let significant = navChangedSignificantly(liveNav, nextNav)
+            liveNav = nextNav
+            if significant, var nav = state.phase.navigation {
+                nav.nav = nextNav
+                state.phase = .navigating(nav)
+            }
+            dispatchCues(from: nextNav)
+        }
+    }
+
     /// Plays or pauses the walk; playing after arrival walks the route again from the start.
     func setPlaying(_ playing: Bool) {
         guard var navigation = state.phase.navigation else { return }
+        // A withdrawn route has nothing to walk until another replaces it.
+        if playing && navigation.plan.guidance == nil { return }
         let curWalk = liveWalk ?? navigation.walk
         let replay = playing && (navigation.arrived || curWalk.arrived)
         // The demo walk moves a made-up traveller: live mode never plays it.
@@ -2171,7 +2221,7 @@ final class StationController: SensorCollectorDelegate {
         hudPublishAccumS = 0
         if replay {
             resetGuidance()
-            let started = navCall("nav.start", [
+            let reply = navCall("nav.start", [
                 "mode": "live",
                 "locale": state.lang.code,
                 "voice": effectiveVoiceMode(),
@@ -2180,12 +2230,17 @@ final class StationController: SensorCollectorDelegate {
                 "demo_speed": state.walkSpeed,
                 "now_ms": timestamp(),
             ])
-            if let nav = started?.nav { liveNav = nav }
+            guard let started = reply, !started.refused else {
+                closeTripToPreview(reply, trip: navigation)
+                return
+            }
+            if let nav = started.nav { liveNav = nav }
             navigation.walk = nextWalk
             navigation.nav = liveNav
             navigation.following = navigation.following || replay
             state.phase = .navigating(navigation)
-            dispatchCues(from: started?.nav)
+            syncRouteRevision(started.routeRevision, guidance: started.guidance, progressM: 0)
+            dispatchCues(from: started.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = nil
             if state.isDemo {
@@ -2293,10 +2348,22 @@ final class StationController: SensorCollectorDelegate {
         if state.tripRecordingEnabled {
             tripRecorder?.recordConfirmFloor(levelId: levelId, timestamp: ts)
         }
-        guard let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": ts]) else { return }
+        guard let res = confirmNavFloor(levelId, nowMs: ts) else { return }
         applyNavReplanResponse(res)
         mapCall("map.set_floor", ["level_id": levelId])
         followedLevel = levelId
+    }
+
+    /// `nav.confirm_floor`, or nil when the core could not place the traveller on that floor
+    /// (no walkable node near them there, or no position at all). Position, trip and route are
+    /// then unchanged, so neither is the map: the Fix sheet asks for a landmark or a new pin.
+    private func confirmNavFloor(_ levelId: String, nowMs: Int64) -> NavResponse? {
+        do {
+            return try KnzJSON.decode(NavResponse.self, mirrored("nav.confirm_floor", ["level_id": levelId, "now_ms": nowMs]))
+        } catch {
+            openFixSheet()
+            return nil
+        }
     }
 
     /// 1-tap `"Arrived on {floor}"` confirmation during vertical transitions or browse-mode `suggested_level_id`:
@@ -2314,9 +2381,8 @@ final class StationController: SensorCollectorDelegate {
             maybeRecordEngineSnapshot(force: true)
         }
         if state.phase.navigation != nil {
-            if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
-                applyNavReplanResponse(res)
-            }
+            guard let res = confirmNavFloor(levelId, nowMs: timestamp()) else { return }
+            applyNavReplanResponse(res)
             mapCall("map.set_floor", ["level_id": levelId])
             followedLevel = levelId
             follow()
@@ -2587,10 +2653,14 @@ final class StationController: SensorCollectorDelegate {
         liveWalk = pausedWalk
     }
 
+    /// Takes the reroute on offer; on a blocked trip, "Try again" from where the traveller is.
     func acceptReroute() {
         guard state.phase.navigation != nil,
               let res = navCall("nav.reroute.accept", ["now_ms": timestamp()]) else { return }
         applyNavReplanResponse(res)
+        if res.refused, res.nav?.phase.isBlocked == true {
+            toast(res.outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+        }
     }
 
     func dismissReroute() {
@@ -2774,10 +2844,43 @@ final class StationController: SensorCollectorDelegate {
             cur.walk = w
         }
         if let n = res.nav { cur.nav = n }
+        if res.guidance != nil, let revision = res.routeRevision { cur.routeRevision = revision }
         s.phase = .navigating(cur)
         state = s
+        syncRouteRevision(res.routeRevision, guidance: nil, progressM: res.nav?.progressM)
         refreshRouteWarnings(announceAdded: true)
         dispatchCues(from: res.nav)
+    }
+
+    /// Follows core's report on an offline overlay it applied (`SideloadStore.acceptOverlayReporting`).
+    /// An overlay that cut the trip's route replaced it (a detour) or withdrew it (ADR-05: blocked),
+    /// and only this report carries the trip's `route_updated` or `step_free_blocked` cue about it:
+    /// the next fix or tick clears it. Call it on the main actor, once the store has let go of its
+    /// lock, on the controller of the session the overlay went to.
+    ///
+    /// A report about a route the trip has since left is dropped, and an older trip state never
+    /// replaces a newer one. A cue already given (by its `cue_seq`) is not given again.
+    func applyOverlayReport(_ raw: String) {
+        guard let cur = state.phase.navigation,
+              let report = try? KnzJSON.decode(NavResponse.self, raw),
+              // Without a revision the overlay left the route alone: there is nothing to follow.
+              let revision = report.routeRevision else { return }
+        let shown = cur.routeRevision
+        if let shown, revision < shown { return }
+        if revision != shown {
+            // What was being said is about the route the overlay replaced.
+            onCancelSpeech()
+            syncRouteRevision(revision, guidance: report.guidance, progressM: report.nav?.progressM)
+        }
+        let shownNav = liveNav ?? cur.nav
+        if let nextNav = report.nav, shownNav.map({ nextNav.seq >= $0.seq }) ?? true,
+           var navigation = state.phase.navigation {
+            liveNav = nextNav
+            navigation.nav = nextNav
+            state.phase = .navigating(navigation)
+        }
+        refreshRouteWarnings(announceAdded: true)
+        dispatchCues(from: report.nav)
     }
 
     /// Reads what the active route cannot vouch for (`route.warnings`) into the trip. With
@@ -2804,6 +2907,75 @@ final class StationController: SensorCollectorDelegate {
         for text in added {
             onAnnounce(text.get(lang), lang.code, .polite)
         }
+    }
+
+    /// Keeps `plan.guidance` on the route the core follows. Every reply that replaced the route
+    /// carries its `guidance`; one whose revision moved without it (an overlay refresh read
+    /// elsewhere) is caught up through `nav.guidance`.
+    private func syncRouteRevision(_ revision: Int64?, guidance: Guidance?, progressM: Double?) {
+        guard let revision, let navigation = state.phase.navigation, navigation.routeRevision != revision else { return }
+        if let guidance {
+            adoptGuidance(guidance, revision: revision, progressM: progressM)
+        } else {
+            // A failed read leaves what is shown; a null answer means the core withdrew the route.
+            guard let caughtUp = try? KnzJSON.decode(NavResponse.self, mirrored("nav.guidance", nil)) else { return }
+            if let replacement = caughtUp.guidance {
+                adoptGuidance(replacement, revision: revision, progressM: progressM)
+            } else {
+                withdrawGuidance(revision: revision)
+            }
+        }
+        // The warnings describe the route the core holds now: the replacement's, or none.
+        refreshRouteWarnings(announceAdded: true)
+    }
+
+    /// The core withdrew the route (ADR-05: the trip is `blocked`, no step-free way is left):
+    /// drop its steps, directions and walk, and silence what was being said about it. The trip,
+    /// its destination and the traveller's position stay for the route that replaces it.
+    private func withdrawGuidance(revision: Int64) {
+        guard var navigation = state.phase.navigation else { return }
+        // Stopped where it was, never "arrived": the walk belongs to the withdrawn route.
+        var walk = liveWalk ?? navigation.walk
+        walk.playing = false
+        liveWalk = walk
+        liveProgress = nil
+        onCancelSpeech()
+        navigation.plan.guidance = nil
+        navigation.walk = walk
+        navigation.progress = nil
+        navigation.routeRevision = revision
+        navigation.manualPeek = false
+        state.phase = .navigating(navigation)
+    }
+
+    /// Swaps the trip's guidance for `guidance`: map ribbon, banner steps, follow heading and the
+    /// "block this elevator" step all read `plan.guidance`.
+    private func adoptGuidance(_ guidance: Guidance, revision: Int64?, progressM: Double?) {
+        guard var navigation = state.phase.navigation else { return }
+        navigation.plan.guidance = guidance
+        if let revision { navigation.routeRevision = revision }
+        let priorWalk = liveWalk ?? navigation.walk
+        let walk = DemoWalk(
+            progressM: min(max(progressM ?? 0, 0), guidance.totalM),
+            totalM: guidance.totalM,
+            playing: priorWalk.playing,
+            speed: priorWalk.speed
+        )
+        liveWalk = walk
+        navigation.walk = walk
+        state.phase = .navigating(navigation)
+    }
+
+    /// `nav.start` replanned a preview that had gone stale (an outage, or other constraints) and
+    /// found no route: stay in the preview, say why, and show the refusal the planner gives now.
+    private func refuseStaleStart(_ started: NavResponse?, preview: RoutePreview) {
+        liveWalk = nil
+        liveNav = nil
+        if started?.outcome == "step_free_blocked_by_outage" {
+            pulseStepFreeBlocked()
+            toast(Str.stepFreeBlockedNav)
+        }
+        replanPreview(preview)
     }
 
     /// 全体 / 進行方向: the whole route, or back to following the traveller heading-up.
@@ -2939,7 +3111,7 @@ final class StationController: SensorCollectorDelegate {
         liveHere = s.liveSensorsEnabled ? s.here : snap.here ?? s.here
         liveProgress = restoredProgress
 
-        let started = navCall("nav.start", [
+        let reply = navCall("nav.start", [
             "mode": "live",
             "locale": s.lang.code,
             "voice": effectiveVoiceMode(),
@@ -2948,7 +3120,20 @@ final class StationController: SensorCollectorDelegate {
             "demo_speed": s.walkSpeed,
             "now_ms": timestamp(),
         ])
-        liveNav = started?.nav ?? (mustRebase ? nil : snap.nav)
+        guard let started = reply, !started.refused else {
+            // The core found no route to restore, or could not start it: nothing is left to undo to.
+            liveWalk = nil
+            liveProgress = nil
+            liveNav = nil
+            liveHere = nil
+            clearRoute()
+            syncMarkers()
+            let blocked = reply?.outcome == "step_free_blocked_by_outage"
+            if blocked { pulseStepFreeBlocked() }
+            toast(blocked ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+            return
+        }
+        liveNav = started.nav ?? (mustRebase ? nil : snap.nav)
 
         var restored = snap.navigation
         restored.plan = restoredPlan
@@ -2964,6 +3149,7 @@ final class StationController: SensorCollectorDelegate {
         nextState.phase = .navigating(restored)
         nextState.toast = nil
         state = nextState
+        syncRouteRevision(started.routeRevision, guidance: started.guidance, progressM: started.nav?.progressM)
         refreshRouteWarnings(announceAdded: false)
 
         setMode(threeD: true)
@@ -3088,7 +3274,17 @@ final class StationController: SensorCollectorDelegate {
     private func scrub(to progressM: Double, forcePublish: Bool) {
         guard state.isDemo else { return }
         let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
-        guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
+        let result: PositionResult
+        do {
+            result = try KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload))
+        } catch let error as KnzError where error.code == "no_active_route" {
+            // The core withdrew the route in a reply this controller never read (a blocked trip):
+            // catch up now, or a playing walk would keep scrubbing a route that is gone.
+            navHeartbeat()
+            return
+        } catch {
+            return
+        }
         applyPositionResult(result, forcePublish: forcePublish, synthetic: true)
     }
 
@@ -3098,6 +3294,7 @@ final class StationController: SensorCollectorDelegate {
             return
         }
         if result.estimate != nil { hereIsSynthetic = synthetic }
+        syncRouteRevision(result.routeRevision, guidance: result.guidance, progressM: result.nav?.progressM ?? result.routeProgress?.progressM)
         let prevProgress = liveProgress
         let prevNav = liveNav
 

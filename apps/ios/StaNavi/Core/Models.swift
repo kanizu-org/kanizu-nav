@@ -814,8 +814,11 @@ struct PositionResult: Decodable {
     var nav: NavState?
     var anchor: AnchorResult?
     var to: String?
+    /// The active route's revision while guidance is active; `guidance` comes with it when this fix replaced the route.
+    var routeRevision: Int64?
+    var guidance: Guidance?
 
-    enum CodingKeys: String, CodingKey { case estimate, routeProgress, nav, anchor, to }
+    enum CodingKeys: String, CodingKey { case estimate, routeProgress, nav, anchor, to, routeRevision, guidance }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -824,6 +827,8 @@ struct PositionResult: Decodable {
         nav = try c.decodeIfPresent(NavState.self, forKey: .nav)
         anchor = try c.decodeIfPresent(AnchorResult.self, forKey: .anchor)
         to = try c.decodeIfPresent(String.self, forKey: .to)
+        routeRevision = try c.decodeIfPresent(Int64.self, forKey: .routeRevision)
+        guidance = try c.decodeIfPresent(Guidance.self, forKey: .guidance)
     }
 }
 
@@ -910,6 +915,8 @@ struct TripPhase: Decodable, Equatable {
     var isArrived: Bool { kind == "arrived" }
     var isPaused: Bool { kind == "paused" }
     var isEnded: Bool { kind == "ended" }
+    /// The core withdrew the route (ADR-05): no step to follow until a new route replaces it.
+    var isBlocked: Bool { kind == "blocked" }
 
     enum CodingKeys: String, CodingKey { case kind, maneuver, stage, transition, offer, observed, expected, resume }
 
@@ -1325,13 +1332,16 @@ struct NavResponse: Decodable {
     var nav: NavState?
     var outcome: String?
     var guidance: Guidance?
+    /// Bumped by the core on every route replacement; the reply that made one carries `guidance`.
+    var routeRevision: Int64?
 
-    enum CodingKeys: String, CodingKey { case nav, outcome, guidance }
+    enum CodingKeys: String, CodingKey { case nav, outcome, guidance, routeRevision }
 
-    init(nav: NavState? = nil, outcome: String? = nil, guidance: Guidance? = nil) {
+    init(nav: NavState? = nil, outcome: String? = nil, guidance: Guidance? = nil, routeRevision: Int64? = nil) {
         self.nav = nav
         self.outcome = outcome
         self.guidance = guidance
+        self.routeRevision = routeRevision
     }
 
     init(from decoder: Decoder) throws {
@@ -1339,7 +1349,11 @@ struct NavResponse: Decodable {
         nav = try c.decodeIfPresent(NavState.self, forKey: .nav)
         outcome = try c.decodeIfPresent(String.self, forKey: .outcome)
         guidance = try c.decodeIfPresent(Guidance.self, forKey: .guidance)
+        routeRevision = try c.decodeIfPresent(Int64.self, forKey: .routeRevision)
     }
+
+    /// `nav.start` found the preview stale and no route is left under the trip's constraints.
+    var refused: Bool { outcome != nil && outcome != "route" }
 }
 
 // MARK: - Map

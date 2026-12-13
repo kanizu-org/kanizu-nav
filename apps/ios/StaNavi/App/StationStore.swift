@@ -170,12 +170,18 @@ final class StationStore {
     /// Applies an offline `overlay.json` to the live session and saves it, only when it is for this
     /// station and provably newer than the stored overlay. Returns true once it is saved; false
     /// when it was rejected or, rarely, applied but not saved (it is offered again on next open).
+    /// A trip in progress follows what the overlay did to its route, saved or not.
     @discardableResult
     func applyOfflineOverlay(_ overlayJSON: String) -> Bool {
         guard let active = loaded, let store = try? SideloadStore.defaultStore() else { return false }
-        let outcome = store.acceptOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON, session: active.sessionQueue)
-        if outcome != .rejected { mapHost.requestRender() }
-        return outcome == .saved
+        let accepted = store.acceptOverlayReporting(stationId: active.info.stationId, overlayJSON: overlayJSON, session: active.sessionQueue)
+        guard accepted.outcome != .rejected else { return false }
+        mapHost.requestRender()
+        // The store has let go of its lock; the report is about the session it went to only.
+        if loaded === active, let report = accepted.report {
+            controller?.applyOverlayReport(report)
+        }
+        return accepted.outcome == .saved
     }
 
     func open(_ entry: PackageEntry) {

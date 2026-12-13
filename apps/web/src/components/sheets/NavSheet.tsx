@@ -8,6 +8,7 @@ import {
   Map as MapIcon,
   Navigation,
   Pause,
+  PhoneCall,
   Play,
   SlidersHorizontal,
   Star,
@@ -153,7 +154,8 @@ function TripStrip({
   );
 }
 
-function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
+/** `blocked`: the core withdrew the route (ADR-05) and the prompt stands for the whole trip. */
+function NavPromptCard({ prompt, blocked = false }: { prompt: RustNavPrompt; blocked?: boolean }) {
   const { t, lang } = useT();
   const {
     acceptNavReroute,
@@ -162,6 +164,7 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
     confirmNavArrival,
     setMidTripProfile,
     openFixModal,
+    endNav,
   } = useApp.getState();
 
   switch (prompt.kind) {
@@ -235,9 +238,33 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
         </div>
       );
     case 'step_free_blocked':
+    case 'no_route':
+      if (!blocked) {
+        // A profile switch was refused: the route in force still stands.
+        return (
+          <div className="sn-nav-prompt" data-tone="danger" role="alert" data-sheet-ignore>
+            <div className="sn-nav-prompt__title">{t(prompt.kind === 'step_free_blocked' ? 'navStepFreeBlocked' : 'noRouteGeneric')}</div>
+          </div>
+        );
+      }
+      // No route is left (a step-free trip is never moved onto steps): staff help, another try, or End.
       return (
-        <div className="sn-nav-prompt" data-tone="danger" role="alert" data-sheet-ignore>
-          <div className="sn-nav-prompt__title">{t('navStepFreeBlocked')}</div>
+        <div className="sn-nav-prompt" data-tone="danger" role="alert" data-sheet-ignore data-testid="nav-prompt-blocked">
+          <div className="sn-nav-prompt__title">{t(prompt.kind === 'step_free_blocked' ? 'noRouteTitle' : 'navNoRouteTripTitle')}</div>
+          {prompt.kind === 'step_free_blocked' && <p className="text-xs">{t('noRouteBody')}</p>}
+          <p className="text-xs">{t('noRouteHelp')}</p>
+          <Button size="sm" variant="ink" block onClick={() => toast(t('staffNotified'))}>
+            <PhoneCall size={16} strokeWidth={2.3} aria-hidden />
+            {t('askStaff')}
+          </Button>
+          <div className="sn-nav-prompt__actions">
+            <Button size="sm" variant="primary" className="flex-1" data-testid="nav-prompt-retry" onClick={acceptNavReroute}>
+              {t('navTryRouteAgain')}
+            </Button>
+            <Button size="sm" variant="soft" className="flex-1" onClick={endNav}>
+              {t('end')}
+            </Button>
+          </div>
         </div>
       );
     case 'fix_position':
@@ -495,7 +522,15 @@ export function NavHeader() {
   const rustNav = useRustNav();
   const liveProgress = useLiveNavProgress();
 
-  if (!active) return null;
+  if (!active) {
+    // Blocked (ADR-05): the withdrawn route leaves no time, strip or steps; only what to do now.
+    if (rustNav?.phase.kind !== 'blocked' || !rustNav.prompt) return null;
+    return (
+      <div className="px-4 pb-2.5">
+        <NavPromptCard prompt={rustNav.prompt} blocked />
+      </div>
+    );
+  }
 
   const arrived = rustNav ? rustNav.phase.kind === 'arrived' : false;
   const totalM = Math.max(0.1, active.route.cumulative[active.route.cumulative.length - 1] ?? 1);
@@ -769,7 +804,7 @@ export function NavBody() {
     const prevElevators = active.route.summary.connectors
       .filter((c) => c.kind === 'elevator' && c.connectorId)
       .map((c) => c.connectorId!);
-    rerouteAround(step.connectorId!, step.fromNodeId, prevElevators);
+    rerouteAround(step.connectorId!, prevElevators);
     toast(formatStr('reroutingAroundToast', lang, { id: step.connectorId! }));
   };
 

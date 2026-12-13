@@ -490,3 +490,19 @@ internal data class OverlayStamp(val seq: Long?, val generatedAtMs: Long?) {
         private fun Char.isAsciiDigit() = this in '0'..'9'
     }
 }
+
+/** What [acceptOverlayReporting] did, and core's `overlay.apply` report when the overlay took. */
+data class AcceptedOverlay(val outcome: SideloadStore.OverlayOutcome, val report: String?)
+
+/**
+ * [SideloadStore.acceptOverlay], also returning core's `overlay.apply` report when core applied
+ * the overlay (saved or not). The report carries what the overlay did to a trip in progress: the
+ * replanned or withdrawn route, and the trip's one-shot cues about it.
+ */
+fun SideloadStore.acceptOverlayReporting(stationId: String, overlayJson: String, session: JsonCaller): AcceptedOverlay {
+    var report: String? = null
+    val outcome = acceptOverlay(stationId, overlayJson) { method, payload ->
+        session.call(method, payload).also { if (method == "overlay.apply") report = it }
+    }
+    return AcceptedOverlay(outcome, report.takeIf { outcome != SideloadStore.OverlayOutcome.Rejected })
+}

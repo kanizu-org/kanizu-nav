@@ -255,6 +255,8 @@ sealed interface Phase {
         val resolvedOrigin: RouteEndpoint = origin,
         /** What the active route cannot vouch for, refreshed while the trip is open (`route.warnings`). */
         val warnings: RouteWarnings = plan.warnings,
+        /** The core's `route_revision` that [plan]'s guidance belongs to. */
+        val routeRevision: Long? = null,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -671,6 +673,14 @@ class StationController(
      * made-up fixes, so it starts again from nothing and waits for the sensors or the traveller's own fix.
      */
     private fun restartTripWithoutDemoPosition(nav: Phase.Navigating) {
+        if (nav.plan.guidance == null) {
+            // The core withdrew the route (blocked): there is nothing to start, and the block was
+            // measured from the demo's made-up position. The preview plans again from a live fix.
+            val stepFree = (liveNav ?: nav.nav)?.prompt?.kind == "step_free_blocked"
+            closeTripToPreview(NavResponse(outcome = if (stepFree) "step_free_blocked_by_outage" else "no_route"), nav)
+            if (!stepFree) toast(Str.noRouteGeneric)
+            return
+        }
         resetGuidance()
         val walk = (liveWalk ?: nav.walk).copy(progressM = 0.0, playing = false)
         liveWalk = walk
@@ -687,12 +697,33 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        liveNav = started?.nav
+        if (started == null || started.refused) {
+            closeTripToPreview(started, nav)
+            return
+        }
+        liveNav = started.nav
         _state.update { st ->
             val cur = st.phase as? Phase.Navigating ?: return@update st
             st.copy(phase = cur.copy(walk = walk, progress = null, nav = liveNav))
         }
+        val replanned = started.guidance
+        if (replanned != null) {
+            adoptGuidance(replanned, started.routeRevision, progressM = 0.0)
+        } else {
+            syncRouteRevision(started.routeRevision, guidance = null, progressM = 0.0)
+        }
+        refreshRouteWarnings(announceAdded = true)
         dispatchCues(liveNav)
+    }
+
+    /**
+     * `nav.start` on a trip already open (live mode took over, or a replay) started nothing: the
+     * core found no route left under the trip's constraints, or could not start one. The trip
+     * closes and its preview shows why, as [startNav] does for a stale preview.
+     */
+    private fun closeTripToPreview(started: NavResponse?, trip: Phase.Navigating) {
+        teardownNavigation(liveHere ?: state.value.here)
+        refuseStaleStart(started, Phase.Preview(trip.origin, trip.destination, trip.profile, trip.preferIndoor))
     }
 
     /** Handles runtime location/activity permission grant or denial when turning Live Sensors ON. */
@@ -1960,7 +1991,11 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        liveNav = started?.nav
+        if (started == null || started.refused) {
+            refuseStaleStart(started, phase)
+            return
+        }
+        liveNav = started.nav
 
         val resolvedOrigin = resolveNavOrigin(phase.origin, s.here)
         _state.update {
@@ -1968,15 +2003,17 @@ class StationController(
                 phase = Phase.Navigating(
                     destination = phase.destination,
                     profile = phase.profile,
-                    plan = plan,
+                    plan = started.guidance?.let { replanned -> plan.copy(guidance = replanned) } ?: plan,
                     walk = walk,
                     nav = liveNav,
                     preferIndoor = phase.preferIndoor,
                     origin = phase.origin,
                     resolvedOrigin = resolvedOrigin,
+                    routeRevision = started.routeRevision,
                 ),
             )
         }
+        started.guidance?.let { adoptGuidance(it, started.routeRevision, progressM = 0.0) }
         refreshRouteWarnings(announceAdded = false)
         dispatchCues(liveNav)
         setMode(threeD = true)
@@ -2012,19 +2049,7 @@ class StationController(
             navTickAccumS += dtS.coerceAtLeast(0.0)
             if (navTickAccumS >= NAV_TICK_INTERVAL_S) {
                 navTickAccumS = 0.0
-                val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
-                val nextNav = ticked?.nav
-                if (nextNav != null) {
-                    val significant = navChangedSignificantly(liveNav, nextNav)
-                    liveNav = nextNav
-                    if (significant) {
-                        _state.update { s ->
-                            val cur = s.phase as? Phase.Navigating ?: return@update s
-                            s.copy(phase = cur.copy(nav = nextNav))
-                        }
-                    }
-                    dispatchCues(nextNav)
-                }
+                navHeartbeat()
             }
             return
         }
@@ -2037,9 +2062,29 @@ class StationController(
         scrub(nextWalk.progressM, forcePublish = forcePublish)
     }
 
+    /** `nav.tick`: the trip's time-driven state, and the route revision the core holds now. */
+    private fun navHeartbeat() {
+        val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
+        val nextNav = ticked?.nav
+        syncRouteRevision(ticked?.routeRevision, ticked?.guidance, progressM = nextNav?.progressM)
+        if (nextNav != null) {
+            val significant = navChangedSignificantly(liveNav, nextNav)
+            liveNav = nextNav
+            if (significant) {
+                _state.update { s ->
+                    val cur = s.phase as? Phase.Navigating ?: return@update s
+                    s.copy(phase = cur.copy(nav = nextNav))
+                }
+            }
+            dispatchCues(nextNav)
+        }
+    }
+
     /** Plays or pauses the walk; playing after arrival walks the route again from the start. */
     fun setPlaying(playing: Boolean) {
         val phase = state.value.phase as? Phase.Navigating ?: return
+        // A withdrawn route has nothing to walk until another replaces it.
+        if (playing && phase.plan.guidance == null) return
         val curWalk = liveWalk ?: phase.walk
         val replay = playing && (phase.arrived || curWalk.arrived)
         // The demo walk moves a made-up traveller: live mode never plays it.
@@ -2059,12 +2104,17 @@ class StationController(
                 put("demo_speed", s.walkSpeed.toDouble())
                 put("now_ms", timestamp())
             })
-            if (started?.nav != null) liveNav = started.nav
+            if (started == null || started.refused) {
+                closeTripToPreview(started, phase)
+                return
+            }
+            started.nav?.let { liveNav = it }
             _state.update { st ->
                 val cur = st.phase as? Phase.Navigating ?: return@update st
                 st.copy(phase = cur.copy(walk = walk, nav = liveNav, following = cur.following || replay))
             }
-            dispatchCues(started?.nav)
+            syncRouteRevision(started.routeRevision, started.guidance, progressM = 0.0)
+            dispatchCues(started.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = null
             if (state.value.isDemo) scrub(0.0, forcePublish = true) else follow()
@@ -2161,14 +2211,24 @@ class StationController(
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordConfirmFloor(levelId, ts)
         }
-        val res = navCall("nav.confirm_floor", buildJsonObject {
-            put("level_id", levelId)
-            put("now_ms", ts)
-        }) ?: return
+        val res = confirmNavFloor(levelId, ts) ?: return
         applyNavReplanResponse(res)
         mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
         followedLevel = levelId
     }
+
+    /**
+     * `nav.confirm_floor`, or null when the core could not place the traveller on that floor
+     * (no walkable node near them there, or no position at all). Position, trip and route are
+     * then unchanged, so neither is the map: the Fix sheet asks for a landmark or a new pin.
+     */
+    private fun confirmNavFloor(levelId: String, nowMs: Long): NavResponse? =
+        runCatching {
+            decode<NavResponse>(mirrored("nav.confirm_floor", buildJsonObject {
+                put("level_id", levelId)
+                put("now_ms", nowMs)
+            }))
+        }.onFailure { openFixSheet() }.getOrNull()
 
     /**
      * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or browse-mode `suggested_level_id`:
@@ -2191,12 +2251,8 @@ class StationController(
             maybeRecordEngineSnapshot(force = true)
         }
         if (state.value.phase is Phase.Navigating) {
-            navCall("nav.confirm_floor", buildJsonObject {
-                put("level_id", levelId)
-                put("now_ms", timestamp())
-            })?.let { res ->
-                applyNavReplanResponse(res)
-            }
+            val res = confirmNavFloor(levelId, timestamp()) ?: return
+            applyNavReplanResponse(res)
             mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
             followedLevel = levelId
             follow()
@@ -2475,10 +2531,14 @@ class StationController(
         liveWalk = curWalk.copy(progressM = nextProgressM, playing = false)
     }
 
+    /** Takes the reroute on offer; on a blocked trip, "Try again" from where the traveller is. */
     fun acceptReroute() {
         if (state.value.phase !is Phase.Navigating) return
         val res = navCall("nav.reroute.accept", buildJsonObject { put("now_ms", timestamp()) }) ?: return
         applyNavReplanResponse(res)
+        if (res.refused && res.nav?.phase?.isBlocked == true) {
+            toast(if (res.outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
+        }
     }
 
     fun dismissReroute() {
@@ -2685,11 +2745,47 @@ class StationController(
                     walk = updatedWalk,
                     nav = nextNav ?: cur.nav,
                     resolvedOrigin = replanOrigin ?: cur.resolvedOrigin,
+                    routeRevision = res.routeRevision?.takeIf { newGuidance != null } ?: cur.routeRevision,
                 ),
             )
         }
+        syncRouteRevision(res.routeRevision, guidance = null, progressM = nextNav?.progressM)
         refreshRouteWarnings(announceAdded = true)
         dispatchCues(nextNav)
+    }
+
+    /**
+     * Follows core's report on an offline overlay it applied (`SideloadStore.acceptOverlayReporting`).
+     * An overlay that cut the trip's route replaced it (a detour) or withdrew it (ADR-05: blocked),
+     * and only this report carries the trip's `route_updated` or `step_free_blocked` cue about it:
+     * the next fix or tick clears it. Call it on the UI thread, once the store has let go of its
+     * lock, on the controller of the session the overlay went to.
+     *
+     * A report about a route the trip has since left is dropped, and an older trip state never
+     * replaces a newer one. A cue already given (by its `cue_seq`) is not given again.
+     */
+    fun applyOverlayReport(raw: String) {
+        val cur = state.value.phase as? Phase.Navigating ?: return
+        val report = runCatching { decode<NavResponse>(raw) }.getOrNull() ?: return
+        // Without a revision the overlay left the route alone: there is nothing to follow.
+        val revision = report.routeRevision ?: return
+        val shown = cur.routeRevision
+        if (shown != null && revision < shown) return
+        if (revision != shown) {
+            // What was being said is about the route the overlay replaced.
+            onCancelSpeech()
+            syncRouteRevision(revision, report.guidance, progressM = report.nav?.progressM)
+        }
+        val shownNav = liveNav ?: cur.nav
+        report.nav?.takeIf { shownNav == null || it.seq >= shownNav.seq }?.let { nextNav ->
+            liveNav = nextNav
+            _state.update { s ->
+                val phase = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = phase.copy(nav = nextNav))
+            }
+        }
+        refreshRouteWarnings(announceAdded = true)
+        dispatchCues(report.nav)
     }
 
     /**
@@ -2720,6 +2816,78 @@ class StationController(
             _state.update { it.copy(screenReaderCue = ScreenReaderCue(++announceSeq, spoken, AnnouncePriority.POLITE)) }
             onAnnounce(spoken, lang.code, AnnouncePriority.POLITE)
         }
+    }
+
+    /**
+     * Keeps the plan's guidance on the route the core follows. Every reply that replaced the
+     * route carries its `guidance`; one whose revision moved without it (an overlay refresh
+     * read elsewhere) is caught up through `nav.guidance`.
+     */
+    private fun syncRouteRevision(revision: Long?, guidance: Guidance?, progressM: Double?) {
+        val current = state.value.phase as? Phase.Navigating ?: return
+        if (revision == null || current.routeRevision == revision) return
+        if (guidance != null) {
+            adoptGuidance(guidance, revision, progressM)
+        } else {
+            // A failed read leaves what is shown; a null answer means the core withdrew the route.
+            val caughtUp = runCatching { decode<NavResponse>(mirrored("nav.guidance", null)) }.getOrNull() ?: return
+            val replacement = caughtUp.guidance
+            if (replacement == null) withdrawGuidance(revision) else adoptGuidance(replacement, revision, progressM)
+        }
+        // The warnings describe the route the core holds now: the replacement's, or none.
+        refreshRouteWarnings(announceAdded = true)
+    }
+
+    /**
+     * The core withdrew the route (ADR-05: the trip is `blocked`, no step-free way is left):
+     * drop its steps, directions and walk, and silence what was being said about it. The trip,
+     * its destination and the traveller's position stay for the route that replaces it.
+     */
+    private fun withdrawGuidance(revision: Long) {
+        val current = state.value.phase as? Phase.Navigating ?: return
+        // Stopped where it was, never "arrived": the walk belongs to the withdrawn route.
+        val walk = (liveWalk ?: current.walk).copy(playing = false)
+        liveWalk = walk
+        liveProgress = null
+        onCancelSpeech()
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(plan = cur.plan.copy(guidance = null), walk = walk, progress = null, routeRevision = revision, manualPeek = false))
+        }
+    }
+
+    /**
+     * Swaps the trip's guidance for [guidance]: map ribbon, banner steps, follow heading and the
+     * "block this elevator" step all read the plan's guidance.
+     */
+    private fun adoptGuidance(guidance: Guidance, revision: Long?, progressM: Double?) {
+        val current = state.value.phase as? Phase.Navigating ?: return
+        val priorWalk = liveWalk ?: current.walk
+        val walk = DemoWalk(
+            progressM = (progressM ?: 0.0).coerceIn(0.0, guidance.totalM),
+            totalM = guidance.totalM,
+            playing = priorWalk.playing,
+            speed = priorWalk.speed,
+        )
+        liveWalk = walk
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(plan = cur.plan.copy(guidance = guidance), walk = walk, routeRevision = revision ?: cur.routeRevision))
+        }
+    }
+
+    /**
+     * `nav.start` replanned a preview that had gone stale (an outage, or other constraints) and
+     * found no route: stay in the preview, say why, and show the refusal the planner gives now.
+     */
+    private fun refuseStaleStart(started: NavResponse?, preview: Phase.Preview) {
+        liveWalk = null
+        liveNav = null
+        if (started?.outcome == "step_free_blocked_by_outage") {
+            pulseStepFreeBlocked()
+            toast(Str.stepFreeBlockedNav)
+        }
+        replanPreview(preview)
     }
 
     /** 全体 / 進行方向: the whole route, or back to following the traveller heading-up. */
@@ -2872,7 +3040,20 @@ class StationController(
             put("demo_speed", s.walkSpeed.toDouble())
             put("now_ms", timestamp())
         })
-        liveNav = started?.nav ?: if (mustRebase) null else snap.nav
+        if (started == null || started.refused) {
+            // The core found no route to restore, or could not start it: nothing is left to undo to.
+            liveWalk = null
+            liveProgress = null
+            liveNav = null
+            liveHere = null
+            clearRoute()
+            syncMarkers()
+            val blocked = started?.outcome == "step_free_blocked_by_outage"
+            if (blocked) pulseStepFreeBlocked()
+            toast(if (blocked) Str.stepFreeBlockedNav else Str.noRouteGeneric)
+            return
+        }
+        liveNav = started.nav ?: if (mustRebase) null else snap.nav
 
         val restoredPhase = snap.phase.copy(
             plan = replanned,
@@ -2883,6 +3064,7 @@ class StationController(
             resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
         )
         _state.update { it.copy(phase = restoredPhase, toast = null) }
+        syncRouteRevision(started.routeRevision, started.guidance, progressM = started.nav?.progressM)
         refreshRouteWarnings(announceAdded = false)
         setMode(threeD = true)
         syncMarkers()
@@ -2997,12 +3179,19 @@ class StationController(
     /** Moves the demo traveller along the route: a made-up fix, so never in live mode. */
     private fun scrub(progressM: Double, forcePublish: Boolean) {
         if (!state.value.isDemo) return
-        val result = runCatching {
+        val result = try {
             decode<PositionResult>(mirrored("position.scrub", buildJsonObject {
                 put("progress_m", progressM)
                 put("timestamp_ms", timestamp())
             }))
-        }.getOrNull() ?: return
+        } catch (e: KnzException) {
+            // The core withdrew the route in a reply this controller never read (a blocked trip):
+            // catch up now, or a playing walk would keep scrubbing a route that is gone.
+            if (e.code == "no_active_route") navHeartbeat()
+            return
+        } catch (e: Exception) {
+            return
+        }
         applyPositionResult(result, forcePublish, synthetic = true)
     }
 
@@ -3013,6 +3202,7 @@ class StationController(
             return
         }
         if (incoming != null) hereIsSynthetic = synthetic
+        syncRouteRevision(result.routeRevision, result.guidance, progressM = result.nav?.progressM ?: result.routeProgress?.progressM)
         val prevProgress = liveProgress
         val prevNav = liveNav
 

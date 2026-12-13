@@ -18,7 +18,7 @@ import {
   resetCueDispatcher,
   setRustNavState,
 } from '../../state/nav.ts';
-import { useApp } from '../../state/store.ts';
+import { startNavTrip, useApp } from '../../state/store.ts';
 import { knzRuntime, type ObstacleRect } from '../../wasm/runtime.ts';
 import type { RustMarkerInput, RustPickHit } from '../../wasm/types.ts';
 import { shouldForwardMapWheel } from './wheelTarget.ts';
@@ -159,6 +159,9 @@ export function StationCanvas() {
   const navSessionId = useApp((s) => s.navSessionId);
   const active = useActiveRoute();
   const hasActiveRoute = active != null;
+  // A blocked trip (ADR-05) runs on without a route to walk until one replaces the block.
+  const navRouteWithdrawn = useApp((s) => s.activeNavRoute === 'withdrawn');
+  const navRunning = mode === 'nav' && (hasActiveRoute || navRouteWithdrawn);
   const activeRef = useRef(active);
   activeRef.current = active;
   const reducedRef = useRef(reduced);
@@ -542,7 +545,7 @@ export function StationCanvas() {
   // `activeRef.current` and rebase `navState.progress` in-place without restarting `nav.start`.
   useEffect(() => {
     const initActive = activeRef.current;
-    if (mode !== 'nav' || !hasActiveRoute || !initActive || !knzRuntime.hasSession()) {
+    if (!navRunning || !initActive || !knzRuntime.hasSession()) {
       navState.active = false;
       navState.route = null;
       navState.easeTarget = null;
@@ -578,18 +581,24 @@ export function StationCanvas() {
       navState.restoredNavSessionId = null;
     }
     let estLevel0: string | null | undefined;
+    let startRoute = initRoute;
     if (!alreadyRestored) {
       resetCueDispatcher();
-      const started = knzRuntime.navStart({
+      // The profile of the route shown: a stairs preview starts on stairs, not on the step-free profile.
+      const started = startNavTrip({
         mode: 'live',
         locale: initState.lang,
         voice: resolveVoiceMode(initState.voicePref),
-        profile: initState.profile,
+        profile: initActive.profile,
         demoSpeed: initState.demoSpeed,
         nowMs: nextNavNowMs(),
       });
-      const scrubbed0 = knzRuntime.scrubPosition({ progress_m: startProgress });
-      let initialNav = scrubbed0?.nav ?? started?.nav ?? null;
+      // Refused: the store is back in the preview; nothing to place, scrub or walk.
+      if (!started) return;
+      // A stale preview the core planned again: walk the route it replaced it with.
+      if (navState.route && navState.route !== initRoute) startRoute = navState.route;
+      const scrubbed0 = knzRuntime.scrubPosition({ progress_m: startRoute === initRoute ? startProgress : navState.progress });
+      let initialNav = scrubbed0?.nav ?? started.nav;
       if (!initState.playing && initialNav && initialNav.phase.kind !== 'arrived') {
         const paused = knzRuntime.navPause(nextNavNowMs());
         if (paused?.nav) initialNav = paused.nav;
@@ -610,7 +619,7 @@ export function StationCanvas() {
 
     const startLevel =
       (estLevel0 ? station.levelAlias[estLevel0] ?? estLevel0 : null) ??
-      levelAtProgress(initRoute, startProgress, initState.viewMode, zOf);
+      levelAtProgress(startRoute, navState.progress, initState.viewMode, zOf);
     if (startLevel && startLevel !== initState.activeLevel) {
       initState.setActiveLevel(startLevel);
     }
@@ -652,7 +661,17 @@ export function StationCanvas() {
       last = now;
       if (!knzRuntime.hasSession()) return;
       const curRoute = activeRef.current?.route;
-      if (!curRoute) return;
+      if (!curRoute) {
+        // Withdrawn: nothing to walk or scrub. The heartbeat still hears a route that replaces the block.
+        if (useApp.getState().activeNavRoute === 'withdrawn' && now - lastNavTick >= 250) {
+          lastNavTick = now;
+          const ticked = knzRuntime.navTick(nextNavNowMs());
+          if (ticked?.nav && navChangedSignificantly(getRustNavState(), ticked.nav)) {
+            setRustNavState(ticked.nav);
+          }
+        }
+        return;
+      }
       navState.route = curRoute;
       const total = curRoute.cumulative[curRoute.cumulative.length - 1] ?? 0;
       navState.total = total;
@@ -760,7 +779,7 @@ export function StationCanvas() {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [mode, hasActiveRoute, navSessionId, station]);
+  }, [navRunning, navSessionId, station]);
 
   // Guidance re-centre / Overview exit / Heading-up toggle.
   useEffect(() => {

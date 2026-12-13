@@ -257,7 +257,8 @@ impl PositionEstimate {
             heading_confidence,
             speed_mps: None,
             motion,
-            node_id: self.node_id,
+            // An estimate without a level has no position, and its `node_id` is a placeholder.
+            node_id: self.level.map(|_| self.node_id),
             edge_id: self.edge_id,
             baro_altitude_m,
             baro_quarantined,

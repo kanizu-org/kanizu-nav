@@ -19,7 +19,7 @@ use knz_core::package::levels::LevelIdx;
 use knz_core::package::manifest::{L10n, Locale};
 use knz_core::package::poi::Poi;
 use knz_core::package::{GlbRange, GlbSlice, LoadedPackage, OpenOptions, Verify};
-use knz_core::routing::graph::NodeIdx;
+use knz_core::routing::graph::{NodeIdx, NO_ASSET};
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::walk::{PoiWalk, WalkOrigin, WalkTier};
@@ -767,6 +767,10 @@ pub struct Session {
     trip: Option<Trip>,
     /// Candidate reroute awaiting `nav.reroute.accept` / `nav.reroute.decline`.
     pending_reroute: Option<(Arc<Route>, GuidedRoute)>,
+    /// Bumped every time `guided` is replaced or cleared. Independent of the
+    /// fence: a reroute replaces the route without touching the package or
+    /// the overlay. See [`Session::call`] for how replies carry it.
+    route_revision: u64,
     /// Built on the first `position.*` call (`O(nodes + edges)`).
     position: Option<PositionEngine>,
     /// Last estimate sequence number of engines this session has dropped:
@@ -789,6 +793,7 @@ impl Session {
             tracker: RouteTracker::new(TrackerConfig::default()),
             trip: None,
             pending_reroute: None,
+            route_revision: 0,
             position: None,
             position_seq: 0,
             bridge,
@@ -847,6 +852,17 @@ impl Session {
         to_value(&self.nav.fence())
     }
 
+    /// Makes `active` the guidance every client follows, or clears it. The
+    /// one place `route` and `guided` change, so every change moves
+    /// `route_revision`, restarts progress, and drops an offer made for the
+    /// route being replaced.
+    fn set_active_route(&mut self, active: Option<(Arc<Route>, Arc<GuidedRoute>)>) {
+        (self.route, self.guided) = active.unzip();
+        self.route_revision += 1;
+        self.tracker.reset();
+        self.pending_reroute = None;
+    }
+
     /// Parks a package update beside the trip in progress; see
     /// [`NavSession::stage_package_update`]. False when `package` is not
     /// newer than what the session already has.
@@ -859,12 +875,9 @@ impl Session {
     /// the package being replaced and ends with it.
     pub fn commit_staged_package(&mut self) -> Option<Fence> {
         let fence = self.nav.commit_staged_package()?;
-        self.guided = None;
-        self.route = None;
+        self.set_active_route(None);
         self.route_meta = None;
         self.trip = None;
-        self.pending_reroute = None;
-        self.tracker.reset();
         // The sidecar was joined to the old package's POIs; the host loads it again.
         self.content = None;
         // Positions and anchors belong to the old graph; the traveller re-fixes.
@@ -936,19 +949,14 @@ impl Session {
                         self.trip = None;
                     }
                 }
-                self.guided = Some(Arc::new(guided));
                 // Kept, not consumed: the map draws the ribbon from the route itself.
-                self.route = Some(Arc::new(route));
-                self.tracker.reset();
-                self.pending_reroute = None;
+                self.set_active_route(Some((Arc::new(route), Arc::new(guided))));
             }
             // A refusal ends the active guidance: there is nothing safe to follow.
             RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if attach_guidance => {
-                self.guided = None;
-                self.route = None;
+                self.set_active_route(None);
                 self.route_meta = None;
                 self.trip = None;
-                self.pending_reroute = None;
             }
             // Planned without guidance (a preview): the trip in progress carries on, whatever the preview found.
             RouteOutcome::Route(_) | RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) => {}
@@ -1347,7 +1355,20 @@ impl Session {
         let canonical = if block { self.nav.block_asset(&call.asset_id) } else { self.nav.unblock_asset(&call.asset_id) };
         let asset_id = canonical.ok_or_else(|| ApiError::new("unknown_asset", format!("asset {:?} is not in this package", call.asset_id)))?;
         let index = self.nav.package().graph().resolve_asset(&asset_id);
-        Ok(json!({ "asset_id": asset_id, "blocked": index.is_some_and(|a| self.nav.mask().is_blocked(a)), "fence": self.fence_json() }))
+        let mut out = json!({ "asset_id": asset_id, "blocked": index.is_some_and(|a| self.nav.mask().is_blocked(a)), "fence": self.fence_json() });
+        self.attach_revalidation(&mut out);
+        Ok(out)
+    }
+
+    /// Adds what [`revalidate_active_route`](Self::revalidate_active_route)
+    /// did to a mask-changing reply, as `nav.set_options` reports a replan:
+    /// `nav`, `outcome`, and `guidance` or `refusal`.
+    fn attach_revalidation(&mut self, out: &mut Value) {
+        if let Some(Value::Object(update)) = self.revalidate_active_route() {
+            for (key, value) in update {
+                out[key] = value;
+            }
+        }
     }
 
     fn require_trip(&mut self) -> Result<&mut Trip, ApiError> {
@@ -1373,6 +1394,95 @@ impl Session {
         self.nav.route(&request, now_ms).ok()
     }
 
+    /// Plans `preview` again, end to end, under `profile` and the overlay in
+    /// force, for a trip about to start on it. The result becomes the active
+    /// guidance, or a refusal clears it ([`finish_with`](Self::finish_with)).
+    fn replan_preview(&mut self, preview: &Route, profile: Profile, prefer_indoor: bool, now_ms: i64) -> Result<Value, ApiError> {
+        let meta = self.route_meta.clone();
+        let request = RouteRequest {
+            prefer_indoor,
+            min_width_m: meta.as_ref().and_then(|m| m.min_width_m),
+            fare_policy: meta.as_ref().map_or_else(FarePolicy::default, |m| m.fare_policy),
+            ..RouteRequest::new(preview.origin, preview.destination, profile)
+        };
+        let outcome = self.nav.route(&request, now_ms)?;
+        let labels = meta.map_or_else(Labels::default, |m| m.labels);
+        let meta = ActiveRouteMeta { profile, prefer_indoor, min_width_m: request.min_width_m, fare_policy: request.fare_policy, labels };
+        // The trip about to start replaces any other; it must not inherit this route as a detour.
+        self.trip = None;
+        Ok(self.finish_with(outcome, meta, true))
+    }
+
+    /// After the overlay or the traveller's own blocks change: an active trip
+    /// whose route crosses an asset now out of service, or one whose direction
+    /// an overlay sets, is replanned from where the traveller is, under the
+    /// trip's constraints. With no route left the guidance is withdrawn
+    /// ([`block_trip`](Self::block_trip)); a blocked trip takes the first
+    /// route the change opens. `None` when nothing changed for the trip.
+    fn revalidate_active_route(&mut self) -> Option<Value> {
+        let trip = self.trip.as_ref().filter(|trip| !trip.is_ended() && !matches!(trip.state().phase, TripPhase::Arrived))?;
+        let now_ms = trip.last_now_ms();
+        if trip.is_blocked() {
+            return self.retry_blocked_trip(now_ms, false);
+        }
+        let route = self.route.clone()?;
+        if self.nav.is_current(route.fence) {
+            return None;
+        }
+        let (graph, mask) = (self.nav.package().graph(), self.nav.mask());
+        let affected = route.hops.iter().any(|hop| {
+            let asset = graph.edge(hop.edge).asset;
+            asset != NO_ASSET && (mask.is_blocked(asset) || mask.is_flipped(asset))
+        });
+        if !affected {
+            return None;
+        }
+        let out = match self.plan_trip_candidate(now_ms, None, None) {
+            Some(outcome @ RouteOutcome::Route(_)) => self.apply_replan_outcome(outcome, RerouteReason::Detour, None, now_ms),
+            refusal => self.block_trip(refusal, now_ms),
+        };
+        self.sync_pending_reroute();
+        Some(out)
+    }
+
+    /// Withdraws the active guidance of a trip whose route can no longer be
+    /// followed and for which `refusal` found no other: the trip enters
+    /// `blocked` with the staff-assistance prompt, keeping its destination and
+    /// the traveller's position, and the route, its offer and the map ribbon
+    /// are cleared. `refusal` is `None` when no origin could be placed to
+    /// plan from: the route is withdrawn all the same.
+    fn block_trip(&mut self, refusal: Option<RouteOutcome>, now_ms: i64) -> Value {
+        let pkg = self.pkg();
+        let step_free = matches!(refusal, Some(RouteOutcome::StepFreeBlockedByOutage(_)))
+            || (refusal.is_none() && self.route_meta.as_ref().is_some_and(|m| m.profile == Profile::StepFree));
+        if let Some(trip) = self.trip.as_mut() {
+            trip.block(&pkg, step_free, now_ms);
+        }
+        if self.guided.is_some() {
+            self.set_active_route(None);
+        }
+        let mut out = self.nav_ok();
+        out["outcome"] = json!(if step_free { "step_free_blocked_by_outage" } else { "no_route" });
+        out["refusal"] = match refusal {
+            Some(RouteOutcome::StepFreeBlockedByOutage(blocked)) => to_value(&blocked),
+            Some(RouteOutcome::NoRoute(none)) => to_value(&none),
+            Some(RouteOutcome::Route(_)) | None => Value::Null,
+        };
+        out
+    }
+
+    /// Plans a blocked trip again from where the traveller is. A route
+    /// replaces the block as a detour. A refusal keeps the trip blocked:
+    /// `announce` (the traveller asked) raises the warning again and reports
+    /// the refusal; otherwise nothing is reported (`None`).
+    fn retry_blocked_trip(&mut self, now_ms: i64, announce: bool) -> Option<Value> {
+        match self.plan_trip_candidate(now_ms, None, None) {
+            Some(outcome @ RouteOutcome::Route(_)) => Some(self.apply_replan_outcome(outcome, RerouteReason::Detour, None, now_ms)),
+            refusal if announce => Some(self.block_trip(refusal, now_ms)),
+            _ => None,
+        }
+    }
+
     /// Evaluates a pending off-route / wrong-floor reroute if `Trip` requested one.
     fn maybe_handle_trip_reroute(&mut self, now_ms: i64) {
         if !self.trip.as_ref().is_some_and(Trip::reroute_needed) {
@@ -1390,10 +1500,7 @@ impl Session {
                 };
                 match decision {
                     RerouteDecision::AppliedSilent => {
-                        self.route = Some(Arc::new(candidate_route));
-                        self.guided = Some(Arc::new(candidate_guided));
-                        self.tracker.reset();
-                        self.pending_reroute = None;
+                        self.set_active_route(Some((Arc::new(candidate_route), Arc::new(candidate_guided))));
                     }
                     RerouteDecision::Offered(_) => {
                         self.pending_reroute = Some((Arc::new(candidate_route), candidate_guided));
@@ -1430,7 +1537,20 @@ impl Session {
             trip.on_estimate(&pkg, &view);
         }
         self.sync_pending_reroute();
-        self.maybe_handle_trip_reroute(estimate.timestamp_ms);
+        let revision = self.route_revision;
+        if self.trip.as_ref().is_some_and(Trip::is_blocked) {
+            // A fix may put the traveller where a route opens again (staff took them up, say).
+            self.retry_blocked_trip(estimate.timestamp_ms, false);
+        } else {
+            self.maybe_handle_trip_reroute(estimate.timestamp_ms);
+        }
+        if self.route_revision != revision {
+            // Replaced on this fix: the trip measured it on the old route.
+            if let Some(trip) = self.trip.as_mut() {
+                trip.remeasure(&pkg, &view);
+            }
+            self.sync_pending_reroute();
+        }
         self.trip.as_ref().map(|t| to_value(t.state()))
     }
 
@@ -1459,10 +1579,7 @@ impl Session {
                     trip.replace_route(&pkg, new_guided.clone(), reason, now_ms);
                 }
                 let guidance = self.guidance_json(&new_guided);
-                self.route = Some(Arc::new(new_route));
-                self.guided = Some(Arc::new(new_guided));
-                self.tracker.reset();
-                self.pending_reroute = None;
+                self.set_active_route(Some((Arc::new(new_route), Arc::new(new_guided))));
                 let mut out = self.nav_ok();
                 out["outcome"] = json!("route");
                 out["guidance"] = guidance;
@@ -1492,22 +1609,43 @@ impl Session {
         match method {
             "nav.start" => {
                 let call: NavOptionsCall = parse_or_default(payload)?;
-                let guided =
-                    self.guided.as_deref().cloned().ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to start navigation on"))?;
+                let (Some(route), Some(_)) = (self.route.clone(), self.guided.as_ref()) else {
+                    return Err(ApiError::new("no_active_route", "there is no active guidance to start navigation on"));
+                };
                 let meta = self.route_meta.as_ref();
+                let profile = call.profile.unwrap_or_else(|| meta.map_or(route.profile, |m| m.profile));
+                let prefer_indoor = call.prefer_indoor.unwrap_or_else(|| meta.is_some_and(|m| m.prefer_indoor));
                 let options = TripOptions {
                     mode: call.mode.unwrap_or_default(),
                     locale: call.locale.or(call.lang.map(Lang::locale)).unwrap_or(Locale::Ja),
                     voice: call.voice.unwrap_or_default(),
-                    profile: call.profile.unwrap_or_else(|| meta.map_or(Profile::Fastest, |m| m.profile)),
-                    prefer_indoor: call.prefer_indoor.unwrap_or_else(|| meta.is_some_and(|m| m.prefer_indoor)),
+                    profile,
+                    prefer_indoor,
                     demo_speed: call.demo_speed.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0),
+                };
+                let fresh = self.nav.is_current(route.fence) && route.profile == profile && meta.is_none_or(|m| m.prefer_indoor == prefer_indoor);
+                let replanned = if fresh { None } else { Some(self.replan_preview(&route, profile, prefer_indoor, call.now_ms)?) };
+                let Some(guided) = self.guided.as_deref().cloned() else {
+                    // The preview no longer has a route under the constraints in force: nothing starts.
+                    let mut out = self.nav_ok();
+                    if let Some(refusal) = replanned {
+                        out["outcome"] = refusal["outcome"].clone();
+                        out["refusal"] = refusal;
+                    }
+                    return Ok(out);
                 };
                 self.trip = Some(Trip::start(&pkg, guided, options, call.now_ms));
                 self.pending_reroute = None;
-                Ok(self.nav_ok())
+                let mut out = self.nav_ok();
+                if let Some(mut replanned) = replanned {
+                    out["outcome"] = replanned["outcome"].clone();
+                    out["guidance"] = replanned["guidance"].take();
+                }
+                Ok(out)
             }
             "nav.state" => Ok(self.nav_ok()),
+            // For a client that missed the reply carrying a replacement: what to draw and say now.
+            "nav.guidance" => Ok(json!({ "guidance": self.guided.clone().map(|guided| self.guidance_json(&guided)) })),
             "nav.tick" => {
                 let call: NavOptionsCall = parse(payload)?;
                 self.require_trip()?.tick(&pkg, call.now_ms);
@@ -1542,18 +1680,23 @@ impl Session {
             }
             "nav.reroute.accept" => {
                 let call: NavOptionsCall = parse_or_default(payload)?;
-                if self.trip.is_none() {
-                    return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
+                let blocked = self.trip.as_ref().ok_or_else(|| ApiError::new("no_active_trip", "no navigation trip is active"))?.is_blocked();
+                if blocked {
+                    // "Try again" on the assistance prompt.
+                    return Ok(self.retry_blocked_trip(call.now_ms, true).unwrap_or_else(|| self.nav_ok()));
                 }
                 self.sync_pending_reroute();
+                // An offer planned before the package or overlay last changed may run through
+                // what is now closed. It is replanned below under the constraints in force.
+                if self.pending_reroute.as_ref().is_some_and(|(route, _)| !self.nav.is_current(route.fence)) {
+                    self.pending_reroute = None;
+                }
                 if let Some((new_route, new_guided)) = self.pending_reroute.take() {
                     if let Some(trip) = self.trip.as_mut() {
                         trip.replace_route(&pkg, new_guided.clone(), RerouteReason::AcceptedOffer, call.now_ms);
                     }
                     let guidance = self.guidance_json(&new_guided);
-                    self.route = Some(new_route);
-                    self.guided = Some(Arc::new(new_guided));
-                    self.tracker.reset();
+                    self.set_active_route(Some((new_route, Arc::new(new_guided))));
                     let mut out = self.nav_ok();
                     out["guidance"] = guidance;
                     return Ok(out);
@@ -1573,12 +1716,17 @@ impl Session {
                 if self.trip.is_none() {
                     return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
                 }
+                // The position moves first, and the trip only once it has: a floor the
+                // engine cannot place the traveller on (no walkable node near them there)
+                // fails the call and leaves position, trip and route as they were.
                 if let Some(engine) = self.position.as_mut() {
-                    if let Ok(est) = engine.set_floor(self.nav.mask(), &level_id, call.now_ms, call.pressure_hpa) {
-                        self.feed_trip_estimate(&est);
-                    }
+                    let est = engine.set_floor(self.nav.mask(), &level_id, call.now_ms, call.pressure_hpa)?;
+                    self.feed_trip_estimate(&est);
                 }
                 self.require_trip()?.command(&pkg, TripCommand::ConfirmFloor { level_id }, call.now_ms)?;
+                if self.trip.as_ref().is_some_and(Trip::is_blocked) {
+                    return Ok(self.retry_blocked_trip(call.now_ms, false).unwrap_or_else(|| self.nav_ok()));
+                }
                 if self.trip.as_ref().is_some_and(Trip::reroute_needed) {
                     if let Some(outcome) = self.plan_trip_candidate(call.now_ms, None, None) {
                         return Ok(self.apply_replan_outcome(outcome, RerouteReason::WrongFloor, None, call.now_ms));
@@ -1668,6 +1816,8 @@ impl Session {
     /// | `overlay.status` | `{now_unix_ms}` | freshness snapshot |
     /// | `asset.block` / `asset.unblock` | `{asset_id}` | `{asset_id, blocked, fence}` |
     /// | `asset.clear_user_blocks` | — | `{fence}` |
+    /// | `nav.*` | see `knz_ffi.h` | `{nav, …}` |
+    /// | `nav.guidance` | — | `{guidance, route_revision}`: the active guidance, or `null` |
     /// | `route.plan` | route request | `{outcome: "route" \| "step_free_blocked_by_outage" \| "no_route", …}` |
     /// | `route.reverse` | `{from?, to?, profile?, now_unix_ms?, …}` | profile-safe A* reverse route (as `route.plan`) |
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
@@ -1686,6 +1836,16 @@ impl Session {
     /// | `content.summary` | `{badge?, lang?}` | `{loaded, matched, unmatched, rejected_images, records}`: each record joined by exact `poi_id`, text in `lang`; narrowed to `badge` |
     /// | `content.image` | `{poi_id}` (native) | `{image}`: `{path, base64}` of the hero photo, or `null` |
     ///
+    /// `overlay.apply` and the `asset.*` calls replan an active trip whose
+    /// route the mask change cut, and add the replan as `nav.set_options`
+    /// reports one. With no route left the trip goes on `blocked`: the
+    /// guidance is withdrawn (`guidance: null`) until a route opens.
+    ///
+    /// Every `nav.*` reply, every `position.*` reply while guidance or a trip
+    /// is active, and any reply that replaced or cleared the active route carry
+    /// `route_revision`. A reply that replaced it also carries the new
+    /// `guidance`, and a `position.*` one measures `route_progress` along it.
+    ///
     /// Whatever the outcome, the session's [`bridge`](Self::bridge) is
     /// brought up to date before the call returns.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
@@ -1695,7 +1855,8 @@ impl Session {
     }
 
     fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
-        let out = match method {
+        let revision = self.route_revision;
+        let mut out = match method {
             "session.fence" => self.fence_json(),
             #[cfg(all(feature = "map", not(target_arch = "wasm32")))]
             "session.prewarm_gpu" => crate::map::prewarm_gpu_call(payload)?,
@@ -1706,6 +1867,7 @@ impl Session {
             "overlay.apply" => {
                 let mut report = to_value(&self.nav.apply_overlay_json(payload)?);
                 report["fence"] = self.fence_json();
+                self.attach_revalidation(&mut report);
                 report
             }
             "overlay.status" => to_value(&self.nav.overlay_status(parse::<NowCall>(payload)?.now_unix_ms)),
@@ -1713,7 +1875,9 @@ impl Session {
             "asset.unblock" => self.asset(payload, false)?,
             "asset.clear_user_blocks" => {
                 self.nav.clear_user_blocks();
-                json!({ "fence": self.fence_json() })
+                let mut out = json!({ "fence": self.fence_json() });
+                self.attach_revalidation(&mut out);
+                out
             }
             "route.plan" => self.route(payload)?,
             "route.reverse" => self.reverse_route(payload)?,
@@ -1728,12 +1892,9 @@ impl Session {
             }
             "route.clear" => {
                 // The traveller backed out of a preview or ended the trip: nothing left to follow or draw.
-                self.guided = None;
-                self.route = None;
+                self.set_active_route(None);
                 self.route_meta = None;
                 self.trip = None;
-                self.pending_reroute = None;
-                self.tracker.reset();
                 json!({ "fence": self.fence_json() })
             }
             "search.query" => self.search(payload)?,
@@ -1759,6 +1920,11 @@ impl Session {
                     if let Some(nav_val) = self.feed_trip_estimate(&est) {
                         out["nav"] = nav_val;
                     }
+                    // The trip replaced the route on this fix: the progress computed above
+                    // belongs to the old route. Measure the same fix along the new one.
+                    if let (true, Some(guided)) = (self.route_revision != revision, self.guided.as_deref()) {
+                        out["route_progress"] = progress_json(&self.nav, guided, &mut self.tracker, est.to_tracker_observation());
+                    }
                 }
                 out
             }
@@ -1767,6 +1933,19 @@ impl Session {
                 None => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
             },
         };
+        let replaced = self.route_revision != revision;
+        let follows_route = method.starts_with("nav.") || (method.starts_with("position.") && (self.guided.is_some() || self.trip.is_some()));
+        if out.is_object() && (replaced || follows_route) {
+            out["route_revision"] = json!(self.route_revision);
+            if replaced && out.get("guidance").is_none() {
+                match self.guided.clone() {
+                    Some(guided) => out["guidance"] = self.guidance_json(&guided),
+                    // Withdrawn under a trip that goes on (blocked): nothing left to draw.
+                    None if self.trip.is_some() => out["guidance"] = Value::Null,
+                    None => {}
+                }
+            }
+        }
         Ok(out.to_string())
     }
 }
@@ -1784,6 +1963,10 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "route_sync_tests.rs"]
+mod route_sync_tests;
 
 #[cfg(test)]
 mod nav_tests {

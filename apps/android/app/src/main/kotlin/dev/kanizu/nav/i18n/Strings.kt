@@ -116,6 +116,8 @@ object Str {
     val fixPosition = L10n(ja = "現在地を修正", en = "Fix position", zhHant = "修正目前位置", zhHans = "修正当前位置", ko = "현재 위치 수정")
     val confirmArrival = L10n(ja = "到着を確定", en = "Confirm arrival", zhHant = "確認已抵達", zhHans = "确认已到达", ko = "도착 확인")
     val stepFreeBlockedNav = L10n(ja = "エレベーター休止のため段差なし経路へ変更できません", en = "Step-free route unavailable due to outage", zhHant = "因電梯暫停服務，無法切換至無階梯路線", zhHans = "因电梯暂停服务，无法切换至无台阶路线", ko = "엘리베이터 운행 중단으로 계단 없는 경로로 변경할 수 없습니다")
+    val noRouteTripTitle = L10n(ja = "この経路は通行できません", en = "This route is closed", zhHant = "此路線無法通行", zhHans = "此路线无法通行", ko = "이 경로는 통행할 수 없습니다")
+    val tryRouteAgain = L10n(ja = "もう一度探す", en = "Try again", zhHant = "重新搜尋", zhHans = "重新搜索", ko = "다시 찾기")
     val doorFront = L10n(ja = "前のドアが開きます", en = "Front doors open", zhHant = "前方車門開啟", zhHans = "前方门开启", ko = "앞쪽 문이 열립니다")
     val doorRear = L10n(ja = "後ろのドアが開きます", en = "Rear doors open", zhHant = "後方車門開啟", zhHans = "后方门开启", ko = "뒤쪽 문이 열립니다")
     val doorLeft = L10n(ja = "左のドアが開きます", en = "Left doors open", zhHant = "左側門開啟", zhHans = "左侧门开启", ko = "왼쪽 문이 열립니다")
@@ -386,6 +388,8 @@ object Str {
         "fixPosition" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "confirmArrival" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "stepFreeBlockedNav" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteTripTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "tryRouteAgain" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "doorFront" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "doorRear" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "doorLeft" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),

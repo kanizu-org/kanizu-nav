@@ -393,9 +393,10 @@ export function NavBanner() {
   const voicePref = useApp((s) => s.voicePref);
   const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
   const cueAnnouncement = useSyncExternalStore(subscribeCueAnnouncement, getCueAnnouncement, () => null);
-  if (!active) return null;
+  // A blocked trip (ADR-05) has no route, but the core's banner still says what happened.
+  if (!active && rustNav?.phase.kind !== 'blocked') return null;
 
-  const currentStep = active.route.steps[Math.min(stepIndex, active.route.steps.length - 1)];
+  const currentStep = active?.route.steps[Math.min(stepIndex, active.route.steps.length - 1)];
   const destPoiId = routeTo && routeTo !== 'here' && routeTo !== 'map' ? routeTo : undefined;
 
   if (rustNav) {
@@ -426,6 +427,8 @@ export function NavBanner() {
           return t('navTakeStairsAlt');
         case 'step_free_blocked':
           return t('navStepFreeBlocked');
+        case 'no_route':
+          return t('navNoRouteTripTitle');
         case 'fix_position':
           return t('navFixPosition');
         case 'confirm_arrival':
@@ -506,6 +509,7 @@ export function NavBanner() {
   }
 
   // Brief fallback on the very first frame before `nav.start` resolves.
+  if (!active) return null;
   const { steps } = active.route;
   const step = steps[Math.min(stepIndex, steps.length - 1)];
   const next = steps[stepIndex + 1];

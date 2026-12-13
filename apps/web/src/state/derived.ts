@@ -126,6 +126,11 @@ export interface RouteSet {
 }
 
 let routeMemo: { key: string; sceneVersion: number; routeEpoch: number; value: RouteSet } | null = null;
+/**
+ * The `navSessionId` whose trip the route set was planned for. A guided `route.plan` replaces or ends the
+ * core's trip, so a trip plans at most once: on start (or a restart from elsewhere); the core owns its route after.
+ */
+let routeSetNavSession: number | null = null;
 
 const sameEdges = (a: RoutePreviewEntry | null, b: RoutePreviewEntry | null) =>
   !!a &&
@@ -240,15 +245,17 @@ export function useRouteSet(): RouteSet | null {
   const allowStairsPreview = useApp((s) => s.allowStairsPreview);
   const mode = useApp((s) => s.mode);
   const hasActiveNavRoute = useApp((s) => s.activeNavRoute !== null);
+  const navSessionId = useApp((s) => s.navSessionId);
   const showing = mode === 'route' || mode === 'nav';
   const hasPosition = useHasPosition();
   const routeEpoch = knzRuntime.getRouteEpoch();
 
   return useMemo(() => {
     if (!knzRuntime.hasSession() || !showing) return null;
-    // During active nav with a mid-trip Rust `nav.*` replan override (`nav.set_options`,
-    // `nav.reroute.accept`, `nav.confirm_floor`), never invalidate or re-run `route.plan` from origin.
-    if (mode === 'nav' && hasActiveNavRoute) return routeMemo?.value ?? null;
+    // A trip under way keeps the set it started from: a closure, a position fix or a replaced or withdrawn
+    // route never re-runs `route.plan` from the origin. The core's route sync shows what it follows instead.
+    if (mode === 'nav' && (hasActiveNavRoute || routeSetNavSession === navSessionId)) return routeMemo?.value ?? null;
+    routeSetNavSession = mode === 'nav' ? navSessionId : null;
     if (unresolved(routeTo, hasPosition, toMapPin) || unresolved(routeFrom, hasPosition, fromMapPin)) return null;
 
     const resolve = (ep: RouteEndpoint, pin: MapPin | null) => {
@@ -297,6 +304,7 @@ export function useRouteSet(): RouteSet | null {
     allowStairsPreview,
     mode,
     hasActiveNavRoute,
+    navSessionId,
     showing,
     hasPosition,
   ]);
@@ -321,7 +329,8 @@ export function useActiveRoute(): ActiveRoute | null {
   const allowStairsPreview = useApp((s) => s.allowStairsPreview);
   const showing = mode === 'route' || mode === 'nav';
   return useMemo(() => {
-    if (mode === 'nav' && activeNavRoute) return activeNavRoute;
+    // A blocked trip (ADR-05) shows no route, never the preview it started from.
+    if (mode === 'nav' && activeNavRoute) return activeNavRoute === 'withdrawn' ? null : activeNavRoute;
     if (!set || !showing) return null;
     const entry = set.routes[profile];
     if (entry?.guided) {
@@ -332,6 +341,18 @@ export function useActiveRoute(): ActiveRoute | null {
     }
     return null;
   }, [mode, activeNavRoute, set, profile, allowStairsPreview, showing]);
+}
+
+/**
+ * Guidance can never outlive its route: navigation with no route to show falls back to the planner,
+ * which explains why. A blocked trip (ADR-05) is not one: it stays, with its prompt, for the route
+ * that replaces the block.
+ */
+export function useNavRouteLost(): boolean {
+  const mode = useApp((s) => s.mode);
+  const withdrawn = useApp((s) => s.activeNavRoute === 'withdrawn');
+  const active = useActiveRoute();
+  return mode === 'nav' && !active && !withdrawn;
 }
 
 export const ROUTE_COLOR: Record<RouteTone, { main: number; done: number; css: string }> = {

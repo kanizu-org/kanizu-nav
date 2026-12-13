@@ -272,12 +272,21 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
      * Applies an offline `overlay.json` to the live session and saves it, only when it is for this
      * station and provably newer than the stored overlay. Returns true once it is saved; false
      * when it was rejected or, rarely, applied but not saved (it is offered again on next open).
+     * A trip in progress follows what the overlay did to its route, saved or not.
      */
-    fun applyOfflineOverlay(overlayJson: String): Boolean {
-        val active = loaded ?: return false
-        val outcome = sideloadStore.acceptOverlay(active.stationId, overlayJson, active.dispatcher)
-        if (outcome != SideloadStore.OverlayOutcome.Rejected) mapHost.requestRender()
-        return outcome == SideloadStore.OverlayOutcome.Saved
+    suspend fun applyOfflineOverlay(overlayJson: String): Boolean = withContext(Dispatchers.Main.immediate) {
+        val active = loaded ?: return@withContext false
+        // Staging, fsync and the core call run off the UI thread, under the store's lock.
+        val accepted = withContext(Dispatchers.IO) {
+            sideloadStore.acceptOverlayReporting(active.stationId, overlayJson, active.dispatcher)
+        }
+        if (accepted.outcome == SideloadStore.OverlayOutcome.Rejected) return@withContext false
+        mapHost.requestRender()
+        // The report is about the session it went to: a station swapped in meanwhile never hears it.
+        if (loaded === active && _controller.value === active.controller) {
+            accepted.report?.let(active.controller::applyOverlayReport)
+        }
+        accepted.outcome == SideloadStore.OverlayOutcome.Saved
     }
 
     /** Debug reset for sticky Vulkan -> GLES fallback. */
