@@ -50,6 +50,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -69,6 +70,7 @@ import dev.kanizu.nav.core.NavPrompt
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.RoutePlan
+import dev.kanizu.nav.core.RouteWarnings
 import dev.kanizu.nav.core.StripSegment
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
@@ -93,6 +95,7 @@ import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.RouteProfile
 import dev.kanizu.nav.state.StoreSections
 import dev.kanizu.nav.state.sanitizeSpotName
+import dev.kanizu.nav.state.texts
 
 /** What a phase puts in the station sheet: it scrolls when the sheet is shorter than it. */
 @Composable
@@ -1048,11 +1051,15 @@ fun PreviewContent(
         }
         val selected = phase.selected
         when {
-            phase.needsOrigin -> OriginNeededNotice(
-                lang = lang,
-                onPickWhereIAm = onPickWhereIAm,
-                onChooseStart = { onEditEndpoint(RouteEndpointSlot.Origin) },
-            )
+            phase.needsOrigin -> {
+                val slot = if (phase.origin is RouteEndpoint.CurrentLocation) RouteEndpointSlot.Origin else RouteEndpointSlot.Destination
+                OriginNeededNotice(
+                    slot = slot,
+                    lang = lang,
+                    onPickWhereIAm = onPickWhereIAm,
+                    onChooseEndpoint = { onEditEndpoint(slot) },
+                )
+            }
             phase.sameEndpoints -> SameEndpointsNotice(lang)
             selected == null -> NoRouteFoundNotice(lang)
             !selected.isRoute -> RefusalNotice(selected, phase.profile, lang)
@@ -1066,6 +1073,7 @@ fun PreviewContent(
                 if (selected.stepFree) {
                     Tag("♿ " + Str.noStairs.get(lang), bg = SnColor.stepfreeSoft, fg = SnColor.stepfreeInk, modifier = Modifier.padding(horizontal = SnSpace.s4))
                 }
+                RouteWarningTags(selected.warnings, lang, Modifier.padding(horizontal = SnSpace.s4).testTag("preview.warnings"))
                 SnButton(Str.start.get(lang), ButtonKind.Primary, Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4), onClick = onStart)
                 StepList(
                     plan = selected,
@@ -1106,8 +1114,10 @@ private fun EndpointRow(dotColor: Color, prefix: String, value: String, primary:
     }
 }
 
+/** No position fix for the end of the route that is "current location": pick where I am, or choose that end. */
 @Composable
-private fun OriginNeededNotice(lang: Lang, onPickWhereIAm: () -> Unit, onChooseStart: () -> Unit) {
+private fun OriginNeededNotice(slot: RouteEndpointSlot, lang: Lang, onPickWhereIAm: () -> Unit, onChooseEndpoint: () -> Unit) {
+    val origin = slot == RouteEndpointSlot.Origin
     Column(
         Modifier
             .padding(horizontal = SnSpace.s4)
@@ -1118,11 +1128,39 @@ private fun OriginNeededNotice(lang: Lang, onPickWhereIAm: () -> Unit, onChooseS
             .padding(SnSpace.s3),
         verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
     ) {
-        Text(Str.originPrompt.get(lang), style = SnText.callout.copy(fontWeight = FontWeight.SemiBold), color = SnColor.warn)
+        Text(
+            (if (origin) Str.originPrompt else Str.destinationPrompt).get(lang),
+            style = SnText.callout.copy(fontWeight = FontWeight.SemiBold),
+            color = SnColor.warn,
+        )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
             SnButton(Str.pickWhereIAm.get(lang), ButtonKind.Primary, Modifier.weight(1f), small = true, onClick = onPickWhereIAm)
-            SnButton(Str.chooseStart.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, onClick = onChooseStart)
+            SnButton(
+                (if (origin) Str.chooseStart else Str.chooseDestination).get(lang),
+                ButtonKind.Soft,
+                Modifier.weight(1f),
+                small = true,
+                onClick = onChooseEndpoint,
+            )
         }
+    }
+}
+
+/**
+ * What a route cannot vouch for, as warning tags that wrap when they do not fit side by side.
+ * TalkBack reads them as one element. Nothing when the route raises no warning.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RouteWarningTags(warnings: RouteWarnings, lang: Lang, modifier: Modifier = Modifier) {
+    val texts = warnings.texts.map { it.get(lang) }
+    if (texts.isEmpty()) return
+    FlowRow(
+        modifier.clearAndSetSemantics { contentDescription = texts.joinToString(", ") },
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s1),
+    ) {
+        texts.forEach { Tag(it, bg = SnColor.warnSoft, fg = SnColor.warn) }
     }
 }
 
@@ -1361,6 +1399,7 @@ fun NavHud(
                     onClick = onZonePrompt,
                 )
             }
+            RouteWarningTags(phase.warnings, lang, Modifier.padding(horizontal = SnSpace.s4).testTag("nav.hud.warnings"))
 
             val showProgressBar = liveSensorsEnabled || showDemoControls
             if (showProgressBar || strip.isNotEmpty()) {

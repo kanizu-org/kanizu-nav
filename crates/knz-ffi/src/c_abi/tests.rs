@@ -642,6 +642,39 @@ fn a_staged_package_commits_between_trips() {
 }
 
 #[test]
+fn route_warnings_follow_the_active_route_and_overlay_freshness() {
+    let now = |ms: i64| json!({ "now_unix_ms": ms });
+    let h = Handles::open();
+    assert_eq!(h.err("route.warnings", now(NOW_MS)), "no_active_route");
+
+    // Every step-free edge of the v1.1 station states its width.
+    let measured = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!(measured["width_unverified"], false);
+    let offline = h.ok("route.warnings", now(NOW_MS));
+    assert_eq!((&offline["stale_overlay_warning"], &offline["width_unverified"]), (&json!(true), &json!(false)));
+
+    // Freshness is read at the asked time, not frozen at plan time.
+    h.overlay(&[]);
+    assert_eq!(h.ok("route.warnings", now(NOW_MS))["stale_overlay_warning"], false);
+    assert_eq!(h.ok("route.warnings", now(NOW_MS + 600_001))["stale_overlay_warning"], true);
+    h.ok("route.clear", Value::Null);
+    assert_eq!(h.err("route.warnings", now(NOW_MS)), "no_active_route");
+
+    // Schema 1.0 states no widths: a step-free route cannot confirm its clearance, a fastest one needs none.
+    let legacy = Handles::open_bytes(demo_station(&DemoOptions::v1_0()).build());
+    let unknown = legacy.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!(unknown["width_unverified"], true);
+    assert_eq!(legacy.ok("route.warnings", now(NOW_MS))["width_unverified"], true);
+    // A preview leaves the active route's warnings alone; a guided plan replaces them.
+    let mut preview = route_request(100, 201, "fastest");
+    preview["guidance"] = json!(false);
+    assert_eq!(legacy.ok("route.plan", preview)["width_unverified"], false);
+    assert_eq!(legacy.ok("route.warnings", now(NOW_MS))["width_unverified"], true);
+    legacy.ok("route.plan", route_request(100, 201, "fastest"));
+    assert_eq!(legacy.ok("route.warnings", now(NOW_MS))["width_unverified"], false);
+}
+
+#[test]
 fn file_backed_package_outlives_its_handle_through_a_session() {
     let bytes = demo_station(&DemoOptions::v1_1()).build();
     let path = std::env::temp_dir().join(format!("knz-ffi-test-{}.knznav", std::process::id()));

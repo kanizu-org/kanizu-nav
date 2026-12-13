@@ -1718,6 +1718,14 @@ impl Session {
             "route.plan" => self.route(payload)?,
             "route.reverse" => self.reverse_route(payload)?,
             "route.reroute_avoiding" => self.reroute(payload)?,
+            "route.warnings" => {
+                let now_unix_ms = parse::<NowCall>(payload)?.now_unix_ms;
+                let route = self.route.as_ref().ok_or_else(|| ApiError::new("no_active_route", "no route is active"))?;
+                json!({
+                    "stale_overlay_warning": self.nav.overlay_status(now_unix_ms).stale,
+                    "width_unverified": route.width_unverified,
+                })
+            }
             "route.clear" => {
                 // The traveller backed out of a preview or ended the trip: nothing left to follow or draw.
                 self.guided = None;

@@ -203,10 +203,29 @@ data class RoutePlan(
     val profile: String = "",
     @SerialName("step_free") val stepFree: Boolean = false,
     @SerialName("stale_overlay_warning") val staleOverlayWarning: Boolean = false,
+    /** A minimum width was asked for and some stretch of the route does not state its width. */
+    @SerialName("width_unverified") val widthUnverified: Boolean = false,
     val guidance: Guidance? = null,
     val fence: Fence = Fence(),
 ) {
     val isRoute: Boolean get() = outcome == "route"
+    val warnings: RouteWarnings get() = RouteWarnings(staleOverlayWarning, widthUnverified)
+}
+
+/**
+ * What a route cannot vouch for: outage data that is not provably fresh, and a required
+ * width some stretch does not state. Read from `route.warnings`, or taken from a plan.
+ */
+@Serializable
+data class RouteWarnings(
+    @SerialName("stale_overlay_warning") val staleOverlay: Boolean = false,
+    @SerialName("width_unverified") val widthUnverified: Boolean = false,
+) {
+    val isEmpty: Boolean get() = !staleOverlay && !widthUnverified
+
+    /** The warnings [this] raises that [previous] did not. */
+    fun addedSince(previous: RouteWarnings): RouteWarnings =
+        RouteWarnings(staleOverlay && !previous.staleOverlay, widthUnverified && !previous.widthUnverified)
 }
 
 @Serializable

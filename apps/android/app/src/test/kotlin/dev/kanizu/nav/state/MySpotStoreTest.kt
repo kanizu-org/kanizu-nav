@@ -296,6 +296,8 @@ class MySpotStoreTest {
         controller.load(info, pois, Lang.En)
         controller.setLiveSensorsEnabled(true)
         controller.setTripRecordingEnabled(true)
+        // Live mode drops the demo start point: the traveller pins where they are.
+        controller.pinByHand(map)
 
         val cafe = pois.first { it.poiId == "poi-cafe" }
         controller.directions(cafe)

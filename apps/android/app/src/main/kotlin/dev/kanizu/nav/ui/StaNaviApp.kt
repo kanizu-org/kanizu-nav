@@ -72,6 +72,7 @@ import dev.kanizu.nav.map.obstaclesJson
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
+import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.state.ToastAction
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
@@ -79,6 +80,7 @@ import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /**
  * The one screen: the map, the floating chrome over it, and a persistent
@@ -182,6 +184,16 @@ fun StaNaviApp(vm: StationViewModel) {
             val step = pacer.step((now - last) / 1e9)
             last = now
             if (step > 0.0) c.tick(step)
+        }
+    }
+
+    // An open trip reads its route warnings again now and then: outage data goes stale with time alone.
+    LaunchedEffect(controller, nav != null, resumed) {
+        val c = controller ?: return@LaunchedEffect
+        if (nav == null || !resumed) return@LaunchedEffect
+        while (true) {
+            delay((StationController.WARNINGS_REFRESH_INTERVAL_S * 1000).toLong())
+            c.refreshRouteWarnings()
         }
     }
 

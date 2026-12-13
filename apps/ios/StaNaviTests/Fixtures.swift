@@ -64,6 +64,9 @@ final class FakeSession: JSONCaller {
     var quickPickProgressM: Double = 35.0
     var pinProgressM: Double = 42.0
     var scanAnchorJSON: String? = nil
+    /// What every route (`route.plan`) and the active one (`route.warnings`) cannot vouch for.
+    var staleOverlay = false
+    var widthUnverified = false
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
     var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
@@ -137,7 +140,9 @@ final class FakeSession: JSONCaller {
             }
             let guidancePart = guided ? #","guidance":\#(guidance)"# : ""
             let stepFree = profile == "step_free"
-            return #"{"outcome":"route","distance_m":\#(distance),"duration_s":60.0,"profile":"\#(profile)","step_free":\#(stepFree)\#(guidancePart)}"#
+            return #"{"outcome":"route","distance_m":\#(distance),"duration_s":60.0,"profile":"\#(profile)","step_free":\#(stepFree),"stale_overlay_warning":\#(staleOverlay),"width_unverified":\#(widthUnverified)\#(guidancePart)}"#
+        case "route.warnings":
+            return #"{"stale_overlay_warning":\#(staleOverlay),"width_unverified":\#(widthUnverified)}"#
         case "position.scrub":
             let p = (body?["progress_m"] as? NSNumber)?.doubleValue ?? 0
             navProgressM = p
