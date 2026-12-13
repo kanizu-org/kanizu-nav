@@ -167,16 +167,15 @@ final class StationStore {
         mapHost.requestRender()
     }
 
-    /// Applies an offline `overlay.json` to the live session and persists it, only when core accepts
-    /// it as newer than the overlay in force. Returns false and keeps the current mask otherwise.
+    /// Applies an offline `overlay.json` to the live session and saves it, only when it is for this
+    /// station and provably newer than the stored overlay. Returns true once it is saved; false
+    /// when it was rejected or, rarely, applied but not saved (it is offered again on next open).
     @discardableResult
     func applyOfflineOverlay(_ overlayJSON: String) -> Bool {
-        guard let active = loaded, let store = try? SideloadStore.defaultStore(),
-              store.acceptOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON, session: active.sessionQueue) else {
-            return false
-        }
-        mapHost.requestRender()
-        return true
+        guard let active = loaded, let store = try? SideloadStore.defaultStore() else { return false }
+        let outcome = store.acceptOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON, session: active.sessionQueue)
+        if outcome != .rejected { mapHost.requestRender() }
+        return outcome == .saved
     }
 
     func open(_ entry: PackageEntry) {

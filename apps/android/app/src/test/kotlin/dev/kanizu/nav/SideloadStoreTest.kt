@@ -14,8 +14,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import kotlin.concurrent.thread
 import java.io.File
 import java.io.FileOutputStream
+import java.time.Instant
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -161,41 +163,63 @@ class SideloadStoreTest {
 
     /**
      * Answers `overlay.apply` the way core does: malformed JSON and another station's overlay are
-     * errors, and an overlay whose sequence is not newer than the applied one returns `applied=false`.
-     * [mask] is the overlay currently in force.
+     * errors; `overlay_seq` orders two overlays when both carry one, otherwise `generated_at` does,
+     * and an overlay that cannot be ordered is let in. [mask] is the overlay in force.
      */
     private class FakeOverlayCore(private val stationId: String = "station-alpha") : JsonCaller {
         var mask: String? = null
         val payloads = mutableListOf<String>()
+        var afterApply: (String) -> Unit = {}
         private var seq: Long? = null
+        private var generatedAt: Long? = null
 
         override fun call(method: String, payload: String): String {
             assertEquals("overlay.apply", method)
             payloads += payload
             val overlay = Json.parseToJsonElement(payload).jsonObject
             overlay["station_id"]?.jsonPrimitive?.content?.let { require(it == stationId) { "station mismatch" } }
-            val next = overlay["overlay_seq"]?.jsonPrimitive?.long
-            val current = seq
-            if (current != null && next != null && next <= current) return """{"applied":false,"changed":false}"""
-            seq = next
+            val nextSeq = overlay["overlay_seq"]?.jsonPrimitive?.long
+            val nextAt = overlay["generated_at"]?.jsonPrimitive?.content?.let { Instant.parse(it).toEpochMilli() }
+            val newer = when {
+                mask == null -> true
+                seq != null && nextSeq != null -> nextSeq > seq!!
+                generatedAt != null && nextAt != null -> nextAt > generatedAt!!
+                else -> true
+            }
+            if (!newer) return """{"applied":false,"changed":false}"""
+            seq = nextSeq
+            generatedAt = nextAt
             mask = payload
+            afterApply(payload)
             return """{"applied":true,"changed":true}"""
         }
     }
 
-    private fun overlay(seq: Int, station: String = "station-alpha") =
-        """{"station_id":"$station","overlay_seq":$seq,"outages":[{"asset_id":"ev-$seq"}]}"""
+    private fun overlay(
+        seq: Int?,
+        station: String? = "station-alpha",
+        generatedAt: String? = null,
+        outages: List<String>? = listOf("ev-$seq"),
+    ): String = buildList {
+        station?.let { add("\"station_id\":\"$it\"") }
+        generatedAt?.let { add("\"generated_at\":\"$it\"") }
+        seq?.let { add("\"overlay_seq\":$it") }
+        outages?.let { ids -> add("\"outages\":[" + ids.joinToString(",") { "{\"asset_id\":\"$it\"}" } + "]") }
+    }.joinToString(",", "{", "}")
 
     private fun sidecarDir(name: String, text: String): File =
         dir.newFolder().also { File(it, name).writeText(text) }
+
+    private val saved = SideloadStore.OverlayOutcome.Saved
+    private val rejected = SideloadStore.OverlayOutcome.Rejected
 
     @Test
     fun acceptedOverlayPersistsPerStationAndIsRestoredOnReopen() {
         val store = SideloadStore(dir.newFolder("store-ov"))
         val alpha = overlay(5)
         val beta = overlay(2, station = "station-beta")
-        assertTrue(store.acceptOverlay("station-alpha", alpha, FakeOverlayCore()))
-        assertTrue(store.acceptOverlay("station-beta", beta, FakeOverlayCore("station-beta")))
+        assertEquals(saved, store.acceptOverlay("station-alpha", alpha, FakeOverlayCore()))
+        assertEquals(saved, store.acceptOverlay("station-beta", beta, FakeOverlayCore("station-beta")))
         assertEquals(alpha, store.loadOverlay("station-alpha"))
         assertEquals(beta, store.loadOverlay("station-beta"))
 
@@ -209,34 +233,127 @@ class SideloadStoreTest {
         assertTrue(other.payloads.isEmpty())
     }
 
+    /** Payloads that core accepts, or would accept over an undated overlay, but must not replace stored closures. */
+    private val unsafeUpdates = mapOf(
+        "empty object" to "{}",
+        "outages only" to """{"outages":[]}""",
+        "station only" to """{"station_id":"station-alpha"}""",
+        "undated all-clear" to overlay(null, outages = emptyList()),
+        "undated closures" to overlay(null),
+        "no outages list" to """{"station_id":"station-alpha","overlay_seq":9}""",
+        "no station" to overlay(9, station = null),
+        "truncated" to overlay(9).dropLast(7),
+        "wrong station" to overlay(9, station = "station-beta"),
+        "older sequence" to overlay(4),
+        "same sequence" to overlay(5).replace("ev-5", "ev-other"),
+        "dated, stored has only a sequence" to overlay(null, generatedAt = "2099-01-01T00:00:00Z"),
+        "bad timestamp" to overlay(9, generatedAt = "yesterday"),
+        "not an object" to "[]",
+    )
+
     @Test
-    fun restartWithBadSidecarKeepsLastAcceptedOverlay() {
+    fun coldRestartWithUnsafeSidecarKeepsLastAcceptedOverlay() {
         val good = overlay(5)
-        val bad = mapOf(
-            "truncated" to good.dropLast(7),
-            "wrong station" to overlay(9, station = "station-beta"),
-            "older sequence" to overlay(4),
-            "same sequence" to overlay(5).replace("ev-5", "ev-other"),
-            "not an object" to "[]",
-        )
-        for ((label, text) in bad) {
+        for ((label, text) in unsafeUpdates) {
             val store = SideloadStore(dir.newFolder())
-            assertTrue(store.acceptOverlay("station-alpha", good, FakeOverlayCore()))
+            assertEquals(saved, store.acceptOverlay("station-alpha", good, FakeOverlayCore()))
 
             val restarted = FakeOverlayCore()
             store.openOverlay("station-alpha", "Alpha", listOf(sidecarDir("station-alpha.overlay.json", text)), restarted)
 
             assertEquals("$label: mask", good, restarted.mask)
             assertEquals("$label: storage", good, store.loadOverlay("station-alpha"))
-            assertEquals("$label: restored before the sidecar", good, restarted.payloads.first())
+            assertEquals("$label: only the stored overlay reaches core", listOf(good), restarted.payloads)
             assertNoTemps(store)
         }
     }
 
     @Test
+    fun directApplyOfUnsafeUpdateKeepsLastAcceptedOverlay() {
+        val good = overlay(5)
+        for ((label, text) in unsafeUpdates) {
+            val store = SideloadStore(dir.newFolder())
+            val session = FakeOverlayCore()
+            assertEquals(saved, store.acceptOverlay("station-alpha", good, session))
+
+            assertEquals(label, rejected, store.acceptOverlay("station-alpha", text, session))
+
+            assertEquals("$label: mask", good, session.mask)
+            assertEquals("$label: storage", good, store.loadOverlay("station-alpha"))
+            assertNoTemps(store)
+        }
+    }
+
+    @Test
+    fun explicitNewerAllClearReplacesClosuresAndSurvivesRestart() {
+        val store = SideloadStore(dir.newFolder("store-clear"))
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), FakeOverlayCore()))
+        val allClear = overlay(6, outages = emptyList())
+
+        val restarted = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", listOf(sidecarDir("Alpha.overlay.json", allClear)), restarted)
+        assertEquals(allClear, restarted.mask)
+
+        val again = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", emptyList(), again)
+        assertEquals(listOf(allClear), again.payloads)
+        assertEquals(allClear, again.mask)
+    }
+
+    @Test
+    fun timestampsOrderUpdatesWithoutSequenceNumbers() {
+        val store = SideloadStore(dir.newFolder("store-ts"))
+        val session = FakeOverlayCore()
+        val first = overlay(null, generatedAt = "2026-12-04T08:16:11.250Z")
+        assertEquals(saved, store.acceptOverlay("station-alpha", first, session))
+
+        // The same instant in JST, and an earlier one, are not newer.
+        assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(null, generatedAt = "2026-12-04T17:16:11.250+09:00", outages = emptyList()), session))
+        assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(null, generatedAt = "2026-12-04T08:16:11Z", outages = emptyList()), session))
+        // A sequence-only update cannot be ordered against a timestamp-only overlay.
+        assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(7, outages = emptyList()), session))
+        assertEquals(first, store.loadOverlay("station-alpha"))
+
+        val later = overlay(null, generatedAt = "2026-12-04T08:16:11.251Z", outages = emptyList())
+        assertEquals(saved, store.acceptOverlay("station-alpha", later, session))
+        assertEquals(later, session.mask)
+
+        // With both stamps stored, an update that carries only a later timestamp is ordered by it, as in core.
+        val both = overlay(3, generatedAt = "2026-12-05T00:00:00Z")
+        assertEquals(saved, store.acceptOverlay("station-alpha", both, session))
+        val dated = overlay(null, generatedAt = "2026-12-05T00:00:01Z")
+        assertEquals(saved, store.acceptOverlay("station-alpha", dated, session))
+
+        val restarted = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", emptyList(), restarted)
+        assertEquals(dated, restarted.mask)
+    }
+
+    @Test
+    fun legacyUndatedStoredOverlayStillLoadsAndYieldsOnlyToLaterDatedUpdates() {
+        val store = SideloadStore(dir.newFolder("store-legacy"))
+        val legacy = """{"outages":[{"asset_id":"ev-legacy"}]}"""
+        store.overlayFile("station-alpha").apply { parentFile!!.mkdirs(); writeText(legacy) }
+        store.overlayFile("station-alpha").setLastModified(Instant.parse("2026-06-01T00:00:00Z").toEpochMilli())
+
+        val restarted = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", emptyList(), restarted)
+        assertEquals(legacy, restarted.mask)
+
+        assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(9), restarted))
+        assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(9, generatedAt = "2026-05-31T23:59:59Z"), restarted))
+        assertEquals(legacy, store.loadOverlay("station-alpha"))
+
+        val newer = overlay(9, generatedAt = "2026-06-01T00:00:01Z")
+        assertEquals(saved, store.acceptOverlay("station-alpha", newer, restarted))
+        assertEquals(newer, restarted.mask)
+        assertEquals(newer, store.loadOverlay("station-alpha"))
+    }
+
+    @Test
     fun freshSidecarReplacesStoredOverlayAfterRestore() {
         val store = SideloadStore(dir.newFolder("store-fresh"))
-        assertTrue(store.acceptOverlay("station-alpha", overlay(5), FakeOverlayCore()))
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), FakeOverlayCore()))
 
         val restarted = FakeOverlayCore()
         store.openOverlay("station-alpha", "Alpha", listOf(null, sidecarDir("Alpha.overlay.json", overlay(6))), restarted)
@@ -260,13 +377,13 @@ class SideloadStoreTest {
     fun acceptOverlayRespectsAppliedFalse() {
         val store = SideloadStore(dir.newFolder("store-stale"))
         val session = FakeOverlayCore()
-        assertTrue(store.acceptOverlay("station-alpha", overlay(5), session))
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), session))
+        // A newer overlay held only by the session (for example from the network) outranks the update.
+        session.call("overlay.apply", overlay(8))
 
-        assertFalse(store.acceptOverlay("station-alpha", overlay(4), session))
-        assertFalse(store.acceptOverlay("station-alpha", "{\"station_id\":", session))
-        assertFalse(store.acceptOverlay("station-alpha", overlay(9, station = "station-beta"), session))
+        assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(6), session))
 
-        assertEquals(overlay(5), session.mask)
+        assertEquals(overlay(8), session.mask)
         assertEquals(overlay(5), store.loadOverlay("station-alpha"))
         assertNoTemps(store)
     }
@@ -275,17 +392,76 @@ class SideloadStoreTest {
     fun failedWriteLeavesSessionAndStorageOnLastAcceptedOverlay() {
         val store = SideloadStore(dir.newFolder("store-ro"))
         val session = FakeOverlayCore()
-        assertTrue(store.acceptOverlay("station-alpha", overlay(5), session))
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), session))
         val overlays = store.overlayFile("station-alpha").parentFile!!
         assertTrue(overlays.setWritable(false))
         try {
-            assertFalse(store.acceptOverlay("station-alpha", overlay(6), session))
+            assertEquals(rejected, store.acceptOverlay("station-alpha", overlay(6), session))
         } finally {
             overlays.setWritable(true)
         }
         assertEquals(listOf(overlay(5)), session.payloads)
         assertEquals(overlay(5), session.mask)
         assertEquals(overlay(5), store.loadOverlay("station-alpha"))
+    }
+
+    @Test
+    fun failedRenameIsReportedAndRecoveredOnColdRestart() {
+        val store = SideloadStore(dir.newFolder("store-rename"))
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), FakeOverlayCore()))
+        val target = store.overlayFile("station-alpha")
+        // A non-empty directory in the target's place makes the final rename fail.
+        target.delete()
+        File(target, "blocker").apply { parentFile!!.mkdirs(); writeText("x") }
+
+        val session = FakeOverlayCore()
+        assertEquals(SideloadStore.OverlayOutcome.AppliedNotSaved, store.acceptOverlay("station-alpha", overlay(6), session))
+        assertEquals(overlay(6), session.mask)
+
+        target.deleteRecursively()
+        target.writeText(overlay(5))
+        val restarted = FakeOverlayCore()
+        store.openOverlay("station-alpha", "Alpha", emptyList(), restarted)
+        assertEquals(listOf(overlay(5), overlay(6)), restarted.payloads)
+        assertEquals(overlay(6), restarted.mask)
+        assertEquals(overlay(6), store.loadOverlay("station-alpha"))
+        assertNoTemps(store)
+    }
+
+    @Test
+    fun concurrentUpdatesLeaveTheNewestStored() {
+        val store = SideloadStore(dir.newFolder("store-race"))
+        val other = SideloadStore(store.overlayFile("station-alpha").parentFile!!.parentFile!!)
+        val session = FakeOverlayCore()
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), session))
+
+        // While overlay 6 sits between core and its rename, overlay 7 arrives through another store.
+        var racer: Thread? = null
+        session.afterApply = { payload ->
+            if (payload == overlay(6)) {
+                racer = thread { other.acceptOverlay("station-alpha", overlay(7), session) }
+                racer!!.join(300)
+            }
+        }
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(6), session))
+        racer!!.join()
+
+        assertEquals(overlay(7), session.mask)
+        assertEquals(overlay(7), store.loadOverlay("station-alpha"))
+        assertNoTemps(store)
+    }
+
+    @Test
+    fun timestampParsingMatchesCore() {
+        assertEquals(0L, OverlayStamp.parseRfc3339("1970-01-01T00:00:00Z"))
+        assertEquals(951_868_800_000L, OverlayStamp.parseRfc3339("2000-03-01T00:00:00Z"))
+        assertEquals(1_796_372_171_000L, OverlayStamp.parseRfc3339("2026-12-04T17:16:11+09:00"))
+        assertEquals(1_796_372_171_250L, OverlayStamp.parseRfc3339("2026-12-04T08:16:11.250Z"))
+        assertEquals(1_796_372_171_500L, OverlayStamp.parseRfc3339("2026-12-04T08:16:11.5Z"))
+        assertEquals(1_796_372_171_000L, OverlayStamp.parseRfc3339("2026-12-04 08:16:11z"))
+        for (bad in listOf("2026-12-04", "2026-12-04T08:16:11", "2026-13-04T08:16:11Z", "2026-12-04T08:16:11.Z", "2026-12-04T08:16:11+0900")) {
+            assertNull(bad, OverlayStamp.parseRfc3339(bad))
+        }
     }
 
     private fun assertNoTemps(store: SideloadStore) {

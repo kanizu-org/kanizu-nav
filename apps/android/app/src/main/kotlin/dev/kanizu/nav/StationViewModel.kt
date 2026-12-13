@@ -269,14 +269,15 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Applies an offline `overlay.json` to the live session and persists it, only when core accepts
-     * it as newer than the overlay in force. Returns false and keeps the current mask otherwise.
+     * Applies an offline `overlay.json` to the live session and saves it, only when it is for this
+     * station and provably newer than the stored overlay. Returns true once it is saved; false
+     * when it was rejected or, rarely, applied but not saved (it is offered again on next open).
      */
     fun applyOfflineOverlay(overlayJson: String): Boolean {
         val active = loaded ?: return false
-        if (!sideloadStore.acceptOverlay(active.stationId, overlayJson, active.dispatcher)) return false
-        mapHost.requestRender()
-        return true
+        val outcome = sideloadStore.acceptOverlay(active.stationId, overlayJson, active.dispatcher)
+        if (outcome != SideloadStore.OverlayOutcome.Rejected) mapHost.requestRender()
+        return outcome == SideloadStore.OverlayOutcome.Saved
     }
 
     /** Debug reset for sticky Vulkan -> GLES fallback. */
