@@ -167,16 +167,15 @@ final class StationStore {
         mapHost.requestRender()
     }
 
-    /// Persists an offline `overlay.json` for the current station and applies it to the live session.
+    /// Applies an offline `overlay.json` to the live session and saves it, only when it is for this
+    /// station and provably newer than the stored overlay. Returns true once it is saved; false
+    /// when it was rejected or, rarely, applied but not saved (it is offered again on next open).
     @discardableResult
     func applyOfflineOverlay(_ overlayJSON: String) -> Bool {
-        guard let active = loaded else { return false }
-        guard (try? active.sessionQueue.call("overlay.apply", overlayJSON)) != nil else { return false }
-        if let store = try? SideloadStore.defaultStore() {
-            try? store.saveOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON)
-        }
-        mapHost.requestRender()
-        return true
+        guard let active = loaded, let store = try? SideloadStore.defaultStore() else { return false }
+        let outcome = store.acceptOverlay(stationId: active.info.stationId, overlayJSON: overlayJSON, session: active.sessionQueue)
+        if outcome != .rejected { mapHost.requestRender() }
+        return outcome == .saved
     }
 
     func open(_ entry: PackageEntry) {
@@ -396,11 +395,8 @@ final class StationStore {
                 let m = try Knz.Map(package: package, session: s)
                 map = m
                 let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))
-                // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
-                if let store {
-                    store.ingestSideloadedOverlay(stationId: info.stationId, entryTitle: entry.title, searchDirs: Sidecars.searchDirs())
-                    store.reapplyOverlay(stationId: info.stationId, session: s)
-                }
+                // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
+                store?.openOverlay(stationId: info.stationId, entryTitle: entry.title, searchDirs: Sidecars.searchDirs(), session: s)
                 let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
                 let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }

@@ -13,7 +13,8 @@ import Foundation
 /// - Tracks `active` + `previous` hashes in an atomically replaced `active.json` pointer
 ///   for 1-step automatic rollback if opening the newly activated bundle fails.
 /// - Defers garbage collection (`gc`) until after the caller closes the previous map/session.
-/// - Persists active offline `overlay.json` per `station_id` for automatic re-apply on reopen.
+/// - Persists the last accepted offline `overlay.json` per `station_id` and restores it on reopen.
+///   An offline update replaces it only when it is for the station and provably newer.
 final class SideloadStore: @unchecked Sendable {
     struct Pointer: Codable, Equatable {
         let active: String
@@ -230,17 +231,7 @@ final class SideloadStore: @unchecked Sendable {
         overlaysRoot.appendingPathComponent("\(Self.sanitizeKey(stationId)).overlay.json")
     }
 
-    /// Persists `overlayJSON` atomically (`tmp` + `fsync` + atomic `rename`) for `stationId`.
-    func saveOverlay(stationId: String, overlayJSON: String) throws {
-        try createProtectedDirectory(overlaysRoot)
-        let tmp = overlaysRoot.appendingPathComponent(".overlay.\(UUID().uuidString).tmp")
-        defer { try? fileManager.removeItem(at: tmp) }
-        try writeDataFsync(Data(overlayJSON.utf8), to: tmp)
-        protect(tmp)
-        try atomicRename(from: tmp, to: overlayURL(for: stationId))
-    }
-
-    /// Loads the persisted offline `overlay.json` for `stationId`, or nil if none is stored.
+    /// Loads the last accepted offline `overlay.json` for `stationId`, or nil if none is stored.
     func loadOverlay(stationId: String) -> String? {
         let url = overlayURL(for: stationId)
         guard let text = try? String(contentsOf: url, encoding: .utf8),
@@ -255,31 +246,114 @@ final class SideloadStore: @unchecked Sendable {
         try? fileManager.removeItem(at: overlayURL(for: stationId))
     }
 
-    /// Re-applies the persisted offline `overlay.json` for `stationId` to `session` via `overlay.apply`.
-    @discardableResult
-    func reapplyOverlay(stationId: String, session: JSONCaller) -> Bool {
-        guard let json = loadOverlay(stationId: stationId) else { return false }
-        return (try? session.call("overlay.apply", json)) != nil
+    /// What `acceptOverlay` did with an offline overlay.
+    enum OverlayOutcome: Equatable {
+        /// Not newer than the stored overlay, not for this station, malformed, or refused by core.
+        case rejected
+        /// Core applied it and it is the station's stored overlay.
+        case saved
+        /// Core applied it, but it could not be moved into place. The session shows it; the staged
+        /// copy stays on disk and `openOverlay` offers it again on the next open.
+        case appliedNotSaved
     }
 
-    /// Checks `searchDirs` for a sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json`
-    /// and persists it atomically into the store.
-    func ingestSideloadedOverlay(stationId: String, entryTitle: String, searchDirs: [URL?]) {
-        let candidates = ["\(stationId).overlay.json", "\(entryTitle).overlay.json"]
+    /// One lock for every store instance: the overlay files and sessions are process-wide.
+    private static let overlayLock = NSLock()
+
+    /// Offers an untrusted offline `overlayJSON` to `session` and stores it as the station's
+    /// overlay when core applies it.
+    ///
+    /// Core lets an overlay without ordering metadata replace the one in force, so this checks
+    /// first (`admits`) that the payload is for `stationId`, states its outages explicitly, and is
+    /// provably newer than the stored overlay. The payload is staged (`tmp` + `fsync`) before core
+    /// sees it, and calls are serialised so that a slower, older update cannot overwrite a newer
+    /// stored file.
+    @discardableResult
+    func acceptOverlay(stationId: String, overlayJSON: String, session: JSONCaller) -> OverlayOutcome {
+        Self.overlayLock.lock()
+        defer { Self.overlayLock.unlock() }
+        return acceptLocked(stationId: stationId, overlayJSON: overlayJSON, session: session)
+    }
+
+    /// Restores the last accepted overlay for `stationId` into a freshly opened `session`, then
+    /// offers any update staged by an earlier run that was never moved into place, and any
+    /// sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json` from `searchDirs`.
+    /// The stored overlay is trusted as is, so data saved by earlier versions still loads.
+    func openOverlay(stationId: String, entryTitle: String, searchDirs: [URL?], session: JSONCaller) {
+        Self.overlayLock.lock()
+        defer { Self.overlayLock.unlock() }
+        if let stored = loadOverlay(stationId: stationId) {
+            _ = try? session.call("overlay.apply", stored)
+        }
+        let prefix = stagePrefix(stationId)
+        let staged = ((try? fileManager.contentsOfDirectory(at: overlaysRoot, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "tmp" }
+            .sorted { modificationDate($0) < modificationDate($1) }
+        for url in staged {
+            if let text = readCandidate(url) {
+                acceptLocked(stationId: stationId, overlayJSON: text, session: session)
+            }
+            try? fileManager.removeItem(at: url)
+        }
+        let names = ["\(stationId).overlay.json", "\(entryTitle).overlay.json"]
         for case let dir? in searchDirs {
-            for name in candidates {
-                let candidate = dir.appendingPathComponent(name)
-                guard let attrs = try? fileManager.attributesOfItem(atPath: candidate.path),
-                      let size = (attrs[.size] as? NSNumber)?.int64Value,
-                      size >= 2, size <= Self.maxOverlayBytes,
-                      let text = try? String(contentsOf: candidate, encoding: .utf8),
-                      text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") else {
-                    continue
+            for name in names {
+                if let text = readCandidate(dir.appendingPathComponent(name)) {
+                    acceptLocked(stationId: stationId, overlayJSON: text, session: session)
                 }
-                try? saveOverlay(stationId: stationId, overlayJSON: text)
-                return
             }
         }
+    }
+
+    /// Whether an untrusted `overlayJSON` may replace the overlay stored for `stationId`.
+    private func admits(stationId: String, overlayJSON: String) -> Bool {
+        guard let incoming = OverlayStamp.ofUpdate(overlayJSON, stationId: stationId) else { return false }
+        guard let stored = loadOverlay(stationId: stationId), let current = OverlayStamp.of(stored) else { return true }
+        let storedAtMs = Int64((modificationDate(overlayURL(for: stationId)).timeIntervalSince1970 * 1000).rounded(.down))
+        return incoming.supersedes(current, storedAtMs: storedAtMs)
+    }
+
+    @discardableResult
+    private func acceptLocked(stationId: String, overlayJSON: String, session: JSONCaller) -> OverlayOutcome {
+        guard admits(stationId: stationId, overlayJSON: overlayJSON) else { return .rejected }
+        let staged = overlaysRoot.appendingPathComponent("\(stagePrefix(stationId))\(UUID().uuidString).tmp")
+        var keepStaged = false
+        defer { if !keepStaged { try? fileManager.removeItem(at: staged) } }
+        do {
+            try createProtectedDirectory(overlaysRoot)
+            try writeDataFsync(Data(overlayJSON.utf8), to: staged)
+        } catch {
+            return .rejected
+        }
+        protect(staged)
+        guard let report = try? session.call("overlay.apply", overlayJSON),
+              (try? JSONDecoder().decode(OverlayReport.self, from: Data(report.utf8)))?.applied == true else {
+            return .rejected
+        }
+        if (try? atomicRename(from: staged, to: overlayURL(for: stationId))) != nil { return .saved }
+        keepStaged = true
+        return .appliedNotSaved
+    }
+
+    private func stagePrefix(_ stationId: String) -> String { ".\(Self.sanitizeKey(stationId)).overlay-" }
+
+    private func modificationDate(_ url: URL) -> Date {
+        (try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? .distantPast
+    }
+
+    private func readCandidate(_ url: URL) -> String? {
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              size >= 2, size <= Self.maxOverlayBytes else {
+            return nil
+        }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// The part of core's `overlay.apply` report that decides whether to persist.
+    private struct OverlayReport: Decodable {
+        let applied: Bool
     }
 
     // MARK: Helpers
@@ -434,5 +508,123 @@ final class SideloadStore: @unchecked Sendable {
         guard rename(source.path, dest.path) == 0 else {
             throw StoreError.posix(errno, "rename")
         }
+    }
+}
+
+/// The ordering metadata of an `overlay.json`, read the way core reads it: `overlay_seq` orders two
+/// overlays when both carry one, otherwise `generated_at` (RFC 3339, to the millisecond) does.
+struct OverlayStamp: Equatable {
+    let seq: UInt64?
+    let generatedAtMs: Int64?
+
+    /// Whether this update is provably newer than `current`, the stored overlay accepted at
+    /// `storedAtMs`. Core would let an update in whenever the two cannot be ordered; here that
+    /// update is refused, except that a dated update may replace an undated overlay stored by an
+    /// earlier version once it was generated after that overlay was stored.
+    func supersedes(_ current: OverlayStamp, storedAtMs: Int64) -> Bool {
+        if let seq, let currentSeq = current.seq { return seq > currentSeq }
+        if let generatedAtMs, let currentAt = current.generatedAtMs { return generatedAtMs > currentAt }
+        if let generatedAtMs, current.seq == nil, current.generatedAtMs == nil { return generatedAtMs > storedAtMs }
+        return false
+    }
+
+    /// The stamp of a stored overlay, or nil if it is not a JSON object with usable stamps.
+    static func of(_ json: String) -> OverlayStamp? {
+        parseObject(json).flatMap(stamp(of:))
+    }
+
+    /// The stamp of an untrusted update for `stationId`, or nil unless it names that station,
+    /// lists its `outages` (an empty list is an explicit all-clear), and carries an ordering stamp.
+    static func ofUpdate(_ json: String, stationId: String) -> OverlayStamp? {
+        guard Int64(json.utf8.count) <= SideloadStore.maxOverlayBytes,
+              let obj = parseObject(json),
+              let station = obj["station_id"] as? String, station == stationId,
+              obj["outages"] is [Any],
+              let stamp = stamp(of: obj),
+              stamp.seq != nil || stamp.generatedAtMs != nil else {
+            return nil
+        }
+        return stamp
+    }
+
+    private static func parseObject(_ json: String) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+    }
+
+    private static func stamp(of obj: [String: Any]) -> OverlayStamp? {
+        var seq: UInt64?
+        switch obj["overlay_seq"] {
+        case nil, is NSNull: seq = nil
+        case let number as NSNumber:
+            // Core reads only non-negative integers; booleans and decimals also bridge to NSNumber.
+            let kind = String(cString: number.objCType)
+            guard CFGetTypeID(number) != CFBooleanGetTypeID(), kind != "d", kind != "f",
+                  let exact = UInt64(number.stringValue) else { return nil }
+            seq = exact
+        default: return nil
+        }
+        var generated: Int64?
+        switch obj["generated_at"] {
+        case nil, is NSNull: generated = nil
+        case let text as String:
+            guard let ms = parseRFC3339(text) else { return nil }
+            generated = ms
+        default: return nil
+        }
+        return OverlayStamp(seq: seq, generatedAtMs: generated)
+    }
+
+    /// Unix milliseconds of an RFC 3339 timestamp; the same grammar as core's `parse_rfc3339`.
+    static func parseRFC3339(_ text: String) -> Int64? {
+        let b = Array(text.utf8)
+        guard b.count >= 20 else { return nil }
+        func num(_ from: Int, _ to: Int) -> Int64? {
+            guard to <= b.count, from < to else { return nil }
+            var acc: Int64 = 0
+            for c in b[from..<to] {
+                guard c >= 0x30, c <= 0x39 else { return nil }
+                acc = acc * 10 + Int64(c - 0x30)
+            }
+            return acc
+        }
+        guard let year = num(0, 4), let month = num(5, 7), let day = num(8, 10),
+              let hour = num(11, 13), let minute = num(14, 16), let second = num(17, 19) else { return nil }
+        guard b[4] == UInt8(ascii: "-"), b[7] == UInt8(ascii: "-"),
+              [UInt8(ascii: "T"), UInt8(ascii: "t"), UInt8(ascii: " ")].contains(b[10]),
+              b[13] == UInt8(ascii: ":"), b[16] == UInt8(ascii: ":") else { return nil }
+        guard (1...12).contains(month), (1...31).contains(day), hour <= 23, minute <= 59, second <= 60 else { return nil }
+        func isDigit(_ i: Int) -> Bool { i < b.count && b[i] >= 0x30 && b[i] <= 0x39 }
+        var i = 19
+        var millis: Int64 = 0
+        let scale: [Int64] = [100, 10, 1]
+        if i < b.count, b[i] == UInt8(ascii: ".") {
+            i += 1
+            let start = i
+            while isDigit(i) {
+                if i - start < 3 { millis += Int64(b[i] - 0x30) * scale[i - start] }
+                i += 1
+            }
+            guard i > start else { return nil }
+        }
+        guard i < b.count else { return nil }
+        let offsetMin: Int64
+        switch b[i] {
+        case UInt8(ascii: "Z"), UInt8(ascii: "z"):
+            guard i + 1 == b.count else { return nil }
+            offsetMin = 0
+        case UInt8(ascii: "+"), UInt8(ascii: "-"):
+            guard i + 6 == b.count, b[i + 3] == UInt8(ascii: ":"),
+                  let h = num(i + 1, i + 3), let m = num(i + 4, i + 6), h <= 23, m <= 59 else { return nil }
+            offsetMin = (h * 60 + m) * (b[i] == UInt8(ascii: "-") ? -1 : 1)
+        default:
+            return nil
+        }
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        return (days * 86_400 + hour * 3_600 + minute * 60 + second - offsetMin * 60) * 1_000 + millis
     }
 }

@@ -3,6 +3,13 @@ package dev.kanizu.nav
 import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzJson
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
@@ -23,7 +30,8 @@ import java.util.zip.ZipFile
  * - Tracks `active` + `previous` hashes in an atomically replaced `active.json` pointer
  *   for 1-step automatic rollback if opening the newly activated bundle fails.
  * - Defers garbage collection ([gc]) until after the caller closes the previous map/session.
- * - Persists active offline `overlay.json` per `station_id` for automatic re-apply on reopen.
+ * - Persists the last accepted offline `overlay.json` per `station_id` and restores it on reopen.
+ *   An offline update replaces it only when it is for the station and provably newer.
  */
 class SideloadStore(private val root: File) {
     @Serializable
@@ -200,20 +208,7 @@ class SideloadStore(private val root: File) {
 
     fun overlayFile(stationId: String): File = File(overlaysRoot, "${sanitizeKey(stationId)}.overlay.json")
 
-    /** Persists [overlayJson] atomically (`tmp` + `fsync` + atomic rename) for [stationId]. */
-    fun saveOverlay(stationId: String, overlayJson: String) {
-        val dir = overlaysRoot.apply { mkdirs() }
-        val tmp = File(dir, ".overlay-${UUID.randomUUID()}.tmp")
-        try {
-            writeBytesFsync(tmp, overlayJson.encodeToByteArray())
-            atomicMove(tmp, overlayFile(stationId))
-        } catch (e: Throwable) {
-            tmp.delete()
-            throw e
-        }
-    }
-
-    /** Reads the persisted offline `overlay.json` for [stationId], or null if none is stored. */
+    /** Reads the last accepted offline `overlay.json` for [stationId], or null if none is stored. */
     fun loadOverlay(stationId: String): String? {
         val f = overlayFile(stationId)
         if (!f.isFile) return null
@@ -225,38 +220,88 @@ class SideloadStore(private val root: File) {
         overlayFile(stationId).delete()
     }
 
-    /**
-     * Re-applies the persisted offline `overlay.json` for [stationId] to [session] via
-     * `overlay.apply`. Returns true when an overlay was present and accepted by core.
-     */
-    fun reapplyOverlay(stationId: String, session: JsonCaller): Boolean {
-        val json = loadOverlay(stationId) ?: return false
-        return runCatching {
-            session.call("overlay.apply", json)
-            true
-        }.getOrDefault(false)
+    /** What [acceptOverlay] did with an offline overlay. */
+    enum class OverlayOutcome {
+        /** Not newer than the stored overlay, not for this station, malformed, or refused by core. */
+        Rejected,
+
+        /** Core applied it and it is the station's stored overlay. */
+        Saved,
+
+        /**
+         * Core applied it, but it could not be moved into place. The session shows it; the staged
+         * copy stays on disk and [openOverlay] offers it again on the next open.
+         */
+        AppliedNotSaved,
     }
 
     /**
-     * Checks [searchDirs] for a sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json`
-     * and persists it atomically into the store before offline re-apply.
+     * Offers an untrusted offline [overlayJson] to [session] and stores it as the station's
+     * overlay when core applies it.
+     *
+     * Core lets an overlay without ordering metadata replace the one in force, so this checks
+     * first ([admits]) that the payload is for [stationId], states its outages explicitly, and is
+     * provably newer than the stored overlay. The payload is staged (`tmp` + `fsync`) before core
+     * sees it, and calls are serialised so that a slower, older update cannot overwrite a newer
+     * stored file.
      */
-    fun ingestSideloadedOverlay(stationId: String, entryTitle: String, searchDirs: List<File?>) {
-        val candidates = listOf("$stationId.overlay.json", "$entryTitle.overlay.json")
-        for (dir in searchDirs) {
-            if (dir == null || !dir.isDirectory) continue
-            for (name in candidates) {
-                val f = File(dir, name)
-                if (f.isFile && f.length() in 2..MAX_OVERLAY_BYTES) {
-                    val text = runCatching { f.readText() }.getOrNull() ?: continue
-                    if (text.trimStart().startsWith("{")) {
-                        runCatching { saveOverlay(stationId, text) }
-                        return
-                    }
+    fun acceptOverlay(stationId: String, overlayJson: String, session: JsonCaller): OverlayOutcome =
+        synchronized(OVERLAY_LOCK) { acceptLocked(stationId, overlayJson, session) }
+
+    /**
+     * Restores the last accepted overlay for [stationId] into a freshly opened [session], then
+     * offers any update staged by an earlier run that was never moved into place, and any
+     * sideloaded `<stationId>.overlay.json` or `<entryTitle>.overlay.json` from [searchDirs].
+     * The stored overlay is trusted as is, so data saved by earlier versions still loads.
+     */
+    fun openOverlay(stationId: String, entryTitle: String, searchDirs: List<File?>, session: JsonCaller) {
+        synchronized(OVERLAY_LOCK) {
+            loadOverlay(stationId)?.let { runCatching { session.call("overlay.apply", it) } }
+            val prefix = stagePrefix(stationId)
+            overlaysRoot.listFiles { f -> f.isFile && f.name.startsWith(prefix) && f.name.endsWith(".tmp") }
+                ?.sortedBy { it.lastModified() }
+                ?.forEach { staged ->
+                    readCandidate(staged)?.let { acceptLocked(stationId, it, session) }
+                    staged.delete()
+                }
+            val names = listOf("$stationId.overlay.json", "$entryTitle.overlay.json")
+            for (dir in searchDirs) {
+                if (dir == null || !dir.isDirectory) continue
+                for (name in names) {
+                    readCandidate(File(dir, name))?.let { acceptLocked(stationId, it, session) }
                 }
             }
         }
     }
+
+    /** Whether an untrusted [overlayJson] may replace the overlay stored for [stationId]. */
+    private fun admits(stationId: String, overlayJson: String): Boolean {
+        val incoming = OverlayStamp.ofUpdate(overlayJson, stationId) ?: return false
+        val stored = loadOverlay(stationId) ?: return true
+        val current = OverlayStamp.of(stored) ?: return true
+        return incoming.supersedes(current, storedAtMs = overlayFile(stationId).lastModified())
+    }
+
+    private fun acceptLocked(stationId: String, overlayJson: String, session: JsonCaller): OverlayOutcome {
+        if (!admits(stationId, overlayJson)) return OverlayOutcome.Rejected
+        val dir = overlaysRoot.apply { mkdirs() }
+        val staged = File(dir, "${stagePrefix(stationId)}${UUID.randomUUID()}.tmp")
+        var keepStaged = false
+        try {
+            if (runCatching { writeBytesFsync(staged, overlayJson.encodeToByteArray()) }.isFailure) return OverlayOutcome.Rejected
+            if (!isApplied(runCatching { session.call("overlay.apply", overlayJson) }.getOrNull())) return OverlayOutcome.Rejected
+            if (runCatching { atomicMove(staged, overlayFile(stationId)) }.isSuccess) return OverlayOutcome.Saved
+            keepStaged = true
+            return OverlayOutcome.AppliedNotSaved
+        } finally {
+            if (!keepStaged) staged.delete()
+        }
+    }
+
+    private fun stagePrefix(stationId: String) = ".${sanitizeKey(stationId)}.overlay-"
+
+    private fun readCandidate(f: File): String? =
+        if (f.isFile && f.length() in 2..MAX_OVERLAY_BYTES) runCatching { f.readText() }.getOrNull() else null
 
     private fun writePointerAtomically(dir: File, pointer: Pointer) {
         dir.mkdirs()
@@ -276,6 +321,9 @@ class SideloadStore(private val root: File) {
         const val ACTIVE_POINTER = "active.json"
         const val STALE_TMP_MS = 60_000L
         const val MAX_OVERLAY_BYTES = 4L * 1024 * 1024
+
+        /** One lock for every store instance: the overlay files and sessions are process-wide. */
+        private val OVERLAY_LOCK = Any()
 
         fun sanitizeKey(raw: String): String {
             val cleaned = raw.trim().map { ch ->
@@ -313,6 +361,10 @@ class SideloadStore(private val root: File) {
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
 
+        private fun isApplied(report: String?): Boolean = report != null && runCatching {
+            KnzJson.parseToJsonElement(report).jsonObject["applied"]?.jsonPrimitive?.booleanOrNull == true
+        }.getOrDefault(false)
+
         private fun writeBytesFsync(dest: File, bytes: ByteArray) {
             FileOutputStream(dest).use { fos ->
                 fos.write(bytes)
@@ -328,5 +380,113 @@ class SideloadStore(private val root: File) {
                 Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         }
+    }
+}
+
+/**
+ * The ordering metadata of an `overlay.json`, read the way core reads it: `overlay_seq` orders two
+ * overlays when both carry one, otherwise `generated_at` (RFC 3339, to the millisecond) does.
+ */
+internal data class OverlayStamp(val seq: Long?, val generatedAtMs: Long?) {
+    /**
+     * Whether this update is provably newer than [current], the stored overlay accepted at
+     * [storedAtMs]. Core would let an update in whenever the two cannot be ordered; here that
+     * update is refused, except that a dated update may replace an undated overlay stored by an
+     * earlier version once it was generated after that overlay was stored.
+     */
+    fun supersedes(current: OverlayStamp, storedAtMs: Long): Boolean = when {
+        seq != null && current.seq != null -> seq > current.seq
+        generatedAtMs != null && current.generatedAtMs != null -> generatedAtMs > current.generatedAtMs
+        generatedAtMs != null && current.seq == null && current.generatedAtMs == null -> generatedAtMs > storedAtMs
+        else -> false
+    }
+
+    companion object {
+        /** The stamp of a stored overlay, or null if it is not a JSON object with usable stamps. */
+        fun of(json: String): OverlayStamp? = parseObject(json)?.let(::stampOf)
+
+        /**
+         * The stamp of an untrusted update for [stationId], or null unless it names that station,
+         * lists its `outages` (an empty list is an explicit all-clear), and carries an ordering stamp.
+         */
+        fun ofUpdate(json: String, stationId: String): OverlayStamp? {
+            if (json.length > SideloadStore.MAX_OVERLAY_BYTES) return null
+            val obj = parseObject(json) ?: return null
+            val station = obj["station_id"] as? JsonPrimitive ?: return null
+            if (!station.isString || station.content != stationId) return null
+            if (obj["outages"] !is JsonArray) return null
+            return stampOf(obj)?.takeIf { it.seq != null || it.generatedAtMs != null }
+        }
+
+        private fun parseObject(json: String): JsonObject? =
+            runCatching { KnzJson.parseToJsonElement(json) }.getOrNull() as? JsonObject
+
+        private fun stampOf(obj: JsonObject): OverlayStamp? {
+            val seq = when (val v = obj["overlay_seq"]) {
+                null, JsonNull -> null
+                is JsonPrimitive -> if (v.isString) return null else v.content.toLongOrNull()?.takeIf { it >= 0 } ?: return null
+                else -> return null
+            }
+            val generated = when (val v = obj["generated_at"]) {
+                null, JsonNull -> null
+                is JsonPrimitive -> if (v.isString) parseRfc3339(v.content) ?: return null else return null
+                else -> return null
+            }
+            return OverlayStamp(seq, generated)
+        }
+
+        /** Unix milliseconds of an RFC 3339 timestamp; the same grammar as core's `parse_rfc3339`. */
+        fun parseRfc3339(s: String): Long? {
+            if (s.length < 20) return null
+            fun num(from: Int, to: Int): Long? {
+                if (to > s.length || from >= to) return null
+                var acc = 0L
+                for (i in from until to) {
+                    val c = s[i]
+                    if (c !in '0'..'9') return null
+                    acc = acc * 10 + (c - '0')
+                }
+                return acc
+            }
+            val year = num(0, 4) ?: return null
+            val month = num(5, 7) ?: return null
+            val day = num(8, 10) ?: return null
+            val hour = num(11, 13) ?: return null
+            val minute = num(14, 16) ?: return null
+            val second = num(17, 19) ?: return null
+            if (s[4] != '-' || s[7] != '-' || s[10] !in "Tt " || s[13] != ':' || s[16] != ':') return null
+            if (month !in 1..12 || day !in 1..31 || hour > 23 || minute > 59 || second > 60) return null
+            var i = 19
+            var millis = 0L
+            if (s.getOrNull(i) == '.') {
+                i++
+                val start = i
+                while (s.getOrNull(i)?.isAsciiDigit() == true) {
+                    if (i - start < 3) millis += (s[i] - '0') * longArrayOf(100, 10, 1)[i - start]
+                    i++
+                }
+                if (i == start) return null
+            }
+            val offsetMin = when (s.getOrNull(i)) {
+                'Z', 'z' -> if (i + 1 == s.length) 0L else return null
+                '+', '-' -> {
+                    if (i + 6 != s.length || s[i + 3] != ':') return null
+                    val h = num(i + 1, i + 3) ?: return null
+                    val m = num(i + 4, i + 6) ?: return null
+                    if (h > 23 || m > 59) return null
+                    (h * 60 + m) * if (s[i] == '-') -1 else 1
+                }
+                else -> return null
+            }
+            val y = if (month <= 2) year - 1 else year
+            val era = Math.floorDiv(y, 400L)
+            val yoe = Math.floorMod(y, 400L)
+            val doy = (153 * (month + if (month > 2) -3 else 9) + 2) / 5 + day - 1
+            val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            val days = era * 146_097 + doe - 719_468
+            return (days * 86_400 + hour * 3_600 + minute * 60 + second - offsetMin * 60) * 1_000 + millis
+        }
+
+        private fun Char.isAsciiDigit() = this in '0'..'9'
     }
 }
