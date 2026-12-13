@@ -11,7 +11,9 @@
 # Environment:
 #   ANDROID_NDK_HOME   the NDK; default $ANDROID_HOME/ndk/$KNZ_NDK_VERSION
 #   KNZ_NDK_VERSION    default 29.0.14206865
-#   KNZ_ABIS           default "arm64-v8a"; add x86_64 for an emulator (needs `rustup target add x86_64-linux-android`)
+#   KNZ_ABIS           space-separated, default "arm64-v8a"; supported: arm64-v8a x86_64.
+#                      x86_64 is for an emulator (needs `rustup target add x86_64-linux-android`).
+#                      Gradle reads the same variable for abiFilters and passes its list here.
 #   KNZ_MIN_SDK        default 29
 #
 # Only synthetic fixtures are written. Real station packages never go into the APK:
@@ -27,6 +29,35 @@ ndk_version=${KNZ_NDK_VERSION:-29.0.14206865}
 ndk=${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/$ndk_version}
 min_sdk=${KNZ_MIN_SDK:-29}
 abis=${KNZ_ABIS:-arm64-v8a}
+
+# Same rules as app/build.gradle.kts: at least one ABI, each supported, none repeated.
+supported="arm64-v8a x86_64"
+bad_abis() { echo "build-native.sh: KNZ_ABIS=\"$abis\" $1. Use one or more of: $supported" >&2; exit 1; }
+read -r -a abi_list <<< "$abis"  # split on whitespace, without glob expansion
+[ "${#abi_list[@]}" -gt 0 ] || bad_abis "is empty"
+seen=" "
+for abi in "${abi_list[@]}"; do
+    case " $supported " in *" $abi "*) ;; *) bad_abis "names an unsupported ABI: $abi" ;; esac
+    case $seen in *" $abi "*) bad_abis "repeats an ABI" ;; esac
+    seen="$seen$abi "
+done
+triple_of() {
+    case $1 in
+        arm64-v8a) echo aarch64-linux-android ;;
+        x86_64) echo x86_64-linux-android ;;
+    esac
+}
+if command -v rustup > /dev/null; then
+    installed=$(rustup target list --installed)
+    for abi in "${abi_list[@]}"; do
+        triple=$(triple_of "$abi")
+        grep -qx "$triple" <<< "$installed" || {
+            echo "build-native.sh: the Rust target $triple ($abi) is not installed: rustup target add $triple" >&2
+            exit 1
+        }
+    done
+fi
+
 [ -d "$ndk" ] || { echo "build-native.sh: no NDK at $ndk (set ANDROID_NDK_HOME)" >&2; exit 1; }
 export ANDROID_NDK_HOME=$ndk
 case "$(uname -s)" in
@@ -39,14 +70,15 @@ toolchain=$ndk/toolchains/llvm/prebuilt/$host_tag/bin
 [ -d "$toolchain" ] || { echo "build-native.sh: no NDK clang toolchain at $toolchain" >&2; exit 1; }
 
 mkdir -p "$jni_out" "$assets_out/fixtures"
+# Drop the libraries of ABIs no longer selected, so switching KNZ_ABIS leaves nothing stale.
+# Only Android ABI directories are touched, whatever else <jni-out> holds.
+for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+    case $seen in *" $abi "*) ;; *) rm -rf "${jni_out:?}/$abi" ;; esac
+done
 cd "$repo"
 
-for abi in $abis; do
-    case $abi in
-        arm64-v8a) triple=aarch64-linux-android ;;
-        x86_64) triple=x86_64-linux-android ;;
-        *) echo "build-native.sh: unsupported ABI $abi" >&2; exit 1 ;;
-    esac
+for abi in "${abi_list[@]}"; do
+    triple=$(triple_of "$abi")
     cargo ndk -t "$abi" -P "$min_sdk" -o "$jni_out" build --release -p knz-ffi --features render
     "$toolchain/clang" --target="$triple$min_sdk" -std=c11 -O2 -fPIC -shared \
         -Wall -Wextra -Werror \

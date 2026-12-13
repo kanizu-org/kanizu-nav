@@ -55,8 +55,8 @@ The Gradle wrapper downloads Gradle itself.
 |---|---|
 | Android SDK (`ANDROID_HOME=~/Android/Sdk`) | platform `android-36`, build-tools `36.0.0`, platform-tools |
 | NDK | `29.0.14206865` (`$ANDROID_HOME/ndk/29.0.14206865`) |
-| JDK | Temurin 21 (`mise where java@temurin-21.0.12+101.0.LTS`) |
-| Rust | stable with the `aarch64-linux-android` target |
+| JDK | Temurin 21 (`mise where java@temurin-21`) |
+| Rust | stable with the `aarch64-linux-android` target (and `x86_64-linux-android` for an emulator) |
 | cargo-ndk | `4.1.2` |
 
 ## Build
@@ -64,7 +64,7 @@ The Gradle wrapper downloads Gradle itself.
 ```sh
 cd apps/android
 export ANDROID_HOME=~/Android/Sdk
-export JAVA_HOME=$(mise where java@temurin-21.0.12+101.0.LTS)
+export JAVA_HOME=$(mise where java@temurin-21)
 echo "sdk.dir=$ANDROID_HOME" > local.properties   # once; gitignored
 
 ./gradlew assembleDebug            # app/build/outputs/apk/debug/app-debug.apk
@@ -75,7 +75,7 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # once; gitignored
 `preBuild` depends on the `knzNative` task, which runs
 [`scripts/build-native.sh`](scripts/build-native.sh). The script does three things:
 
-1. `cargo ndk -t arm64-v8a -P 29 build --release -p knz-ffi --features render` produces `libknz_ffi.so`.
+1. `cargo ndk -t <abi> -P 29 build --release -p knz-ffi --features render` produces `libknz_ffi.so` for each ABI.
 2. The NDK's clang compiles [`app/src/main/c/knz_jni.c`](app/src/main/c/knz_jni.c) against
    `knz_ffi.h` into `libknz_jni.so`. The flags are `-Wall -Wextra -Werror`, `--no-undefined` and 16 KB page alignment.
 3. `cargo run -p knz-scene --features testkit --example knz_scene_fixture` writes the synthetic
@@ -85,8 +85,25 @@ All three outputs go to `app/build/generated/knz/` and are never checked in.
 The Rust side is always built with the release profile, because the debug build of wgpu is too slow to use and too big.
 Cargo's own change tracking keeps a no-op rebuild to about a second.
 
-To build for an x86_64 emulator, run `rustup target add x86_64-linux-android`, then set
-`KNZ_ABIS="arm64-v8a x86_64"` and add `"x86_64"` to `abiFilters` in `app/build.gradle.kts`.
+### ABIs: phone and emulator
+
+`KNZ_ABIS` selects the ABIs, space-separated. The default is `arm64-v8a`, for phones.
+`x86_64` is for an x86_64 emulator. Gradle uses the list for `abiFilters` and passes it to
+`build-native.sh`, so the APK holds exactly the libraries that were built. Both reject an empty
+list, an unsupported ABI and a repeated one, and print the supported list.
+
+```sh
+./gradlew assembleDebug                                   # arm64-v8a: phones, as in CI
+rustup target add x86_64-linux-android                    # once
+KNZ_ABIS=x86_64 ./gradlew assembleDebug                   # emulator only
+KNZ_ABIS="arm64-v8a x86_64" ./gradlew assembleDebug       # one APK for both
+unzip -l app/build/outputs/apk/debug/app-debug.apk 'lib/*'  # check the ABIs packaged
+```
+
+Every selection writes the same `app-debug.apk`, so install it before you build for another ABI.
+The next build after a change of `KNZ_ABIS` removes the libraries of ABIs that are no longer selected.
+`scripts/build-native.test.sh` checks the script's handling of `KNZ_ABIS` with stand-in tools,
+without the SDK.
 
 ### Why a C JNI shim
 
