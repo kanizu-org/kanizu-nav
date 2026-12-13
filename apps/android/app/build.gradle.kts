@@ -9,6 +9,26 @@ plugins {
 val knzJniLibs = layout.buildDirectory.dir("generated/knz/jniLibs")
 val knzAssets = layout.buildDirectory.dir("generated/knz/assets")
 
+// The ABIs to build and package: KNZ_ABIS, space-separated, default arm64-v8a (phones).
+// x86_64 is for an emulator. knzNative hands the same list to build-native.sh, which
+// applies the same rules, so abiFilters and the libraries built always agree.
+val knzSupportedAbis = listOf("arm64-v8a", "x86_64")
+val knzAbis: List<String> = run {
+    // Unset or empty means the default, as `${KNZ_ABIS:-arm64-v8a}` does in the script.
+    val raw = providers.environmentVariable("KNZ_ABIS").orNull?.takeIf { it.isNotEmpty() } ?: "arm64-v8a"
+    val abis = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val problem = when {
+        abis.isEmpty() -> "is empty"
+        abis.any { it !in knzSupportedAbis } -> "names an unsupported ABI: ${abis.filter { it !in knzSupportedAbis }.joinToString(" ")}"
+        abis.size != abis.toSet().size -> "repeats an ABI"
+        else -> null
+    }
+    if (problem != null) {
+        throw GradleException("KNZ_ABIS=\"$raw\" $problem. Use one or more of: ${knzSupportedAbis.joinToString(" ")}")
+    }
+    abis
+}
+
 val knzNative by tasks.registering(Exec::class) {
     group = "build"
     description = "Builds libknz_ffi.so + libknz_jni.so via cargo-ndk and writes the synthetic fixtures."
@@ -20,6 +40,7 @@ val knzNative by tasks.registering(Exec::class) {
     outputs.dir(knzAssets)
     // Cargo tracks the Rust sources itself and a no-op build takes a second: always ask it.
     outputs.upToDateWhen { false }
+    environment("KNZ_ABIS", knzAbis.joinToString(" "))
     commandLine(script.absolutePath, knzJniLibs.get().asFile.absolutePath, knzAssets.get().asFile.absolutePath)
 }
 
@@ -39,8 +60,7 @@ android {
         versionName = "0.1.0-b6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
-            // arm64 only for B6.0. Add "x86_64" here and in KNZ_ABIS for an emulator.
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += knzAbis
         }
     }
 

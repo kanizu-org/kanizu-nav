@@ -127,6 +127,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: KNZ_ABIS handling of build-native.sh (stand-in tools)
+        run: apps/android/scripts/build-native.test.sh
+
       - name: Compile Kotlin and run JVM unit tests
         working-directory: apps/android
         run: ./gradlew compileDebugKotlin testDebugUnitTest -x knzNative
