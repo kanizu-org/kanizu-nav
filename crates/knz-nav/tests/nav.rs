@@ -1092,3 +1092,60 @@ fn directional_haptics_emit_turn_left_turn_right_off_route_wrong_floor_and_arriv
     let sr_cue = st_sr.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(sr_step)).expect("slight right cue");
     assert_eq!(sr_cue.haptic, Some(Haptic::TurnRight));
 }
+
+#[test]
+fn a_blocked_trip_follows_no_route_until_one_replaces_it() {
+    let pkg = demo();
+    let guided = guide(&pkg, 100, 204, Profile::StepFree);
+    let opts =
+        TripOptions { mode: NavMode::Demo, locale: Locale::En, voice: VoiceMode::Full, profile: Profile::StepFree, prefer_indoor: false, demo_speed: 4.0 };
+    let mut trip = Trip::start(&pkg, guided.clone(), opts, 0);
+    trip.tick(&pkg, 2_000);
+    let destination = trip.route().destination;
+
+    let blocked = trip.block(&pkg, true, 3_000).clone();
+    assert_eq!(blocked.phase, TripPhase::Blocked { step_free: true });
+    assert_eq!(blocked.prompt, Some(Prompt::StepFreeBlocked));
+    assert_eq!(blocked.cues.iter().map(|c| c.kind).collect::<Vec<_>>(), [CueKind::StepFreeBlocked]);
+    assert_eq!(blocked.cues[0].haptic, Some(Haptic::StepFreeBlocked));
+    assert_eq!(blocked.banner.glyph, Glyph::Warning);
+    assert_eq!(blocked.banner.tone, Tone::Attention);
+    assert!(blocked.banner.lookahead.is_none() && blocked.banner.anchors == [None, None]);
+    assert!(blocked.transition.is_none() && blocked.arrival.is_none());
+    assert!(blocked.hud.strip.is_empty() && blocked.hud.remaining_m == 0.0 && blocked.step_count == 0);
+    let view = trip.nav_view();
+    assert!(view.active && view.stage == knz_nav::types::nav_stage::BLOCKED && view.camera_intent == camera_intent::FREE);
+    let json = serde_json::to_value(&blocked).unwrap();
+    assert_eq!(json["phase"], json!({ "kind": "blocked", "step_free": true }));
+
+    // The demo pacer no longer walks the withdrawn route, and nothing it announced fires again.
+    for k in 1..=60 {
+        let state = trip.tick(&pkg, 3_000 + k * 500);
+        assert!(state.cues.is_empty(), "{:?}", state.cues);
+        assert!(matches!(state.phase, TripPhase::Blocked { .. }));
+    }
+    // Fixes move the traveller but never along the old route.
+    let level = pkg.levels().index_of(LEVEL_1F.0).unwrap();
+    let fix = make_fix(1, 40_000, [60.0, 0.0, 0.0], level, 3.0, 103, None);
+    let state = trip.on_estimate(&pkg, &fix).clone();
+    assert!(state.cues.is_empty() && matches!(state.phase, TripPhase::Blocked { .. }));
+    assert_eq!(trip.nav_view().matched_xyz, [60.0, 0.0, 0.0]);
+    assert_eq!(trip.current_origin_node(&pkg), pkg.graph().node_index(103));
+    assert!(matches!(trip.command(&pkg, TripCommand::NextStep, 41_000), Err(NavError::InvalidState(_))));
+    assert_eq!(trip.route().destination, destination);
+
+    // A route that opens replaces the block.
+    let detour = guide(&pkg, 103, 204, Profile::StepFree);
+    let resumed = trip.replace_route(&pkg, detour, knz_nav::RerouteReason::Detour, 42_000).clone();
+    assert!(matches!(resumed.phase, TripPhase::Guiding { .. }));
+    assert!(resumed.prompt.is_none());
+    assert!(resumed.step_count > 0 && resumed.hud.remaining_m > 0.0);
+    assert_eq!(resumed.cues.iter().map(|c| c.kind).collect::<Vec<_>>(), [CueKind::RouteUpdated]);
+
+    // A route cut for any profile says so without naming step-free.
+    let mut trip = Trip::start(&pkg, guided, TripOptions { locale: Locale::En, profile: Profile::Fastest, ..TripOptions::default() }, 0);
+    let no_route = trip.block(&pkg, false, 1_000).clone();
+    assert_eq!(no_route.prompt, Some(Prompt::NoRoute));
+    assert_eq!(no_route.cues[0].haptic, Some(Haptic::Warning));
+    assert!(no_route.banner.primary.text.contains("closed"), "{:?}", no_route.banner.primary);
+}

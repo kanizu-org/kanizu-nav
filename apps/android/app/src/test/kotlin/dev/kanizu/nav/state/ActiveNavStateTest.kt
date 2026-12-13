@@ -623,4 +623,95 @@ class ActiveNavStateTest {
         assertEquals(4L, after.routeRevision)
         assertEquals("Take elevator B", after.plan.guidance!!.steps[2].instruction.en)
     }
+
+    // ── Withdrawn guidance (ADR-05: no step-free detour left) ─────────────────
+
+    private val blockedNavJson =
+        """{"seq":90,"fence":{"package_generation":1,"overlay_revision":2},"mode":"live","phase":{"kind":"blocked","step_free":true},"confidence":"high","banner":{"glyph":"warning","approximate":false,"primary":{"text":"Step-free route is blocked. Ask station staff for assistance","lang":"en"},"tone":"attention","anchors":[null,null]},"hud":{"remaining_m":0.0,"remaining_s":0.0,"progress":0.0,"floor_changes_left":0,"strip":[],"strip_at":0.0},"prompt":{"kind":"step_free_blocked"},"cues":[],"step_index":0,"step_count":0,"progress_m":0.0,"locale":"en","voice":"mute"}"""
+
+    private fun startStepFree(session: FakeSession): StationController {
+        val (controller, _, _) = newController(session)
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" }, RouteProfile.StepFree)
+        session.navStartJson = """{"nav":null,"route_revision":1}"""
+        controller.startNav()
+        session.navStartJson = null
+        assertEquals(1L, navigating(controller).routeRevision)
+        return controller
+    }
+
+    @Test
+    fun a_fix_after_a_missed_blocking_reply_withdraws_the_route_and_keeps_the_trip() {
+        val session = FakeSession()
+        val controller = startStepFree(session)
+        val destination = navigating(controller).destination
+        controller.setPlaying(true)
+
+        // Both lifts closed through an overlay refresh this controller never read.
+        session.navStateOverrideJson = blockedNavJson
+        session.navGuidanceJson = """{"guidance":null,"route_revision":5}"""
+        session.scrubExtraJson = ""","route_revision":5"""
+        controller.navStepNext()
+
+        val blocked = navigating(controller)
+        assertEquals(1, session.count("nav.guidance"))
+        assertNull("no stale steps or directions", blocked.plan.guidance)
+        assertNull(blocked.progress)
+        assertEquals(5L, blocked.routeRevision)
+        assertFalse("the walk stops on the withdrawn route", blocked.walk.playing)
+        assertFalse("never shown as arrived", blocked.arrived)
+        assertTrue(blocked.nav!!.phase.isBlocked)
+        assertEquals("step_free_blocked", blocked.nav!!.prompt!!.kind)
+        assertEquals(destination, blocked.destination)
+
+        // Later fixes at the same revision neither catch up again nor revive the route.
+        controller.navStepNext()
+        assertEquals(1, session.count("nav.guidance"))
+        assertNull(navigating(controller).plan.guidance)
+        controller.setPlaying(true)
+        assertFalse(navigating(controller).walk.playing)
+    }
+
+    @Test
+    fun a_heartbeat_tick_catches_up_on_a_withdrawn_route() {
+        val session = FakeSession()
+        val controller = startStepFree(session)
+        controller.setPlaying(false)
+        session.navStateOverrideJson = blockedNavJson
+        session.navGuidanceJson = """{"guidance":null,"route_revision":7}"""
+        session.navTickExtraJson = ""","route_revision":7"""
+
+        controller.tick(1.0)
+
+        assertEquals(1, session.count("nav.tick"))
+        assertEquals(1, session.count("nav.guidance"))
+        assertNull(navigating(controller).plan.guidance)
+        assertEquals(7L, navigating(controller).routeRevision)
+    }
+
+    @Test
+    fun try_again_on_a_blocked_trip_reports_the_refusal_then_adopts_the_detour() {
+        val session = FakeSession()
+        val controller = startStepFree(session)
+        session.navStateOverrideJson = blockedNavJson
+        session.navGuidanceJson = """{"guidance":null,"route_revision":5}"""
+        session.scrubExtraJson = ""","route_revision":5"""
+        controller.navStepNext()
+        assertNull(navigating(controller).plan.guidance)
+
+        session.navRerouteAcceptJson =
+            """{"nav":$blockedNavJson,"outcome":"step_free_blocked_by_outage","refusal":{"blocking_asset_ids":["ev-a","ev-b"]},"route_revision":5}"""
+        controller.acceptReroute()
+        assertNull(navigating(controller).plan.guidance)
+        assertEquals(Str.stepFreeBlockedNav, controller.state.value.toast?.text)
+
+        // A lift reopened: the retry finds the detour, which replaces the block.
+        session.navStateOverrideJson = null
+        session.navRerouteAcceptJson = null
+        session.scrubExtraJson = ""
+        controller.acceptReroute()
+        val resumed = navigating(controller)
+        assertNotNull(resumed.plan.guidance)
+        assertFalse(resumed.nav!!.phase.isBlocked)
+        assertEquals(1, session.count("nav.guidance"))
+    }
 }

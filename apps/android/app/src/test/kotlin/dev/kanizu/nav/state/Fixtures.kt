@@ -74,6 +74,10 @@ class FakeSession(
     var navStartJson: String? = null,
     /** Extra members for `position.scrub` replies, such as a route replacement's `route_revision` and `guidance`. */
     var scrubExtraJson: String = "",
+    /** Replaces the `nav.reroute.accept` reply ("Try again" on a blocked trip). */
+    var navRerouteAcceptJson: String? = null,
+    /** Extra members for `nav.tick` replies, such as a `route_revision` moved elsewhere. */
+    var navTickExtraJson: String = "",
     /** The `nav.guidance` reply. */
     var navGuidanceJson: String = """{"guidance":$GUIDANCE_JSON,"route_revision":1}""",
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
@@ -172,7 +176,8 @@ class FakeSession(
                 body?.get("locale")?.jsonPrimitive?.content?.let { navLocale = it }
                 navStartJson ?: """{"nav":${navJson()}}"""
             }
-            "nav.state", "nav.tick" -> """{"nav":${navJson()}}"""
+            "nav.state" -> """{"nav":${navJson()}}"""
+            "nav.tick" -> """{"nav":${navJson()}$navTickExtraJson}"""
             "nav.pause" -> {
                 navPaused = true
                 """{"nav":${navJson()}}"""
@@ -203,7 +208,7 @@ class FakeSession(
                 """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
             }
             "nav.guidance" -> navGuidanceJson
-            "nav.reroute.accept" -> """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+            "nav.reroute.accept" -> navRerouteAcceptJson ?: """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
             "nav.reroute.decline" -> """{"nav":${navJson()}}"""
             "nav.confirm_arrival" -> {
                 navProgressM = 70.0

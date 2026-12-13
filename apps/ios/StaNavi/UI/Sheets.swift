@@ -2008,6 +2008,8 @@ private struct NavHud: View {
                 NavPromptCard(
                     prompt: prompt,
                     lang: lang,
+                    blocked: nav?.phase.isBlocked == true,
+                    onEnd: onEnd,
                     onAcceptReroute: onAcceptReroute,
                     onDismissReroute: onDismissReroute,
                     onConfirmFloor: onConfirmFloor,
@@ -2267,6 +2269,9 @@ private struct NavTripStrip: View {
 private struct NavPromptCard: View {
     let prompt: NavPrompt
     let lang: Lang
+    /// The core withdrew the route: the prompt offers staff help, another try and End.
+    let blocked: Bool
+    let onEnd: () -> Void
     let onAcceptReroute: () -> Void
     let onDismissReroute: () -> Void
     let onConfirmFloor: (String) -> Void
@@ -2275,7 +2280,7 @@ private struct NavPromptCard: View {
     let onTakeStairsAlt: () -> Void
 
     var body: some View {
-        let isDanger = prompt.kind == "step_free_blocked"
+        let isDanger = prompt.kind == "step_free_blocked" || prompt.kind == "no_route"
         let bg = isDanger ? SnColor.dangerSoft : SnColor.warnSoft
         let fg = isDanger ? SnColor.dangerInk : SnColor.warn
 
@@ -2335,16 +2340,31 @@ private struct NavPromptCard: View {
                 SnButton(Str.takeStairsAlt.get(lang), .soft, small: true, action: onTakeStairsAlt)
                     .accessibilityIdentifier("nav.prompt.takeStairsAlt")
 
-            case "step_free_blocked":
-                Text(Str.noRouteTitle.get(lang))
-                    .font(SnText.headline)
-                    .foregroundStyle(fg)
-                Text(Str.noRouteBody.get(lang))
-                    .font(SnText.caption)
-                    .foregroundStyle(fg)
+            case "step_free_blocked", "no_route":
+                if prompt.kind == "step_free_blocked" {
+                    Text(Str.noRouteTitle.get(lang))
+                        .font(SnText.headline)
+                        .foregroundStyle(fg)
+                    Text(Str.noRouteBody.get(lang))
+                        .font(SnText.caption)
+                        .foregroundStyle(fg)
+                } else {
+                    Text(Str.noRouteTripTitle.get(lang))
+                        .font(SnText.headline)
+                        .foregroundStyle(fg)
+                }
                 Text(Str.noRouteHelp.get(lang))
                     .font(SnText.caption)
                     .foregroundStyle(fg)
+                if blocked {
+                    // ADR-05: never steps; staff help, another try, or end the trip.
+                    HStack(spacing: SnSpace.s2) {
+                        SnButton(Str.tryRouteAgain.get(lang), .primary, small: true, action: onAcceptReroute)
+                            .accessibilityIdentifier("nav.prompt.retry")
+                        SnButton(Str.end.get(lang), .soft, small: true, action: onEnd)
+                            .accessibilityIdentifier("nav.prompt.blockedEnd")
+                    }
+                }
 
             case "fix_position":
                 Text(Str.fixPosition.get(lang))

@@ -1480,6 +1480,8 @@ fun NavHud(
             NavPromptCard(
                 prompt = prompt,
                 lang = lang,
+                blocked = navState?.phase?.isBlocked == true,
+                onEnd = onEnd,
                 onAcceptReroute = onAcceptReroute,
                 onDismissReroute = onDismissReroute,
                 onConfirmFloor = onConfirmFloor,
@@ -1791,6 +1793,8 @@ private fun NavTripStrip(
 private fun NavPromptCard(
     prompt: NavPrompt,
     lang: Lang,
+    blocked: Boolean,
+    onEnd: () -> Unit,
     onAcceptReroute: () -> Unit,
     onDismissReroute: () -> Unit,
     onConfirmFloor: (String) -> Unit,
@@ -1877,16 +1881,33 @@ private fun NavPromptCard(
                 SnButton(Str.takeStairsAlt.get(lang), ButtonKind.Tinted, Modifier.fillMaxWidth(), small = true, onClick = onTakeStairsAlt)
             }
         }
-        "step_free_blocked" -> {
-            Box(
+        "step_free_blocked", "no_route" -> {
+            Column(
                 modifier
                     .fillMaxWidth()
                     .testTag("nav.prompt.stepFreeBlocked")
                     .clip(RoundedCornerShape(SnRadius.md))
                     .background(SnColor.dangerSoft)
                     .padding(SnSpace.s3),
+                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
-                Text(Str.stepFreeBlockedNav.get(lang), style = SnText.callout, color = SnColor.dangerInk)
+                if (!blocked) {
+                    // A profile switch was refused: the route in force still stands.
+                    Text(Str.stepFreeBlockedNav.get(lang), style = SnText.callout, color = SnColor.dangerInk)
+                } else {
+                    // The core withdrew the route (ADR-05): never steps; staff help, another try, or End.
+                    if (prompt.kind == "step_free_blocked") {
+                        Text(Str.noRouteTitle.get(lang), style = SnText.callout.copy(fontWeight = FontWeight.Bold), color = SnColor.dangerInk)
+                        Text(Str.noRouteBody.get(lang), style = SnText.caption, color = SnColor.dangerInk)
+                    } else {
+                        Text(Str.noRouteTripTitle.get(lang), style = SnText.callout.copy(fontWeight = FontWeight.Bold), color = SnColor.dangerInk)
+                    }
+                    Text(Str.noRouteHelp.get(lang), style = SnText.caption, color = SnColor.dangerInk)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                        SnButton(Str.tryRouteAgain.get(lang), ButtonKind.Primary, Modifier.weight(1f).testTag("nav.prompt.retry"), small = true, onClick = onAcceptReroute)
+                        SnButton(Str.end.get(lang), ButtonKind.Soft, Modifier.weight(1f).testTag("nav.prompt.blockedEnd"), small = true, onClick = onEnd)
+                    }
+                }
             }
         }
         "fix_position" -> {

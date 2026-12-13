@@ -435,6 +435,11 @@ impl Trip {
         matches!(self.state.phase, TripPhase::Ended)
     }
 
+    /// In [`TripPhase::Blocked`]: no route to follow until one replaces it.
+    pub fn is_blocked(&self) -> bool {
+        matches!(self.state.phase, TripPhase::Blocked { .. })
+    }
+
     /// True while the trip currently presents an active `OffRoute` reroute offer.
     pub fn has_pending_offer(&self) -> bool {
         matches!(self.state.phase, TripPhase::OffRoute { offer: Some(_) })
@@ -536,6 +541,13 @@ impl Trip {
         let seed_immediate = estimate.tier.is_tier0() || (is_first_fix && self.confidence == Confidence::None && !self.auto_step_through);
         self.update_confidence(raw_conf, now_ms, seed_immediate);
         self.check_step_through_recovery(now_ms);
+
+        // Blocked: the fix moves the traveller, never along the withdrawn route.
+        if self.is_blocked() {
+            self.state.seq += 1;
+            self.rebuild_snapshot(pkg, now_ms, estimate.xyz, estimate.xyz, estimate.accuracy_m, estimate.level, estimate.floor_locked);
+            return &self.state;
+        }
 
         // On Tier 0 manual/anchor fixes, restart the tracker so backward jumps succeed.
         if estimate.tier.is_tier0() {
@@ -649,7 +661,7 @@ impl Trip {
         }
 
         // Demo mode: drive synthetic position honestly from Edge.time_s & boarding_s.
-        if self.options.mode == NavMode::Demo && !matches!(self.state.phase, TripPhase::Paused { .. } | TripPhase::Arrived) {
+        if self.options.mode == NavMode::Demo && !matches!(self.state.phase, TripPhase::Paused { .. } | TripPhase::Arrived | TripPhase::Blocked { .. }) {
             let elapsed_s = ((now_ms - self.started_ms).max(0) as f64 / 1000.0) * f64::from(self.options.demo_speed.max(0.05));
             self.demo_seq += 1;
             let sample = self.demo.sample(&self.route, elapsed_s, now_ms, self.demo_seq);
@@ -782,12 +794,18 @@ impl Trip {
                 if matches!(self.state.phase, TripPhase::Ended) {
                     return Err(NavError::InvalidState("trip has ended".into()));
                 }
+                if self.is_blocked() {
+                    return Err(NavError::InvalidState("a blocked trip has no step to page to".into()));
+                }
                 let next = (self.state.step_index as usize + 1).min(self.route.steps.len().saturating_sub(1));
                 self.jump_to_step(pkg, next, now_ms);
             }
             TripCommand::PrevStep => {
                 if matches!(self.state.phase, TripPhase::Ended) {
                     return Err(NavError::InvalidState("trip has ended".into()));
+                }
+                if self.is_blocked() {
+                    return Err(NavError::InvalidState("a blocked trip has no step to page to".into()));
                 }
                 let prev = (self.state.step_index as usize).saturating_sub(1);
                 self.jump_to_step(pkg, prev, now_ms);
@@ -826,7 +844,9 @@ impl Trip {
                     }
                 }
                 let expected = self.expected_level_at(self.tracker.progress_m());
-                if pkg.levels().same_floor(confirmed, expected) {
+                if self.is_blocked() {
+                    // No route to compare the floor with: the host plans again from it.
+                } else if pkg.levels().same_floor(confirmed, expected) {
                     if matches!(self.state.phase, TripPhase::WrongFloor { .. }) {
                         let man = next_decision_step(&self.route, &self.done_steps, self.tracker.progress_m(), self.config.maneuver_done_m);
                         self.state.phase = TripPhase::Guiding { maneuver: man as u32, stage: ManeuverStage::Cruise };
@@ -962,6 +982,44 @@ impl Trip {
         let spoken = self.phrase0(Phrase::StepFreeBlocked);
         self.emit_cue(CueKind::StepFreeBlocked, None, Some(Haptic::StepFreeBlocked), Some(spoken), VoiceLevel::Alerts, None, now_ms);
         self.refresh_snapshot(pkg, now_ms);
+        &self.state
+    }
+
+    /// Withdraws the route: it crosses a connector now out of service and the
+    /// host found no other under the trip's constraints. Enters
+    /// [`TripPhase::Blocked`], drops any offer or pending reroute, and raises
+    /// one warning cue with the staff-assistance prompt. The destination and
+    /// the traveller's position stay for the route that later replaces it
+    /// ([`replace_route`](Self::replace_route)).
+    #[inline(never)]
+    pub fn block(&mut self, pkg: &LoadedPackage, step_free: bool, now_ms: i64) -> &NavState {
+        self.state.cues.clear();
+        let now_ms = now_ms.max(self.last_now_ms);
+        self.last_now_ms = now_ms;
+        self.reroute_needed = false;
+        self.reroute_rate_limited_prompt = false;
+        self.pending_offer = None;
+        self.drift_start_ms = None;
+        self.wrong_floor_since_ms = None;
+        self.wrong_floor_observed = None;
+        self.waiting_since_ms = None;
+        self.riding_since_ms = None;
+        self.pre_pause_phase = None;
+        self.pause_on_route_start_m = None;
+        self.state.phase = TripPhase::Blocked { step_free };
+        let (kind, haptic, phrase) = if step_free {
+            (CueKind::StepFreeBlocked, Haptic::StepFreeBlocked, Phrase::StepFreeBlocked)
+        } else {
+            (CueKind::OffRoute, Haptic::Warning, Phrase::NoRoute)
+        };
+        let spoken = self.phrase0(phrase);
+        self.emit_cue(kind, None, Some(haptic), Some(spoken), VoiceLevel::Alerts, None, now_ms);
+        let raw = self.last_estimate.map_or(self.nav_view.raw_xyz, |e| e.xyz);
+        let acc = self.nav_view.accuracy_m;
+        let level = self.last_estimate.and_then(|e| e.level).or(self.nav_view.level);
+        let locked = (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0;
+        self.state.seq += 1;
+        self.rebuild_snapshot(pkg, now_ms, raw, raw, acc, level, locked);
         &self.state
     }
 
@@ -1884,6 +1942,10 @@ impl Trip {
         level: Option<LevelIdx>,
         floor_locked: bool,
     ) {
+        if let TripPhase::Blocked { step_free } = self.state.phase {
+            self.rebuild_blocked_snapshot(pkg.levels(), step_free, now_ms, raw_xyz, accuracy_m, level, floor_locked);
+            return;
+        }
         let levels = pkg.levels();
         let total_m = self.route.cumulative_m.last().copied().unwrap_or(0.0);
         let progress_m = self.tracker.progress_m().clamp(0.0, total_m);
@@ -2035,6 +2097,64 @@ impl Trip {
             camera_intent: cam_intent,
             flags,
             anchors: anchor_pois,
+        };
+    }
+
+    /// The snapshot of a blocked trip: nothing of the withdrawn route (no step,
+    /// strip, remaining distance, transition or landmark), the traveller where
+    /// the last fix put them, and the staff-assistance prompt.
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_blocked_snapshot(
+        &mut self,
+        levels: &Levels,
+        step_free: bool,
+        now_ms: i64,
+        raw_xyz: [f32; 3],
+        accuracy_m: f32,
+        level: Option<LevelIdx>,
+        floor_locked: bool,
+    ) {
+        self.state.mode = self.options.mode;
+        self.state.confidence = self.confidence;
+        self.state.banner = self.build_banner(levels, 0.0, 0, None).0;
+        self.state.hud = Hud { remaining_m: 0.0, remaining_s: 0.0, progress: 0.0, floor_changes_left: 0, strip: Vec::new(), strip_at: 0.0 };
+        self.state.transition = None;
+        self.state.prompt = Some(if step_free { Prompt::StepFreeBlocked } else { Prompt::NoRoute });
+        self.state.arrival = None;
+        self.state.step_index = 0;
+        self.state.step_count = 0;
+        self.state.progress_m = 0.0;
+        self.state.locale = self.options.locale;
+        self.state.voice = self.options.voice;
+        let stale = self.last_fix_ms.is_some_and(|t| now_ms.saturating_sub(t) > self.config.fix_poor_age_ms);
+        let mut flags = 0u8;
+        if stale {
+            flags |= nav_view_flag::STALE;
+        }
+        if floor_locked {
+            flags |= nav_view_flag::FLOOR_LOCKED;
+        }
+        self.nav_view = NavView {
+            active: true,
+            matched_xyz: raw_xyz,
+            raw_xyz,
+            accuracy_m,
+            level,
+            tangent_deg: 0.0,
+            speed_mps: self.speed_mps,
+            progress_m: 0.0,
+            to_maneuver_m: 0.0,
+            stage: nav_stage::BLOCKED,
+            ride_fraction: 0.0,
+            exit_axis_deg: None,
+            transition_index: u32::MAX,
+            transition_asset: NO_ASSET,
+            step_index: 0,
+            confidence: self.confidence.as_u8(),
+            mode: mode_u8(self.options.mode),
+            camera_intent: camera_intent::FREE,
+            flags,
+            anchors: [u32::MAX; 2],
         };
     }
 
@@ -2243,6 +2363,8 @@ impl Trip {
                 )
             }
             TripPhase::Paused { .. } => (simple(Glyph::Continue, self.phrase0(Phrase::Paused), Tone::Route), 0.0),
+            TripPhase::Blocked { step_free: true } => (simple(Glyph::Warning, self.phrase0(Phrase::StepFreeBlocked), Tone::Attention), 0.0),
+            TripPhase::Blocked { step_free: false } => (simple(Glyph::Warning, self.phrase0(Phrase::NoRoute), Tone::Attention), 0.0),
             TripPhase::Ended => (simple(Glyph::Arrive, self.phrase0(Phrase::Ended), Tone::Route), 0.0),
             TripPhase::Guiding { maneuver, stage } => {
                 let idx = self.guiding_step(*maneuver, step_index);
@@ -2780,6 +2902,7 @@ fn phase_to_stage_u8(phase: &TripPhase) -> u8 {
         TripPhase::Arrived => nav_stage::ARRIVED,
         TripPhase::Paused { .. } => nav_stage::PAUSED,
         TripPhase::Ended => nav_stage::ENDED,
+        TripPhase::Blocked { .. } => nav_stage::BLOCKED,
     }
 }
 

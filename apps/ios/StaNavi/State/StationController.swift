@@ -2085,7 +2085,9 @@ final class StationController: SensorCollectorDelegate {
             navTickAccumS += max(0, dt)
             if navTickAccumS >= StationController.navTickIntervalS {
                 navTickAccumS = 0
-                if let nextNav = navCall("nav.tick", ["now_ms": timestamp()])?.nav {
+                let ticked = navCall("nav.tick", ["now_ms": timestamp()])
+                syncRouteRevision(ticked?.routeRevision, guidance: ticked?.guidance, progressM: ticked?.nav?.progressM)
+                if let nextNav = ticked?.nav {
                     let significant = navChangedSignificantly(liveNav, nextNav)
                     liveNav = nextNav
                     if significant, var nav = state.phase.navigation {
@@ -2109,6 +2111,8 @@ final class StationController: SensorCollectorDelegate {
     /// Plays or pauses the walk; playing after arrival walks the route again from the start.
     func setPlaying(_ playing: Bool) {
         guard var navigation = state.phase.navigation else { return }
+        // A withdrawn route has nothing to walk until another replaces it.
+        if playing && navigation.plan.guidance == nil { return }
         let curWalk = liveWalk ?? navigation.walk
         let replay = playing && (navigation.arrived || curWalk.arrived)
         var nextWalk = curWalk
@@ -2547,10 +2551,14 @@ final class StationController: SensorCollectorDelegate {
         liveWalk = pausedWalk
     }
 
+    /// Takes the reroute on offer; on a blocked trip, "Try again" from where the traveller is.
     func acceptReroute() {
         guard state.phase.navigation != nil,
               let res = navCall("nav.reroute.accept", ["now_ms": timestamp()]) else { return }
         applyNavReplanResponse(res)
+        if res.refused, res.nav?.phase.isBlocked == true {
+            toast(res.outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+        }
     }
 
     func dismissReroute() {
@@ -2751,14 +2759,36 @@ final class StationController: SensorCollectorDelegate {
     /// elsewhere) is caught up through `nav.guidance`.
     private func syncRouteRevision(_ revision: Int64?, guidance: Guidance?, progressM: Double?) {
         guard let revision, let navigation = state.phase.navigation, navigation.routeRevision != revision else { return }
-        let replacement = guidance ?? (try? KnzJSON.decode(NavResponse.self, mirrored("nav.guidance", nil)))?.guidance
-        guard let replacement else {
-            var unchanged = navigation
-            unchanged.routeRevision = revision
-            state.phase = .navigating(unchanged)
+        if let guidance {
+            adoptGuidance(guidance, revision: revision, progressM: progressM)
             return
         }
-        adoptGuidance(replacement, revision: revision, progressM: progressM)
+        // A failed read leaves what is shown; a null answer means the core withdrew the route.
+        guard let caughtUp = try? KnzJSON.decode(NavResponse.self, mirrored("nav.guidance", nil)) else { return }
+        if let replacement = caughtUp.guidance {
+            adoptGuidance(replacement, revision: revision, progressM: progressM)
+        } else {
+            withdrawGuidance(revision: revision)
+        }
+    }
+
+    /// The core withdrew the route (ADR-05: the trip is `blocked`, no step-free way is left):
+    /// drop its steps, directions and walk, and silence what was being said about it. The trip,
+    /// its destination and the traveller's position stay for the route that replaces it.
+    private func withdrawGuidance(revision: Int64) {
+        guard var navigation = state.phase.navigation else { return }
+        // Stopped where it was, never "arrived": the walk belongs to the withdrawn route.
+        var walk = liveWalk ?? navigation.walk
+        walk.playing = false
+        liveWalk = walk
+        liveProgress = nil
+        onCancelSpeech()
+        navigation.plan.guidance = nil
+        navigation.walk = walk
+        navigation.progress = nil
+        navigation.routeRevision = revision
+        navigation.manualPeek = false
+        state.phase = .navigating(navigation)
     }
 
     /// Swaps the trip's guidance for `guidance`: map ribbon, banner steps, follow heading and the

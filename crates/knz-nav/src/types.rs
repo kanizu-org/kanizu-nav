@@ -140,6 +140,12 @@ pub enum ResumeMode {
 impl_unit_enum_ser!(ResumeMode, ["manual_or_auto", "manual_only"]);
 
 /// Top-level active-navigation phase.
+///
+/// `Blocked`: the route in force crosses a connector now out of service and
+/// no route to the destination is left under the trip's constraints (ADR-05: a
+/// step-free trip never falls back to steps). The trip keeps its destination
+/// and the traveller's position, offers no step to follow, and prompts for
+/// staff assistance; a later route replaces it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TripPhase {
@@ -150,6 +156,7 @@ pub enum TripPhase {
     Arriving,
     Arrived,
     Paused { resume: ResumeMode },
+    Blocked { step_free: bool },
     Ended,
 }
 
@@ -321,6 +328,8 @@ pub enum Prompt {
     ConfirmArrival,
     ElevatorWaitAlternative { waited_s: u32 },
     StepFreeBlocked,
+    // No route to the destination remains under the trip's constraints.
+    NoRoute,
 }
 
 /// Arrival confirmation payload once `Arriving` / `Arrived`.
@@ -490,6 +499,7 @@ pub mod nav_stage {
     pub const ARRIVED: u8 = 14;
     pub const PAUSED: u8 = 15;
     pub const ENDED: u8 = 16;
+    pub const BLOCKED: u8 = 17;
 }
 
 /// Camera intent codes carried in [`NavView::camera_intent`].

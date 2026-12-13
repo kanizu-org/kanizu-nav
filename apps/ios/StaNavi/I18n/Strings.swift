@@ -105,6 +105,8 @@ enum Str {
     static let fixPosition = L10n("現在地を修正", "Fix position", zhHant: "修正目前位置", zhHans: "修正当前位置", ko: "현재 위치 수정")
     static let confirmArrival = L10n("到着を確定", "Confirm arrival", zhHant: "確認已抵達", zhHans: "确认已到达", ko: "도착 확인")
     static let stepFreeBlockedNav = L10n("エレベーター休止のため段差なし経路へ変更できません", "Step-free route unavailable due to outage", zhHant: "因電梯暫停服務，無法切換至無階梯路線", zhHans: "因电梯暂停服务，无法切换至无台阶路线", ko: "엘리베이터 운행 중단으로 계단 없는 경로로 변경할 수 없습니다")
+    static let noRouteTripTitle = L10n("この経路は通行できません", "This route is closed", zhHant: "此路線無法通行", zhHans: "此路线无法通行", ko: "이 경로는 통행할 수 없습니다")
+    static let tryRouteAgain = L10n("もう一度探す", "Try again", zhHant: "重新搜尋", zhHans: "重新搜索", ko: "다시 찾기")
     static let doorFront = L10n("前のドアが開きます", "Front doors open", zhHant: "前方車門開啟", zhHans: "前方门开启", ko: "앞쪽 문이 열립니다")
     static let doorRear = L10n("後ろのドアが開きます", "Rear doors open", zhHant: "後方車門開啟", zhHans: "后方门开启", ko: "뒤쪽 문이 열립니다")
     static let doorLeft = L10n("左のドアが開きます", "Left doors open", zhHant: "左側門開啟", zhHans: "左侧门开启", ko: "왼쪽 문이 열립니다")
@@ -360,6 +362,8 @@ enum Str {
         ("fixPosition", fixPosition),
         ("confirmArrival", confirmArrival),
         ("stepFreeBlockedNav", stepFreeBlockedNav),
+        ("noRouteTripTitle", noRouteTripTitle),
+        ("tryRouteAgain", tryRouteAgain),
         ("doorFront", doorFront),
         ("doorRear", doorRear),
         ("doorLeft", doorLeft),
@@ -603,6 +607,8 @@ enum Str {
         "fixPosition": [.zhHant, .zhHans, .ko],
         "confirmArrival": [.zhHant, .zhHans, .ko],
         "stepFreeBlockedNav": [.zhHant, .zhHans, .ko],
+        "noRouteTripTitle": [.zhHant, .zhHans, .ko],
+        "tryRouteAgain": [.zhHant, .zhHans, .ko],
         "doorFront": [.zhHant, .zhHans, .ko],
         "doorRear": [.zhHant, .zhHans, .ko],
         "doorLeft": [.zhHant, .zhHans, .ko],

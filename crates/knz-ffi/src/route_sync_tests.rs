@@ -353,3 +353,161 @@ fn a_silent_reroute_reaches_the_client_with_its_guidance_and_progress() {
     }
     panic!("no synthetic walk changed the guided connector silently");
 }
+
+// ---- No step-free detour left ------------------------------------------------
+
+/// A live step-free trip from 1F entrance 100 to 2F node 204, under way at
+/// 100: its route takes one of the two lifts.
+fn step_free_trip_under_way() -> Session {
+    let mut s = demo();
+    let planned = plan(&mut s, 100, 204, "step_free");
+    assert_eq!(transition_kinds(&planned["guidance"]), ["elevator"]);
+    start(&mut s, None);
+    pin(&mut s, 100, 1_000);
+    s
+}
+
+fn cue_kinds(nav: &Value) -> Vec<String> {
+    nav["cues"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_owned()).collect()
+}
+
+/// What a blocked trip shows: no route to draw, no step to take, the
+/// assistance prompt, and the trip itself kept for recovery.
+fn assert_blocked(s: &mut Session, nav: &Value) {
+    assert_eq!(nav["phase"]["kind"], "blocked", "{nav}");
+    assert_eq!(nav["prompt"]["kind"], "step_free_blocked", "{nav}");
+    assert_eq!(nav["banner"]["glyph"], "warning");
+    assert_eq!(nav["step_count"], 0);
+    assert!(nav.get("transition").is_none() && nav.get("arrival").is_none(), "{nav}");
+    assert!(nav["hud"]["strip"].as_array().unwrap().is_empty());
+    assert_eq!(nav["hud"]["remaining_m"], 0.0);
+    assert!(cue_kinds(nav).iter().all(|k| k == "step_free_blocked"), "no route cue may fire: {nav}");
+    assert!(s.route.is_none() && s.guided.is_none());
+    assert!(s.pending_reroute.is_none());
+    assert!(call(s, "nav.guidance", json!({}))["guidance"].is_null());
+    let bridge = s.bridge();
+    let view = bridge.read();
+    assert!(view.route.is_none() && view.guided.is_none(), "the map must stop drawing the closed route");
+    assert!(view.nav.is_some_and(|nav| nav.active));
+    // Position and destination are kept for recovery.
+    assert_eq!(s.trip.as_ref().unwrap().route().destination, s.nav.package().graph().node_index(204).unwrap());
+}
+
+#[test]
+fn closing_both_lifts_under_way_withdraws_the_guidance() {
+    let mut s = step_free_trip_under_way();
+    let before = revision(&mut s);
+
+    let closed = close_both_lifts(&mut s);
+    assert_eq!(closed["outcome"], "step_free_blocked_by_outage", "{closed}");
+    assert!(closed["refusal"]["blocking_asset_ids"].as_array().is_some_and(|ids| !ids.is_empty()));
+    assert!(closed.as_object().unwrap().contains_key("guidance") && closed["guidance"].is_null(), "the reply clears the route: {closed}");
+    assert_eq!(closed["route_revision"].as_u64().unwrap(), before + 1);
+    assert_eq!(cue_kinds(&closed["nav"]), ["step_free_blocked"]);
+    assert_blocked(&mut s, &closed["nav"].clone());
+}
+
+#[test]
+fn a_user_block_of_the_last_lift_withdraws_the_guidance() {
+    let mut s = step_free_trip_under_way();
+    let lift = transition_assets(&s.guidance_json(s.guided.as_ref().unwrap())).pop().unwrap();
+    let other = if lift == "ev-a" { "ev-b" } else { "ev-a" };
+    assert_eq!(call(&mut s, "asset.block", json!({ "asset_id": lift }))["outcome"], "route");
+    let blocked = call(&mut s, "asset.block", json!({ "asset_id": other }));
+    assert_eq!(blocked["outcome"], "step_free_blocked_by_outage", "{blocked}");
+    assert!(blocked["guidance"].is_null());
+    assert_blocked(&mut s, &blocked["nav"].clone());
+}
+
+#[test]
+fn a_client_that_missed_the_blocking_reply_catches_up() {
+    let mut s = step_free_trip_under_way();
+    let closed = close_both_lifts(&mut s);
+    let blocked_revision = closed["route_revision"].as_u64().unwrap();
+
+    // The next fix, tick and state all name the revision and the blocked trip,
+    // and no cue of the old route fires again.
+    for (node, at_ms) in [(101, 2_000), (102, 4_000), (103, 6_000), (104, 8_000)] {
+        let fix = pin(&mut s, node, at_ms);
+        assert_eq!(fix["route_revision"].as_u64(), Some(blocked_revision), "{fix}");
+        assert!(fix.get("guidance").is_none() && fix.get("route_progress").is_none(), "{fix}");
+        assert_eq!(fix["nav"]["phase"]["kind"], "blocked");
+        assert!(cue_kinds(&fix["nav"]).is_empty(), "{fix}");
+        assert_eq!(fix["nav"]["prompt"]["kind"], "step_free_blocked");
+    }
+    let ticked = call(&mut s, "nav.tick", json!({ "now_ms": NOW_MS + 20_000 }));
+    assert_eq!(ticked["nav"]["phase"]["kind"], "blocked");
+    assert!(cue_kinds(&ticked["nav"]).is_empty());
+    assert_eq!(ticked["route_revision"].as_u64(), Some(blocked_revision));
+    let caught_up = call(&mut s, "nav.guidance", json!({}));
+    assert_eq!(caught_up["route_revision"].as_u64(), Some(blocked_revision));
+    assert!(caught_up["guidance"].is_null());
+    let state = call(&mut s, "nav.state", json!({}));
+    assert_blocked(&mut s, &state["nav"]);
+
+    // A later overlay that changes nothing for the trip neither replans nor re-announces.
+    let same =
+        call(&mut s, "overlay.apply", json!({ "station_id": "demo-central", "overlay_seq": 3, "outages": [{ "asset_id": "ev-a" }, { "asset_id": "ev-b" }] }));
+    assert!(same.get("guidance").is_none(), "{same}");
+    assert!(same["nav"].is_null() || cue_kinds(&same["nav"]).is_empty(), "{same}");
+    assert_eq!(revision(&mut s), blocked_revision);
+}
+
+#[test]
+fn a_reopened_lift_replaces_the_blocked_trip_with_a_detour() {
+    let mut s = step_free_trip_under_way();
+    let closed = close_both_lifts(&mut s);
+    let blocked_revision = closed["route_revision"].as_u64().unwrap();
+    pin(&mut s, 101, 2_000);
+
+    let reopened = call(&mut s, "overlay.apply", json!({ "station_id": "demo-central", "overlay_seq": 3, "outages": [{ "asset_id": "ev-a" }] }));
+    assert_eq!(reopened["outcome"], "route", "{reopened}");
+    assert_eq!(transition_assets(&reopened["guidance"]), ["ev-b"]);
+    assert_eq!(reopened["route_revision"].as_u64().unwrap(), blocked_revision + 1);
+    assert_eq!(reopened["nav"]["phase"]["kind"], "guiding", "{reopened}");
+    assert!(reopened["nav"].get("prompt").is_none(), "{reopened}");
+    assert_eq!(cue_kinds(&reopened["nav"]), ["route_updated"]);
+    assert_eq!(reopened["guidance"]["steps"][0]["from_node_id"], 101, "replanned from where the traveller is");
+    assert!(s.bridge().read().route.is_some());
+    let caught_up = call(&mut s, "nav.guidance", json!({}));
+    assert_eq!(transition_assets(&caught_up["guidance"]), ["ev-b"]);
+
+    // The detour is followed like any route.
+    let fix = pin(&mut s, 102, 4_000);
+    assert!(["guiding", "transition"].contains(&fix["nav"]["phase"]["kind"].as_str().unwrap()), "{fix}");
+    assert!(fix["route_progress"]["progress_m"].as_f64().unwrap() > 0.0, "{fix}");
+}
+
+#[test]
+fn retry_from_a_blocked_trip_refuses_until_a_route_exists() {
+    let mut s = step_free_trip_under_way();
+    close_both_lifts(&mut s);
+    let blocked_revision = revision(&mut s);
+
+    let retried = call(&mut s, "nav.reroute.accept", json!({ "now_ms": NOW_MS + 3_000 }));
+    assert_eq!(retried["outcome"], "step_free_blocked_by_outage", "{retried}");
+    assert_eq!(retried["nav"]["phase"]["kind"], "blocked");
+    assert!(retried.get("guidance").is_none());
+    assert_eq!(revision(&mut s), blocked_revision);
+    assert_blocked(&mut s, &retried["nav"].clone());
+
+    // Staff took the traveller up: a fix on 2F has a step-free route again.
+    let fix = pin(&mut s, 201, 60_000);
+    assert_eq!(fix["nav"]["phase"]["kind"], "guiding", "{fix}");
+    assert_eq!(fix["route_revision"].as_u64().unwrap(), blocked_revision + 1);
+    assert!(transition_assets(&fix["guidance"]).is_empty());
+    assert_eq!(fix["guidance"]["steps"][0]["from_node_id"], 201);
+    assert!(fix["route_progress"].is_object());
+    assert!(cue_kinds(&fix["nav"]).contains(&"route_updated".to_owned()));
+}
+
+#[test]
+fn a_blocked_trip_can_end_and_undo_end_stays_blocked() {
+    let mut s = step_free_trip_under_way();
+    close_both_lifts(&mut s);
+    let ended = call(&mut s, "nav.end", json!({ "now_ms": NOW_MS + 3_000 }));
+    assert_eq!(ended["nav"]["phase"]["kind"], "ended");
+    let undone = call(&mut s, "nav.undo_end", json!({ "now_ms": NOW_MS + 4_000 }));
+    assert_eq!(undone["nav"]["phase"]["kind"], "blocked");
+    assert!(try_call(&mut s, "nav.step_through.next", json!({ "now_ms": NOW_MS + 5_000 })).is_err(), "no step to page to");
+}

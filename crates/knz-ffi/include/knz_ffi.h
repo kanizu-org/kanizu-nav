@@ -143,6 +143,9 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                              whose route crosses an asset now out of service (or one whose direction an
  *                              overlay sets) from the traveller's position, and then add
  *                              {nav, outcome, guidance? | refusal?} as "nav.set_options" does.
+ *                              When no route is left the trip goes on "blocked" (see "nav.*" below) and the
+ *                              reply carries "guidance": null. A change that opens a route for a blocked
+ *                              trip replaces the block with it; one that does not adds nothing.
  *   "route.plan"               {from, to, profile, now_unix_ms, prefer_indoor?, min_width_m?,
  *                               fare_policy?, guidance?, labels?}
  *                              → {outcome: "route" | "step_free_blocked_by_outage" | "no_route",
@@ -254,6 +257,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "nav.end"                    {now_ms?}                         → {nav}  5 s undo_end window
  *   "nav.undo_end"               {now_ms?}                         → {nav}
  *   "nav.reroute.accept"         {now_ms?}                         → {nav, outcome?, guidance? | refusal?}
+ *                                On a blocked trip it is "Try again": a route from the traveller's position replaces
+ *                                the block; otherwise the trip stays blocked and the reply carries the refusal.
  *                                An offer planned before the package or overlay last changed is not taken as offered: the
  *                                reroute is planned again from the traveller's position under the trip's constraints.
  *   "nav.reroute.decline"        {now_ms?}                         → {nav}
@@ -275,6 +280,16 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  * it shows: when a reply names another revision without "guidance" (the replacement came in a reply the host
  * did not read, such as an overlay refresh), "nav.guidance" returns what to show.
  *
+ * Blocked trips (ADR-05): when the route in force crosses an asset now out of service and no route to the
+ * destination is left under the trip's constraints, the session withdraws the guidance instead of keeping
+ * it. The trip stays active with phase {kind: "blocked", step_free} and prompt "step_free_blocked" (step-free
+ * trips) or "no_route": no steps, strip, transition, remaining distance or route cues, and a single warning
+ * cue when it blocks. The reply that blocked it carries "guidance": null and a new "route_revision";
+ * "nav.guidance" returns null; the map draws no route. The trip keeps the destination and the traveller's
+ * position. The first route that opens, through an overlay or asset change, a fix or "nav.confirm_floor"
+ * that moves the traveller, or "nav.reroute.accept", replaces the block like any reroute. A step-free trip
+ * is never moved onto steps: the host offers station staff assistance, "Try again" and "End".
+ *
  * An estimate is null until a position is fixed, else
  *   {fence, seq, timestamp_ms, tier: "manual" | "anchor" | "sensor" | "radio", xyz: [east, north, up],
  *    lon_lat, level_id, floor_short_name, floor_locked, floor_confidence, node_id, edge_id, accuracy_m,
@@ -287,7 +302,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  * order, faulty) hands back the previous estimate with its old `seq`.
  * While guidance is active, every result that carries a fresh estimate also
  * carries "route_progress", exactly as "track.update" returns it, and while an
- * active navigation trip is running also carries "nav".
+ * active navigation trip is running (blocked included) also carries "nav" and "route_revision".
  * Error codes: "unknown_node", "unknown_level", "unknown_poi", "unknown_anchor",
  * "no_node_nearby", "position_unknown", "step_out_of_range", "no_active_route",
  * "invalid_request".
