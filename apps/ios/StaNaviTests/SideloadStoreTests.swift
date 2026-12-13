@@ -492,6 +492,37 @@ final class SideloadStoreTests: XCTestCase {
         assertNoTemps(store)
     }
 
+    func testAcceptOverlayReportingReturnsCoreReportOnlyWhenApplied() throws {
+        let store = SideloadStore(root: root)
+        let session = FakeOverlayCore()
+        let applied = #"{"applied":true,"changed":true}"#
+
+        XCTAssertEqual(store.acceptOverlayReporting(stationId: "station-alpha", overlayJSON: overlay(5), session: session), AcceptedOverlay(outcome: .saved, report: applied))
+        // Not newer: never offered to core, so there is no report to follow.
+        XCTAssertEqual(store.acceptOverlayReporting(stationId: "station-alpha", overlayJSON: overlay(4), session: session), AcceptedOverlay(outcome: .rejected, report: nil))
+        // Offered, but core keeps a newer overlay it holds: its report is not followed either.
+        _ = try session.call("overlay.apply", overlay(8))
+        XCTAssertEqual(store.acceptOverlayReporting(stationId: "station-alpha", overlayJSON: overlay(6), session: session), AcceptedOverlay(outcome: .rejected, report: nil))
+        XCTAssertEqual(store.loadOverlay(stationId: "station-alpha"), overlay(5))
+        assertNoTemps(store)
+    }
+
+    func testAcceptOverlayReportingReturnsCoreReportWhenAppliedButNotSaved() throws {
+        let fm = FileManager.default
+        let store = SideloadStore(root: root)
+        XCTAssertEqual(store.acceptOverlay(stationId: "station-alpha", overlayJSON: overlay(5), session: FakeOverlayCore()), .saved)
+        let target = store.overlayURL(for: "station-alpha")
+        try fm.removeItem(at: target)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: target.appendingPathComponent("blocker"))
+        let session = FakeOverlayCore()
+
+        let accepted = store.acceptOverlayReporting(stationId: "station-alpha", overlayJSON: overlay(6), session: session)
+
+        XCTAssertEqual(accepted, AcceptedOverlay(outcome: .appliedNotSaved, report: #"{"applied":true,"changed":true}"#))
+        XCTAssertEqual(session.mask, overlay(6))
+    }
+
     func testConcurrentUpdatesLeaveTheNewestStored() {
         let store = SideloadStore(root: root)
         let other = SideloadStore(root: root)

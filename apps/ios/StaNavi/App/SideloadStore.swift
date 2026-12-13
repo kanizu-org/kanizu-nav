@@ -628,3 +628,34 @@ struct OverlayStamp: Equatable {
         return (days * 86_400 + hour * 3_600 + minute * 60 + second - offsetMin * 60) * 1_000 + millis
     }
 }
+
+/// What `acceptOverlayReporting` did, and core's `overlay.apply` report when the overlay took.
+struct AcceptedOverlay: Equatable {
+    let outcome: SideloadStore.OverlayOutcome
+    let report: String?
+}
+
+/// Records core's `overlay.apply` report on its way back to the store.
+private final class OverlayReportTap: JSONCaller {
+    private let session: JSONCaller
+    private(set) var report: String?
+
+    init(_ session: JSONCaller) { self.session = session }
+
+    func call(_ method: String, _ payload: String) throws -> String {
+        let reply = try session.call(method, payload)
+        if method == "overlay.apply" { report = reply }
+        return reply
+    }
+}
+
+extension SideloadStore {
+    /// `acceptOverlay`, also returning core's `overlay.apply` report when core applied the overlay
+    /// (saved or not). The report carries what the overlay did to a trip in progress: the
+    /// replanned or withdrawn route, and the trip's one-shot cues about it.
+    func acceptOverlayReporting(stationId: String, overlayJSON: String, session: JSONCaller) -> AcceptedOverlay {
+        let tap = OverlayReportTap(session)
+        let outcome = acceptOverlay(stationId: stationId, overlayJSON: overlayJSON, session: tap)
+        return AcceptedOverlay(outcome: outcome, report: outcome == .rejected ? nil : tap.report)
+    }
+}

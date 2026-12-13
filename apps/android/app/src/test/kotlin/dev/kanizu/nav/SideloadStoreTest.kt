@@ -464,6 +464,37 @@ class SideloadStoreTest {
         }
     }
 
+    @Test
+    fun acceptOverlayReportingReturnsCoreReportOnlyWhenApplied() {
+        val store = SideloadStore(dir.newFolder("store-report"))
+        val session = FakeOverlayCore()
+        val applied = """{"applied":true,"changed":true}"""
+
+        assertEquals(AcceptedOverlay(saved, applied), store.acceptOverlayReporting("station-alpha", overlay(5), session))
+        // Not newer: never offered to core, so there is no report to follow.
+        assertEquals(AcceptedOverlay(rejected, null), store.acceptOverlayReporting("station-alpha", overlay(4), session))
+        // Offered, but core keeps a newer overlay it holds: its report is not followed either.
+        session.call("overlay.apply", overlay(8))
+        assertEquals(AcceptedOverlay(rejected, null), store.acceptOverlayReporting("station-alpha", overlay(6), session))
+        assertEquals(overlay(5), store.loadOverlay("station-alpha"))
+        assertNoTemps(store)
+    }
+
+    @Test
+    fun acceptOverlayReportingReturnsCoreReportWhenAppliedButNotSaved() {
+        val store = SideloadStore(dir.newFolder("store-report-unsaved"))
+        assertEquals(saved, store.acceptOverlay("station-alpha", overlay(5), FakeOverlayCore()))
+        val target = store.overlayFile("station-alpha")
+        target.delete()
+        File(target, "blocker").apply { parentFile!!.mkdirs(); writeText("x") }
+        val session = FakeOverlayCore()
+
+        val accepted = store.acceptOverlayReporting("station-alpha", overlay(6), session)
+
+        assertEquals(AcceptedOverlay(SideloadStore.OverlayOutcome.AppliedNotSaved, """{"applied":true,"changed":true}"""), accepted)
+        assertEquals(overlay(6), session.mask)
+    }
+
     private fun assertNoTemps(store: SideloadStore) {
         val overlays = store.overlayFile("station-alpha").parentFile!!
         assertEquals(emptyList<String>(), overlays.list()!!.filter { it.endsWith(".tmp") })

@@ -2750,6 +2750,40 @@ class StationController(
     }
 
     /**
+     * Follows core's report on an offline overlay it applied (`SideloadStore.acceptOverlayReporting`).
+     * An overlay that cut the trip's route replaced it (a detour) or withdrew it (ADR-05: blocked),
+     * and only this report carries the trip's `route_updated` or `step_free_blocked` cue about it:
+     * the next fix or tick clears it. Call it on the UI thread, once the store has let go of its
+     * lock, on the controller of the session the overlay went to.
+     *
+     * A report about a route the trip has since left is dropped, and an older trip state never
+     * replaces a newer one. A cue already given (by its `cue_seq`) is not given again.
+     */
+    fun applyOverlayReport(raw: String) {
+        val cur = state.value.phase as? Phase.Navigating ?: return
+        val report = runCatching { decode<NavResponse>(raw) }.getOrNull() ?: return
+        // Without a revision the overlay left the route alone: there is nothing to follow.
+        val revision = report.routeRevision ?: return
+        val shown = cur.routeRevision
+        if (shown != null && revision < shown) return
+        if (revision != shown) {
+            // What was being said is about the route the overlay replaced.
+            onCancelSpeech()
+            syncRouteRevision(revision, report.guidance, progressM = report.nav?.progressM)
+        }
+        val shownNav = liveNav ?: cur.nav
+        report.nav?.takeIf { shownNav == null || it.seq >= shownNav.seq }?.let { nextNav ->
+            liveNav = nextNav
+            _state.update { s ->
+                val phase = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = phase.copy(nav = nextNav))
+            }
+        }
+        refreshRouteWarnings(announceAdded = true)
+        dispatchCues(report.nav)
+    }
+
+    /**
      * Reads what the active route cannot vouch for (`route.warnings`) into the trip. With
      * [announceAdded], a screen reader hears each warning the trip did not show before.
      * The host calls it every [WARNINGS_REFRESH_INTERVAL_S] while a trip is open, so outage

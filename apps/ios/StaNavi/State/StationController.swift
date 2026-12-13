@@ -2847,6 +2847,37 @@ final class StationController: SensorCollectorDelegate {
         dispatchCues(from: res.nav)
     }
 
+    /// Follows core's report on an offline overlay it applied (`SideloadStore.acceptOverlayReporting`).
+    /// An overlay that cut the trip's route replaced it (a detour) or withdrew it (ADR-05: blocked),
+    /// and only this report carries the trip's `route_updated` or `step_free_blocked` cue about it:
+    /// the next fix or tick clears it. Call it on the main actor, once the store has let go of its
+    /// lock, on the controller of the session the overlay went to.
+    ///
+    /// A report about a route the trip has since left is dropped, and an older trip state never
+    /// replaces a newer one. A cue already given (by its `cue_seq`) is not given again.
+    func applyOverlayReport(_ raw: String) {
+        guard let cur = state.phase.navigation,
+              let report = try? KnzJSON.decode(NavResponse.self, raw),
+              // Without a revision the overlay left the route alone: there is nothing to follow.
+              let revision = report.routeRevision else { return }
+        let shown = cur.routeRevision
+        if let shown, revision < shown { return }
+        if revision != shown {
+            // What was being said is about the route the overlay replaced.
+            onCancelSpeech()
+            syncRouteRevision(revision, guidance: report.guidance, progressM: report.nav?.progressM)
+        }
+        let shownNav = liveNav ?? cur.nav
+        if let nextNav = report.nav, shownNav.map({ nextNav.seq >= $0.seq }) ?? true,
+           var navigation = state.phase.navigation {
+            liveNav = nextNav
+            navigation.nav = nextNav
+            state.phase = .navigating(navigation)
+        }
+        refreshRouteWarnings(announceAdded: true)
+        dispatchCues(from: report.nav)
+    }
+
     /// Reads what the active route cannot vouch for (`route.warnings`) into the trip. With
     /// `announceAdded`, a screen reader hears each warning the trip did not show before.
     /// The screen calls it every `warningsRefreshIntervalS` while a trip is open, so outage
