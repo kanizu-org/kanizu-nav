@@ -14,17 +14,18 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Rapid pushes to main supersede older in-progress dev builds cleanly.
-concurrency:
-  group: dev-release
-  cancel-in-progress: true
-
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  android-dev-release:
-    name: Build and publish dev-latest Android APK
+  build:
+    name: Build dev-latest Android APK
+    if: github.ref == 'refs/heads/main'
+    # Rapid pushes to main supersede older in-progress dev builds cleanly,
+    # while publication is serialized separately without cancellation.
+    concurrency:
+      group: dev-release-build
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -124,16 +125,31 @@ jobs:
           [ "$fail" -eq 0 ]
 
           # Guardrail: only synthetic fixtures may be bundled in the APK.
-          unexpected=$(awk '
-            $4 ~ /^assets\/fixtures\/./ &&
-            $4 !~ /\/$/ &&
-            $4 != "assets/fixtures/sample-interchange.knznav" &&
-            $4 != "assets/fixtures/sample-interchange-v1_1.knznav" { print $4 }
-          ' "$RUNNER_TEMP/listing.txt")
-          if [ -n "$unexpected" ]; then
-            echo "::error::unexpected file(s) under assets/fixtures/: $unexpected"
-            exit 1
-          fi
+          python3 - "$apk" <<'PY'
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          allowed = {
+              "assets/fixtures/sample-interchange.knznav",
+              "assets/fixtures/sample-interchange-v1_1.knznav",
+          }
+          with zipfile.ZipFile(apk_path) as zf:
+              unexpected = [
+                  name
+                  for name in zf.namelist()
+                  if name.startswith("assets/fixtures/")
+                  and not name.endswith("/")
+                  and name not in allowed
+              ]
+          if unexpected:
+              print(
+                  "::error::unexpected file(s) under assets/fixtures/: "
+                  + ", ".join(repr(name) for name in unexpected),
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
 
           sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
           apksigner=$(printf '%s\n' "$sdk"/build-tools/*/apksigner | sort -V | tail -1 || true)
@@ -169,6 +185,34 @@ jobs:
             echo "| \`assets/fixtures/sample-interchange-v1_1.knznav\` (v1.1) | $(kib "$fx2") |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload staged release assets
+        uses: actions/upload-artifact@v5
+        with:
+          name: dev-latest-android-apk
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish dev-latest GitHub Pre-release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    # Serialize publication without cancellation so the rolling tag and assets
+    # are never left pointing to different commits.
+    concurrency:
+      group: dev-release-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download staged release assets
+        uses: actions/download-artifact@v5
+        with:
+          name: dev-latest-android-apk
+          path: dist
+
       - name: Publish rolling dev-latest GitHub Pre-release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,8 +223,20 @@ jobs:
           TITLE="Kanizu Nav Dev Build (main)"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
 
+          shopt -s nullglob
+          assets=(dist/*)
+          [ "${#assets[@]}" -gt 0 ] || { echo "no release assets staged in dist/" >&2; exit 1; }
+          checksums=(dist/*.sha256)
+          [ "${#checksums[@]}" -gt 0 ] || { echo "no checksum files staged in dist/" >&2; exit 1; }
+          (
+            cd dist
+            for f in *.sha256; do
+              sha256sum -c "$f"
+            done
+          )
+
           commit_sha="${GITHUB_SHA}"
-          commit_subject=$(git show -s --format=%s HEAD)
+          commit_subject=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${commit_sha}" --jq '.commit.message | split("\n")[0]')
           build_utc=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
@@ -191,9 +247,9 @@ jobs:
           ## Build metadata
 
           EOF
-            printf -- '- **Commit:** `%s`\n' "$commit_sha"
+            printf -- "- **Commit:** \`%s\`\n" "$commit_sha"
             printf -- '- **Subject:** %s\n' "$commit_subject"
-            printf -- '- **Built (UTC):** `%s`\n' "$build_utc"
+            printf -- "- **Built (UTC):** \`%s\`\n" "$build_utc"
             printf -- '- **Workflow run:** %s\n' "$run_url"
             cat <<'EOF'
 
@@ -222,10 +278,6 @@ jobs:
               -f ref="refs/tags/${TAG}" \
               -f sha="${commit_sha}" >/dev/null
           fi
-
-          shopt -s nullglob
-          assets=(dist/*)
-          [ "${#assets[@]}" -gt 0 ] || { echo "no release assets staged in dist/" >&2; exit 1; }
 
           if gh release view "$TAG" --json id >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
