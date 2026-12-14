@@ -26,7 +26,7 @@ If a custom Cargo `build-dir` puts intermediates outside the managed target dire
 
 Use `main` as the only permanent development branch. Start isolated tasks from current `origin/main`, use short-lived branches or worktrees for parallel work, and target PRs at `main`.
 
-A merge never authorizes a release. Pin development builds, tester previews and stable releases to a full commit SHA. Record check results and compatibility evidence for that commit. Get explicit approval for the channel, version and commit before publishing. Roll back by releasing a known good commit under a higher version.
+A merge never authorizes a tester preview or stable release. Unsigned rolling `dev-latest` pre-releases may publish automatically from `main` without replacing signed stable `Latest` releases. Pin development builds, tester previews and stable releases to a full commit SHA, and record check results and compatibility evidence for that commit. Get explicit approval for the channel, version and commit before publishing tester previews or stable releases. Roll back by releasing a known good commit under a higher version.
 
 ## Keep test data offline
 
