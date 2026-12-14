@@ -101,6 +101,9 @@ pub struct Escalator {
     pub z0: f32,
     pub z1: f32,
     pub direction: Direction,
+    /// Flat landing past the +u end of the truss, independent of travel direction.
+    #[serde(default)]
+    pub upper_bridge_s_m: f32,
     #[serde(default)]
     pub suppress_pos_v: bool,
     #[serde(default)]
@@ -211,6 +214,9 @@ impl CirculationSpec {
             }
             check_optional("escalators", &e.asset_id, "unit_id", &e.unit_id)?;
             check_obb("escalators", &e.asset_id, &e.obb, [e.z0, e.z1])?;
+            if e.upper_bridge_s_m < 0.0 || !(e.obb.hu + e.upper_bridge_s_m).is_finite() {
+                return fail(format!("escalators: {} has an invalid upper_bridge_s_m", e.asset_id));
+            }
         }
         for r in &spec.ramps {
             if r.asset_id.is_empty() {
@@ -427,7 +433,8 @@ impl Synth<'_> {
     }
 
     fn stair(&mut self, stair: &Stair) -> bool {
-        if stair.runs.is_empty() && stair.landings.is_empty() {
+        // The fallback mesh already includes the irregular stair's upper landing.
+        if stair.runs.is_empty() && (stair.kind == StairKind::Irregular || stair.landings.is_empty()) {
             return false;
         }
         for run in &stair.runs {
@@ -445,12 +452,6 @@ impl Synth<'_> {
         true
     }
 
-    /// Flat boarding landings at both ends, a straight incline between them.
-    fn incline_profile(hu: f32, z0: f32, z1: f32, flat: f32) -> Vec<(f32, f32)> {
-        let flat = flat.min(hu * 0.3);
-        vec![(-hu, z0), (-hu + flat, z0), (hu - flat, z1), (hu, z1)]
-    }
-
     fn escalator(&mut self, e: &Escalator) {
         let p = self.palette;
         let band = self.band(e.z0.min(e.z1), e.z0.max(e.z1), e.from_floor, e.to_floor);
@@ -458,7 +459,8 @@ impl Synth<'_> {
         let frame = Frame::new(&e.obb, false);
         let (hu, hv) = (e.obb.hu, e.obb.hv);
         let flat = 1.2f32.min(hu * 0.3);
-        let profile = Self::incline_profile(hu, e.z0, e.z1, flat);
+        // Only extend the upper deck. The incline and comb plates stay on the truss.
+        let profile = [(-hu, e.z0), (-hu + flat, e.z0), (hu - flat, e.z1), (hu + e.upper_bridge_s_m, e.z1)];
         let wall = 0.14f32.min(hv * 0.3);
         // Truss with the dark step band on top.
         self.extrude(&frame, &profile, -hv, hv, -0.5, 0.0, p.escalator_side.vertex(), p.escalator_tread.vertex(), MaterialClass::Metal);
@@ -888,6 +890,57 @@ mod tests {
         let body = synth.soup.vertices.iter().filter(|v| v.position.y < 3.01 && v.color != Palette::STA_NAVI.shaft_cap.vertex());
         assert!(body.clone().count() >= 24);
         assert!(body.clone().all(|v| v.normal.dot(v.position - center) > 1e-3), "a shaft face points inwards");
+    }
+
+    #[test]
+    fn escalator_upper_bridge_extends_the_flat_end_without_moving_the_incline() {
+        let mut json = empty();
+        json["escalators"] = serde_json::json!([{
+            "asset_id": "north", "direction": "down", "from_floor": 0, "to_floor": 1,
+            "obb": { "center": [10, 20], "u": [0, 1], "v": [-1, 0], "hu": 6, "hv": 1 }, "z0": 0, "z1": 5
+        }]);
+        let draw = |data| synthesize(&spec(data), &floors(), &Palette::STA_NAVI);
+        let base = draw(json.clone());
+        json["escalators"][0]["upper_bridge_s_m"] = 2.25.into();
+        let extended = draw(json.clone());
+        let bounds = bounds_of(&extended.chunks, |_| true);
+        // North is -Z in the renderer. Travel direction does not rotate the truss.
+        assert!((bounds.min.z + 28.25).abs() < 0.01 && (bounds.max.z + 14.0).abs() < 0.01, "{bounds:?}");
+        let positions =
+            |mesh: &SynthCirculation| mesh.chunks.iter().flat_map(|chunk| (0..chunk.vertices.len()).map(|i| chunk.world_position(i))).collect::<Vec<_>>();
+        let vertices = positions(&extended);
+        for y in [5.0, 5.0 + GUARD_HEIGHT_M] {
+            assert!(vertices.iter().any(|p| (p.z + 28.25).abs() < 0.01 && (p.y - y).abs() < 0.01));
+        }
+        // The upper incline break and original boarding plate remain in place.
+        for (z, y) in [(-24.8, 5.0), (-26.0, 5.018)] {
+            assert!(vertices.iter().any(|p| (p.z - z).abs() < 0.01 && (p.y - y).abs() < 0.01));
+        }
+        json["escalators"][0]["upper_bridge_s_m"] = 0.into();
+        assert_eq!(positions(&base), positions(&draw(json)));
+    }
+
+    #[test]
+    fn invalid_escalator_extension_is_rejected() {
+        let mut json = empty();
+        json["escalators"] = serde_json::json!([{
+            "asset_id": "flight", "direction": "up", "from_floor": 0, "to_floor": 1,
+            "obb": { "center": [0, 0], "u": [1, 0], "v": [0, 1], "hu": 5, "hv": 1 },
+            "z0": 0, "z1": 5, "upper_bridge_s_m": -1
+        }]);
+        assert!(CirculationSpec::parse("spec", &serde_json::to_vec(&json).unwrap()).is_err());
+    }
+
+    #[test]
+    fn irregular_bridge_is_already_in_the_fallback_mesh() {
+        let mut json = empty();
+        json["stairs"] = serde_json::json!([{
+            "asset_id": "odd", "kind": "irregular", "from_floor": 0, "to_floor": 1, "runs": [],
+            "landings": [{ "ring": [[0, 4], [2, 4], [2, 6], [0, 6]], "z_m": 5.0, "branch_floor": 1 }]
+        }]);
+        let synth = synthesize(&spec(json), &floors(), &Palette::STA_NAVI);
+        assert_eq!(synth.delegated_to_fallback, 1);
+        assert!(synth.chunks.is_empty());
     }
 
     #[test]

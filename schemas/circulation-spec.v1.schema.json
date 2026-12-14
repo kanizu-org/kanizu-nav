@@ -104,7 +104,7 @@
           },
           "landings": {
             "type": "array",
-            "description": "Intermediate or turn landings belonging to this stair asset.",
+            "description": "Intermediate, turn or upper landings. For irregular stairs without runs, the fallback mesh includes the landing geometry.",
             "items": {
               "type": "object",
               "required": ["ring", "z_m"],
@@ -175,6 +175,12 @@
           "z1": {
             "type": "number",
             "description": "Elevation in metres at the +u end of the escalator."
+          },
+          "upper_bridge_s_m": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0,
+            "description": "Length in metres of the flat landing at z1 beyond +hu along the truss u axis, independent of travel direction."
           },
           "direction": {
             "type": "string",
