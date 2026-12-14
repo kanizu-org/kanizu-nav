@@ -1,0 +1,257 @@
+# Automatic rolling `dev-latest` GitHub Pre-release built from `main`.
+#
+# Builds the debug-signed arm64-v8a Android APK with the real native libraries
+# and synthetic fixtures ONLY (never private station data), writes `.sha256`
+# checksums alongside each APK, and updates the rolling `dev-latest` GitHub
+# Pre-release (`--prerelease`, `--latest=false`) pinned to `$GITHUB_SHA`.
+#
+# This is an unsigned development pre-release for internal testing and
+# sideloading. It never replaces a signed stable `Latest` release.
+name: Dev Pre-release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Rapid pushes to main supersede older in-progress dev builds cleanly.
+concurrency:
+  group: dev-release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  android-dev-release:
+    name: Build and publish dev-latest Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: always
+      # Pinned by apps/android/app/build.gradle.kts (ndkVersion) and build-native.sh.
+      KNZ_NDK_VERSION: "29.0.14206865"
+      KNZ_ABIS: arm64-v8a
+      CARGO_NDK_VERSION: "4.1.2"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-android-apk
+          cache-on-failure: true
+
+      - name: Install cargo-ndk
+        run: |
+          if ! cargo ndk --version 2>/dev/null | grep -Fq "$CARGO_NDK_VERSION"; then
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked --force
+          fi
+          cargo ndk --version
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Android NDK
+        run: |
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          [ -d "$sdk" ] || { echo "no Android SDK on the runner" >&2; exit 1; }
+          ndk="$sdk/ndk/$KNZ_NDK_VERSION"
+          echo "Preinstalled NDKs:"; ls -1 "$sdk/ndk" 2>/dev/null || true
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}  ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-}"
+          if [ ! -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            sdkmanager=$(printf '%s\n' "$sdk"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1 || true)
+            [ -x "$sdkmanager" ] || { echo "no sdkmanager under $sdk/cmdline-tools" >&2; exit 1; }
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" --install "ndk;$KNZ_NDK_VERSION" > /dev/null
+          fi
+          clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          [ -x "$clang" ] || { echo "NDK $KNZ_NDK_VERSION has no clang at $clang" >&2; exit 1; }
+          "$clang" --version | head -1
+          # build-native.sh and cargo-ndk both read ANDROID_NDK_HOME.
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the debug APK (with knzNative)
+        working-directory: apps/android
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Verify, stage, and checksum APK(s)
+        run: |
+          set -euo pipefail
+          src=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          [ -s "$src" ] || { echo "no APK at $src" >&2; exit 1; }
+          rm -rf dist
+          mkdir -p dist
+          apk=dist/KanizuNav-arm64.apk
+          cp "$src" "$apk"
+          unzip -l "$apk" > "$RUNNER_TEMP/listing.txt"
+          grep -E 'lib/|assets/fixtures/' "$RUNNER_TEMP/listing.txt" || true
+
+          # Uncompressed size of one entry, or 0 when it is missing.
+          entry_size() { awk -v p="$1" '$4 == p { print $1; found=1 } END { if (!found) print 0 }' "$RUNNER_TEMP/listing.txt"; }
+          fail=0
+          for entry in \
+            classes.dex \
+            lib/arm64-v8a/libknz_ffi.so \
+            lib/arm64-v8a/libknz_jni.so \
+            assets/fixtures/sample-interchange.knznav \
+            assets/fixtures/sample-interchange-v1_1.knznav; do
+            size=$(entry_size "$entry")
+            if [ "$size" -gt 0 ]; then
+              echo "ok   $entry ($size bytes)"
+            else
+              echo "::error::missing or empty in the APK: $entry"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ]
+
+          # Guardrail: only synthetic fixtures may be bundled in the APK.
+          unexpected=$(awk '
+            $4 ~ /^assets\/fixtures\/./ &&
+            $4 !~ /\/$/ &&
+            $4 != "assets/fixtures/sample-interchange.knznav" &&
+            $4 != "assets/fixtures/sample-interchange-v1_1.knznav" { print $4 }
+          ' "$RUNNER_TEMP/listing.txt")
+          if [ -n "$unexpected" ]; then
+            echo "::error::unexpected file(s) under assets/fixtures/: $unexpected"
+            exit 1
+          fi
+
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          apksigner=$(printf '%s\n' "$sdk"/build-tools/*/apksigner | sort -V | tail -1 || true)
+          [ -x "$apksigner" ] || { echo "no apksigner under $sdk/build-tools" >&2; exit 1; }
+          "$apksigner" verify --verbose "$apk"
+
+          (
+            cd dist
+            for f in *.apk; do
+              sha256sum "$f" > "${f}.sha256"
+              sha256sum -c "${f}.sha256"
+            done
+          )
+
+          kib() { echo "$(( ($1 + 512) / 1024 )) KiB"; }
+          apk_bytes=$(stat -c%s "$apk")
+          ffi=$(entry_size lib/arm64-v8a/libknz_ffi.so)
+          jni=$(entry_size lib/arm64-v8a/libknz_jni.so)
+          fx1=$(entry_size assets/fixtures/sample-interchange.knznav)
+          fx2=$(entry_size assets/fixtures/sample-interchange-v1_1.knznav)
+          apk_sha256=$(awk '{ print $1 }' "${apk}.sha256")
+          {
+            echo "## Android Dev Pre-release (\`dev-latest\`)"
+            echo
+            echo "| What | Value |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| \`KanizuNav-arm64.apk\` (debug-signed, arm64-v8a) | $(kib "$apk_bytes") ($apk_bytes bytes) |"
+            echo "| \`KanizuNav-arm64.apk\` SHA-256 | \`${apk_sha256}\` |"
+            echo "| \`lib/arm64-v8a/libknz_ffi.so\` (release, \`render\`) | $(kib "$ffi") ($ffi bytes) |"
+            echo "| \`lib/arm64-v8a/libknz_jni.so\` | $(kib "$jni") ($jni bytes) |"
+            echo "| \`assets/fixtures/sample-interchange.knznav\` (v1.2) | $(kib "$fx1") |"
+            echo "| \`assets/fixtures/sample-interchange-v1_1.knznav\` (v1.1) | $(kib "$fx2") |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish rolling dev-latest GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="dev-latest"
+          TITLE="Kanizu Nav Dev Build (main)"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          commit_sha="${GITHUB_SHA}"
+          commit_subject=$(git show -s --format=%s HEAD)
+          build_utc=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          {
+            cat <<'EOF'
+          > **Unsigned development pre-release** — automatically built from `main` for internal testing and sideloading. This is **not** a signed or stable release and never replaces a stable `Latest` release. Only synthetic station fixtures are bundled (no private station data).
+
+          ## Build metadata
+
+          EOF
+            printf -- '- **Commit:** `%s`\n' "$commit_sha"
+            printf -- '- **Subject:** %s\n' "$commit_subject"
+            printf -- '- **Built (UTC):** `%s`\n' "$build_utc"
+            printf -- '- **Workflow run:** %s\n' "$run_url"
+            cat <<'EOF'
+
+          ## Artifacts & SHA-256 checksums
+
+          ```text
+          EOF
+            cat dist/*.sha256
+            cat <<'EOF'
+          ```
+
+          ## Install notes
+
+          - Install with `adb install -r KanizuNav-arm64.apk`, or transfer the APK to an Android device and open it.
+          - Each CI build signs with an ephemeral debug keystore (not a release key). If an older CI or local build is installed, run `adb uninstall dev.kanizu.nav` first or the upgrade will fail with a signature mismatch.
+          EOF
+          } > "$NOTES_FILE"
+
+          # Force-move (or create) the rolling tag ref to the exact built commit.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f sha="${commit_sha}" \
+              -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${TAG}" \
+              -f sha="${commit_sha}" >/dev/null
+          fi
+
+          shopt -s nullglob
+          assets=(dist/*)
+          [ "${#assets[@]}" -gt 0 ] || { echo "no release assets staged in dist/" >&2; exit 1; }
+
+          if gh release view "$TAG" --json id >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              if [ ! -e "dist/$name" ]; then
+                echo "Removing stale release asset: $name"
+                gh release delete-asset "$TAG" "$name" --yes
+              fi
+            done <<< "$existing"
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --target "$commit_sha" \
+              --prerelease \
+              --latest=false \
+              --draft=false
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --target "$commit_sha" \
+              --verify-tag \
+              --prerelease \
+              --latest=false
+          fi
+
+          echo "Published ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
