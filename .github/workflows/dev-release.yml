@@ -268,6 +268,13 @@ jobs:
           EOF
           } > "$NOTES_FILE"
 
+          # Skip stale reruns or superseded builds if main has already advanced.
+          main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "Skipping stale build. main is now $main_sha (built $GITHUB_SHA)"
+            exit 0
+          fi
+
           # Force-move (or create) the rolling tag ref to the exact built commit.
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
