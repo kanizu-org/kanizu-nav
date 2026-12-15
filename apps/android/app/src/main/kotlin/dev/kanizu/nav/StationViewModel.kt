@@ -181,6 +181,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             // one on show: a late report after a switch is about a package already gone, not the new one.
             loaded?.takeIf { it.map === failed }?.let { verified.forget(it.file) }
         }
+        // By the map, not the installed controller: install hands the host its map before it publishes the controller.
+        mapHost.onFirstAttach = { attached -> loaded?.takeIf { it.map === attached }?.controller?.onMapAttached() == true }
         mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
         mapHost.onAzimuthDelta = { dAz -> _controller.value?.onGestureAzimuthDelta(dAz) }
         viewModelScope.launch {

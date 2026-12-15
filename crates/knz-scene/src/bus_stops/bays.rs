@@ -79,7 +79,9 @@ pub(super) fn outlines(pkg: &LoadedPackage, stops: &[Stop]) -> BTreeMap<usize, [
     }
     let mut by_level = BTreeMap::new();
     for (i, stop) in stops.iter().enumerate() {
-        by_level.entry(stop.level).or_insert_with(Vec::new).push(i);
+        for &level in &stop.levels {
+            by_level.entry(level).or_insert_with(Vec::new).push(i);
+        }
     }
     let mut shape = Shape::default();
     let mut line = Vec::new();

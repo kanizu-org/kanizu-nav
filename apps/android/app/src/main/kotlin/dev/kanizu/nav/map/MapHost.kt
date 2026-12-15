@@ -11,6 +11,7 @@ import android.view.Choreographer
 import android.view.Surface
 import android.view.SurfaceHolder
 import dev.kanizu.nav.core.FrameBuffer
+import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzMap
 import dev.kanizu.nav.core.MapFrame
@@ -91,6 +92,14 @@ internal fun trimMemoryLevelFor(androidLevel: Int): String? = when (androidLevel
     ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
     -> "background"
     else -> null
+}
+
+/**
+ * After a map's first attach, whose viewport framed the whole station: the controller's [opening] view if it shows
+ * one, else the station framed once more, now clear of the controls sent since.
+ */
+internal fun showOpeningView(map: JsonCaller, opening: () -> Boolean) {
+    if (!opening()) runCatching { map.call("map.frame_station", "") }
 }
 
 /**
@@ -256,7 +265,7 @@ class MapHost : SurfaceHolder.Callback {
     private var heightPx = 0
     private var viewWidthPx = 0
     private var viewHeightPx = 0
-    /** The map last framed on its first attach: a map shows the whole station when it first appears. */
+    /** The map last framed on its first attach: a map shows the whole station when it first appears, or [onFirstAttach]'s view. */
     private var framed: KnzMap? = null
     private var padding = floatArrayOf(0f, 0f, 0f, 0f)
     /** Set by the first [setPadding]. No surface is attached before: the first viewport frames the station, and must know what covers it. */
@@ -309,6 +318,12 @@ class MapHost : SurfaceHolder.Callback {
 
     /** Called on the UI thread when the map's size or the room the chrome and the sheet leave changed after the first attach. */
     var onViewportChanged: () -> Unit = {}
+
+    /**
+     * Called on the UI thread after a map's first attach, which framed the whole station: true when the map's
+     * controller showed its opening view instead. Not called again for that map.
+     */
+    var onFirstAttach: (KnzMap) -> Boolean = { false }
 
     /** Called on the UI thread when a two-finger twist changes camera azimuth by `dAzimuthRad`. */
     var onAzimuthDelta: (Float) -> Unit = {}
@@ -621,7 +636,7 @@ class MapHost : SurfaceHolder.Callback {
         sendThermalTier()
         if (framed !== m) {
             framed = m
-            runCatching { m.call("map.frame_station", "") }
+            showOpeningView(m) { onFirstAttach(m) }
         }
         Log.i(TAG, "attached ${vp.widthPx}x${vp.heightPx} @ ${vp.scale} (native=$density, cap=$renderScaleCap)")
     }

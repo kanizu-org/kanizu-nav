@@ -2053,6 +2053,10 @@ impl Scene {
                 let lift = vec3(0.0, y_offset, 0.0);
                 for mesh in assets.ground_meshes.clone() {
                     let chunk = &assets.meshes[mesh as usize];
+                    // Without IMDF plans the ground stays in 2D. Generated bay paint does not.
+                    if chunk.decoration && tilt_blend.mesh_alpha <= HIDDEN {
+                        continue;
+                    }
                     let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
                     emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), false, &|_| (opacity, recede));
                 }

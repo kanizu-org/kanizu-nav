@@ -469,6 +469,11 @@ class StationController(
      * not given by the traveller or the sensors: live mode must not take it as where they are.
      */
     private var hereIsSynthetic = false
+    /**
+     * The blue dot [load] opened the map on, until the map first attaches: the first viewport frames the whole
+     * station over it, so [onMapAttached] shows it again. Dropped by any camera move before then.
+     */
+    private var openingView: Estimate? = null
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -578,9 +583,15 @@ class StationController(
         returnToMySpots = false
         endedNavSnapshot = null
         hereIsSynthetic = false
+        openingView = null
         if (home != null) {
             // Use the same close view as Locate, centred on the actual pin.
-            if (state.value.isDemo && seedDemoPosition(home.poiId)) locate() else frameCamera(home)
+            if (state.value.isDemo && seedDemoPosition(home.poiId)) {
+                locate()
+                openingView = (liveHere ?: state.value.here)?.takeIf { it.xyz.size >= 2 }
+            } else {
+                frameCamera(home)
+            }
         }
         syncMarkers()
         pendingAnchorUrl?.let { pending ->
@@ -1895,6 +1906,18 @@ class StationController(
     }
 
     /**
+     * The host attached this controller's map for the first time, and its first viewport framed the whole station.
+     * Shows the blue dot [load] opened on again, as Locate does, unless the camera has moved since. True when it did:
+     * the host then leaves the framing alone. Once per map: a later attach keeps whatever the traveller looks at.
+     */
+    fun onMapAttached(): Boolean {
+        val here = openingView ?: return false
+        openingView = null
+        showHere(here)
+        return true
+    }
+
+    /**
      * The core does not re-frame when the viewport changes: a preview framed while the sheet was still
      * growing would leave the route's start under it. Frame the previewed route again for the new room,
      * unless the user has since moved the map: then the view they chose stays until the route changes.
@@ -2353,6 +2376,11 @@ class StationController(
             _state.update { it.copy(noPositionDialogOpen = true) }
             return
         }
+        showHere(here)
+    }
+
+    /** The traveller's floor, and a close view centred on them. */
+    private fun showHere(here: Estimate) {
         here.levelId?.let { level ->
             mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
         }
@@ -2914,6 +2942,7 @@ class StationController(
 
     /** The user moved the map by hand: a preview stops re-framing, navigation stops following, until asked again. */
     fun onUserGesture() {
+        openingView = null
         if (state.value.phase is Phase.Preview) previewMoved = true
         val phase = state.value.phase as? Phase.Navigating ?: return
         if (phase.following) {
@@ -3533,6 +3562,7 @@ class StationController(
 
     /** Best-effort: returns null when there is no map or the call failed. */
     private fun mapCall(method: String, payload: JsonObject?): String? {
+        if (method in CAMERA_METHODS) openingView = null
         val m = map ?: return null
         val raw = runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
         if (raw != null && raw.contains("\"azimuth_rad\"")) {
@@ -3547,6 +3577,11 @@ class StationController(
     private inline fun <reified T> decode(json: String): T = KnzJson.decodeFromString(json)
 
     companion object {
+        /** Map calls that move the camera or change the floor it shows: any of them replaces the opening view. */
+        private val CAMERA_METHODS = setOf(
+            "map.fly_to", "map.focus_poi", "map.frame_route", "map.frame_station",
+            "map.reset_north", "map.set_floor", "map.set_mode", "map.show_route_floor",
+        )
         /** Metres across the view's height while following: a few shopfronts either side. */
         const val FOLLOW_SPAN_M = 48.0
         /** Comfortable browse span (metres) eased to on arrival exit. */

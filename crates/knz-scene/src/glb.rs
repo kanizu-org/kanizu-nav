@@ -436,7 +436,8 @@ impl Default for DecodeOptions<'_> {
 pub struct NodeTag {
     /// `extras.kanizu.floor` (context tracks) or `extras.kanizu.ordinal` (floors).
     pub floor_ordinal: Option<i32>,
-    /// POI ids of the bus stops whose artwork this node already draws (`extras.staNaviBus.stops`).
+    /// POI ids of the bus stops whose artwork this node already draws: its own
+    /// `extras.staNaviBus.stops` and those of its ancestors in the scene.
     pub bus_stops: Vec<String>,
 }
 
@@ -654,28 +655,38 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `(node index, world matrix, inherited unit id)` of every mesh node, in scene order.
-    fn mesh_nodes(&self) -> Result<Vec<(usize, Mat4, Option<String>)>, SceneError> {
+    /// Every mesh node reachable from the scene, in scene order.
+    fn mesh_nodes(&self) -> Result<Vec<SceneNode>, SceneError> {
         let roots: Vec<usize> = match self.gltf.scenes.get(self.gltf.scene.unwrap_or(0)) {
             Some(scene) => scene.nodes.clone(),
             None => (0..self.gltf.nodes.len()).collect(),
         };
         let mut out = Vec::new();
-        let mut stack: Vec<(usize, Mat4, Option<String>, u32)> = roots.into_iter().rev().map(|n| (n, Mat4::IDENTITY, None, 0)).collect();
+        // Each entry: the node to visit, carrying what it inherits from its parent.
+        let mut stack: Vec<(SceneNode, u32)> =
+            roots.into_iter().rev().map(|index| (SceneNode { index, world: Mat4::IDENTITY, unit: None, tag: NodeTag::default() }, 0)).collect();
         let mut visited = 0usize;
-        while let Some((index, parent, unit, depth)) = stack.pop() {
-            let node = self.gltf.nodes.get(index).ok_or_else(|| self.fail("node index out of range"))?;
+        while let Some((mut visit, depth)) = stack.pop() {
+            let node = self.gltf.nodes.get(visit.index).ok_or_else(|| self.fail("node index out of range"))?;
             visited += 1;
             if depth > 64 || visited > self.gltf.nodes.len().saturating_mul(2) + 16 {
                 return Err(self.fail("node hierarchy is cyclic or too deep"));
             }
-            let world = parent * self.node_matrix(node);
-            let unit = node_unit_id(node).or(unit);
-            if node.mesh.is_some() {
-                out.push((index, world, unit.clone()));
+            visit.world = visit.world * self.node_matrix(node);
+            visit.unit = node_unit_id(node).or(visit.unit);
+            // A group node's list covers the artwork of every mesh below it.
+            for id in node_bus_stops(node) {
+                if !visit.tag.bus_stops.contains(&id) {
+                    visit.tag.bus_stops.push(id);
+                }
             }
             for &child in node.children.iter().rev() {
-                stack.push((child, world, unit.clone(), depth + 1));
+                let inherited = NodeTag { floor_ordinal: None, bus_stops: visit.tag.bus_stops.clone() };
+                stack.push((SceneNode { index: child, world: visit.world, unit: visit.unit.clone(), tag: inherited }, depth + 1));
+            }
+            if node.mesh.is_some() {
+                visit.tag.floor_ordinal = node_floor_ordinal(node);
+                out.push(visit);
             }
         }
         Ok(out)
@@ -732,21 +743,33 @@ fn node_unit_id(node: &Node) -> Option<String> {
     pick(extras).or_else(|| extras.get("kanizu").and_then(pick))
 }
 
+/// A mesh node reachable from the scene.
+struct SceneNode {
+    index: usize,
+    world: Mat4,
+    /// Its own unit id, or the nearest ancestor's.
+    unit: Option<String>,
+    /// Its own metadata. Bus stops listed on its ancestors apply to it too.
+    tag: NodeTag,
+}
+
 /// The bus stops a floor GLB's scene already draws, read without inflating any mesh buffers:
 /// ground and floor jobs can finish in either order. Nodes outside the scene are not drawn and do not count.
 pub(crate) fn authored_bus_stops(path: &str, data: &[u8]) -> Result<Vec<String>, SceneError> {
     let reader = Reader::parse(path, data)?;
-    Ok(reader.mesh_nodes()?.into_iter().flat_map(|(i, _, _)| node_tag(&reader.gltf.nodes[i]).bus_stops).collect())
+    Ok(reader.mesh_nodes()?.into_iter().flat_map(|n| n.tag.bus_stops).collect())
 }
 
-fn node_tag(node: &Node) -> NodeTag {
+fn node_floor_ordinal(node: &Node) -> Option<i32> {
     let ordinal = |key: &str| kanizu(node)?.get(key)?.as_i64().map(|v| v as i32);
-    let bus_stops = node
-        .extras
+    ordinal("floor").or_else(|| ordinal("ordinal"))
+}
+
+fn node_bus_stops(node: &Node) -> Vec<String> {
+    node.extras
         .as_ref()
         .and_then(|e| e.get("staNaviBus")?.get("stops")?.as_array())
-        .map_or_else(Vec::new, |ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-    NodeTag { floor_ordinal: ordinal("floor").or_else(|| ordinal("ordinal")), bus_stops }
+        .map_or_else(Vec::new, |ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 /// Storeys spanned by one circulation feature.
@@ -843,7 +866,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
     // Ids interned from node extras, which only a GLB without a property table has.
     let mut interned: HashMap<Box<str>, u32> = HashMap::new();
 
-    for (node_index, world, unit) in reader.mesh_nodes()? {
+    for SceneNode { index: node_index, world, unit, tag } in reader.mesh_nodes()? {
         let mesh_index = reader.gltf.nodes[node_index].mesh.unwrap_or(usize::MAX);
         if reader.gltf.meshes.get(mesh_index).is_none() {
             return Err(reader.fail("mesh index out of range"));
@@ -917,7 +940,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                     Ok::<(), SceneError>(())
                 })?;
             }
-            out.parts.push(MeshPart { tag: node_tag(&reader.gltf.nodes[node_index]), chunks: chunker.finish() });
+            out.parts.push(MeshPart { tag, chunks: chunker.finish() });
             if options.collect_pick && !pick.triangles.is_empty() {
                 out.pick.push(pick);
             }
@@ -1000,7 +1023,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                 }
             }
         }
-        out.parts.push(MeshPart { tag: node_tag(&reader.gltf.nodes[node_index]), chunks: chunker.finish() });
+        out.parts.push(MeshPart { tag, chunks: chunker.finish() });
         if options.collect_pick && !pick.triangles.is_empty() {
             out.pick.push(pick);
         }
