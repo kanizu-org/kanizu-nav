@@ -4,11 +4,17 @@ Use these defaults across `kanizu`, `kanizu-revit`, `kanizu-nav` and `kanizu-ops
 
 ## Assign work
 
-- **GPT-6.3 Astra** (`gpt-6.3-astra`) coordinates work, plans changes, owns architecture, and independently reviews and audits the results. Check shared data contracts and verify the combined changes across affected repositories.
-- **Claude Opus 5.5** (`claude-opus-5-5`) and **Gemini 4 Neon** (`gemini-4-neon`) share implementation. Use Opus for complex debugging, refactoring and PR follow-up. Use Neon for parallel implementation, testing and optimization. Give each task one owner and balance assignments against available quota.
-- **Claude Fable 5.2** (`claude-fable-5-2`) handles UI, UX, interaction and design systems. For work that needs design, agree on the design before implementation.
+Use a three-role workflow for features, architecture changes, and complex fixes:
 
-Check model availability before delegating. If a requested model is unavailable or out of quota, tell the user before switching. Do not substitute silently.
+- **Architect — Gemini 4 Neon (`gemini-4-neon`, `high`):** Coordinates work, drafts designs, consolidates review feedback into a constrained final spec, checks stage milestones, and handles final git/PR hygiene.
+- **Programmer — GPT-6.3 Astra (`gpt-6.3-astra`, `high`):** Performs read-only design review, then implements in stages inside an isolated branch/worktree strictly within the finalized spec (no `xhigh` for coding; avoid speculative or overly defensive boilerplate). Prefer Pi Agent when enabled; otherwise use Codex with explicit conciseness constraints.
+- **Veteran — GPT-6.3 Astra (`gpt-6.3-astra`, `xhigh`) or Claude Opus 5.5 (`claude-opus-5-5`, `high`):** Runs parallel final acceptance alongside the Architect. Acceptance criterion: **pass if there are no blocking bugs** (skip non-blocking nitpicks).
+
+Supporting roles:
+- **Claude Opus 5.5 (`claude-opus-5-5`):** Complex debugging, refactoring, parallel implementation, and cross-family Veteran review.
+- **Claude Fable 5.2 (`claude-fable-5-2`):** UI, UX, interaction, and design systems. Agree on design before implementation.
+
+For trivial or single-file fixes, skip the multi-stage design loop and run a single implementation pass plus one blocking-bugs-only review. Check model availability and credits before delegating; if a requested model is unavailable or out of quota, tell the user before switching. Do not substitute silently.
 
 ## Run an arena
 
