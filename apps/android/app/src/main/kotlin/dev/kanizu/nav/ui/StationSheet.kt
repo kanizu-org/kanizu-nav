@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -45,12 +46,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.collapse
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.traversalIndex
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -90,17 +93,43 @@ enum class SheetKind {
 internal fun navRaiseReason(phase: Phase.Navigating): String? =
     if (phase.arrived) "arrived" else phase.nav?.prompt?.kind?.takeIf { it.isNotEmpty() }
 
-/** The heights a sheet rests at, in pixels, lowest first; the lowest is where a phase opens. */
-internal data class Detents(val kind: SheetKind, val heights: List<Float>, val medium: Float, val large: Float, val flingPx: Float)
+/**
+ * The heights a sheet rests at, in pixels, lowest first. A phase opens at [open]: the lowest, or, for
+ * a phase with a map peek under it, the one above the peek.
+ */
+internal data class Detents(val kind: SheetKind, val heights: List<Float>, val medium: Float, val large: Float, val flingPx: Float, val open: Int = 0)
+
+/** The detents of [kind] on a screen [full] pixels tall, with the iOS shell's `StationSheet` heights. */
+internal fun detentsFor(kind: SheetKind, full: Float, statusBar: Float, gestureBar: Float, density: Density): Detents = with(density) {
+    val medium = full * SnSheet.MEDIUM
+    val large = full - statusBar - SnSheet.largeGap.toPx()
+    // A fixed detent grows with the font scale (iOS `@ScaledMetric`) and stands on the gesture bar; it stops at medium.
+    // By the scale itself: `sp` conversion is non-linear and leaves a size this large almost unscaled.
+    fun fixed(height: Dp) = min(height.toPx() * fontScale + gestureBar, medium)
+    // A peek leaves the map to use: the grabber, standing on the gesture bar. A screen too short for it drops it.
+    val peek = min(SnSheet.peek.toPx() + gestureBar, medium)
+    val heights = when (kind) {
+        SheetKind.Browse -> listOf(fixed(SnSheet.browse), medium)
+        SheetKind.Search -> listOf(large)
+        SheetKind.Results, SheetKind.Preview -> listOf(peek, medium, large)
+        SheetKind.Detail -> listOf(fixed(SnSheet.detail), medium, large)
+        SheetKind.Navigating -> listOf(fixed(SnSheet.navigating), medium)
+    }.distinct().sorted()
+    val opensAt = if (kind == SheetKind.Results || kind == SheetKind.Preview) medium else heights.first()
+    Detents(kind, heights, medium, large, SnMotion.flingVelocity.toPx(), heights.indexOf(opensAt))
+}
 
 /**
  * Where the station sheet is. It follows the finger between its detents and
- * springs to one on release; a new phase opens at its lowest detent.
+ * springs to one on release; a new phase opens at its open detent.
  */
 @Stable
 class SheetState internal constructor(
     private val scope: CoroutineScope,
-    /** The phase and detent a recreated activity's sheet was at: it comes back there, not at the lowest. */
+    /**
+     * The phase a recreated activity's sheet was in, and its detent counted from where that phase opens:
+     * it comes back there, even on a screen that drops the peek.
+     */
     private val restored: Pair<SheetKind, Int>? = null,
 ) {
     /** The sheet's height on screen, in pixels. */
@@ -118,10 +147,16 @@ class SheetState internal constructor(
     private var index by mutableStateOf(0)
     private var job: Job? = null
 
+    private val open: Int get() = detents?.open ?: 0
+
     /** Resting above the detent its phase opens at. */
-    val expanded: Boolean get() = index > 0
+    val expanded: Boolean get() = index > open
+
+    /** Resting on the map peek under the detent its phase opens at: the content is hidden and a tap restores it. */
+    internal val peeked: Boolean get() = index < open
 
     internal val canExpand: Boolean get() = index < (detents?.heights?.lastIndex ?: 0)
+    internal val canCollapse: Boolean get() = index > 0
     internal val resizable: Boolean get() = (detents?.heights?.size ?: 0) > 1
 
     /** How far past the medium detent the sheet is, 0 to 1: above it the sheet covers the map and the map dims. */
@@ -133,16 +168,26 @@ class SheetState internal constructor(
 
     internal val covering by derivedStateOf { cover > 0.01f }
 
+    /** How much of the content shows, 0 at the peek to 1 at the open detent and above: it fades out as the sheet goes down to the peek. */
+    internal val reveal: Float
+        get() {
+            val d = detents ?: return 1f
+            if (d.open == 0) return 1f
+            val peek = d.heights.first()
+            return ((height - peek) / (d.heights[d.open] - peek)).coerceIn(0f, 1f)
+        }
+
     internal fun setDetents(next: Detents) {
         val old = detents
         if (next == old) return
         detents = next
         if (old == null || old.kind != next.kind) {
-            index = restored?.takeIf { old == null && it.first == next.kind }?.second?.coerceIn(next.heights.indices) ?: 0
+            index = restored?.takeIf { old == null && it.first == next.kind }?.let { (next.open + it.second).coerceIn(next.heights.indices) } ?: next.open
             if (old == null) snapTo(next.heights[index]) else animateTo(next.heights[index], 0f)
         } else {
-            // The screen, an inset or the font scale changed under the same phase.
-            index = index.coerceAtMost(next.heights.lastIndex)
+            // The screen, an inset or the font scale changed under the same phase: the same detent, counted from
+            // where the phase opens, since a short screen can drop the peek.
+            index = (index - old.open + next.open).coerceIn(next.heights.indices)
             snapTo(next.heights[index])
         }
     }
@@ -151,13 +196,13 @@ class SheetState internal constructor(
 
     fun collapse() = step(-1)
 
-    /** Down to the detent the phase opened at: a back press. */
-    internal fun lower() = step(-index)
+    /** Back to the detent the phase opened at: down from above it on a back press, up from the peek on a tap. */
+    internal fun lower() = step(open - index)
 
-    /** To the next detent up, or from the highest back to the lowest: a tap on the grabber. */
+    /** To the next detent up, or from the highest back to where the phase opened: a tap on the grabber. */
     internal fun cycle() {
         val heights = detents?.heights ?: return
-        index = (index + 1) % heights.size
+        index = if (index >= heights.lastIndex) open else index + 1
         animateTo(heights[index], 0f)
     }
 
@@ -247,7 +292,7 @@ class SheetState internal constructor(
 
     internal companion object {
         fun saver(scope: CoroutineScope): Saver<SheetState, Any> = listSaver(
-            save = { state -> state.detents?.let { listOf(it.kind.name, state.index) }.orEmpty() },
+            save = { state -> state.detents?.let { listOf(it.kind.name, state.index - it.open) }.orEmpty() },
             restore = { saved -> SheetState(scope, saved.takeIf { it.size == 2 }?.let { SheetKind.valueOf(it[0] as String) to it[1] as Int }) },
         )
     }
@@ -271,24 +316,7 @@ fun StationSheet(kind: SheetKind, state: SheetState, lang: Lang, modifier: Modif
         val full = constraints.maxHeight.toFloat()
         val gestureBar = WindowInsets.navigationBars.getBottom(density)
         val statusBar = WindowInsets.statusBars.getTop(density)
-        val detents = remember(kind, full, gestureBar, statusBar, density) {
-            with(density) {
-                val medium = full * SnSheet.MEDIUM
-                val large = full - statusBar - SnSheet.largeGap.toPx()
-                // A fixed detent grows with the font scale (iOS `@ScaledMetric`) and stands on the gesture bar; it stops at medium.
-                // By the scale itself: `sp` conversion is non-linear and leaves a size this large almost unscaled.
-                fun fixed(height: Dp) = min(height.toPx() * fontScale + gestureBar, medium)
-                val heights = when (kind) {
-                    SheetKind.Browse -> listOf(fixed(SnSheet.browse), medium)
-                    SheetKind.Search -> listOf(large)
-                    SheetKind.Results -> listOf(medium, large)
-                    SheetKind.Detail -> listOf(fixed(SnSheet.detail), medium, large)
-                    SheetKind.Preview -> listOf(medium, large)
-                    SheetKind.Navigating -> listOf(fixed(SnSheet.navigating), medium)
-                }
-                Detents(kind, heights.distinct().sorted(), medium, large, SnMotion.flingVelocity.toPx())
-            }
-        }
+        val detents = remember(kind, full, gestureBar, statusBar, density) { detentsFor(kind, full, statusBar.toFloat(), gestureBar.toFloat(), density) }
         // Applied with the composition, before layout, so the first frame already has the sheet at its height.
         DisposableEffect(state, detents) {
             state.setDetents(detents)
@@ -320,7 +348,23 @@ fun StationSheet(kind: SheetKind, state: SheetState, lang: Lang, modifier: Modif
                 .draggable(drag, Orientation.Vertical, onDragStopped = { state.settle(it) })
                 .semantics { isTraversalGroup = true },
         ) {
-            Box(Modifier.fillMaxSize().navigationBarsPadding()) { content() }
+            // Going down to the peek the content fades out rather than leaving controls cut off at the edge.
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = state.reveal }
+                    .then(if (state.peeked) Modifier.clearAndSetSemantics { } else Modifier)
+                    .navigationBarsPadding(),
+            ) { content() }
+            if (state.peeked) {
+                // A tap anywhere on the peek brings the content back; a drag still moves the sheet. TalkBack has the grabber.
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clickable(indication = null, interactionSource = null) { state.lower() }
+                        .clearAndSetSemantics { },
+                )
+            }
             Grabber(state, lang, Modifier.align(Alignment.TopCenter))
         }
     }
@@ -337,7 +381,7 @@ private fun Grabber(state: SheetState, lang: Lang, modifier: Modifier = Modifier
                 traversalIndex = -1f
                 contentDescription = Str.sheetHandle.get(lang)
                 if (state.canExpand) expand(Str.sheetExpand.get(lang)) { state.expand(); true }
-                if (state.expanded) collapse(Str.sheetCollapse.get(lang)) { state.collapse(); true }
+                if (state.canCollapse) collapse(Str.sheetCollapse.get(lang)) { state.collapse(); true }
             }
     } else {
         Modifier

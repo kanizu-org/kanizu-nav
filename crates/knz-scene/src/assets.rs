@@ -374,7 +374,7 @@ fn stream_parallel<T: Send>(
 }
 
 enum Job<'a> {
-    Floor(&'a str),
+    Floor(&'a str, GroupIdx),
     Context(&'a str),
     Ground(&'a str),
     Buildings(&'a str),
@@ -390,7 +390,7 @@ impl Job<'_> {
     /// The GLB (or spec) the job reads, for errors.
     fn path(&self) -> String {
         match *self {
-            Self::Floor(path) | Self::Context(path) | Self::Ground(path) | Self::Buildings(path) => path,
+            Self::Floor(path, _) | Self::Context(path) | Self::Ground(path) | Self::Buildings(path) => path,
             Self::Circulation { spec, glb } => glb.or(spec).unwrap_or_default(),
         }
         .to_owned()
@@ -401,7 +401,7 @@ impl Job<'_> {
         // The entry's size, from the index: nothing is read (or, out of a source, copied).
         let glb = |path: &str| pkg.archive().get(path).map_or(0, |entry| entry.compressed_size as usize);
         match *self {
-            Self::Floor(path) | Self::Context(path) | Self::Ground(path) | Self::Buildings(path) => glb(path),
+            Self::Floor(path, _) | Self::Context(path) | Self::Ground(path) | Self::Buildings(path) => glb(path),
             // Synthesis builds about as much as a large floor decodes to.
             Self::Circulation { spec, glb: path } => path.map_or(0, glb) + spec.map_or(0, |_| DECODE_BUDGET_BYTES / 2),
         }
@@ -446,7 +446,7 @@ fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
         }
     }
 
-    let mut jobs: Vec<Job<'_>> = floors.iter().map(|f| Job::Floor(levels.groups()[f.group as usize].glb_path.as_str())).collect();
+    let mut jobs: Vec<Job<'_>> = floors.iter().map(|f| Job::Floor(levels.groups()[f.group as usize].glb_path.as_str(), f.group)).collect();
     if let Some(path) = manifest.entries.context_glb.as_deref() {
         jobs.push(Job::Context(path));
     }
@@ -517,19 +517,21 @@ fn decode_job(pkg: &LoadedPackage, job: &Job<'_>, floor_refs: &[FloorRef], palet
         }
     };
     match *job {
-        Job::Floor(path) => {
+        Job::Floor(path, group) => {
             let Some(glb) = decode(path, Banding::None, derive && pick)? else { return Ok(Decoded::Missing(path.to_owned())) };
-            let chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
+            let authored = crate::bus_stops::authored(&glb.parts);
+            let mut chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
             // From the floor GLB alone: tracks and trains are not storeys.
             let slab = if derive { slab_mask(&chunks) } else { SlabMask::default() };
             let hull = if derive { slab_hull(&chunks) } else { SlabHull::EMPTY };
             // Build per-floor PickPart inline so raw PickSoups never accumulate across floors.
             let pick = if derive && pick { glb.pick.into_iter().filter_map(PickPart::build).collect() } else { Vec::new() };
+            chunks.extend(crate::bus_stops::build(pkg, group, &authored));
             Ok(Decoded::Floor { chunks, features: glb.features, pick, slab, slab_hull: hull })
         }
         Job::Context(path) => Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Context(glb.parts))),
         Job::Ground(path) => {
-            Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Ground(ground_chunks(glb.parts))))
+            Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Ground(ground_chunks(pkg, glb.parts))))
         }
         Job::Buildings(_) => Ok(Decoded::Buildings(build_station_buildings(pkg))),
         Job::Circulation { spec, glb } => {
@@ -571,8 +573,10 @@ fn drawn_parts(parts: Vec<MeshPart>, floors: &[FloorAsset]) -> impl Iterator<Ite
 }
 
 /// The drawn chunks of the background streetscape: every node's, with geometry.
-fn ground_chunks(parts: Vec<MeshPart>) -> Vec<MeshChunk> {
-    parts.into_iter().flat_map(|p| p.chunks).filter(|c| !c.bounds.is_empty() && c.index_count() > 0).collect()
+fn ground_chunks(pkg: &LoadedPackage, parts: Vec<MeshPart>) -> Vec<MeshChunk> {
+    let mut ground: Vec<_> = parts.into_iter().flat_map(|p| p.chunks).filter(|c| !c.bounds.is_empty() && c.index_count() > 0).collect();
+    crate::bus_stops::paint_street(pkg, &mut ground);
+    ground
 }
 
 /// Result of single-pass Stage 2 decode for one storey's 3D floor GLB.
@@ -993,6 +997,7 @@ impl SceneAssets {
         }
         let Ok(slice) = pkg.glb(path) else { return Ok(None) };
         let mut glb = decode_glb(path, &slice.bytes[..slice.declared_len as usize], &DecodeOptions { banding: Banding::None, collect_pick, palette })?;
+        let authored = crate::bus_stops::authored(&glb.parts);
         let mut chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
         let features = FeatureTable::intern_preserving_prefix(prefix_features, glb.features, &mut chunks, &mut glb.pick);
         let slab = slab_mask(&chunks);
@@ -1002,6 +1007,7 @@ impl SceneAssets {
         for c in &chunks {
             bounds.union(&c.bounds);
         }
+        chunks.extend(crate::bus_stops::build(pkg, group, &authored));
         Ok(Some(Floor3dDecoded { floor, chunks, features, pick, slab, slab_hull: hull, bounds }))
     }
 
@@ -1091,7 +1097,7 @@ impl SceneAssets {
         let host_building_meta = extruded.host_meta;
         let label_roof_y = extruded.label_roof_y;
         let ground = match entries.context_ground_glb.as_deref() {
-            Some(path) => decode(path)?.map_or_else(Vec::new, |glb| ground_chunks(glb.parts)),
+            Some(path) => decode(path)?.map_or_else(Vec::new, |glb| ground_chunks(pkg, glb.parts)),
             None => Vec::new(),
         };
         if entries.context_glb.is_none() && entries.context_ground_glb.is_none() && buildings.is_empty() && host_buildings.is_empty() {
@@ -1141,7 +1147,7 @@ impl SceneAssets {
         let mut bounds = Aabb::EMPTY;
         for (i, m) in self.meshes.iter().enumerate() {
             let idx = i as u32;
-            if !self.ground_meshes.contains(&idx) && !self.building_meshes.contains(&idx) && !self.host_building_meshes.contains(&idx) {
+            if !m.decoration && !self.ground_meshes.contains(&idx) && !self.building_meshes.contains(&idx) && !self.host_building_meshes.contains(&idx) {
                 bounds.union(&m.bounds);
             }
         }
@@ -1312,7 +1318,9 @@ impl SceneAssets {
                     let floor = &mut floors[i];
                     let start = meshes.len() as u32;
                     for chunk in chunks {
-                        floor.bounds.union(&chunk.bounds);
+                        if !chunk.decoration {
+                            floor.bounds.union(&chunk.bounds);
+                        }
                         meshes.push(chunk);
                     }
                     // The context below widens `bounds` with tracks; the slab keeps the storey's own.
@@ -1387,7 +1395,7 @@ impl SceneAssets {
 
         // The streetscape and surrounding/host buildings stay out of station bounds: framing fits the station, not the city around it.
         let mut bounds = Aabb::EMPTY;
-        meshes.iter().for_each(|m| bounds.union(&m.bounds));
+        meshes.iter().filter(|m| !m.decoration).for_each(|m| bounds.union(&m.bounds));
         let mut outdoor_bounds = Aabb::EMPTY;
         buildings.neighbors.iter().chain(&ground).for_each(|m| outdoor_bounds.union(&m.bounds));
         let label_roof_y = buildings.label_roof_y;

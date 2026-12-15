@@ -42,6 +42,17 @@ class StationControllerTest {
     }
 
     @Test
+    fun opening_a_demo_frames_its_blue_dot_once() {
+        val here = requireNotNull(controller.state.value.here)
+        val camera = requireNotNull(map.last("map.fly_to"))
+        assertEquals(here.xyz[0].toDouble(), camera["east"]!!.jsonPrimitive.double, 1e-6)
+        assertEquals(here.xyz[1].toDouble(), camera["north"]!!.jsonPrimitive.double, 1e-6)
+        assertEquals(60.0, camera["span_m"]!!.jsonPrimitive.double, 1e-6)
+        controller.onViewportChanged()
+        assertEquals(1, map.count("map.fly_to"))
+    }
+
+    @Test
     fun directions_preview_all_profiles_then_draw_the_chosen_one() {
         controller.directions(cafe)
         val plans = session.calls.filter { it.first == "route.plan" }.map { it.second!! }

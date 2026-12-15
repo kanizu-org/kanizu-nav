@@ -579,7 +579,8 @@ class StationController(
         endedNavSnapshot = null
         hereIsSynthetic = false
         if (home != null) {
-            if (state.value.isDemo) seedDemoPosition(home.poiId) else frameCamera(home)
+            // Use the same close view as Locate, centred on the actual pin.
+            if (state.value.isDemo && seedDemoPosition(home.poiId)) locate() else frameCamera(home)
         }
         syncMarkers()
         pendingAnchorUrl?.let { pending ->

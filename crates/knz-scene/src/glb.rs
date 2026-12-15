@@ -436,6 +436,8 @@ impl Default for DecodeOptions<'_> {
 pub struct NodeTag {
     /// `extras.kanizu.floor` (context tracks) or `extras.kanizu.ordinal` (floors).
     pub floor_ordinal: Option<i32>,
+    /// POI ids of the bus stops whose artwork this node already draws (`extras.staNaviBus.stops`).
+    pub bus_stops: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -730,9 +732,21 @@ fn node_unit_id(node: &Node) -> Option<String> {
     pick(extras).or_else(|| extras.get("kanizu").and_then(pick))
 }
 
+/// The bus stops a floor GLB's scene already draws, read without inflating any mesh buffers:
+/// ground and floor jobs can finish in either order. Nodes outside the scene are not drawn and do not count.
+pub(crate) fn authored_bus_stops(path: &str, data: &[u8]) -> Result<Vec<String>, SceneError> {
+    let reader = Reader::parse(path, data)?;
+    Ok(reader.mesh_nodes()?.into_iter().flat_map(|(i, _, _)| node_tag(&reader.gltf.nodes[i]).bus_stops).collect())
+}
+
 fn node_tag(node: &Node) -> NodeTag {
     let ordinal = |key: &str| kanizu(node)?.get(key)?.as_i64().map(|v| v as i32);
-    NodeTag { floor_ordinal: ordinal("floor").or_else(|| ordinal("ordinal")) }
+    let bus_stops = node
+        .extras
+        .as_ref()
+        .and_then(|e| e.get("staNaviBus")?.get("stops")?.as_array())
+        .map_or_else(Vec::new, |ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    NodeTag { floor_ordinal: ordinal("floor").or_else(|| ordinal("ordinal")), bus_stops }
 }
 
 /// Storeys spanned by one circulation feature.

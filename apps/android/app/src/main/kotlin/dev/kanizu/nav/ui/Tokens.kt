@@ -111,6 +111,8 @@ object SnSheet {
     val browse = 164.dp
     val detail = 230.dp
     val navigating = 132.dp
+    /** The map peek under Results and Preview: room for the grabber over the gesture bar. */
+    val peek = 44.dp
     /** The system's medium detent, as a fraction of the screen's height. */
     const val MEDIUM = 0.53f
     /** What the large detent leaves under the status bar. */
