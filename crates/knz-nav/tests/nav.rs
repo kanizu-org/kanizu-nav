@@ -106,6 +106,48 @@ fn step_summed_eta_does_not_smear_elevator_wait_across_walking_metres() {
 }
 
 #[test]
+fn transition_state_carries_hop_edge_keys_when_edges_also_name_an_asset() {
+    // An authored 3d/connector_views.json view can join a route only through `edge_keys`
+    // when its `asset_id` differs from the graph edge's. The shell needs those keys while riding.
+    let mut g = GraphAuthor::new();
+    for (id, x, y, lvl, kind) in [
+        (1, 0.0, 0.0, LEVEL_B1, "walk"),
+        (2, 15.0, 0.0, LEVEL_B1, "landing"),
+        (3, 15.0, 0.0, LEVEL_1F, "landing"),
+        (4, 15.0, 0.0, LEVEL_2F, "landing"),
+        (5, 35.0, 0.0, LEVEL_2F, "walk"),
+    ] {
+        g.node(id, x, y, lvl, kind);
+    }
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-graph-shaft", "key": "ek-shaft-1" }));
+    g.edge(3, 4, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-graph-shaft", "key": "ek-shaft-2" }));
+    g.edge(4, 5, json!({}));
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let b1 = pkg.levels().index_of(LEVEL_B1.0).unwrap();
+
+    let guided = guide(&pkg, 1, 5, Profile::StepFree);
+    assert_eq!(guided.transitions.len(), 1);
+    assert_eq!(guided.transitions[0].asset_ids, ["ev-graph-shaft"]);
+    assert_eq!(guided.transitions[0].edge_keys, ["ek-shaft-1", "ek-shaft-2"]);
+
+    let mut trip = Trip::start(&pkg, guided, TripOptions { profile: Profile::StepFree, ..TripOptions::default() }, 0);
+    let mut ride = make_fix(1, 1_000, [15.0, 0.0, -5.0], b1, 1.5, 2, None);
+    ride.motion = MotionState::Riding;
+    let state = trip.on_estimate(&pkg, &ride).clone();
+    assert!(matches!(state.phase, TripPhase::Transition { .. }), "phase={:?}", state.phase);
+    let tr = state.transition.as_ref().expect("transition state while riding");
+    assert_eq!(tr.asset_id.as_deref(), Some("ev-graph-shaft"));
+    assert_eq!(tr.edge_keys, ["ek-shaft-1", "ek-shaft-2"]);
+    let wire = serde_json::to_value(&state).unwrap();
+    assert_eq!(wire["transition"]["edge_keys"], json!(["ek-shaft-1", "ek-shaft-2"]));
+}
+
+#[test]
 fn guided_route_transitions_union_chained_escalators_preserve_door_hint_and_keep_distinct_elevators_separate() {
     // 1. Chained escalators: B1F -> 1F (esc-a) immediately followed by 1F -> 2F (esc-b).
     let mut g = GraphAuthor::new();

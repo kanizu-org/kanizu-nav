@@ -459,12 +459,17 @@ impl ArchiveIndex {
         cap: u64,
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.stream_entry_dyn(data.into(), name, cap, &mut on_chunk)
+    }
+
+    /// One copy of the inflate loop for every caller's `on_chunk`.
+    #[inline(never)]
+    fn stream_entry_dyn<E: From<PackageError>>(&self, data: Data<'_>, name: &str, cap: u64, on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         let entry = self.require(name)?;
         let limit = cap.min(self.limits.max_inflated_entry);
         if entry.uncompressed_size > limit {
             return Err(PackageError::EntryTooLarge { name: name.to_owned(), size: entry.uncompressed_size, limit }.into());
         }
-        let data = data.into();
         let mut crc = crc32fast::Hasher::new();
         match entry.method {
             Method::Stored => match data {

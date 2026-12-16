@@ -30,8 +30,8 @@ The chrome, the sheets and the menu follow the [iOS shell](../ios/README.md), wh
 
 - `ui/Tokens.kt` holds the same colour, type, spacing, radius and shadow values as the iOS `UI/Tokens.swift`.
   Type sizes are those of the Dynamic Type styles iOS names, in sp.
-- The bottom sheet in `ui/StationSheet.kt` opens at 164 dp for the station, 230 dp for a place,
-  and 132 dp for navigation. These heights grow with the font scale.
+- The bottom sheet in `ui/StationSheet.kt` opens at 188 dp for the station (with a dedicated 48 dp grabber band above the chips), 230 dp for a place,
+  and 132 dp for navigation (expanding to fit active warnings and 48 dp actions, and switching to Flat/Tight compact layouts on short windows). These heights grow with the font scale.
   Search results and route previews open at medium height. Drag the handle down to uncover the map.
   Tap the strip or drag it up to restore the sheet.
   Search is the sheet at its large height. The map stays live up to the medium height and dims above it.

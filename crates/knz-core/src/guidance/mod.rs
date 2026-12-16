@@ -158,6 +158,9 @@ pub struct RouteTransition {
     pub edge_ids: Vec<u32>,
     /// Authored or derived asset IDs used by this transition (in order, deduplicated).
     pub asset_ids: Vec<String>,
+    /// Authored graph edge `key`s along this transition's hops (in order, deduplicated).
+    #[serde(skip)]
+    pub edge_keys: Vec<String>,
     /// Primary asset index in [`Graph::assets`], or [`NO_ASSET`].
     #[serde(skip)]
     pub primary_asset: AssetIdx,
@@ -1082,6 +1085,12 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                 if let (GroupKind::Connector(kind), Some(change)) = (group.kind, floor_change) {
                     if is_vertical_connector(kind) {
                         let edge_ids: Vec<u32> = group_hops.iter().map(|h| graph.edge(h.edge).id).collect();
+                        let mut edge_keys: Vec<String> = Vec::new();
+                        for key in group_hops.iter().filter_map(|h| graph.edge(h.edge).key.as_deref()) {
+                            if !edge_keys.iter().any(|k| k == key) {
+                                edge_keys.push(key.to_owned());
+                            }
+                        }
                         let primary_asset = first_edge.asset;
                         let mut step_assets: Vec<String> = Vec::new();
                         for h in group_hops {
@@ -1142,6 +1151,11 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                             let prev = transitions.last_mut().expect("checked");
                             prev.step_indices.push(step_idx);
                             prev.edge_ids.extend(edge_ids);
+                            for key in edge_keys {
+                                if !prev.edge_keys.contains(&key) {
+                                    prev.edge_keys.push(key);
+                                }
+                            }
                             for id in step_assets {
                                 if !prev.asset_ids.contains(&id) {
                                     prev.asset_ids.push(id);
@@ -1173,6 +1187,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                                 step_indices: vec![step_idx],
                                 edge_ids,
                                 asset_ids: step_assets,
+                                edge_keys,
                                 primary_asset,
                                 kind,
                                 direction: change.direction,

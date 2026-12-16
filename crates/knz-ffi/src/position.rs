@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{parse, progress_json, to_value, ApiError, Location};
+use crate::json_parse::{invalid, opt_bool, opt_f64, opt_str, opt_u64, parse_obj, req_i64, req_obj};
 
 /// The session's active guidance: every fresh estimate advances its tracker.
 pub(crate) struct Guidance<'a> {
@@ -22,59 +23,6 @@ pub(crate) struct Guidance<'a> {
 impl From<PositionError> for ApiError {
     fn from(error: PositionError) -> Self {
         Self::new(error.code(), error.to_string())
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PinCall {
-    at: Location,
-    timestamp_ms: i64,
-}
-
-/// Parses a JSON object payload and rejects any key not listed in `allowed`.
-#[inline(never)]
-fn parse_obj(payload: &[u8], allowed: &[&str]) -> Result<serde_json::Map<String, Value>, ApiError> {
-    let obj = match parse::<Value>(payload)? {
-        Value::Object(m) => m,
-        _ => return Err(invalid("expected object")),
-    };
-    for k in obj.keys() {
-        if !allowed.contains(&k.as_str()) {
-            return Err(invalid("unknown field"));
-        }
-    }
-    Ok(obj)
-}
-
-#[inline(never)]
-fn invalid(msg: &str) -> ApiError {
-    ApiError::new("invalid_request", msg)
-}
-
-fn req_i64(obj: &serde_json::Map<String, Value>, k: &str) -> Result<i64, ApiError> {
-    obj.get(k).and_then(Value::as_i64).ok_or_else(|| invalid(k))
-}
-
-fn opt_str<'a>(obj: &'a serde_json::Map<String, Value>, k: &str) -> Result<Option<&'a str>, ApiError> {
-    match obj.get(k) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(invalid(k)),
-    }
-}
-
-fn opt_u64(obj: &serde_json::Map<String, Value>, k: &str) -> Result<Option<u64>, ApiError> {
-    match obj.get(k) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| invalid(k)),
-    }
-}
-
-fn opt_f64(obj: &serde_json::Map<String, Value>, k: &str) -> Result<Option<f64>, ApiError> {
-    match obj.get(k) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_f64().map(Some).ok_or_else(|| invalid(k)),
     }
 }
 
@@ -152,9 +100,11 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
     let prev_seq = engine.estimate().map(|e| e.seq);
     let out = match method {
         "position.pin" => {
-            let call: PinCall = parse(payload)?;
-            let node = call.at.node(nav.package())?;
-            estimate_json(nav, &mut guidance, Some(engine.pin_node(mask, node, call.timestamp_ms)), prev_seq)
+            let obj = parse_obj(payload, &["at", "timestamp_ms"])?;
+            let at = Location::from_obj(req_obj(&obj, "at", Location::ALLOWED)?)?;
+            let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
+            let node = at.node(nav.package())?;
+            estimate_json(nav, &mut guidance, Some(engine.pin_node(mask, node, timestamp_ms)), prev_seq)
         }
         "position.quick_picks" => json!({ "picks": to_value(&engine.quick_picks()) }),
         "position.quick_pick" => {
@@ -220,11 +170,7 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
                 Some("outside") => Some(false),
                 Some(_) => return Err(invalid("zone")),
             };
-            let paid_field = match obj.get("paid") {
-                None | Some(Value::Null) => None,
-                Some(Value::Bool(b)) => Some(*b),
-                Some(_) => return Err(invalid("paid")),
-            };
+            let paid_field = opt_bool(&obj, "paid")?;
             let zone_id_paid = zone_id.map(|id| !id.is_empty());
             if let (Some(z), Some(p)) = (zone_paid, paid_field) {
                 if z != p {

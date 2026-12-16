@@ -296,6 +296,10 @@ pub struct TransitionState {
     pub transition_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_id: Option<String>,
+    /// Graph edge `key`s along the ride, so a shell can join `3d/connector_views.json`
+    /// views whose `asset_id` differs from the edge's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub edge_keys: Vec<String>,
     pub kind: ConnectorKind,
     pub direction: VerticalDirection,
     pub from: LevelRef,

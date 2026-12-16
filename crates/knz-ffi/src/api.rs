@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bridge::{BridgeEstimate, MapBridge, MapBridgeState};
+use crate::json_parse as jp;
 
 /// How far a free position may be from the walkable network and still snap.
 const DEFAULT_SNAP_RADIUS_M: f32 = 30.0;
@@ -435,8 +436,7 @@ fn recovery_json(pkg: &LoadedPackage, recovery: &EmptyRecovery) -> Value {
 }
 
 /// A place, given whichever way the host knows it.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub(crate) struct Location {
     node_id: Option<u32>,
     poi_id: Option<String>,
@@ -448,9 +448,27 @@ pub(crate) struct Location {
     lat: Option<f64>,
     level_id: Option<String>,
     /// Snap only to nodes of exactly `level_id`, not its whole storey.
-    #[serde(default)]
     exact_level: bool,
     max_distance_m: Option<f32>,
+}
+
+impl Location {
+    pub(crate) const ALLOWED: &'static [&'static str] = &["node_id", "poi_id", "x", "y", "lon", "lat", "level_id", "exact_level", "max_distance_m"];
+
+    #[inline(never)]
+    pub(crate) fn from_obj(obj: &jp::Obj) -> Result<Self, ApiError> {
+        Ok(Self {
+            node_id: jp::opt_u32(obj, "node_id")?,
+            poi_id: jp::opt_str(obj, "poi_id")?.map(str::to_owned),
+            x: jp::opt_f32(obj, "x")?,
+            y: jp::opt_f32(obj, "y")?,
+            lon: jp::opt_f64(obj, "lon")?,
+            lat: jp::opt_f64(obj, "lat")?,
+            level_id: jp::opt_str(obj, "level_id")?.map(str::to_owned),
+            exact_level: jp::default_bool(obj, "exact_level", false)?,
+            max_distance_m: jp::opt_f32(obj, "max_distance_m")?,
+        })
+    }
 }
 
 fn level_of(pkg: &LoadedPackage, level_id: Option<&str>) -> Result<LevelIdx, ApiError> {
@@ -500,7 +518,7 @@ impl Location {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct LabelIn {
     ja: String,
     en: Option<String>,
@@ -513,37 +531,94 @@ impl From<LabelIn> for L10n {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 struct LabelsIn {
     origin: Option<LabelIn>,
     destination: Option<LabelIn>,
 }
 
-fn default_true() -> bool {
-    true
+#[inline(never)]
+fn parse_label_in(obj: &jp::Obj, k: &str) -> Result<Option<LabelIn>, ApiError> {
+    match jp::opt_obj_known(obj, k, &["ja", "en"])? {
+        None => Ok(None),
+        Some(m) => Ok(Some(LabelIn { ja: jp::req_str(m, "ja")?.to_owned(), en: jp::opt_str(m, "en")?.map(str::to_owned) })),
+    }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[inline(never)]
+fn default_labels_in(obj: &jp::Obj) -> Result<LabelsIn, ApiError> {
+    match obj.get("labels") {
+        None => Ok(LabelsIn::default()),
+        Some(v) => {
+            let m = jp::check_obj_known(v, &["origin", "destination"], "labels")?;
+            Ok(LabelsIn { origin: parse_label_in(m, "origin")?, destination: parse_label_in(m, "destination")? })
+        }
+    }
+}
+
+#[inline(never)]
+fn parse_profile(s: &str) -> Result<Profile, ApiError> {
+    match s {
+        "shortest" => Ok(Profile::Shortest),
+        "fastest" => Ok(Profile::Fastest),
+        "step_free" => Ok(Profile::StepFree),
+        "assisted" => Ok(Profile::Assisted),
+        _ => Err(jp::invalid("profile")),
+    }
+}
+
+#[inline(never)]
+fn parse_fare_policy(s: &str) -> Result<FarePolicy, ApiError> {
+    match s {
+        "avoid_unrelated_zones" => Ok(FarePolicy::AvoidUnrelatedZones),
+        "ignore" => Ok(FarePolicy::Ignore),
+        _ => Err(jp::invalid("fare_policy")),
+    }
+}
+
+#[derive(Debug)]
 struct RouteCall {
     from: Location,
     to: Location,
     profile: Profile,
-    #[serde(default)]
     prefer_indoor: bool,
     min_width_m: Option<f32>,
-    #[serde(default)]
     fare_policy: FarePolicy,
     now_unix_ms: i64,
     /// Attach turn-by-turn guidance to a successful route (default true).
-    #[serde(default = "default_true")]
     guidance: bool,
-    #[serde(default)]
     labels: LabelsIn,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl RouteCall {
+    const ALLOWED: &'static [&'static str] = &["from", "to", "profile", "prefer_indoor", "min_width_m", "fare_policy", "now_unix_ms", "guidance", "labels"];
+
+    #[inline(never)]
+    fn from_obj(obj: &jp::Obj) -> Result<Self, ApiError> {
+        let fare_policy = match obj.get("fare_policy") {
+            None => FarePolicy::default(),
+            Some(v) => parse_fare_policy(v.as_str().ok_or_else(|| jp::invalid("fare_policy"))?)?,
+        };
+        Ok(Self {
+            from: Location::from_obj(jp::req_obj(obj, "from", Location::ALLOWED)?)?,
+            to: Location::from_obj(jp::req_obj(obj, "to", Location::ALLOWED)?)?,
+            profile: parse_profile(jp::req_str(obj, "profile")?)?,
+            prefer_indoor: jp::default_bool(obj, "prefer_indoor", false)?,
+            min_width_m: jp::opt_f32(obj, "min_width_m")?,
+            fare_policy,
+            now_unix_ms: jp::req_i64(obj, "now_unix_ms")?,
+            guidance: jp::default_bool(obj, "guidance", true)?,
+            labels: default_labels_in(obj)?,
+        })
+    }
+
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        Self::from_obj(&jp::parse_obj(payload, Self::ALLOWED)?)
+    }
+}
+
+#[derive(Debug)]
 struct RerouteCall {
     /// Block this asset and replan from `request.from`…
     asset_id: Option<String>,
@@ -553,8 +628,19 @@ struct RerouteCall {
     request: RouteCall,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl RerouteCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["asset_id", "step_index", "request"])?;
+        Ok(Self {
+            asset_id: jp::opt_str(&obj, "asset_id")?.map(str::to_owned),
+            step_index: jp::opt_usize(&obj, "step_index")?,
+            request: RouteCall::from_obj(jp::req_obj(&obj, "request", RouteCall::ALLOWED)?)?,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct ReverseRouteCall {
     from: Option<Location>,
     to: Option<Location>,
@@ -563,30 +649,38 @@ struct ReverseRouteCall {
     min_width_m: Option<f32>,
     fare_policy: Option<FarePolicy>,
     now_unix_ms: i64,
-    #[serde(default = "default_true")]
     guidance: bool,
-    #[serde(default)]
     labels: LabelsIn,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl ReverseRouteCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, RouteCall::ALLOWED)?;
+        Ok(Self {
+            from: jp::opt_obj(&obj, "from", Location::ALLOWED)?.map(Location::from_obj).transpose()?,
+            to: jp::opt_obj(&obj, "to", Location::ALLOWED)?.map(Location::from_obj).transpose()?,
+            profile: jp::opt_str(&obj, "profile")?.map(parse_profile).transpose()?,
+            prefer_indoor: jp::opt_bool(&obj, "prefer_indoor")?,
+            min_width_m: jp::opt_f32(&obj, "min_width_m")?,
+            fare_policy: jp::opt_str(&obj, "fare_policy")?.map(parse_fare_policy).transpose()?,
+            now_unix_ms: jp::req_i64(&obj, "now_unix_ms")?,
+            guidance: jp::default_bool(&obj, "guidance", true)?,
+            labels: default_labels_in(&obj)?,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct WalkingRank {
     from: Location,
-    #[serde(default = "default_rank_profile")]
     profile: Profile,
     /// Route choice only: displayed seconds and metres are never weighted.
-    #[serde(default)]
     prefer_indoor: bool,
     min_width_m: Option<f32>,
 }
 
-fn default_rank_profile() -> Profile {
-    Profile::Fastest
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct NearIn {
     at: Location,
     radius_m: Option<f32>,
@@ -596,27 +690,18 @@ struct NearIn {
 #[derive(Debug, Clone, Copy, Default)]
 struct PaidIn(PaidFilter);
 
-impl<'de> Deserialize<'de> for PaidIn {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = PaidIn;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(r#""all", "paid", "free", or a boolean"#)
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(PaidIn(if v { PaidFilter::Paid } else { PaidFilter::Free }))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "" | "all" => Ok(PaidIn(PaidFilter::All)),
-                    "paid" => Ok(PaidIn(PaidFilter::Paid)),
-                    "free" | "unpaid" => Ok(PaidIn(PaidFilter::Free)),
-                    other => Err(E::unknown_variant(other, &["all", "paid", "free"])),
-                }
-            }
-        }
-        deserializer.deserialize_any(Visitor)
+#[inline(never)]
+fn parse_paid_in(obj: &jp::Obj) -> Result<PaidIn, ApiError> {
+    match obj.get("paid") {
+        None => Ok(PaidIn::default()),
+        Some(v) if v.as_bool().is_some() => Ok(PaidIn(if v.as_bool().unwrap() { PaidFilter::Paid } else { PaidFilter::Free })),
+        Some(v) if v.as_str().is_some() => match v.as_str().unwrap().trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(PaidIn(PaidFilter::All)),
+            "paid" => Ok(PaidIn(PaidFilter::Paid)),
+            "free" | "unpaid" => Ok(PaidIn(PaidFilter::Free)),
+            _ => Err(jp::invalid("paid")),
+        },
+        Some(_) => Err(jp::invalid("paid")),
     }
 }
 
@@ -632,32 +717,25 @@ struct SearchFrame {
     lang: Option<Lang>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct SearchCall {
-    #[serde(default)]
     text: String,
     locale: Option<Locale>,
     /// BCP-47 UI language (`ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`): hits carry
     /// `display` names resolved for it. Defaults to `locale`, then `ja`.
     lang: Option<Lang>,
     level_id: Option<String>,
-    #[serde(default)]
     exact_level: bool,
     /// Quick-chip id (`cafe`, `ticket_office`), canonical (`nursing_room`) or raw (`mothersroom`) category name.
     category: Option<String>,
-    #[serde(default)]
     step_free_only: bool,
-    #[serde(default)]
     accessible_only: bool,
     fare_zone_id: Option<String>,
     /// `"all" | "paid" | "free"` or boolean (`true` = paid, `false` = free). No-op when the package has no zones.
-    #[serde(default)]
     paid: PaidIn,
     near: Option<NearIn>,
     /// Rank by walking cost from a place instead of straight-line distance.
     rank_by_walking: Option<WalkingRank>,
-    #[serde(default)]
     include_hidden: bool,
     /// Rows: hits (`search.query`), category completions (`search.complete`, default 3)
     /// or rows per group (`search.nearest`, default 5).
@@ -665,12 +743,74 @@ struct SearchCall {
     /// `search.complete` only: place rows under the completions (default 5).
     places: Option<usize>,
     /// `search.nearest` only: quick-chip or category ids, one result group each.
-    #[serde(default)]
     categories: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl SearchCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(
+            payload,
+            &[
+                "text",
+                "locale",
+                "lang",
+                "level_id",
+                "exact_level",
+                "category",
+                "step_free_only",
+                "accessible_only",
+                "fare_zone_id",
+                "paid",
+                "near",
+                "rank_by_walking",
+                "include_hidden",
+                "limit",
+                "places",
+                "categories",
+            ],
+        )?;
+        let near = match jp::opt_obj(&obj, "near", &["at", "radius_m"])? {
+            None => None,
+            Some(m) => Some(NearIn { at: Location::from_obj(jp::req_obj(m, "at", Location::ALLOWED)?)?, radius_m: jp::opt_f32(m, "radius_m")? }),
+        };
+        let rank_by_walking = match jp::opt_obj(&obj, "rank_by_walking", &["from", "profile", "prefer_indoor", "min_width_m"])? {
+            None => None,
+            Some(m) => {
+                let profile = match m.get("profile") {
+                    None => Profile::Fastest,
+                    Some(v) => parse_profile(v.as_str().ok_or_else(|| jp::invalid("profile"))?)?,
+                };
+                Some(WalkingRank {
+                    from: Location::from_obj(jp::req_obj(m, "from", Location::ALLOWED)?)?,
+                    profile,
+                    prefer_indoor: jp::default_bool(m, "prefer_indoor", false)?,
+                    min_width_m: jp::opt_f32(m, "min_width_m")?,
+                })
+            }
+        };
+        Ok(Self {
+            text: jp::default_str(&obj, "text")?.to_owned(),
+            locale: jp::opt_str(&obj, "locale")?.map(Locale::parse),
+            lang: jp::opt_str(&obj, "lang")?.map(Lang::parse),
+            level_id: jp::opt_str(&obj, "level_id")?.map(str::to_owned),
+            exact_level: jp::default_bool(&obj, "exact_level", false)?,
+            category: jp::opt_str(&obj, "category")?.map(str::to_owned),
+            step_free_only: jp::default_bool(&obj, "step_free_only", false)?,
+            accessible_only: jp::default_bool(&obj, "accessible_only", false)?,
+            fare_zone_id: jp::opt_str(&obj, "fare_zone_id")?.map(str::to_owned),
+            paid: parse_paid_in(&obj)?,
+            near,
+            rank_by_walking,
+            include_hidden: jp::default_bool(&obj, "include_hidden", false)?,
+            limit: jp::opt_usize(&obj, "limit")?,
+            places: jp::opt_usize(&obj, "places")?,
+            categories: jp::default_vec_str(&obj, "categories")?,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct TrackCall {
     x: Option<f32>,
     y: Option<f32>,
@@ -680,27 +820,54 @@ struct TrackCall {
     accuracy_m: Option<f32>,
 }
 
+impl TrackCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["x", "y", "lon", "lat", "level_id", "accuracy_m"])?;
+        Ok(Self {
+            x: jp::opt_f32(&obj, "x")?,
+            y: jp::opt_f32(&obj, "y")?,
+            lon: jp::opt_f64(&obj, "lon")?,
+            lat: jp::opt_f64(&obj, "lat")?,
+            level_id: jp::opt_str(&obj, "level_id")?.map(str::to_owned),
+            accuracy_m: jp::opt_f32(&obj, "accuracy_m")?,
+        })
+    }
+}
+
 /// `station.info` and `poi.get`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 struct LangCall {
-    #[serde(default)]
     lang: Lang,
     poi_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct AssetCall {
-    asset_id: String,
+impl LangCall {
+    #[inline(never)]
+    fn parse(payload: &[u8], allow_empty: bool) -> Result<Self, ApiError> {
+        let allowed = &["lang", "poi_id"];
+        let obj = if allow_empty { jp::parse_obj_or_empty(payload, allowed)? } else { jp::parse_obj(payload, allowed)? };
+        let lang = match obj.get("lang") {
+            None => Lang::default(),
+            Some(v) => Lang::parse(v.as_str().ok_or_else(|| jp::invalid("lang"))?),
+        };
+        Ok(Self { lang, poi_id: jp::opt_str(&obj, "poi_id")?.map(str::to_owned) })
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct NowCall {
-    now_unix_ms: i64,
+#[inline(never)]
+fn parse_asset_id(payload: &[u8]) -> Result<String, ApiError> {
+    let obj = jp::parse_obj_known(payload, &["asset_id"])?;
+    Ok(jp::req_str(&obj, "asset_id")?.to_owned())
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[inline(never)]
+fn parse_now_unix_ms(payload: &[u8]) -> Result<i64, ApiError> {
+    let obj = jp::parse_obj_known(payload, &["now_unix_ms"])?;
+    jp::req_i64(&obj, "now_unix_ms")
+}
+
+#[derive(Debug, Default)]
 struct NavOptionsCall {
     mode: Option<NavMode>,
     locale: Option<Locale>,
@@ -712,8 +879,41 @@ struct NavOptionsCall {
     demo_speed: Option<f32>,
     level_id: Option<String>,
     pressure_hpa: Option<f32>,
-    #[serde(default)]
     now_ms: i64,
+}
+
+impl NavOptionsCall {
+    #[inline(never)]
+    fn parse(payload: &[u8], allow_empty: bool) -> Result<Self, ApiError> {
+        let allowed = &["mode", "locale", "lang", "voice", "profile", "prefer_indoor", "demo_speed", "level_id", "pressure_hpa", "now_ms"];
+        let obj = if allow_empty { jp::parse_obj_or_empty(payload, allowed)? } else { jp::parse_obj(payload, allowed)? };
+        let mode = match jp::opt_str(&obj, "mode")? {
+            None => None,
+            Some("live") => Some(NavMode::Live),
+            Some("step_through") => Some(NavMode::StepThrough),
+            Some("demo") => Some(NavMode::Demo),
+            Some(_) => return Err(jp::invalid("mode")),
+        };
+        let voice = match jp::opt_str(&obj, "voice")? {
+            None => None,
+            Some("mute") => Some(VoiceMode::Mute),
+            Some("alerts") => Some(VoiceMode::Alerts),
+            Some("full") => Some(VoiceMode::Full),
+            Some(_) => return Err(jp::invalid("voice")),
+        };
+        Ok(Self {
+            mode,
+            locale: jp::opt_str(&obj, "locale")?.map(Locale::parse),
+            lang: jp::opt_str(&obj, "lang")?.map(Lang::parse),
+            voice,
+            profile: jp::opt_str(&obj, "profile")?.map(parse_profile).transpose()?,
+            prefer_indoor: jp::opt_bool(&obj, "prefer_indoor")?,
+            demo_speed: jp::opt_f32(&obj, "demo_speed")?,
+            level_id: jp::opt_str(&obj, "level_id")?.map(str::to_owned),
+            pressure_hpa: jp::opt_f32(&obj, "pressure_hpa")?,
+            now_ms: jp::default_i64(&obj, "now_ms", 0)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -727,14 +927,6 @@ struct ActiveRouteMeta {
 
 pub(crate) fn parse<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ApiError> {
     serde_json::from_slice(payload).map_err(ApiError::bad_request)
-}
-
-fn parse_or_default<'a, T: Deserialize<'a> + Default>(payload: &'a [u8]) -> Result<T, ApiError> {
-    if payload.iter().all(u8::is_ascii_whitespace) {
-        Ok(T::default())
-    } else {
-        parse(payload)
-    }
 }
 
 pub(crate) fn to_value<T: Serialize>(value: &T) -> Value {
@@ -976,7 +1168,7 @@ impl Session {
     }
 
     fn route(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: RouteCall = parse(payload)?;
+        let call = RouteCall::parse(payload)?;
         let request = self.request(&call)?;
         let outcome = self.nav.route(&request, call.now_unix_ms)?;
         Ok(self.finish(outcome, call))
@@ -985,7 +1177,7 @@ impl Session {
     /// Profile-safe reverse route (`REV-SAFE`): swaps origin and destination and runs
     /// full A* routing under the active profile and overlay mask (never polyline reversal).
     fn reverse_route(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: ReverseRouteCall = parse(payload)?;
+        let call = ReverseRouteCall::parse(payload)?;
         let pkg = self.nav.package();
         let (from, to) = match (&call.from, &call.to) {
             (Some(orig_from), Some(orig_to)) => (orig_to.node(pkg)?, orig_from.node(pkg)?),
@@ -1012,7 +1204,7 @@ impl Session {
     }
 
     fn reroute(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let RerouteCall { asset_id, step_index, request: call } = parse(payload)?;
+        let RerouteCall { asset_id, step_index, request: call } = RerouteCall::parse(payload)?;
         let outcome = match (asset_id, step_index) {
             (Some(asset_id), None) => {
                 let request = self.request(&call)?;
@@ -1037,7 +1229,7 @@ impl Session {
 
     #[inline(never)]
     fn search(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: SearchCall = parse(payload)?;
+        let call = SearchCall::parse(payload)?;
         let SearchFrame { pkg, level, walks, profile, step_free_only, lang } = self.search_frame(&call)?;
         let (chip, category) = match call.category.as_deref() {
             None => (None, None),
@@ -1172,7 +1364,7 @@ impl Session {
     /// `search.complete`: category completions above direct place matches.
     #[inline(never)]
     fn complete(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: SearchCall = parse(payload)?;
+        let call = SearchCall::parse(payload)?;
         let SearchFrame { pkg, level, walks, profile, step_free_only, lang } = self.search_frame(&call)?;
         let base = SearchQuery {
             lang: lang.or(call.locale.map(Lang::from)).unwrap_or_default(),
@@ -1214,7 +1406,7 @@ impl Session {
     /// zone, a same-zone hero, and ADR-05-safe recovery.
     #[inline(never)]
     fn nearest(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: SearchCall = parse(payload)?;
+        let call = SearchCall::parse(payload)?;
         let SearchFrame { pkg, level, walks, profile, step_free_only, lang } = self.search_frame(&call)?;
         let rank = call.rank_by_walking.as_ref();
         let profile = profile.unwrap_or(Profile::Fastest);
@@ -1291,7 +1483,7 @@ impl Session {
     /// `station.info`: the station, its levels and buildings named in `lang`.
     #[inline(never)]
     fn station_info(&self, payload: &[u8]) -> Result<Value, ApiError> {
-        let LangCall { lang, .. } = parse_or_default(payload)?;
+        let LangCall { lang, .. } = LangCall::parse(payload, true)?;
         let pkg = self.pkg();
         let manifest = pkg.manifest();
         Ok(json!({
@@ -1311,7 +1503,7 @@ impl Session {
 
     /// `poi.get`: one POI with its names resolved for `lang`.
     fn poi_get(&self, payload: &[u8]) -> Result<Value, ApiError> {
-        let LangCall { lang, poi_id } = parse(payload)?;
+        let LangCall { lang, poi_id } = LangCall::parse(payload, false)?;
         let pkg = self.pkg();
         let id = poi_id.ok_or_else(|| ApiError::new("invalid_request", "poi.get needs poi_id"))?;
         let index = pkg.pois().index_of(&id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {id:?} is not in this package")))?;
@@ -1335,7 +1527,7 @@ impl Session {
     }
 
     fn track(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: TrackCall = parse(payload)?;
+        let call = TrackCall::parse(payload)?;
         let pkg = self.pkg();
         let guided = self.guided.as_ref().ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to track"))?;
         let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
@@ -1351,9 +1543,9 @@ impl Session {
     }
 
     fn asset(&mut self, payload: &[u8], block: bool) -> Result<Value, ApiError> {
-        let call: AssetCall = parse(payload)?;
-        let canonical = if block { self.nav.block_asset(&call.asset_id) } else { self.nav.unblock_asset(&call.asset_id) };
-        let asset_id = canonical.ok_or_else(|| ApiError::new("unknown_asset", format!("asset {:?} is not in this package", call.asset_id)))?;
+        let requested = parse_asset_id(payload)?;
+        let canonical = if block { self.nav.block_asset(&requested) } else { self.nav.unblock_asset(&requested) };
+        let asset_id = canonical.ok_or_else(|| ApiError::new("unknown_asset", format!("asset {requested:?} is not in this package")))?;
         let index = self.nav.package().graph().resolve_asset(&asset_id);
         let mut out = json!({ "asset_id": asset_id, "blocked": index.is_some_and(|a| self.nav.mask().is_blocked(a)), "fence": self.fence_json() });
         self.attach_revalidation(&mut out);
@@ -1608,7 +1800,7 @@ impl Session {
         let pkg = self.pkg();
         match method {
             "nav.start" => {
-                let call: NavOptionsCall = parse_or_default(payload)?;
+                let call = NavOptionsCall::parse(payload, true)?;
                 let (Some(route), Some(_)) = (self.route.clone(), self.guided.as_ref()) else {
                     return Err(ApiError::new("no_active_route", "there is no active guidance to start navigation on"));
                 };
@@ -1647,7 +1839,7 @@ impl Session {
             // For a client that missed the reply carrying a replacement: what to draw and say now.
             "nav.guidance" => Ok(json!({ "guidance": self.guided.clone().map(|guided| self.guidance_json(&guided)) })),
             "nav.tick" => {
-                let call: NavOptionsCall = parse(payload)?;
+                let call = NavOptionsCall::parse(payload, false)?;
                 self.require_trip()?.tick(&pkg, call.now_ms);
                 self.sync_pending_reroute();
                 Ok(self.nav_ok())
@@ -1660,7 +1852,7 @@ impl Session {
             | "nav.step_through.next"
             | "nav.step_through.prev"
             | "nav.confirm_arrival" => {
-                let call: NavOptionsCall = parse_or_default(payload)?;
+                let call = NavOptionsCall::parse(payload, true)?;
                 if method == "nav.reroute.decline" {
                     self.pending_reroute = None;
                 }
@@ -1679,7 +1871,7 @@ impl Session {
                 Ok(self.nav_ok())
             }
             "nav.reroute.accept" => {
-                let call: NavOptionsCall = parse_or_default(payload)?;
+                let call = NavOptionsCall::parse(payload, true)?;
                 let blocked = self.trip.as_ref().ok_or_else(|| ApiError::new("no_active_trip", "no navigation trip is active"))?.is_blocked();
                 if blocked {
                     // "Try again" on the assistance prompt.
@@ -1711,7 +1903,7 @@ impl Session {
                 Ok(self.apply_replan_outcome(outcome, RerouteReason::AcceptedOffer, None, call.now_ms))
             }
             "nav.confirm_floor" => {
-                let call: NavOptionsCall = parse(payload)?;
+                let call = NavOptionsCall::parse(payload, false)?;
                 let level_id = call.level_id.ok_or_else(|| ApiError::new("invalid_request", "missing field `level_id`"))?;
                 if self.trip.is_none() {
                     return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
@@ -1738,7 +1930,7 @@ impl Session {
                 Ok(self.nav_ok())
             }
             "nav.set_options" => {
-                let call: NavOptionsCall = parse_or_default(payload)?;
+                let call = NavOptionsCall::parse(payload, true)?;
                 let cur = self.trip.as_ref().ok_or_else(|| ApiError::new("no_active_trip", "no navigation trip is active"))?.options();
                 self.trip.as_mut().expect("checked").command(
                     &pkg,
@@ -1870,7 +2062,7 @@ impl Session {
                 self.attach_revalidation(&mut report);
                 report
             }
-            "overlay.status" => to_value(&self.nav.overlay_status(parse::<NowCall>(payload)?.now_unix_ms)),
+            "overlay.status" => to_value(&self.nav.overlay_status(parse_now_unix_ms(payload)?)),
             "asset.block" => self.asset(payload, true)?,
             "asset.unblock" => self.asset(payload, false)?,
             "asset.clear_user_blocks" => {
@@ -1883,7 +2075,7 @@ impl Session {
             "route.reverse" => self.reverse_route(payload)?,
             "route.reroute_avoiding" => self.reroute(payload)?,
             "route.warnings" => {
-                let now_unix_ms = parse::<NowCall>(payload)?.now_unix_ms;
+                let now_unix_ms = parse_now_unix_ms(payload)?;
                 let route = self.route.as_ref().ok_or_else(|| ApiError::new("no_active_route", "no route is active"))?;
                 json!({
                     "stale_overlay_warning": self.nav.overlay_status(now_unix_ms).stale,
@@ -2376,5 +2568,38 @@ mod content_tests {
         let rev_sf_blocked =
             call(&mut session, "route.reverse", json!({ "from": { "node_id": 1 }, "to": { "node_id": 2 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
         assert_eq!(rev_sf_blocked["outcome"], "step_free_blocked_by_outage");
+    }
+
+    #[test]
+    fn json_request_parsers_preserve_unknown_field_and_type_rejection() {
+        const NOW_MS: i64 = 1_750_000_000_000;
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let err = |session: &mut Session, method: &str, body: Value| session.call(method, body.to_string().as_bytes()).unwrap_err().code;
+        assert_eq!(
+            err(
+                &mut session,
+                "route.plan",
+                json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "fastest", "now_unix_ms": NOW_MS, "extra": 1 })
+            ),
+            "invalid_request"
+        );
+        assert_eq!(
+            err(
+                &mut session,
+                "route.plan",
+                json!({ "from": { "node_id": 100, "extra": 1 }, "to": { "node_id": 241 }, "profile": "fastest", "now_unix_ms": NOW_MS })
+            ),
+            "invalid_request"
+        );
+        assert_eq!(err(&mut session, "search.query", json!({ "text": "cafe", "extra": true })), "invalid_request");
+        assert_eq!(err(&mut session, "search.query", json!({ "paid": 123 })), "invalid_request");
+        assert_eq!(err(&mut session, "station.info", json!({ "lang": 42 })), "invalid_request");
+        assert_eq!(err(&mut session, "nav.start", json!({ "mode": "teleport" })), "invalid_request");
+        assert_eq!(err(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1, "extra": 1 })), "invalid_request");
+        // Empty whitespace payload still defaults for station.info, and paid accepts both bool and string aliases.
+        assert!(session.call("station.info", b"  ").is_ok());
+        assert!(session.call("search.query", br#"{"paid":true}"#).is_ok());
+        assert!(session.call("search.query", br#"{"paid":"unpaid"}"#).is_ok());
     }
 }

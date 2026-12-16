@@ -617,6 +617,12 @@ fn map_calls_drive_the_view_and_report_typed_errors() {
     assert_eq!(host.err("map.set_floor", json!({})), "invalid_request");
     assert_eq!(host.err("map.set_mode", json!({ "mode": "isometric" })), "invalid_request");
     assert_eq!(host.err("map.set_mode", json!({ "mode": "plan_2d", "extra": 1 })), "invalid_request");
+    assert_eq!(host.err("map.fly_to", json!({ "span_m": 60.0, "extra": true })), "invalid_request");
+    assert_eq!(host.err("map.set_obstacles", json!({ "rects": [{ "x": 0, "y": 0, "w": 10, "h": 10, "extra": 1 }] })), "invalid_request");
+    assert_eq!(
+        host.err("map.set_markers", json!({ "markers": [{ "id": 1, "class": "pin", "floor": 0, "east_m": 0, "north_m": 0, "extra": 1 }] })),
+        "invalid_request"
+    );
     assert_eq!(host.err("map.pick", json!({ "x_pt": "left" })), "invalid_request");
     assert_eq!(host.err("map.teleport", json!({})), "unknown_method");
     assert_eq!(host.err("route.plan", json!({})), "unknown_method", "session methods stay on the session");
@@ -2344,4 +2350,225 @@ fn explore_idle_clock_stale_transition_zeroes_screen_radius_tints_gpu_halo_and_r
         assert_eq!(halo.color, map.scene().theme().ink3.linear(), "stale GPU halo uses muted slate theme.ink3");
         assert_ne!(halo.color, map.scene().theme().route.linear());
     }
+}
+
+#[test]
+fn duplicate_json_keys_in_map_calls_fail_without_mutating_camera() {
+    let host = Host::open();
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    let (_, labels_before) = host.settle();
+    let (rig_before, goal_before) = {
+        let map = unsafe { &*host.map }.lock();
+        (map.scene().camera().rig(), map.scene().camera().goal())
+    };
+
+    let call_raw = |method: &str, raw: &str| {
+        let method = CString::new(method).unwrap();
+        let mut out = empty();
+        let status = unsafe { knz_map_call(host.map, method.as_ptr(), raw.as_ptr(), raw.len(), &mut out) };
+        (status, take(out))
+    };
+
+    for (method, raw) in [
+        ("map.fly_to", r#"{"span_m":"bad","span_m":60}"#),
+        ("map.fly_to", r#"{"span_m":60,"span\u005fm":25}"#),
+        ("map.set_obstacles", r#"{"rects":[{"x":1,"x":2,"y":10,"w":24,"h":37}]}"#),
+        ("map.set_markers", r#"{"markers":[{"id":1,"id":2,"class":"saved_spot","level_id":"level-1f","east_m":0.0,"north_m":0.0}]}"#),
+    ] {
+        let (status, err) = call_raw(method, raw);
+        assert_eq!(status, KNZ_ERROR, "{method} {raw}: {err}");
+        assert_eq!(err["code"], "invalid_request", "{method} {raw}: {err}");
+    }
+
+    let (_, labels_after) = host.settle();
+    let (rig_after, goal_after) = {
+        let map = unsafe { &*host.map }.lock();
+        (map.scene().camera().rig(), map.scene().camera().goal())
+    };
+    assert_eq!(format!("{rig_after:?}"), format!("{rig_before:?}"), "rejected map calls must not move the camera");
+    assert_eq!(format!("{goal_after:?}"), format!("{goal_before:?}"), "rejected map calls must not change the camera goal");
+    assert_eq!(labels_after, labels_before);
+}
+
+#[test]
+fn explicit_locate_recentres_after_rotation_and_keeps_view_still_across_padding() {
+    let portrait = KnzViewport { pad_top_pt: 114.3, pad_bottom_pt: 236.2, ..viewport(1080, 2400, 2.625) };
+    let landscape = KnzViewport { pad_top_pt: 92.2, pad_bottom_pt: 188.2, ..viewport(2400, 1080, 2.625) };
+    let portrait_centre_y = (portrait.pad_top_pt + portrait.height_px as f32 / portrait.scale_factor - portrait.pad_bottom_pt) * 0.5;
+    let portrait_shift_y = (portrait.pad_top_pt - portrait.pad_bottom_pt) * 0.5;
+    let landscape_centre_y = (landscape.pad_top_pt + landscape.height_px as f32 / landscape.scale_factor - landscape.pad_bottom_pt) * 0.5;
+    let landscape_shift_y = (landscape.pad_top_pt - landscape.pad_bottom_pt) * 0.5;
+    assert!((landscape_shift_y - portrait_shift_y).abs() > 12.0, "test expects ~13 dp orientation shift delta");
+
+    for mode in ["plan_2d", "oblique_3d"] {
+        let host = Host::open_without_viewport();
+        host.set_viewport(&portrait);
+        host.ok("map.set_mode", json!({ "mode": mode }));
+        let at = host.session("position.pin", json!({ "at": { "poi_id": "poi-info" }, "timestamp_ms": 1_000 }))["estimate"]["xyz"].clone();
+        let (east, north) = (at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+
+        // Opening / Locate in Portrait centres the traveller in Portrait's free area.
+        host.ok("map.fly_to", json!({ "east": east, "north": north, "span_m": 60.0 }));
+        let (frame, _) = host.settle();
+        assert!((frame.position.y_pt - portrait_centre_y).abs() < 0.5, "{mode} portrait open: dot y={} vs {portrait_centre_y}", frame.position.y_pt);
+
+        // Rotate Portrait -> Landscape: must NOT auto-recenter before explicit Locate.
+        host.set_viewport(&landscape);
+        host.settle();
+        {
+            let map = unsafe { &*host.map }.lock();
+            assert!(
+                (map.scene().camera().rig().shift_y - portrait_shift_y).abs() < 0.5,
+                "{mode} rotation alone must keep shift_y={portrait_shift_y}, got {}",
+                map.scene().camera().rig().shift_y
+            );
+        }
+
+        // Explicit Locate in Landscape updates shift_y to Landscape's free-area centre.
+        host.ok("map.fly_to", json!({ "east": east, "north": north, "span_m": 60.0 }));
+        let (frame, _) = host.settle();
+        assert!((frame.position.y_pt - landscape_centre_y).abs() < 0.5, "{mode} landscape Locate: dot y={} vs {landscape_centre_y}", frame.position.y_pt);
+        {
+            let map = unsafe { &*host.map }.lock();
+            assert!(
+                (map.scene().camera().rig().shift_y - landscape_shift_y).abs() < 0.5,
+                "{mode} landscape Locate shift_y={} vs {landscape_shift_y}",
+                map.scene().camera().rig().shift_y
+            );
+        }
+
+        // After Locate, a sheet/padding change alone keeps the view put (centre stays released).
+        let after_locate_pos = (frame.position.x_pt, frame.position.y_pt);
+        let landscape_peek = KnzViewport { pad_bottom_pt: 56.0, ..landscape };
+        host.set_viewport(&landscape_peek);
+        let (frame_peek, _) = host.settle();
+        assert!(
+            (frame_peek.position.x_pt - after_locate_pos.0).abs() < 0.1 && (frame_peek.position.y_pt - after_locate_pos.1).abs() < 0.1,
+            "{mode} padding after Locate must keep dot put"
+        );
+        host.set_viewport(&landscape);
+        host.settle();
+
+        // Rotate Landscape -> Portrait: no auto-recenter, then explicit Locate restores Portrait's free-area centre.
+        host.set_viewport(&portrait);
+        host.settle();
+        {
+            let map = unsafe { &*host.map }.lock();
+            assert!(
+                (map.scene().camera().rig().shift_y - landscape_shift_y).abs() < 0.5,
+                "{mode} reverse rotation alone must keep shift_y={landscape_shift_y}, got {}",
+                map.scene().camera().rig().shift_y
+            );
+        }
+        host.ok("map.fly_to", json!({ "east": east, "north": north, "span_m": 60.0 }));
+        let (frame, _) = host.settle();
+        assert!(
+            (frame.position.y_pt - portrait_centre_y).abs() < 0.5,
+            "{mode} portrait Locate after return rotation: dot y={} vs {portrait_centre_y}",
+            frame.position.y_pt
+        );
+
+        // User pan/zoom persists across padding changes until explicit Locate recentres.
+        unsafe { knz_map_gesture(host.map, 200.0, 400.0, 45.0, -30.0, 1.2, 0.0, 0.0) };
+        let (panned, _) = host.settle();
+        let portrait_tall = KnzViewport { pad_bottom_pt: 420.0, ..portrait };
+        host.set_viewport(&portrait_tall);
+        let (held, _) = host.settle();
+        assert!(
+            (held.position.x_pt - panned.position.x_pt).abs() < 0.1 && (held.position.y_pt - panned.position.y_pt).abs() < 0.1,
+            "{mode} panned view must stay put on padding change"
+        );
+        host.set_viewport(&portrait);
+        let (restored, _) = host.settle();
+        assert!(
+            (restored.position.x_pt - panned.position.x_pt).abs() < 0.1 && (restored.position.y_pt - panned.position.y_pt).abs() < 0.1,
+            "{mode} panned view must stay put on padding restore"
+        );
+        host.ok("map.fly_to", json!({ "east": east, "north": north, "span_m": 60.0 }));
+        let (relocated, _) = host.settle();
+        assert!(
+            (relocated.position.y_pt - portrait_centre_y).abs() < 0.5,
+            "{mode} Locate after pan+padding: dot y={} vs {portrait_centre_y}",
+            relocated.position.y_pt
+        );
+    }
+}
+
+#[test]
+fn unpositioned_fly_to_keeps_existing_shift_after_viewport_change() {
+    let portrait = KnzViewport { pad_top_pt: 114.3, pad_bottom_pt: 236.2, ..viewport(1080, 2400, 2.625) };
+    let landscape = KnzViewport { pad_top_pt: 92.2, pad_bottom_pt: 188.2, ..viewport(2400, 1080, 2.625) };
+    let host = Host::open_without_viewport();
+    host.set_viewport(&portrait);
+    host.ok("map.fly_to", json!({ "east": 0.0, "north": 0.0, "span_m": 60.0 }));
+    host.settle();
+    let stale_shift = {
+        let map = unsafe { &*host.map }.lock();
+        (map.scene().camera().rig().shift_x, map.scene().camera().rig().shift_y)
+    };
+    host.set_viewport(&landscape);
+    host.settle();
+
+    for payload in [json!({ "span_m": 80.0 }), json!({ "azimuth_rad": 0.5 }), json!({ "tilt_rad": 0.4 }), json!({})] {
+        host.ok("map.fly_to", payload.clone());
+        let map = unsafe { &*host.map }.lock();
+        let goal = map.scene().camera().goal();
+        assert_eq!((goal.shift_x, goal.shift_y), stale_shift, "unpositioned fly_to {payload} must not alter shift");
+    }
+}
+
+#[test]
+fn positioned_fly_to_after_gesture_during_heading_up_follow_drops_lead_and_recentres() {
+    let (host, start) = trip_under_way("oblique_3d");
+    // User pans slightly: releases centre while heading-up lead was active.
+    unsafe { knz_map_gesture(host.map, 195.0, 400.0, 20.0, 0.0, 1.0, 0.0, 0.0) };
+    host.settle();
+    // Viewport padding also changes while uncentred.
+    let next_bottom = 260.0;
+    host.set_viewport(&padded(0.0, 0.0, next_bottom));
+    host.settle();
+    // Explicit jump to a place drops lead and centres on the current free area.
+    host.ok("map.fly_to", json!({ "east": start.0 + 5.0, "north": start.1 }));
+    let map = unsafe { &*host.map }.lock();
+    assert_eq!(map.scene().camera().follow_lead(), 0.0);
+    let expected_shift_y = -next_bottom * 0.5;
+    assert!((map.scene().camera().goal().shift_y - expected_shift_y).abs() < 0.5, "shift_y {} vs {expected_shift_y}", map.scene().camera().goal().shift_y);
+}
+
+#[test]
+fn positioned_fly_to_with_duration_ms_honours_duration_when_only_shift_changes() {
+    let portrait = KnzViewport { pad_top_pt: 114.3, pad_bottom_pt: 236.2, ..viewport(1080, 2400, 2.625) };
+    let landscape = KnzViewport { pad_top_pt: 92.2, pad_bottom_pt: 188.2, ..viewport(2400, 1080, 2.625) };
+    let host = Host::open_without_viewport();
+    host.set_viewport(&portrait);
+    host.ok("map.fly_to", json!({ "east": 0.0, "north": 0.0, "span_m": 60.0 }));
+    host.settle();
+    let old_shift_y = unsafe { &*host.map }.lock().scene().camera().rig().shift_y;
+
+    // Rotate so only shift_y will change when flying to the exact same (east, north, span_m).
+    host.set_viewport(&landscape);
+    host.settle();
+    host.ok("map.fly_to", json!({ "east": 0.0, "north": 0.0, "span_m": 60.0, "duration_ms": 1600.0 }));
+    // After 0.7 s (> default 0.65 s), a 1.6 s move must still be in progress.
+    for _ in 0..42 {
+        host.frame(1.0 / 60.0);
+    }
+    let mid_shift_y = unsafe { &*host.map }.lock().scene().camera().rig().shift_y;
+    let target_shift_y = (landscape.pad_top_pt - landscape.pad_bottom_pt) * 0.5;
+    assert!(
+        (mid_shift_y - old_shift_y).abs() > 1.0 && (mid_shift_y - target_shift_y).abs() > 0.5,
+        "1.6 s shift-only fly_to should still be easing at 0.7 s: old={old_shift_y}, mid={mid_shift_y}, target={target_shift_y}"
+    );
+    host.settle();
+    let final_shift_y = unsafe { &*host.map }.lock().scene().camera().rig().shift_y;
+    assert!((final_shift_y - target_shift_y).abs() < 0.1, "final={final_shift_y} vs {target_shift_y}");
+
+    // A true no-op with duration_ms must not leak that duration into a later move.
+    host.ok("map.fly_to", json!({ "east": 0.0, "north": 0.0, "span_m": 60.0, "duration_ms": 2000.0 }));
+    host.ok("map.fly_to", json!({ "east": 15.0, "north": 0.0, "span_m": 60.0 }));
+    for _ in 0..45 {
+        host.frame(1.0 / 60.0);
+    }
+    let x = unsafe { &*host.map }.lock().scene().camera().rig().x;
+    assert!((x - 15.0).abs() < 0.1, "stale 2.0 s override must not leak past a no-op fly_to: x={x}");
 }

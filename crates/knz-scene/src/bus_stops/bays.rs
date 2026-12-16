@@ -1,8 +1,6 @@
 //! Match measured lane outlines to boarding signs. Do not extrapolate a row
 //! of bays from POI spacing, or assign a number when two signs could own it.
 
-use std::collections::BTreeMap;
-
 use knz_core::package::LoadedPackage;
 
 use super::Stop;
@@ -71,24 +69,21 @@ fn beside(rect: [Vec3; 4], stop: Vec3) -> bool {
     dx * dx + dy * dy <= 2.5 * 2.5
 }
 
-/// The bay outline each numbered stop alone stands beside. Every stop near an
-/// outline competes for it, numbered or not.
-pub(super) fn outlines(pkg: &LoadedPackage, stops: &[Stop]) -> BTreeMap<usize, [Vec3; 4]> {
+/// Indexed like `stops`: the bay outline each numbered stop alone stands beside,
+/// or `None`, also beside two outlines. Every stop near an outline competes for
+/// it, numbered or not.
+pub(super) fn outlines(pkg: &LoadedPackage, stops: &[Stop]) -> Vec<Option<[Vec3; 4]>> {
     if stops.iter().all(|s| s.code.is_empty()) {
-        return BTreeMap::new();
-    }
-    let mut by_level = BTreeMap::new();
-    for (i, stop) in stops.iter().enumerate() {
-        for &level in &stop.levels {
-            by_level.entry(level).or_insert_with(Vec::new).push(i);
-        }
+        return Vec::new();
     }
     let mut shape = Shape::default();
     let mut line = Vec::new();
-    let mut found = BTreeMap::new();
+    let mut found = vec![None; stops.len()];
+    let mut seen = vec![false; stops.len()];
     let scanned = for_each_detail(pkg, |f| {
         let Some(level) = f.level_id.as_deref().and_then(|s| pkg.levels().index_of(s)) else { return Ok(()) };
-        let (Some(ids), Some(geometry)) = (by_level.get(&level), f.geometry) else { return Ok(()) };
+        let on_level = |i: usize| stops[i].levels.contains(&level);
+        let (true, Some(geometry)) = ((0..stops.len()).any(on_level), f.geometry) else { return Ok(()) };
         parse_geometry(geometry, &mut shape)?;
         if shape.kind != ShapeKind::Lines {
             return Ok(());
@@ -105,22 +100,23 @@ pub(super) fn outlines(pkg: &LoadedPackage, stops: &[Stop]) -> BTreeMap<usize, [
                 vec3(east as f32, 0., -north as f32)
             }));
             let Some(rect) = rectangle(&line) else { continue };
-            let mut owners = ids.iter().copied().filter(|&i| beside(rect, stops[i].base));
+            let mut owners = (0..stops.len()).filter(|&i| on_level(i) && beside(rect, stops[i].base));
             if let (Some(i), None) = (owners.next(), owners.next()) {
                 if stops[i].code.is_empty() {
                     continue;
                 }
                 let corners = rect.map(|p| vec3(p.x, stops[i].base.y, p.z));
-                found.entry(i).and_modify(|bay| *bay = None).or_insert(Some(corners));
+                found[i] = if seen[i] { None } else { Some(corners) };
+                seen[i] = true;
             }
         }
         Ok(())
     });
     // Incomplete linework cannot establish a unique match. Keep the signs.
     if scanned.is_err() {
-        return BTreeMap::new();
+        found.clear();
     }
-    found.into_iter().filter_map(|(i, r)| Some((i, r?))).collect()
+    found
 }
 
 /// Place the pad at the highest nearby road sample. Reject walls and surfaces

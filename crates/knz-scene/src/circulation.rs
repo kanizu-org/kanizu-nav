@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use crate::error::SceneError;
 use crate::glb::{FeatureKind, FeatureTable, FloorRef};
+use crate::json_val as jv;
 use crate::math::{vec3, Vec3};
 use crate::mesh::{Band, Layer, MaterialClass, MeshChunk, TriSoup, LEVEL_EPS, NO_FEATURE};
 use crate::palette::{Palette, Srgb};
@@ -147,10 +148,451 @@ fn finite2(v: [f32; 2]) -> bool {
     v[0].is_finite() && v[1].is_finite()
 }
 
+#[inline(never)]
+fn parse_obb(r: &mut jv::JsonSlice<'_>) -> Result<Obb, String> {
+    let (mut center, mut u, mut v, mut hu, mut hv) = (None, None, None, None, None);
+    let mut seen = 0u32;
+    r.object(&mut |k, r| {
+        match k {
+            "center" => {
+                jv::mark(&mut seen, 0, k)?;
+                center = Some(r.read_f32_arr("center")?);
+            }
+            "u" => {
+                jv::mark(&mut seen, 1, k)?;
+                u = Some(r.read_f32_arr("u")?);
+            }
+            "v" => {
+                jv::mark(&mut seen, 2, k)?;
+                v = Some(r.read_f32_arr("v")?);
+            }
+            "hu" => {
+                jv::mark(&mut seen, 3, k)?;
+                hu = Some(r.read_f32()?);
+            }
+            "hv" => {
+                jv::mark(&mut seen, 4, k)?;
+                hv = Some(r.read_f32()?);
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(Obb {
+        center: center.ok_or_else(|| "missing `center`".to_owned())?,
+        u: u.ok_or_else(|| "missing `u`".to_owned())?,
+        v: v.ok_or_else(|| "missing `v`".to_owned())?,
+        hu: hu.ok_or_else(|| "missing `hu`".to_owned())?,
+        hv: hv.ok_or_else(|| "missing `hv`".to_owned())?,
+    })
+}
+
+#[inline(never)]
+fn parse_spec(bytes: &[u8]) -> Result<CirculationSpec, String> {
+    let mut r = jv::JsonSlice::new(bytes);
+    let (mut schema_version, mut coordinate_frame, mut stairs, mut escalators, mut elevators, mut ramps) = (None, None, None, None, None, None);
+    let mut seen = 0u32;
+    r.object(&mut |k, r| {
+        match k {
+            "schema_version" => {
+                jv::mark(&mut seen, 0, k)?;
+                schema_version = Some(r.read_u32()?);
+            }
+            "coordinate_frame" => {
+                jv::mark(&mut seen, 1, k)?;
+                coordinate_frame = Some(r.read_string()?);
+            }
+            "stairs" => {
+                jv::mark(&mut seen, 2, k)?;
+                let mut list = Vec::new();
+                r.array(&mut |r| {
+                    let (mut asset_id, mut unit_id, mut kind, mut from_floor, mut to_floor, mut runs, mut landings, mut outline_ring) =
+                        (None, None, None, None, None, None, None, None);
+                    let mut sseen = 0u32;
+                    r.object(&mut |sk, r| {
+                        match sk {
+                            "asset_id" => {
+                                jv::mark(&mut sseen, 0, sk)?;
+                                asset_id = Some(r.read_string()?);
+                            }
+                            "unit_id" => {
+                                jv::mark(&mut sseen, 1, sk)?;
+                                unit_id = r.opt_string()?;
+                            }
+                            "kind" => {
+                                jv::mark(&mut sseen, 2, sk)?;
+                                kind = Some(match r.read_str()?.as_ref() {
+                                    "straight" => StairKind::Straight,
+                                    "l" => StairKind::L,
+                                    "u" => StairKind::U,
+                                    "t" => StairKind::T,
+                                    "assembly" => StairKind::Assembly,
+                                    "irregular" => StairKind::Irregular,
+                                    other => return Err(format!("unknown stair kind {other:?}")),
+                                });
+                            }
+                            "from_floor" => {
+                                jv::mark(&mut sseen, 3, sk)?;
+                                from_floor = Some(r.read_i32()?);
+                            }
+                            "to_floor" => {
+                                jv::mark(&mut sseen, 4, sk)?;
+                                to_floor = Some(r.read_i32()?);
+                            }
+                            "runs" => {
+                                jv::mark(&mut sseen, 5, sk)?;
+                                let mut rlist = Vec::new();
+                                r.array(&mut |r| {
+                                    let (mut obb, mut z0, mut z1, mut steps) = (None, None, None, None);
+                                    let (mut suppress_pos_v, mut suppress_neg_v, mut has_center_rail) = (false, false, false);
+                                    let mut rseen = 0u32;
+                                    r.object(&mut |rk, r| {
+                                        match rk {
+                                            "obb" => {
+                                                jv::mark(&mut rseen, 0, rk)?;
+                                                obb = Some(parse_obb(r)?);
+                                            }
+                                            "z0" => {
+                                                jv::mark(&mut rseen, 1, rk)?;
+                                                z0 = Some(r.read_f32()?);
+                                            }
+                                            "z1" => {
+                                                jv::mark(&mut rseen, 2, rk)?;
+                                                z1 = Some(r.read_f32()?);
+                                            }
+                                            "steps" => {
+                                                jv::mark(&mut rseen, 3, rk)?;
+                                                steps = Some(r.read_u32()?);
+                                            }
+                                            "suppress_pos_v" => {
+                                                jv::mark(&mut rseen, 4, rk)?;
+                                                suppress_pos_v = r.read_bool()?;
+                                            }
+                                            "suppress_neg_v" => {
+                                                jv::mark(&mut rseen, 5, rk)?;
+                                                suppress_neg_v = r.read_bool()?;
+                                            }
+                                            "has_center_rail" => {
+                                                jv::mark(&mut rseen, 6, rk)?;
+                                                has_center_rail = r.read_bool()?;
+                                            }
+                                            _ => r.skip_value()?,
+                                        }
+                                        Ok(())
+                                    })?;
+                                    rlist.push(StairRun {
+                                        obb: obb.ok_or_else(|| "missing `obb`".to_owned())?,
+                                        z0: z0.ok_or_else(|| "missing `z0`".to_owned())?,
+                                        z1: z1.ok_or_else(|| "missing `z1`".to_owned())?,
+                                        steps: steps.ok_or_else(|| "missing `steps`".to_owned())?,
+                                        suppress_pos_v,
+                                        suppress_neg_v,
+                                        has_center_rail,
+                                    });
+                                    Ok(())
+                                })?;
+                                runs = Some(rlist);
+                            }
+                            "landings" => {
+                                jv::mark(&mut sseen, 6, sk)?;
+                                let mut llist = Vec::new();
+                                r.array(&mut |r| {
+                                    let (mut ring, mut z_m, mut branch_floor) = (None, None, None);
+                                    let mut lseen = 0u32;
+                                    r.object(&mut |lk, r| {
+                                        match lk {
+                                            "ring" => {
+                                                jv::mark(&mut lseen, 0, lk)?;
+                                                ring = Some(r.read_vec_f32_2("ring")?);
+                                            }
+                                            "z_m" => {
+                                                jv::mark(&mut lseen, 1, lk)?;
+                                                z_m = Some(r.read_f32()?);
+                                            }
+                                            "branch_floor" => {
+                                                jv::mark(&mut lseen, 2, lk)?;
+                                                branch_floor = r.opt_i32()?;
+                                            }
+                                            _ => r.skip_value()?,
+                                        }
+                                        Ok(())
+                                    })?;
+                                    llist.push(Landing {
+                                        ring: ring.ok_or_else(|| "missing `ring`".to_owned())?,
+                                        z_m: z_m.ok_or_else(|| "missing `z_m`".to_owned())?,
+                                        branch_floor,
+                                    });
+                                    Ok(())
+                                })?;
+                                landings = Some(llist);
+                            }
+                            "outline_ring" => {
+                                jv::mark(&mut sseen, 7, sk)?;
+                                outline_ring = r.opt_vec_f32_2("outline_ring")?;
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    list.push(Stair {
+                        asset_id: asset_id.ok_or_else(|| "missing `asset_id`".to_owned())?,
+                        unit_id,
+                        kind: kind.ok_or_else(|| "missing `kind`".to_owned())?,
+                        from_floor: from_floor.ok_or_else(|| "missing `from_floor`".to_owned())?,
+                        to_floor: to_floor.ok_or_else(|| "missing `to_floor`".to_owned())?,
+                        runs: runs.ok_or_else(|| "missing `runs`".to_owned())?,
+                        landings: landings.ok_or_else(|| "missing `landings`".to_owned())?,
+                        outline_ring,
+                    });
+                    Ok(())
+                })?;
+                stairs = Some(list);
+            }
+            "escalators" => {
+                jv::mark(&mut seen, 3, k)?;
+                let mut list = Vec::new();
+                r.array(&mut |r| {
+                    let (mut asset_id, mut unit_id, mut from_floor, mut to_floor, mut obb, mut z0, mut z1, mut direction) =
+                        (None, None, None, None, None, None, None, None);
+                    let (mut upper_bridge_s_m, mut suppress_pos_v, mut suppress_neg_v) = (0.0f32, false, false);
+                    let mut eseen = 0u32;
+                    r.object(&mut |ek, r| {
+                        match ek {
+                            "asset_id" => {
+                                jv::mark(&mut eseen, 0, ek)?;
+                                asset_id = Some(r.read_string()?);
+                            }
+                            "unit_id" => {
+                                jv::mark(&mut eseen, 1, ek)?;
+                                unit_id = r.opt_string()?;
+                            }
+                            "from_floor" => {
+                                jv::mark(&mut eseen, 2, ek)?;
+                                from_floor = Some(r.read_i32()?);
+                            }
+                            "to_floor" => {
+                                jv::mark(&mut eseen, 3, ek)?;
+                                to_floor = Some(r.read_i32()?);
+                            }
+                            "obb" => {
+                                jv::mark(&mut eseen, 4, ek)?;
+                                obb = Some(parse_obb(r)?);
+                            }
+                            "z0" => {
+                                jv::mark(&mut eseen, 5, ek)?;
+                                z0 = Some(r.read_f32()?);
+                            }
+                            "z1" => {
+                                jv::mark(&mut eseen, 6, ek)?;
+                                z1 = Some(r.read_f32()?);
+                            }
+                            "direction" => {
+                                jv::mark(&mut eseen, 7, ek)?;
+                                direction = Some(match r.read_str()?.as_ref() {
+                                    "up" => Direction::Up,
+                                    "down" => Direction::Down,
+                                    "reversible" => Direction::Reversible,
+                                    other => return Err(format!("unknown escalator direction {other:?}")),
+                                });
+                            }
+                            "upper_bridge_s_m" => {
+                                jv::mark(&mut eseen, 8, ek)?;
+                                upper_bridge_s_m = r.read_f32()?;
+                            }
+                            "suppress_pos_v" => {
+                                jv::mark(&mut eseen, 9, ek)?;
+                                suppress_pos_v = r.read_bool()?;
+                            }
+                            "suppress_neg_v" => {
+                                jv::mark(&mut eseen, 10, ek)?;
+                                suppress_neg_v = r.read_bool()?;
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    list.push(Escalator {
+                        asset_id: asset_id.ok_or_else(|| "missing `asset_id`".to_owned())?,
+                        unit_id,
+                        from_floor: from_floor.ok_or_else(|| "missing `from_floor`".to_owned())?,
+                        to_floor: to_floor.ok_or_else(|| "missing `to_floor`".to_owned())?,
+                        obb: obb.ok_or_else(|| "missing `obb`".to_owned())?,
+                        z0: z0.ok_or_else(|| "missing `z0`".to_owned())?,
+                        z1: z1.ok_or_else(|| "missing `z1`".to_owned())?,
+                        direction: direction.ok_or_else(|| "missing `direction`".to_owned())?,
+                        upper_bridge_s_m,
+                        suppress_pos_v,
+                        suppress_neg_v,
+                    });
+                    Ok(())
+                })?;
+                escalators = Some(list);
+            }
+            "elevators" => {
+                jv::mark(&mut seen, 4, k)?;
+                let mut list = Vec::new();
+                r.array(&mut |r| {
+                    let (mut asset_id, mut unit_id, mut footprint_ring, mut z_min, mut z_max, mut stops) = (None, None, None, None, None, None);
+                    let mut eseen = 0u32;
+                    r.object(&mut |ek, r| {
+                        match ek {
+                            "asset_id" => {
+                                jv::mark(&mut eseen, 0, ek)?;
+                                asset_id = Some(r.read_string()?);
+                            }
+                            "unit_id" => {
+                                jv::mark(&mut eseen, 1, ek)?;
+                                unit_id = r.opt_string()?;
+                            }
+                            "footprint_ring" => {
+                                jv::mark(&mut eseen, 2, ek)?;
+                                footprint_ring = Some(r.read_vec_f32_2("footprint_ring")?);
+                            }
+                            "z_min" => {
+                                jv::mark(&mut eseen, 3, ek)?;
+                                z_min = Some(r.read_f32()?);
+                            }
+                            "z_max" => {
+                                jv::mark(&mut eseen, 4, ek)?;
+                                z_max = Some(r.read_f32()?);
+                            }
+                            "stops" => {
+                                jv::mark(&mut eseen, 5, ek)?;
+                                let mut slist = Vec::new();
+                                r.array(&mut |r| {
+                                    let (mut floor_ordinal, mut level_id, mut z_m, mut door_sides) = (None, None, None, None);
+                                    let mut sseen = 0u32;
+                                    r.object(&mut |sk, r| {
+                                        match sk {
+                                            "floor_ordinal" => {
+                                                jv::mark(&mut sseen, 0, sk)?;
+                                                floor_ordinal = Some(r.read_i32()?);
+                                            }
+                                            "level_id" => {
+                                                jv::mark(&mut sseen, 1, sk)?;
+                                                level_id = r.opt_string()?;
+                                            }
+                                            "z_m" => {
+                                                jv::mark(&mut sseen, 2, sk)?;
+                                                z_m = Some(r.read_f32()?);
+                                            }
+                                            "door_sides" => {
+                                                jv::mark(&mut sseen, 3, sk)?;
+                                                door_sides = Some(r.read_vec_f32_2("door_sides")?);
+                                            }
+                                            _ => r.skip_value()?,
+                                        }
+                                        Ok(())
+                                    })?;
+                                    slist.push(Stop {
+                                        floor_ordinal: floor_ordinal.ok_or_else(|| "missing `floor_ordinal`".to_owned())?,
+                                        level_id,
+                                        z_m: z_m.ok_or_else(|| "missing `z_m`".to_owned())?,
+                                        door_sides: door_sides.ok_or_else(|| "missing `door_sides`".to_owned())?,
+                                    });
+                                    Ok(())
+                                })?;
+                                stops = Some(slist);
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    list.push(Elevator {
+                        asset_id: asset_id.ok_or_else(|| "missing `asset_id`".to_owned())?,
+                        unit_id,
+                        footprint_ring: footprint_ring.ok_or_else(|| "missing `footprint_ring`".to_owned())?,
+                        z_min: z_min.ok_or_else(|| "missing `z_min`".to_owned())?,
+                        z_max: z_max.ok_or_else(|| "missing `z_max`".to_owned())?,
+                        stops: stops.ok_or_else(|| "missing `stops`".to_owned())?,
+                    });
+                    Ok(())
+                })?;
+                elevators = Some(list);
+            }
+            "ramps" => {
+                jv::mark(&mut seen, 5, k)?;
+                let mut list = Vec::new();
+                r.array(&mut |r| {
+                    let (mut asset_id, mut unit_id, mut from_floor, mut to_floor, mut obb, mut z0, mut z1) = (None, None, None, None, None, None, None);
+                    let (mut suppress_pos_v, mut suppress_neg_v) = (false, false);
+                    let mut rseen = 0u32;
+                    r.object(&mut |rk, r| {
+                        match rk {
+                            "asset_id" => {
+                                jv::mark(&mut rseen, 0, rk)?;
+                                asset_id = Some(r.read_string()?);
+                            }
+                            "unit_id" => {
+                                jv::mark(&mut rseen, 1, rk)?;
+                                unit_id = r.opt_string()?;
+                            }
+                            "from_floor" => {
+                                jv::mark(&mut rseen, 2, rk)?;
+                                from_floor = Some(r.read_i32()?);
+                            }
+                            "to_floor" => {
+                                jv::mark(&mut rseen, 3, rk)?;
+                                to_floor = Some(r.read_i32()?);
+                            }
+                            "obb" => {
+                                jv::mark(&mut rseen, 4, rk)?;
+                                obb = Some(parse_obb(r)?);
+                            }
+                            "z0" => {
+                                jv::mark(&mut rseen, 5, rk)?;
+                                z0 = Some(r.read_f32()?);
+                            }
+                            "z1" => {
+                                jv::mark(&mut rseen, 6, rk)?;
+                                z1 = Some(r.read_f32()?);
+                            }
+                            "suppress_pos_v" => {
+                                jv::mark(&mut rseen, 7, rk)?;
+                                suppress_pos_v = r.read_bool()?;
+                            }
+                            "suppress_neg_v" => {
+                                jv::mark(&mut rseen, 8, rk)?;
+                                suppress_neg_v = r.read_bool()?;
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    list.push(Ramp {
+                        asset_id: asset_id.ok_or_else(|| "missing `asset_id`".to_owned())?,
+                        unit_id,
+                        from_floor: from_floor.ok_or_else(|| "missing `from_floor`".to_owned())?,
+                        to_floor: to_floor.ok_or_else(|| "missing `to_floor`".to_owned())?,
+                        obb: obb.ok_or_else(|| "missing `obb`".to_owned())?,
+                        z0: z0.ok_or_else(|| "missing `z0`".to_owned())?,
+                        z1: z1.ok_or_else(|| "missing `z1`".to_owned())?,
+                        suppress_pos_v,
+                        suppress_neg_v,
+                    });
+                    Ok(())
+                })?;
+                ramps = Some(list);
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    r.finish()?;
+    Ok(CirculationSpec {
+        schema_version: schema_version.ok_or_else(|| "missing `schema_version`".to_owned())?,
+        coordinate_frame: coordinate_frame.ok_or_else(|| "missing `coordinate_frame`".to_owned())?,
+        stairs: stairs.ok_or_else(|| "missing `stairs`".to_owned())?,
+        escalators: escalators.ok_or_else(|| "missing `escalators`".to_owned())?,
+        elevators: elevators.ok_or_else(|| "missing `elevators`".to_owned())?,
+        ramps: ramps.ok_or_else(|| "missing `ramps`".to_owned())?,
+    })
+}
+
 impl CirculationSpec {
     /// Parses and validates against the v1 schema's constraints.
     pub fn parse(entry: &str, bytes: &[u8]) -> Result<Self, SceneError> {
-        let spec: Self = serde_json::from_slice(bytes).map_err(|e| SceneError::schema(entry, e.to_string()))?;
+        let spec = parse_spec(bytes).map_err(|e| SceneError::schema(entry, e))?;
         let fail = |message: String| Err(SceneError::schema(entry, message));
         if spec.schema_version != 1 {
             return fail(format!("schema_version: expected 1, found {}", spec.schema_version));
@@ -764,6 +1206,64 @@ mod tests {
         let mut missing = empty();
         missing.as_object_mut().unwrap().remove("ramps");
         assert!(parse(missing).is_err());
+        let mut wrong_type = empty();
+        wrong_type["schema_version"] = "1".into();
+        assert!(parse(wrong_type).is_err());
+    }
+
+    #[test]
+    fn manual_parser_matches_serde_deserialize_on_full_spec() {
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "coordinate_frame": COORDINATE_FRAME,
+            "stairs": [{
+                "asset_id": "st-1",
+                "unit_id": "u-st",
+                "kind": "u",
+                "from_floor": 0,
+                "to_floor": 1,
+                "runs": [{
+                    "obb": { "center": [1.0, 2.0], "u": [1.0, 0.0], "v": [0.0, 1.0], "hu": 3.0, "hv": 1.2 },
+                    "z0": 0.0,
+                    "z1": 4.5,
+                    "steps": 18,
+                    "has_center_rail": true
+                }],
+                "landings": [{ "ring": [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0]], "z_m": 2.25, "branch_floor": null }],
+                "outline_ring": null
+            }],
+            "escalators": [{
+                "asset_id": "esc-1",
+                "from_floor": 0,
+                "to_floor": 1,
+                "obb": { "center": [5.0, 0.0], "u": [1.0, 0.0], "v": [0.0, 1.0], "hu": 4.0, "hv": 0.8 },
+                "z0": 0.0,
+                "z1": 4.5,
+                "direction": "reversible",
+                "upper_bridge_s_m": 0.5,
+                "suppress_pos_v": true
+            }],
+            "elevators": [{
+                "asset_id": "ev-1",
+                "footprint_ring": [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0]],
+                "z_min": 0.0,
+                "z_max": 4.5,
+                "stops": [{ "floor_ordinal": 0, "level_id": "1f", "z_m": 0.0, "door_sides": [[1.0, 0.0]] }]
+            }],
+            "ramps": [{
+                "asset_id": "rmp-1",
+                "from_floor": 0,
+                "to_floor": 1,
+                "obb": { "center": [9.0, 0.0], "u": [1.0, 0.0], "v": [0.0, 1.0], "hu": 5.0, "hv": 1.0 },
+                "z0": 0.0,
+                "z1": 1.0,
+                "suppress_neg_v": true
+            }]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let manual = CirculationSpec::parse("spec", &bytes).unwrap();
+        let derived: CirculationSpec = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(format!("{manual:?}"), format!("{derived:?}"));
     }
 
     #[test]

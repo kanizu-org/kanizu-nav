@@ -13,10 +13,9 @@
 
 use std::ops::Range;
 
-use serde::Deserialize;
-
 use crate::error::SceneError;
 use crate::glb::FloorRef;
+use crate::json_val as jv;
 use crate::math::{vec3, Vec3};
 use crate::mesh::{MaterialClass, MeshChunk, TriSoup, LEVEL_EPS};
 use crate::palette::Palette;
@@ -62,7 +61,6 @@ catalog! {
     TrainCarExpress => "train_car_express",
 }
 
-#[derive(Deserialize)]
 struct RawInstances {
     schema_version: u32,
     asset_catalog_version: String,
@@ -70,7 +68,6 @@ struct RawInstances {
     instances: Vec<RawInstance>,
 }
 
-#[derive(Deserialize)]
 struct RawInstance {
     catalog_id: String,
     floor_ordinal: i32,
@@ -81,6 +78,102 @@ struct RawInstance {
     unit_id: Option<String>,
     asset_id: Option<String>,
     variant: Option<String>,
+}
+
+#[inline(never)]
+fn parse_raw_instances(bytes: &[u8]) -> Result<RawInstances, String> {
+    let mut r = jv::JsonSlice::new(bytes);
+    let (mut schema_version, mut asset_catalog_version, mut coordinate_frame, mut instances) = (None, None, None, None);
+    let mut seen = 0u32;
+    r.object(&mut |k, r| {
+        match k {
+            "schema_version" => {
+                jv::mark(&mut seen, 0, k)?;
+                schema_version = Some(r.read_u32()?);
+            }
+            "asset_catalog_version" => {
+                jv::mark(&mut seen, 1, k)?;
+                asset_catalog_version = Some(r.read_string()?);
+            }
+            "coordinate_frame" => {
+                jv::mark(&mut seen, 2, k)?;
+                coordinate_frame = Some(r.read_string()?);
+            }
+            "instances" => {
+                jv::mark(&mut seen, 3, k)?;
+                let mut list = Vec::new();
+                r.array(&mut |r| {
+                    let (mut catalog_id, mut floor_ordinal, mut level_id, mut position, mut yaw_rad) = (None, None, None, None, None);
+                    let (mut scale, mut unit_id, mut asset_id, mut variant) = (None, None, None, None);
+                    let mut iseen = 0u32;
+                    r.object(&mut |ik, r| {
+                        match ik {
+                            "catalog_id" => {
+                                jv::mark(&mut iseen, 0, ik)?;
+                                catalog_id = Some(r.read_string()?);
+                            }
+                            "floor_ordinal" => {
+                                jv::mark(&mut iseen, 1, ik)?;
+                                floor_ordinal = Some(r.read_i32()?);
+                            }
+                            "level_id" => {
+                                jv::mark(&mut iseen, 2, ik)?;
+                                level_id = Some(r.read_string()?);
+                            }
+                            "position" => {
+                                jv::mark(&mut iseen, 3, ik)?;
+                                position = Some(r.read_f32_arr("position")?);
+                            }
+                            "yaw_rad" => {
+                                jv::mark(&mut iseen, 4, ik)?;
+                                yaw_rad = Some(r.read_f32()?);
+                            }
+                            "scale" => {
+                                jv::mark(&mut iseen, 5, ik)?;
+                                scale = r.opt_f32_arr("scale")?;
+                            }
+                            "unit_id" => {
+                                jv::mark(&mut iseen, 6, ik)?;
+                                unit_id = r.opt_string()?;
+                            }
+                            "asset_id" => {
+                                jv::mark(&mut iseen, 7, ik)?;
+                                asset_id = r.opt_string()?;
+                            }
+                            "variant" => {
+                                jv::mark(&mut iseen, 8, ik)?;
+                                variant = r.opt_string()?;
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    list.push(RawInstance {
+                        catalog_id: catalog_id.ok_or_else(|| "missing `catalog_id`".to_owned())?,
+                        floor_ordinal: floor_ordinal.ok_or_else(|| "missing `floor_ordinal`".to_owned())?,
+                        level_id: level_id.ok_or_else(|| "missing `level_id`".to_owned())?,
+                        position: position.ok_or_else(|| "missing `position`".to_owned())?,
+                        yaw_rad: yaw_rad.ok_or_else(|| "missing `yaw_rad`".to_owned())?,
+                        scale,
+                        unit_id,
+                        asset_id,
+                        variant,
+                    });
+                    Ok(())
+                })?;
+                instances = Some(list);
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    r.finish()?;
+    Ok(RawInstances {
+        schema_version: schema_version.ok_or_else(|| "missing `schema_version`".to_owned())?,
+        asset_catalog_version: asset_catalog_version.ok_or_else(|| "missing `asset_catalog_version`".to_owned())?,
+        coordinate_frame: coordinate_frame.ok_or_else(|| "missing `coordinate_frame`".to_owned())?,
+        instances: instances.ok_or_else(|| "missing `instances`".to_owned())?,
+    })
 }
 
 /// One placement, in world space (glTF Y-up metres, explode factor 1).
@@ -139,7 +232,7 @@ impl PropInstances {
     /// `manifest.asset_catalog_version`, which must match when present. Only
     /// [`CATALOG_VERSION`] placements can be resolved against the bundled meshes.
     pub fn parse(entry: &str, bytes: &[u8], floors: &[FloorRef], manifest_catalog_version: Option<&str>) -> Result<Self, SceneError> {
-        let raw: RawInstances = serde_json::from_slice(bytes).map_err(|e| SceneError::schema(entry, e.to_string()))?;
+        let raw = parse_raw_instances(bytes).map_err(|e| SceneError::schema(entry, e))?;
         let fail = |message: String| Err(SceneError::schema(entry, message));
         if raw.schema_version != 1 {
             return fail(format!("schema_version: expected 1, found {}", raw.schema_version));

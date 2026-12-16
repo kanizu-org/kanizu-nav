@@ -333,6 +333,8 @@ data class UiState(
     val placeContent: PlaceContent = PlaceContent(),
     /** Latest turn cue routed to TalkBack via Compose liveRegion when a screen reader is active. */
     val screenReaderCue: ScreenReaderCue? = null,
+    /** Authored `3d/connector_views.json` index loaded once with the verified station package. */
+    val connectorViews: ConnectorViewsIndex = ConnectorViewsIndex.EMPTY,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null
     /** Without live sensors the traveller is simulated: the demo walk and its start point move them. */
@@ -470,10 +472,13 @@ class StationController(
      */
     private var hereIsSynthetic = false
     /**
-     * The blue dot [load] opened the map on, until the map first attaches: the first viewport frames the whole
-     * station over it, so [onMapAttached] shows it again. Dropped by any camera move before then.
+     * The blue dot [load] opened the map on, until it is shown: the first viewport frames the whole station over it,
+     * so it is shown again once the map has attached ([onMapAttached]) and the sheet has settled for this station
+     * ([onLayoutSettled]). Dropped by any camera move before then.
      */
     private var openingView: Estimate? = null
+    private var mapAttached = false
+    private var laidOut = false
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -542,7 +547,12 @@ class StationController(
 
     // ── Loading ──────────────────────────────────────────────────────────
 
-    fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
+    fun load(
+        info: PackageInfo,
+        pois: List<Poi>,
+        lang: Lang,
+        connectorViews: ConnectorViewsIndex = ConnectorViewsIndex.EMPTY,
+    ) {
         stopFieldTrace(triggerShare = false)
         stopLiveSensorsAndRecording()
         resetGuidance()
@@ -572,6 +582,7 @@ class StationController(
             fieldToolsUnlocked = state.value.fieldToolsUnlocked,
             lastFieldTracePath = state.value.lastFieldTracePath ?: fieldTraceRecorder?.lastFinishedPath,
             mySpots = resolvedSpots,
+            connectorViews = connectorViews,
         )
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if (state.value.cutawayMode != CutawayMode.SingleFloor) mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", state.value.cutawayMode.wire) })
@@ -1907,14 +1918,34 @@ class StationController(
 
     /**
      * The host attached this controller's map for the first time, and its first viewport framed the whole station.
-     * Shows the blue dot [load] opened on again, as Locate does, unless the camera has moved since. True when it did:
-     * the host then leaves the framing alone. Once per map: a later attach keeps whatever the traveller looks at.
+     * True when the blue dot [load] opened on is still to be shown, as Locate does: the host then leaves the framing
+     * alone. It is shown now if the sheet has settled for this station, else when it does ([onLayoutSettled]). Once
+     * per map: a later attach keeps whatever the traveller looks at.
      */
     fun onMapAttached(): Boolean {
-        val here = openingView ?: return false
-        openingView = null
-        showHere(here)
+        if (openingView == null) return false
+        mapAttached = true
+        showOpeningView()
         return true
+    }
+
+    /**
+     * The sheet rests at a detent of this controller's phase, and the map has the room it leaves. A map attached
+     * before (a package opened over another one's sheet) adopted the old sheet's room, so the blue dot waits for this.
+     */
+    fun onLayoutSettled() {
+        laidOut = true
+        showOpeningView()
+    }
+
+    private fun showOpeningView() {
+        if (!mapAttached || !laidOut) return
+        val here = openingView ?: return
+        openingView = null
+        // A jump shows its place where the last framing put the focus, and a short free area is not framed again
+        // when the padding changes: frame the station in the room the sheet leaves now, then go to the blue dot.
+        mapCall("map.frame_station", buildJsonObject { })
+        showHere(here)
     }
 
     /**
