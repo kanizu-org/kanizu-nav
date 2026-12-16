@@ -2025,6 +2025,7 @@ impl Trip {
                 TransitionState {
                     transition_index: transition,
                     asset_id: tr.asset_ids.first().cloned(),
+                    edge_keys: tr.edge_keys.clone(),
                     kind: tr.kind,
                     direction: tr.direction,
                     from: level_ref(levels, tr.from_level),

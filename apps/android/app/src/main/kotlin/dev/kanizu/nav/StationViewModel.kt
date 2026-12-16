@@ -181,6 +181,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             // one on show: a late report after a switch is about a package already gone, not the new one.
             loaded?.takeIf { it.map === failed }?.let { verified.forget(it.file) }
         }
+        // By the map, not the installed controller: install hands the host its map before it publishes the controller.
+        mapHost.onFirstAttach = { attached -> loaded?.takeIf { it.map === attached }?.controller?.onMapAttached() == true }
         mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
         mapHost.onAzimuthDelta = { dAz -> _controller.value?.onGestureAzimuthDelta(dAz) }
         viewModelScope.launch {
@@ -188,6 +190,14 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             _packages.value = entries
             entries.firstOrNull()?.let { open(it) }
         }
+    }
+
+    /**
+     * The sheet rests for [controller]'s phase and the host has its padding. Only for the controller on show: one a
+     * newer package replaced has no map left to move.
+     */
+    fun onLayoutSettled(controller: StationController) {
+        loaded?.controller?.takeIf { it === controller }?.onLayoutSettled()
     }
 
     /** Resumes map rendering and single-thread ADPF thermal monitoring on foreground entry. */
@@ -391,6 +401,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
+            val connectorViews = dev.kanizu.nav.state.ConnectorViewsIndex.loadFromPackage(file, info)
             // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
             sideloadStore.openOverlay(info.stationId, entry.title, sidecarDirs(), session)
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
@@ -419,7 +430,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 mySpotsStore = mySpotsStore,
             ).also {
                 it.map = map
-                it.load(info, pois, lang)
+                it.load(info, pois, lang, connectorViews)
                 Sidecars.find(entry.title, sidecarDirs())?.let { sidecar -> it.loadSidecar(sidecar.path, announce = false) }
             }
             return Loaded(entry, file, contentHash, stationKey, info.stationId, pkg, session, dispatcher, map, catalog, controller)

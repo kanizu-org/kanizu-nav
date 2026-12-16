@@ -165,6 +165,8 @@ pub struct MeshChunk {
     pub model: Mat4,
     /// World-space bounds at explode factor 1.
     pub bounds: Aabb,
+    /// Decorative overlays can lie well outside the station. Never fit the camera to them.
+    pub(crate) decoration: bool,
     /// `(vertices, indices)` the chunk had when
     /// [`release_geometry`](Self::release_geometry) let go of them.
     released: Option<(u32, u32)>,

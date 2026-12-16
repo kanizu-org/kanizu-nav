@@ -333,6 +333,8 @@ data class UiState(
     val placeContent: PlaceContent = PlaceContent(),
     /** Latest turn cue routed to TalkBack via Compose liveRegion when a screen reader is active. */
     val screenReaderCue: ScreenReaderCue? = null,
+    /** Authored `3d/connector_views.json` index loaded once with the verified station package. */
+    val connectorViews: ConnectorViewsIndex = ConnectorViewsIndex.EMPTY,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null
     /** Without live sensors the traveller is simulated: the demo walk and its start point move them. */
@@ -469,6 +471,14 @@ class StationController(
      * not given by the traveller or the sensors: live mode must not take it as where they are.
      */
     private var hereIsSynthetic = false
+    /**
+     * The blue dot [load] opened the map on, until it is shown: the first viewport frames the whole station over it,
+     * so it is shown again once the map has attached ([onMapAttached]) and the sheet has settled for this station
+     * ([onLayoutSettled]). Dropped by any camera move before then.
+     */
+    private var openingView: Estimate? = null
+    private var mapAttached = false
+    private var laidOut = false
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -537,7 +547,12 @@ class StationController(
 
     // ── Loading ──────────────────────────────────────────────────────────
 
-    fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
+    fun load(
+        info: PackageInfo,
+        pois: List<Poi>,
+        lang: Lang,
+        connectorViews: ConnectorViewsIndex = ConnectorViewsIndex.EMPTY,
+    ) {
         stopFieldTrace(triggerShare = false)
         stopLiveSensorsAndRecording()
         resetGuidance()
@@ -567,6 +582,7 @@ class StationController(
             fieldToolsUnlocked = state.value.fieldToolsUnlocked,
             lastFieldTracePath = state.value.lastFieldTracePath ?: fieldTraceRecorder?.lastFinishedPath,
             mySpots = resolvedSpots,
+            connectorViews = connectorViews,
         )
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if (state.value.cutawayMode != CutawayMode.SingleFloor) mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", state.value.cutawayMode.wire) })
@@ -578,8 +594,15 @@ class StationController(
         returnToMySpots = false
         endedNavSnapshot = null
         hereIsSynthetic = false
+        openingView = null
         if (home != null) {
-            if (state.value.isDemo) seedDemoPosition(home.poiId) else frameCamera(home)
+            // Use the same close view as Locate, centred on the actual pin.
+            if (state.value.isDemo && seedDemoPosition(home.poiId)) {
+                locate()
+                openingView = (liveHere ?: state.value.here)?.takeIf { it.xyz.size >= 2 }
+            } else {
+                frameCamera(home)
+            }
         }
         syncMarkers()
         pendingAnchorUrl?.let { pending ->
@@ -1894,6 +1917,38 @@ class StationController(
     }
 
     /**
+     * The host attached this controller's map for the first time, and its first viewport framed the whole station.
+     * True when the blue dot [load] opened on is still to be shown, as Locate does: the host then leaves the framing
+     * alone. It is shown now if the sheet has settled for this station, else when it does ([onLayoutSettled]). Once
+     * per map: a later attach keeps whatever the traveller looks at.
+     */
+    fun onMapAttached(): Boolean {
+        if (openingView == null) return false
+        mapAttached = true
+        showOpeningView()
+        return true
+    }
+
+    /**
+     * The sheet rests at a detent of this controller's phase, and the map has the room it leaves. A map attached
+     * before (a package opened over another one's sheet) adopted the old sheet's room, so the blue dot waits for this.
+     */
+    fun onLayoutSettled() {
+        laidOut = true
+        showOpeningView()
+    }
+
+    private fun showOpeningView() {
+        if (!mapAttached || !laidOut) return
+        val here = openingView ?: return
+        openingView = null
+        // A jump shows its place where the last framing put the focus, and a short free area is not framed again
+        // when the padding changes: frame the station in the room the sheet leaves now, then go to the blue dot.
+        mapCall("map.frame_station", buildJsonObject { })
+        showHere(here)
+    }
+
+    /**
      * The core does not re-frame when the viewport changes: a preview framed while the sheet was still
      * growing would leave the route's start under it. Frame the previewed route again for the new room,
      * unless the user has since moved the map: then the view they chose stays until the route changes.
@@ -2352,6 +2407,11 @@ class StationController(
             _state.update { it.copy(noPositionDialogOpen = true) }
             return
         }
+        showHere(here)
+    }
+
+    /** The traveller's floor, and a close view centred on them. */
+    private fun showHere(here: Estimate) {
         here.levelId?.let { level ->
             mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
         }
@@ -2913,6 +2973,7 @@ class StationController(
 
     /** The user moved the map by hand: a preview stops re-framing, navigation stops following, until asked again. */
     fun onUserGesture() {
+        openingView = null
         if (state.value.phase is Phase.Preview) previewMoved = true
         val phase = state.value.phase as? Phase.Navigating ?: return
         if (phase.following) {
@@ -3532,6 +3593,7 @@ class StationController(
 
     /** Best-effort: returns null when there is no map or the call failed. */
     private fun mapCall(method: String, payload: JsonObject?): String? {
+        if (method in CAMERA_METHODS) openingView = null
         val m = map ?: return null
         val raw = runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
         if (raw != null && raw.contains("\"azimuth_rad\"")) {
@@ -3546,6 +3608,11 @@ class StationController(
     private inline fun <reified T> decode(json: String): T = KnzJson.decodeFromString(json)
 
     companion object {
+        /** Map calls that move the camera or change the floor it shows: any of them replaces the opening view. */
+        private val CAMERA_METHODS = setOf(
+            "map.fly_to", "map.focus_poi", "map.frame_route", "map.frame_station",
+            "map.reset_north", "map.set_floor", "map.set_mode", "map.show_route_floor",
+        )
         /** Metres across the view's height while following: a few shopfronts either side. */
         const val FOLLOW_SPAN_M = 48.0
         /** Comfortable browse span (metres) eased to on arrival exit. */

@@ -46,10 +46,10 @@ use knz_scene::{
     build_storey_plan, ColorScheme, ConnectorViewKind, CutawayMode, FrameSnapshot, PickOptions, PipConfig, PlanPick2d, PlanStore, PositionAnchor, Scene,
     SceneAssets, SceneOptions, Theme, ThermalTier, UserPosition, ViewMode, Viewport, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{parse, ApiError, Package};
+use crate::api::{ApiError, Package};
+use crate::json_parse as jp;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod gate;
@@ -323,59 +323,110 @@ pub(crate) fn prewarm_gpu_call(payload: &[u8]) -> Result<Value, ApiError> {
     }))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct PickCall {
     x_pt: f32,
     y_pt: f32,
     /// Highlight what was hit (and clear the highlight on a miss).
-    #[serde(default)]
     select: bool,
     hit_radius_pt: Option<f32>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl PickCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["x_pt", "y_pt", "select", "hit_radius_pt"])?;
+        Ok(Self {
+            x_pt: jp::req_f32(&obj, "x_pt")?,
+            y_pt: jp::req_f32(&obj, "y_pt")?,
+            select: jp::default_bool(&obj, "select", false)?,
+            hit_radius_pt: jp::opt_f32(&obj, "hit_radius_pt")?,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct FloorCall {
     level_id: Option<String>,
     floor: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl FloorCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["level_id", "floor"])?;
+        Ok(Self { level_id: jp::opt_str(&obj, "level_id")?.map(str::to_owned), floor: jp::opt_usize(&obj, "floor")? })
+    }
+}
+
+#[derive(Debug)]
 struct ModeCall {
     mode: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl ModeCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["mode"])?;
+        Ok(Self { mode: jp::req_str(&obj, "mode")?.to_owned() })
+    }
+}
+
+#[derive(Debug)]
 struct ExplodeCall {
     factor: f32,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl ExplodeCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["factor"])?;
+        Ok(Self { factor: jp::req_f32(&obj, "factor")? })
+    }
+}
+
+#[derive(Debug)]
 struct FocusCall {
     poi_id: String,
-    #[serde(default)]
     select: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl FocusCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["poi_id", "select"])?;
+        Ok(Self { poi_id: jp::req_str(&obj, "poi_id")?.to_owned(), select: jp::default_bool(&obj, "select", false)? })
+    }
+}
+
+#[derive(Debug)]
 struct MotionCall {
     reduced: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl MotionCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["reduced"])?;
+        Ok(Self { reduced: jp::req_bool(&obj, "reduced")? })
+    }
+}
+
+#[derive(Debug)]
 struct ThemeCall {
     scheme: String,
 }
 
+impl ThemeCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["scheme"])?;
+        Ok(Self { scheme: jp::req_str(&obj, "scheme")?.to_owned() })
+    }
+}
+
 /// Any subset of the camera's goal, in station metres and radians.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct FlyToCall {
     east: Option<f32>,
     north: Option<f32>,
@@ -387,15 +438,29 @@ struct FlyToCall {
     /// starting a fresh eased move per call. Added without an ABI bump: an
     /// older core rejects the unknown field with `invalid_request`, so a
     /// host sends it only to a core that knows it.
-    #[serde(default)]
     follow: bool,
     /// Optional ease duration in milliseconds for non-follow `fly_to` moves (defaults to 650 ms).
     duration_ms: Option<f32>,
 }
 
+impl FlyToCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["east", "north", "span_m", "azimuth_rad", "tilt_rad", "follow", "duration_ms"])?;
+        Ok(Self {
+            east: jp::opt_f32(&obj, "east")?,
+            north: jp::opt_f32(&obj, "north")?,
+            span_m: jp::opt_f32(&obj, "span_m")?,
+            azimuth_rad: jp::opt_f32(&obj, "azimuth_rad")?,
+            tilt_rad: jp::opt_f32(&obj, "tilt_rad")?,
+            follow: jp::default_bool(&obj, "follow", false)?,
+            duration_ms: jp::opt_f32(&obj, "duration_ms")?,
+        })
+    }
+}
+
 /// A control floating over the map, in the viewport's points.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct RectCall {
     x: f32,
     y: f32,
@@ -404,15 +469,28 @@ struct RectCall {
 }
 
 /// Every control floating over the map; replaces the last set.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct ObstaclesCall {
     rects: Vec<RectCall>,
 }
 
+impl ObstaclesCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["rects"])?;
+        let rects = jp::req_arr(&obj, "rects")?
+            .iter()
+            .map(|v| {
+                let r = jp::check_obj(v, &["x", "y", "w", "h"], "rects")?;
+                Ok(RectCall { x: jp::req_f32(r, "x")?, y: jp::req_f32(r, "y")?, w: jp::req_f32(r, "w")?, h: jp::req_f32(r, "h")? })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        Ok(Self { rects })
+    }
+}
+
 /// One marker of `map.set_markers`, on a storey given by level or index.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct MarkerCall {
     id: u32,
     class: String,
@@ -423,23 +501,59 @@ struct MarkerCall {
     priority: Option<f32>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct MarkersCall {
     markers: Vec<MarkerCall>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl MarkersCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["markers"])?;
+        let markers = jp::req_arr(&obj, "markers")?
+            .iter()
+            .map(|v| {
+                let m = jp::check_obj(v, &["id", "class", "level_id", "floor", "east_m", "north_m", "priority"], "markers")?;
+                Ok(MarkerCall {
+                    id: jp::req_u32(m, "id")?,
+                    class: jp::req_str(m, "class")?.to_owned(),
+                    level_id: jp::opt_str(m, "level_id")?.map(str::to_owned),
+                    floor: jp::opt_usize(m, "floor")?,
+                    east_m: jp::req_f32(m, "east_m")?,
+                    north_m: jp::req_f32(m, "north_m")?,
+                    priority: jp::opt_f32(m, "priority")?,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        Ok(Self { markers })
+    }
+}
+
+#[derive(Debug)]
 struct ResultSetCall {
     poi_ids: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl ResultSetCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["poi_ids"])?;
+        Ok(Self { poi_ids: jp::req_vec_str(&obj, "poi_ids")? })
+    }
+}
+
+#[derive(Debug)]
 struct RouteFloorCall {
     leg_index: Option<usize>,
     floor: Option<usize>,
+}
+
+impl RouteFloorCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["leg_index", "floor"])?;
+        Ok(Self { leg_index: jp::opt_usize(&obj, "leg_index")?, floor: jp::opt_usize(&obj, "floor")? })
+    }
 }
 
 /// What a new padding frames again: the view is that framing, and no
@@ -2594,7 +2708,7 @@ impl Map {
     }
 
     fn set_cutaway_mode(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
-        let call: ModeCall = parse(payload)?;
+        let call = ModeCall::parse(payload)?;
         let mode = CutawayMode::from_name(&call.mode).ok_or_else(|| invalid(format!("unknown cutaway mode {:?}", call.mode)))?;
         self.scene.set_cutaway_mode(mode);
         Ok(self.view_json())
@@ -2995,11 +3109,11 @@ impl Map {
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
             "map.pick" => {
-                let call: PickCall = parse(payload)?;
+                let call = PickCall::parse(payload)?;
                 self.pick(&call)
             }
             "map.set_floor" => {
-                self.set_floor(&parse(payload)?)?;
+                self.set_floor(&FloorCall::parse(payload)?)?;
                 // Framing the focused place again would take the map back to its storey.
                 if matches!(self.auto_frame, AutoFrame::Poi(_)) {
                     self.auto_frame = AutoFrame::Off;
@@ -3008,7 +3122,7 @@ impl Map {
                 self.view_json()
             }
             "map.set_mode" => {
-                let call: ModeCall = parse(payload)?;
+                let call = ModeCall::parse(payload)?;
                 self.scene.set_mode(match call.mode.as_str() {
                     "plan_2d" => ViewMode::Plan2d,
                     "oblique_3d" => ViewMode::Oblique3d,
@@ -3028,7 +3142,7 @@ impl Map {
                 json!({})
             }
             "map.set_explode" => {
-                let call: ExplodeCall = parse(payload)?;
+                let call = ExplodeCall::parse(payload)?;
                 if !call.factor.is_finite() {
                     return Err(invalid("factor must be finite"));
                 }
@@ -3036,12 +3150,12 @@ impl Map {
                 self.view_json()
             }
             "map.set_reduced_motion" => {
-                let call: MotionCall = parse(payload)?;
+                let call = MotionCall::parse(payload)?;
                 self.scene.set_reduced_motion(call.reduced);
                 self.view_json()
             }
             "map.set_theme" => {
-                let call: ThemeCall = parse(payload)?;
+                let call = ThemeCall::parse(payload)?;
                 let scheme = ColorScheme::from_name(&call.scheme).ok_or_else(|| invalid(format!("unknown theme scheme {:?}", call.scheme)))?;
                 self.scene.set_theme(Theme::for_scheme(scheme));
                 self.view_json()
@@ -3071,7 +3185,7 @@ impl Map {
                 self.view_json()
             }
             "map.focus_poi" => {
-                let call: FocusCall = parse(payload)?;
+                let call = FocusCall::parse(payload)?;
                 let (poi, unit_id) = {
                     let pois = self.package.pois();
                     let poi =
@@ -3093,7 +3207,7 @@ impl Map {
                 json!({ "focused": focused })
             }
             "map.fly_to" => {
-                let call: FlyToCall = parse(payload)?;
+                let call = FlyToCall::parse(payload)?;
                 let values = [call.east, call.north, call.span_m, call.azimuth_rad, call.tilt_rad, call.duration_ms];
                 if values.iter().flatten().any(|v| !v.is_finite()) {
                     return Err(invalid("every value given must be finite"));
@@ -3104,18 +3218,18 @@ impl Map {
                 if positioned && call.azimuth_rad.is_none() {
                     camera.release_bearing();
                 }
+                let before = camera.goal();
                 if call.follow {
                     self.director.note_follow(call.east, call.north, call.azimuth_rad);
                     camera.follow(call.east, call.north, call.azimuth_rad);
                     camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
                 } else {
-                    if let Some(ms) = call.duration_ms {
-                        camera.set_next_fly_duration_s(ms * 0.001);
-                    }
                     camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
                     if positioned {
-                        // A jump to a place shows it at the free area's centre, not in a followed view's lower third.
+                        // A jump to a place shows it at the free area's centre, not in a followed view's lower third
+                        // or under a stale viewport's shift.
                         camera.set_follow_lead(0.0);
+                        camera.centre_on_free_area();
                     }
                     camera.release_centre();
                     self.director.forget_follow();
@@ -3125,10 +3239,13 @@ impl Map {
                 if positioned {
                     camera.clamp_target();
                 }
+                if let Some(ms) = call.duration_ms.filter(|_| !call.follow && camera.goal() != before) {
+                    camera.set_next_fly_duration_s(ms * 0.001);
+                }
                 self.view_json()
             }
             "map.set_obstacles" => {
-                let call: ObstaclesCall = parse(payload)?;
+                let call = ObstaclesCall::parse(payload)?;
                 let rects: Vec<[f32; 4]> = call.rects.iter().map(|r| [r.x, r.y, r.x + r.w, r.y + r.h]).collect();
                 let obstacles = Obstacles::new(&rects).ok_or_else(|| {
                     invalid(format!("give at most {} rects of finite x, y and non-negative w, h within {} points", Obstacles::MAX, Viewport::MAX_SIZE_PT))
@@ -3144,10 +3261,10 @@ impl Map {
             "map.labels_catalog" => self.labels_catalog(),
             "map.label_logo" => self.label_logo(payload)?,
             "map.set_markers" => {
-                self.set_markers(parse(payload)?)?;
+                self.set_markers(MarkersCall::parse(payload)?)?;
                 json!({ "markers": self.scene.markers().len() })
             }
-            "map.set_result_set" => self.set_result_set(&parse(payload)?),
+            "map.set_result_set" => self.set_result_set(&ResultSetCall::parse(payload)?),
             "map.route_floors" => {
                 // A route planned since the last frame has its legs too.
                 self.sync_bridge();
@@ -3155,7 +3272,7 @@ impl Map {
             }
             "map.show_route_floor" => {
                 self.sync_bridge();
-                self.show_route_floor(&parse(payload)?)?
+                self.show_route_floor(&RouteFloorCall::parse(payload)?)?
             }
             "map.set_pip" => {
                 self.sync_bridge();

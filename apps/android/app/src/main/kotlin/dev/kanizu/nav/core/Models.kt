@@ -106,6 +106,7 @@ data class Level(
     val floor: Int? = null,
     val name: L10n = L10n(),
     @SerialName("short_name") val shortName: String = "",
+    @SerialName("building_id") val buildingId: String? = null,
     val ordinal: Int = 0,
     @SerialName("z_m") val zM: Double = 0.0,
 )
@@ -467,6 +468,7 @@ data class EscalatorBank(
 data class TransitionState(
     @SerialName("transition_index") val transitionIndex: Int = 0,
     @SerialName("asset_id") val assetId: String? = null,
+    @SerialName("edge_keys") val edgeKeys: List<String> = emptyList(),
     val kind: String = "other",
     val direction: String = "up",
     val from: LevelRef = LevelRef(),

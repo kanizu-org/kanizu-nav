@@ -1991,6 +1991,10 @@ impl Scene {
             let route_to_active_window = use_active_window_3d && self.is_sibling_floor(i, self.active);
             for mesh in floor.meshes.clone().chain(floor.context.iter().copied()) {
                 let chunk = &assets.meshes[mesh as usize];
+                // Legacy plans use the floor mesh from above. Keep 3D wayfinding props off that plan too.
+                if chunk.decoration && tilt_blend.mesh_alpha <= HIDDEN {
+                    continue;
+                }
                 let bounds = Aabb { min: chunk.bounds.min + vec3(0.0, frame.y_offset, 0.0), max: chunk.bounds.max + vec3(0.0, frame.y_offset, 0.0) };
                 let is_floor_mesh = floor.meshes.contains(&mesh);
                 let feat = if is_floor_mesh { highlight } else { NO_HIGHLIGHT };
@@ -2049,6 +2053,10 @@ impl Scene {
                 let lift = vec3(0.0, y_offset, 0.0);
                 for mesh in assets.ground_meshes.clone() {
                     let chunk = &assets.meshes[mesh as usize];
+                    // Without IMDF plans the ground stays in 2D. Generated bay paint does not.
+                    if chunk.decoration && tilt_blend.mesh_alpha <= HIDDEN {
+                        continue;
+                    }
                     let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
                     emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), false, &|_| (opacity, recede));
                 }

@@ -49,6 +49,9 @@ import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PipResponse
 import dev.kanizu.nav.core.TransitionState
 import dev.kanizu.nav.i18n.Str
+import dev.kanizu.nav.state.ResolvedTransitionMetadata
+import dev.kanizu.nav.state.TransitionStopStrings
+import dev.kanizu.nav.state.resolveCabExitSide as resolveConnectorCabExitSide
 import kotlinx.serialization.json.Json
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -76,17 +79,11 @@ internal fun resolveCabExitSide(
     doorExit: String?,
     boardDoorDeg: Float?,
     exitDoorDeg: Float?,
-): String? {
-    if (!doorExit.isNullOrBlank()) return doorExit
-    if (boardDoorDeg == null || exitDoorDeg == null) return null
-    val delta = ((exitDoorDeg - boardDoorDeg) % 360f + 360f) % 360f
-    return when {
-        delta < 45f || delta >= 315f -> "front"
-        delta in 135f..225f -> "rear"
-        delta in 45f..135f -> "right"
-        else -> "left"
-    }
-}
+): String? = resolveConnectorCabExitSide(
+    doorExit = doorExit,
+    boardDoorDeg = boardDoorDeg,
+    exitDoorDeg = exitDoorDeg,
+)
 
 /**
  * Formats the JSON payload for `map.set_pip`.
@@ -138,6 +135,8 @@ fun CutawayPipOverlay(
     onObstacle: (String, FloatArray?) -> Unit,
     onSetPip: (String) -> String?,
     modifier: Modifier = Modifier,
+    allowExpand: Boolean = true,
+    resolvedTransition: ResolvedTransitionMetadata? = null,
 ) {
     val density = LocalDensity.current.density
     var mode by remember { mutableStateOf(PipMode.Collapsed) }
@@ -155,11 +154,18 @@ fun CutawayPipOverlay(
                 mode = PipMode.Collapsed
             }
             if (transitionKey == null) {
+                mode = PipMode.Collapsed
                 pipResponse = null
                 lastRectPt = null
                 onObstacle("pip", null)
                 onSetPip(pipCallPayload(enabled = false))
             }
+        }
+    }
+
+    LaunchedEffect(allowExpand) {
+        if (!allowExpand && mode == PipMode.Expanded) {
+            mode = PipMode.Collapsed
         }
     }
 
@@ -275,7 +281,15 @@ fun CutawayPipOverlay(
                     dragAccumY += dragAmount.y
                 }
             }
-            .clickable { mode = if (expanded) PipMode.Collapsed else PipMode.Expanded }
+            .clickable {
+                mode = if (expanded) {
+                    PipMode.Collapsed
+                } else if (allowExpand) {
+                    PipMode.Expanded
+                } else {
+                    PipMode.Collapsed
+                }
+            }
             .testTag("pip.frame"),
     ) {
         if (!pipReady) {
@@ -342,6 +356,7 @@ fun CutawayPipOverlay(
         if (isElevator) {
             ElevatorPipFooter(
                 transition = transition,
+                resolvedTransition = resolvedTransition,
                 pipResponse = pipResponse,
                 expanded = expanded,
                 lang = lang,
@@ -354,23 +369,25 @@ fun CutawayPipOverlay(
 @Composable
 private fun ElevatorPipFooter(
     transition: TransitionState,
+    resolvedTransition: ResolvedTransitionMetadata?,
     pipResponse: PipResponse?,
     expanded: Boolean,
     lang: Lang,
     modifier: Modifier = Modifier,
 ) {
-    val stops = remember(pipResponse, transition) {
+    val stops = remember(pipResponse, resolvedTransition, transition) {
         val fromPip = pipResponse?.stops.orEmpty()
-        if (fromPip.isNotEmpty()) {
-            fromPip.map { Triple(it.shortName, it.levelId, it.isStop) }
-        } else {
-            transition.stops.map { Triple(it, it, true) }
+        when {
+            fromPip.isNotEmpty() -> fromPip.map { Triple(it.shortName, it.levelId, it.isStop) }
+            resolvedTransition != null && resolvedTransition.stops.isNotEmpty() ->
+                resolvedTransition.stops.map { Triple(it.shortName, it.levelId, it.isStop) }
+            else -> transition.stops.map { Triple(it, it, true) }
         }
     }
     val exitSide = resolveCabExitSide(
         doorExit = transition.door?.exit,
-        boardDoorDeg = pipResponse?.boardDoorDeg,
-        exitDoorDeg = pipResponse?.exitDoorDeg,
+        boardDoorDeg = pipResponse?.boardDoorDeg ?: resolvedTransition?.boardDoorDeg,
+        exitDoorDeg = pipResponse?.exitDoorDeg ?: resolvedTransition?.exitDoorDeg,
     )
     val doorLabel = when (exitSide) {
         "front" -> Str.doorFront.get(lang)
@@ -417,6 +434,15 @@ private fun ElevatorPipFooter(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .background(bg)
+                        .then(
+                            if (!isStop) {
+                                Modifier.semantics {
+                                    contentDescription = TransitionStopStrings.passThroughChip(shortName).get(lang)
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
                         .padding(horizontal = 3.dp, vertical = 1.dp),
                 )
             }

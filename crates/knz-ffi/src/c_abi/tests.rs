@@ -900,3 +900,76 @@ fn assisted_profile_round_trips_through_ffi_route_search_and_nav() {
     let started = h.ok("nav.start", json!({ "profile": "assisted", "now_ms": 0 }));
     assert_eq!(started["nav"]["phase"]["kind"], "guiding");
 }
+
+#[test]
+fn duplicate_json_keys_fail_without_mutating_route_or_guidance() {
+    let call_raw = |h: &Handles, method: &str, raw: &str| {
+        let method = CString::new(method).unwrap();
+        let mut out = empty();
+        let status = unsafe { knz_session_call(h.session, method.as_ptr(), raw.as_ptr(), raw.len(), &mut out) };
+        (status, take(out))
+    };
+
+    // Control: a single unambiguous step_free route uses the elevator and activates guidance.
+    let control = Handles::open();
+    let valid_step_free = format!(r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","now_unix_ms":{NOW_MS}}}"#);
+    let (status, value) = call_raw(&control, "route.plan", &valid_step_free);
+    assert_eq!(status, KNZ_OK);
+    assert_eq!(value["profile"], "step_free");
+    assert!(value["guidance"]["steps"].as_array().unwrap().iter().any(|s| s["maneuver"] == "take_elevator"));
+    assert!(!control.ok("nav.guidance", json!({}))["guidance"].is_null());
+
+    // Duplicate known keys (plain, JSON-escaped, nested, and open-schema structs) must fail with invalid_request
+    // and never activate guidance or mutate session state.
+    for (method, raw) in [
+        ("route.plan", format!(r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","profile":"fastest","now_unix_ms":{NOW_MS}}}"#)),
+        ("route.plan", format!(r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","profil\u0065":"fastest","now_unix_ms":{NOW_MS}}}"#)),
+        (
+            "route.plan",
+            format!(r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","guidance":false,"guidance":true,"now_unix_ms":{NOW_MS}}}"#),
+        ),
+        ("route.plan", format!(r#"{{"from":{{"node_id":241,"node_id":100}},"to":{{"node_id":241}},"profile":"fastest","now_unix_ms":{NOW_MS}}}"#)),
+        (
+            "route.plan",
+            format!(
+                r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","now_unix_ms":{NOW_MS},"labels":{{"origin":{{"ja":"A","ja":"B"}}}}}}"#
+            ),
+        ),
+        (
+            "route.plan",
+            format!(
+                r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","now_unix_ms":{NOW_MS},"labels":{{"origin":{{"ja":"A"}},"origin":{{"ja":"B"}}}}}}"#
+            ),
+        ),
+        ("position.pin", format!(r#"{{"at":{{"node_id":241,"node_id":100}},"timestamp_ms":{NOW_MS}}}"#)),
+        ("asset.block", r#"{"asset_id":"ev-a","asset_id":"ev-b"}"#.to_owned()),
+        ("overlay.status", format!(r#"{{"now_unix_ms":{NOW_MS},"now_unix_ms":{NOW_MS}}}"#)),
+    ] {
+        let fresh = Handles::open();
+        let (status, err) = call_raw(&fresh, method, &raw);
+        assert_eq!(status, KNZ_ERROR, "{method} {raw}: {err}");
+        assert_eq!(err["code"], "invalid_request", "{method} {raw}: {err}");
+        assert!(err["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(fresh.ok("nav.guidance", json!({}))["guidance"].is_null(), "{method} must not activate guidance");
+    }
+
+    // Prior active step_free guidance must survive a rejected duplicate-key route.plan call untouched.
+    let dup_profile = format!(r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","profile":"fastest","now_unix_ms":{NOW_MS}}}"#);
+    let (status, err) = call_raw(&control, "route.plan", &dup_profile);
+    assert_eq!(status, KNZ_ERROR);
+    assert_eq!(err["code"], "invalid_request");
+    let after = control.ok("nav.guidance", json!({}));
+    assert!(!after["guidance"].is_null());
+    let maneuvers: Vec<_> = after["guidance"]["steps"].as_array().unwrap().iter().map(|s| s["maneuver"].as_str().unwrap()).collect();
+    assert!(maneuvers.contains(&"take_elevator") && !maneuvers.contains(&"take_stairs"), "{maneuvers:?}");
+
+    // Open-schema structs (LabelIn, AssetCall, NowCall) continue to ignore unknown fields, including duplicates.
+    let valid_open = format!(
+        r#"{{"from":{{"node_id":100}},"to":{{"node_id":241}},"profile":"step_free","now_unix_ms":{NOW_MS},"labels":{{"origin":{{"ja":"西口","en":"West","zh-Hant":"西門","zh-Hant":"西門2"}}}}}}"#
+    );
+    let (status, ok) = call_raw(&control, "route.plan", &valid_open);
+    assert_eq!(status, KNZ_OK, "{ok}");
+    assert_eq!(ok["profile"], "step_free");
+    let (status, ok) = call_raw(&control, "overlay.status", &format!(r#"{{"now_unix_ms":{NOW_MS},"extra":1,"extra":2}}"#));
+    assert_eq!(status, KNZ_OK, "{ok}");
+}

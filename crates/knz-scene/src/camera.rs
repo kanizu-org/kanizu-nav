@@ -485,7 +485,7 @@ impl Camera {
 
     /// Aims the projection's principal point at the centre of the free area,
     /// where the focus then shows; see [`Rig::shift_x`].
-    fn centre_on_free_area(&mut self) {
+    pub fn centre_on_free_area(&mut self) {
         self.centred = true;
         let [x, y] = self.free_centre_offset();
         let [_, y0, _, y1] = free_area(self.viewport, self.padding);
@@ -2688,5 +2688,31 @@ mod tests {
             camera.tick(1.0 / 60.0);
         }
         assert!((camera.rig().x - 35.0).abs() < 1e-3, "stale 2.0 s override must not leak past a no-op fly_to");
+    }
+
+    #[test]
+    fn centre_on_free_area_then_release_updates_shift_once_without_tracking_later_padding() {
+        let mut camera = Camera::new(411, 914);
+        assert!(camera.set_viewport(Viewport::new(411, 914).with_padding_pt(114.0, 0.0, 236.0, 0.0)));
+        camera.centre_on_free_area();
+        camera.release_centre();
+        settle(&mut camera);
+        assert!((camera.rig().shift_y - (-61.0)).abs() < 0.01, "portrait shift_y {}", camera.rig().shift_y);
+
+        // Viewport rotates to landscape while centre is released: shift_y must not auto-update.
+        assert!(camera.set_viewport(Viewport::new(914, 411).with_padding_pt(92.0, 0.0, 188.0, 0.0)));
+        settle(&mut camera);
+        assert!((camera.rig().shift_y - (-61.0)).abs() < 0.01, "rotation must not move shift_y {}", camera.rig().shift_y);
+
+        // Explicit centre_on_free_area + release_centre adopts the new free area once.
+        camera.centre_on_free_area();
+        camera.release_centre();
+        settle(&mut camera);
+        assert!((camera.rig().shift_y - (-48.0)).abs() < 0.01, "landscape shift_y {}", camera.rig().shift_y);
+
+        // Later padding changes leave shift_y untouched again.
+        assert!(camera.set_viewport(Viewport::new(914, 411).with_padding_pt(92.0, 0.0, 56.0, 0.0)));
+        settle(&mut camera);
+        assert!((camera.rig().shift_y - (-48.0)).abs() < 0.01, "later padding must not move shift_y {}", camera.rig().shift_y);
     }
 }

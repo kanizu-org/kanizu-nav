@@ -1147,6 +1147,11 @@ enum LevelKey {
     LevelId,
 }
 
+/// Stream optional IMDF detail linework without constructing a second floor plan.
+pub(crate) fn for_each_detail(pkg: &LoadedPackage, visit: impl FnMut(FeatureRef<'_>) -> Result<(), SceneError>) -> Result<bool, SceneError> {
+    Scan::new(pkg).stream_file("detail", visit)
+}
+
 /// Reads a package's IMDF files, one at a time.
 struct Scan<'p> {
     pkg: &'p LoadedPackage,

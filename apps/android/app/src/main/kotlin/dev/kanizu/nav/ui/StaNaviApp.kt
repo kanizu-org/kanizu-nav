@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
@@ -29,18 +30,22 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -52,8 +57,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -76,7 +83,9 @@ import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.state.ToastAction
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
+import dev.kanizu.nav.state.resolveTransitionMetadata
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -97,7 +106,7 @@ fun StaNaviApp(vm: StationViewModel) {
     val loading by vm.loading.collectAsState()
     val frame by vm.mapHost.frames.collectAsState()
     val onboarding by vm.onboarding.state.collectAsState()
-    val state = controller?.state?.collectAsState()?.value ?: UiState()
+    val state = controller?.let { active -> key(active) { active.state.collectAsState().value } } ?: UiState()
     val lang = state.lang
     val info = state.station
     val phase = state.phase
@@ -106,6 +115,11 @@ fun StaNaviApp(vm: StationViewModel) {
 
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val sheet = rememberSheetState()
+    var navCompactHeightPx by remember { mutableFloatStateOf(0f) }
+    val navCompactActive = nav != null && !nav.arrived
+    LaunchedEffect(navCompactActive) {
+        if (!navCompactActive) navCompactHeightPx = 0f
+    }
     val context = LocalContext.current
     val sensorPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -121,28 +135,103 @@ fun StaNaviApp(vm: StationViewModel) {
     }
     val readHero: (String) -> ByteArray? = { poiId -> controller?.contentImage(poiId) }
     val localDensity = LocalDensity.current
+    val localLayoutDirection = LocalLayoutDirection.current
     val density = localDensity.density
     val insets = remember { MapInsets() }
+    val statusBarTopPx = WindowInsets.statusBars.getTop(localDensity).toFloat()
     val navBarBottomPx = WindowInsets.navigationBars.getBottom(localDensity).toFloat()
+    val bottomSystemInsetPx = max(navBarBottomPx, WindowInsets.displayCutout.getBottom(localDensity).toFloat())
+    val safeLeftPx = WindowInsets.safeDrawing.getLeft(localDensity, localLayoutDirection).toFloat()
+    val safeRightPx = WindowInsets.safeDrawing.getRight(localDensity, localLayoutDirection).toFloat()
+    val viewportWidthDp = insets.size.width / density
+    val viewportHeightDp = insets.size.height / density
+    val safeLeftDp = safeLeftPx / density
+    val safeRightDp = safeRightPx / density
+    val safeWidthDp = max(0f, viewportWidthDp - safeLeftDp - safeRightDp)
+    val topInsetDp = statusBarTopPx / density
+    val bottomInsetDp = bottomSystemInsetPx / density
+    val navLayout = if (nav != null && insets.size.width > 0 && insets.size.height > 0) {
+        navLayoutFor(
+            heightDp = viewportHeightDp,
+            safeWidthDp = safeWidthDp,
+            topInsetDp = topInsetDp,
+            bottomInsetDp = bottomInsetDp,
+            fontScale = localDensity.fontScale,
+        )
+    } else {
+        NavLayout.Stacked
+    }
+    val sideLaneDp = navCameraSidePaddingDp(
+        layout = navLayout,
+        viewportWidthDp = viewportWidthDp,
+        safeLeftDp = safeLeftDp,
+        safeRightDp = safeRightDp,
+        navigating = nav != null,
+        viewportHeightDp = viewportHeightDp,
+        topInsetDp = topInsetDp,
+        bottomInsetDp = bottomInsetDp,
+        fontScale = localDensity.fontScale,
+    )
+    SideEffect {
+        if (insets.sideLaneDp != sideLaneDp) insets.sideLaneDp = sideLaneDp
+    }
+    val controlsGapDp = if (navLayout == NavLayout.Stacked) SnSpace.s2 else SnSpace.s1
+    val activeTransition = nav?.nav?.transition
+    val resolvedTransition = remember(
+        info?.stationId,
+        info?.generation,
+        nav?.plan,
+        activeTransition,
+        state.connectorViews,
+    ) {
+        activeTransition?.let { resolveTransitionMetadata(it, info, state.connectorViews) }
+    }
+    val controlObstaclesDp = insets.obstacles.entries
+        .filter { it.key != "pip" }
+        .map { (_, rect) -> floatArrayOf(rect[0] / density, rect[1] / density, rect[2] / density, rect[3] / density) }
+    val pipFit = evaluateCutawayPipFit(
+        viewportWidthDp = viewportWidthDp,
+        viewportHeightDp = viewportHeightDp,
+        safeLeftDp = safeLeftDp,
+        safeRightDp = safeRightDp,
+        topInsetDp = topInsetDp,
+        bottomInsetDp = bottomInsetDp,
+        fontScale = localDensity.fontScale,
+        chromeBottomDp = insets.chromeBottom / density,
+        sheetHeightDp = sheet.height / density,
+        controlObstaclesDp = controlObstaclesDp,
+        sideLaneDp = sideLaneDp,
+    )
+    val pipSuppressed = activeTransition != null && !pipFit.allowCollapsed
 
     // Framing fits what the chrome and the sheet leave of the map, clear of the controls floating over it. Only once
     // the sheet rests: the map holds still while it is dragged or springs, and a phase change that moves the sheet,
-    // the chrome and the controls together is framed again once, when its sheet settles.
-    LaunchedEffect(insets, density, pickOnMap != null) {
+    // the chrome and the controls together is framed again once, when its sheet settles. The controller is told
+    // once the sheet rests at its own phase's detent, even when that leaves the padding as it was: a package opened
+    // over another's sheet waits for that to frame its blue dot.
+    val laidOutController by rememberUpdatedState(controller)
+    val laidOutPhase by rememberUpdatedState(phase)
+    LaunchedEffect(insets, density) {
         snapshotFlow {
-            val effectiveSheetHeight = if (pickOnMap != null) 0f else sheet.height
-            if (pickOnMap != null || sheet.settled) {
-                insets.padding(density, effectiveSheetHeight)?.let { it to obstaclesJson(insets.obstacles.values.toList(), density) }
-            } else {
-                null
-            }
+            resolveSettledMapLayout(
+                controller = laidOutController,
+                composedPhase = laidOutPhase,
+                sheetKind = sheet.kind,
+                sheetHeight = sheet.height,
+                sheetSettled = sheet.settled,
+                sheetTargetHeight = sheet.targetHeight,
+                density = density,
+                paddingFor = insets::padding,
+                obstacles = { obstaclesJson(insets.obstacles.values.toList(), density) },
+            )
         }
             .collect { chrome ->
-                val (padding, obstacles) = chrome ?: return@collect
+                val (padding, obstacles, owner) = chrome ?: return@collect
                 // Obstacles first: the padding's framing then keeps clear of them.
                 vm.mapHost.setObstacles(obstacles)
                 val (top, right, bottom, left) = padding
                 vm.mapHost.setPadding(top, right, bottom, left)
+                owner?.let(vm::onLayoutSettled)
             }
     }
 
@@ -198,9 +287,16 @@ fun StaNaviApp(vm: StationViewModel) {
     }
 
     // The menu sheet takes its own back press (and the predictive back gesture) while it is open.
-    BackHandler(enabled = phase != Phase.Browse || state.teleportArmed) { controller?.back() }
+    BackHandler(enabled = phase != Phase.Browse || state.teleportArmed) {
+        val closingOptions = nav?.optionsOpen == true
+        controller?.back()
+        if (closingOptions) sheet.lower()
+    }
     // Composed later, so first: in any phase, back brings a pulled-up sheet down to where the phase opened it.
-    BackHandler(enabled = pickOnMap == null && sheet.expanded) { sheet.lower() }
+    BackHandler(enabled = pickOnMap == null && sheet.expanded) {
+        if (nav?.optionsOpen == true) controller?.toggleNavOptions()
+        sheet.lower()
+    }
 
     val floorName = { levelId: String? -> info?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—" }
     val routeFloors = remember(phase, info) {
@@ -262,7 +358,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     .padding(top = SnSpace.s2)
                     // Under a sheet pulled over the map nothing here can be reached by touch, so not by TalkBack either.
                     .then(if (pickOnMap == null && sheet.covering) Modifier.clearAndSetSemantics { } else Modifier),
-                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                verticalArrangement = Arrangement.spacedBy(controlsGapDp),
             ) {
                 Column(
                     Modifier.onGloballyPositioned { insets.chromeBottom = it.positionInRoot().y + it.size.height },
@@ -286,6 +382,8 @@ fun StaNaviApp(vm: StationViewModel) {
                             onMenu = { menuOpen = true },
                             onSearch = { controller?.openSearch() },
                             heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
+                            layout = navLayout,
+                            resolvedTransition = resolvedTransition,
                         )
                         if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
                     }
@@ -322,45 +420,79 @@ fun StaNaviApp(vm: StationViewModel) {
                         // A category's results, per storey: badged on the rail and on the steppers past it.
                         val counts = (phase as? Phase.Results)?.takeIf { it.categoryId != null }?.results
                             ?.mapNotNull { floorOfLevel[it.levelId] }?.groupingBy { it }?.eachCount().orEmpty()
-                        MapControls(
-                            floors = info.floors,
-                            rail = rail,
-                            counts = counts,
-                            cutawayMode = state.cutawayMode,
-                            explode = state.explode,
-                            onCutawayMode = { controller?.setCutawayMode(it) },
-                            onExplode = { controller?.setExplode(it) },
-                            activeFloor = frame?.activeFloor ?: 0,
-                            routeFloors = routeFloors,
-                            // A route paged floor by floor in the plan: the rail offers only its storeys.
-                            railFloors = (phase as? Phase.Preview)?.floors?.mapNotNull { it.floorIndex }?.toSet()?.takeIf { it.isNotEmpty() && !in3d },
-                            is3D = in3d,
-                            showRecenter = nav != null && !nav.following && !nav.arrived,
-                            lang = lang,
-                            onFloor = { controller?.setFloor(it) },
-                            onMode = { controller?.setMapMode(!in3d) },
-                            onRecenter = { controller?.setFollowing(true) },
-                            // Labels stay out from under the controls, and framing keeps clear of them.
-                            onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                        val controlsAvailableDp = mapControlsAvailableHeightPx(
+                            viewportHeightPx = insets.size.height.toFloat(),
+                            chromeBottomPx = insets.chromeBottom,
+                            sheetHeightPx = sheet.height,
+                            bottomInsetPx = bottomSystemInsetPx,
+                            topGapPx = with(localDensity) { controlsGapDp.toPx() },
+                            bottomClearancePx = with(localDensity) { controlsGapDp.toPx() },
+                            hasSheet = pickOnMap == null,
+                        )?.let { it / density }
+                        val previewRailFloors = (phase as? Phase.Preview)?.floors?.mapNotNull { it.floorIndex }?.toSet()?.takeIf { it.isNotEmpty() && !in3d }
+                        val shownFloorCount = if (previewRailFloors == null) rail.size else rail.count { it.index in previewRailFloors }
+                        val showControls = navControlsFit(
                             navigating = nav != null,
-                            hereFloor = hereFloor,
-                            cameraAzimuthRad = state.cameraAzimuthRad,
-                            onLocate = { controller?.locate() },
-                            onResetNorth = { controller?.resetNorth(is3D = in3d) },
+                            availableHeightDp = controlsAvailableDp,
+                            floorCount = shownFloorCount,
                         )
+                        val controlsMaxHeight = when {
+                            navLayout != NavLayout.Stacked -> COMPACT_FLOOR_CHIP_HEIGHT_DP.dp
+                            controlsAvailableDp != null -> controlsAvailableDp.dp
+                            else -> Dp.Unspecified
+                        }
+                        if (showControls) {
+                            MapControls(
+                                floors = info.floors,
+                                rail = rail,
+                                counts = counts,
+                                cutawayMode = state.cutawayMode,
+                                explode = state.explode,
+                                onCutawayMode = { controller?.setCutawayMode(it) },
+                                onExplode = { controller?.setExplode(it) },
+                                activeFloor = frame?.activeFloor ?: 0,
+                                routeFloors = routeFloors,
+                                // A route paged floor by floor in the plan: the rail offers only its storeys.
+                                railFloors = previewRailFloors,
+                                is3D = in3d,
+                                showRecenter = nav != null && !nav.following && !nav.arrived,
+                                lang = lang,
+                                onFloor = { controller?.setFloor(it) },
+                                onMode = { controller?.setMapMode(!in3d) },
+                                onRecenter = { controller?.setFollowing(true) },
+                                // Labels stay out from under the controls, and framing keeps clear of them.
+                                onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                                navigating = nav != null,
+                                hereFloor = hereFloor,
+                                cameraAzimuthRad = state.cameraAzimuthRad,
+                                onLocate = { controller?.locate() },
+                                onResetNorth = { controller?.resetNorth(is3D = in3d) },
+                                maxHeight = controlsMaxHeight,
+                                primaryControlsOnly = navPrimaryControlsOnly(
+                                    layout = navLayout,
+                                    safeWidthDp = safeWidthDp,
+                                    navigating = nav != null,
+                                    viewportHeightDp = viewportHeightDp,
+                                    topInsetDp = topInsetDp,
+                                    bottomInsetDp = bottomInsetDp,
+                                    fontScale = localDensity.fontScale,
+                                ),
+                            )
+                        }
                     }
                 }
             }
 
             if (pickOnMap == null) {
-                val activeTransition = nav?.nav?.transition
-                val pipBottomPadDp = ((sheet.height / density).coerceAtLeast(0f) + 12f).dp
+                val pipBottomPadDp = ((sheet.height / density).coerceAtLeast(0f) + PIP_SHEET_GAP_DP).dp
                 CutawayPipOverlay(
-                    transition = activeTransition,
+                    transition = if (pipFit.allowCollapsed) activeTransition else null,
                     pipReady = frame?.pipReady == true,
                     lang = lang,
                     onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
                     onSetPip = { payload -> vm.mapHost.setPip(payload) },
+                    allowExpand = pipFit.allowExpanded,
+                    resolvedTransition = resolvedTransition,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
@@ -375,7 +507,13 @@ fun StaNaviApp(vm: StationViewModel) {
 
             if (pickOnMap == null) {
                 val activeLevelId = info?.floors?.getOrNull(frame?.activeFloor ?: 0)?.canonicalLevelId ?: state.here?.levelId
-                StationSheet(SheetKind.of(phase), sheet, lang) {
+                StationSheet(
+                    SheetKind.of(phase),
+                    sheet,
+                    lang,
+                    minOpenHeightPx = if (navCompactActive) navCompactHeightPx else 0f,
+                    useMeasuredNavOpen = navLayout != NavLayout.Stacked,
+                ) {
                     when (phase) {
                         Phase.Browse -> BrowseContent(
                             station = info,
@@ -512,7 +650,7 @@ fun StaNaviApp(vm: StationViewModel) {
                                 onToggleOptions = {
                                     val opening = !phase.optionsOpen
                                     controller?.toggleNavOptions()
-                                    if (opening && !sheet.expanded) sheet.expand()
+                                    applyNavOptionsToggleToSheet(opening = opening, sheet = sheet)
                                 },
                                 onSelectProfile = { controller?.setNavOptions(profile = it) },
                                 onPreferIndoor = { controller?.setNavOptions(preferIndoor = it) },
@@ -547,6 +685,11 @@ fun StaNaviApp(vm: StationViewModel) {
                                 showDemoControls = state.showDemoControls,
                                 liveSensorsEnabled = state.liveSensorsEnabled,
                                 onScrub = { controller?.scrubDemoProgress(it) },
+                                onCompactHeightPx = { navCompactHeightPx = it },
+                                layout = navLayout,
+                                pipSuppressed = pipSuppressed,
+                                sheetExpanded = sheet.expanded,
+                                resolvedTransition = resolvedTransition,
                             )
                         }
                         is Phase.PickOnMap -> Unit
@@ -760,13 +903,54 @@ private fun shareFieldTrace(context: Context, file: File) {
 }
 
 /**
+ * Snapshot of settled map-chrome geometry ready to apply to [dev.kanizu.nav.map.MapHost] and
+ * report to [owner].
+ */
+internal data class SettledMapLayout(
+    val padding: List<Float>,
+    val obstacles: String,
+    val owner: StationController?,
+)
+
+internal fun resolveSettledMapLayout(
+    controller: StationController?,
+    composedPhase: Phase,
+    sheetKind: SheetKind?,
+    sheetHeight: Float,
+    sheetSettled: Boolean,
+    sheetTargetHeight: Float?,
+    density: Float,
+    paddingFor: (density: Float, sheetHeight: Float) -> List<Float>?,
+    obstacles: () -> String,
+): SettledMapLayout? {
+    val activePhase = controller?.state?.value?.phase ?: composedPhase
+    val isPickOnMap = activePhase is Phase.PickOnMap
+    val composedPickOnMap = composedPhase is Phase.PickOnMap
+    // Reject any transient frame where the active controller's sheet mode disagrees with the composed phase.
+    if (isPickOnMap != composedPickOnMap || (!isPickOnMap && SheetKind.of(activePhase) != SheetKind.of(composedPhase))) {
+        return null
+    }
+    if (!isPickOnMap) {
+        val expectedKind = SheetKind.of(activePhase)
+        if (!sheetSettled || sheetKind != expectedKind || sheetTargetHeight == null || abs(sheetHeight - sheetTargetHeight) >= 0.5f) {
+            return null
+        }
+    }
+    val effectiveSheetHeight = if (isPickOnMap) 0f else sheetHeight
+    val padding = paddingFor(density, effectiveSheetHeight) ?: return null
+    return SettledMapLayout(padding, obstacles(), controller)
+}
+
+/**
  * Where the floating chrome ends, in pixels of the window; with the sheet's height, the map frames into what is
  * below it. The same limits as the iOS shell's `MapHost.currentViewport`. The controls floating over the map
  * (the floor rail, the 2D/3D and re-centre buttons) are obstacles, not padding: each covers part of an edge.
  */
-private class MapInsets {
+internal class MapInsets {
     var size by mutableStateOf(IntSize.Zero)
     var chromeBottom by mutableFloatStateOf(0f)
+    /** Snapshot-backed horizontal side lane (dp) reserved beside a single-row compact control strip. */
+    var sideLaneDp by mutableStateOf(SideLaneDp())
     /** Each control on show by name, `[left, top, right, bottom]` in pixels of the window (the map fills it). */
     val obstacles = mutableStateMapOf<String, FloatArray>()
 
@@ -781,7 +965,10 @@ private class MapInsets {
         // The sheet's real height, but at most MAX_BOTTOM of the view, and never so much with the chrome that no map is left to frame into.
         val bottom = min(max(0f, sheetHeight), height * MAX_BOTTOM).roundToInt()
         val top = max(0f, minOf(chromeBottom, height / 2, height * (1 - MIN_FRAMED_HEIGHT) - bottom)).roundToInt()
-        return listOf(top / density, 0f, bottom / density, 0f)
+        val maxHorizontal = (width * (1 - MIN_FRAMED_WIDTH)).roundToInt()
+        val left = max(0f, sideLaneDp.leftDp * density).roundToInt().coerceAtMost(maxHorizontal)
+        val right = max(0f, sideLaneDp.rightDp * density).roundToInt().coerceAtMost((maxHorizontal - left).coerceAtLeast(0))
+        return listOf(top / density, right / density, bottom / density, left / density)
     }
 
     private companion object {
@@ -789,5 +976,7 @@ private class MapInsets {
         const val MAX_BOTTOM = 0.7f
         /** The least of the view's height left to frame into after padding. */
         const val MIN_FRAMED_HEIGHT = 0.25f
+        /** The least of the view's width left to frame into after horizontal side padding. */
+        const val MIN_FRAMED_WIDTH = 0.25f
     }
 }

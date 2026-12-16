@@ -21,10 +21,8 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
-use serde_json::Value;
-
 use crate::error::SceneError;
+use crate::json_val as jv;
 use crate::math::{vec3, Mat4, Vec3};
 use crate::mesh::{
     quantize_normal, quantize_snorm16, snorm_position, Band, Chunker, Layer, MaterialClass, MeshChunk, Vertex, LEVEL_EPS, MAX_CHUNK_VERTICES, NO_FEATURE,
@@ -33,151 +31,691 @@ use crate::mesh::{
 use crate::meshopt;
 use crate::palette::Palette;
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct Gltf {
     scene: Option<usize>,
-    #[serde(default)]
     scenes: Vec<GltfScene>,
-    #[serde(default)]
     nodes: Vec<Node>,
-    #[serde(default)]
     meshes: Vec<Mesh>,
-    #[serde(default)]
     accessors: Vec<Accessor>,
-    #[serde(default, rename = "bufferViews")]
     buffer_views: Vec<BufferView>,
-    #[serde(default)]
     materials: Vec<Material>,
-    #[serde(default, rename = "extensionsRequired")]
     extensions_required: Vec<String>,
     extensions: Option<TopExtensions>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct GltfScene {
-    #[serde(default)]
     nodes: Vec<usize>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
+struct NodeExtras {
+    unit_id: Option<String>,
+    floor_ordinal: Option<i32>,
+    bus_stops: Vec<String>,
+    is_shaft: bool,
+    from_ordinal: Option<i64>,
+    to_ordinal: Option<i64>,
+}
+
+#[derive(Default)]
 struct Node {
-    #[serde(default)]
     children: Vec<usize>,
     mesh: Option<usize>,
     matrix: Option<[f32; 16]>,
     translation: Option<[f32; 3]>,
     rotation: Option<[f32; 4]>,
     scale: Option<[f32; 3]>,
-    extras: Option<Value>,
+    extras: Option<Box<NodeExtras>>,
 }
 
-#[derive(Deserialize)]
 struct Mesh {
     primitives: Vec<Primitive>,
 }
 
-#[derive(Deserialize)]
 struct Primitive {
-    attributes: HashMap<String, usize>,
+    attributes: Vec<(String, usize)>,
     indices: Option<usize>,
     material: Option<usize>,
     mode: Option<u32>,
 }
 
-#[derive(Deserialize)]
+impl Primitive {
+    fn attr(&self, name: &str) -> Option<usize> {
+        self.attributes.iter().find(|(k, _)| k == name).map(|(_, v)| *v)
+    }
+}
+
 struct Accessor {
-    #[serde(rename = "bufferView")]
     buffer_view: Option<usize>,
-    #[serde(default, rename = "byteOffset")]
     byte_offset: usize,
-    #[serde(rename = "componentType")]
     component_type: u32,
     count: usize,
-    #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
     normalized: bool,
 }
 
-#[derive(Deserialize)]
 struct BufferView {
-    #[serde(default)]
     buffer: usize,
-    #[serde(default, rename = "byteOffset")]
     byte_offset: usize,
-    #[serde(rename = "byteLength")]
     byte_length: usize,
-    #[serde(rename = "byteStride")]
     byte_stride: Option<usize>,
     extensions: Option<ViewExtensions>,
 }
 
-#[derive(Deserialize)]
 struct ViewExtensions {
-    #[serde(rename = "EXT_meshopt_compression")]
     meshopt: Option<CompressedView>,
 }
 
 /// Where a buffer view's compressed bytes are and how to inflate them. The
 /// view's own `buffer` / `byteOffset` then describe a fallback buffer that a
 /// GLB does not carry.
-#[derive(Deserialize)]
 struct CompressedView {
-    #[serde(default)]
     buffer: usize,
-    #[serde(default, rename = "byteOffset")]
     byte_offset: usize,
-    #[serde(rename = "byteLength")]
     byte_length: usize,
-    #[serde(rename = "byteStride")]
     byte_stride: usize,
     count: usize,
     mode: String,
     filter: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct Material {
     name: Option<String>,
-    #[serde(rename = "alphaMode")]
     alpha_mode: Option<String>,
-    #[serde(rename = "pbrMetallicRoughness")]
     pbr: Option<Pbr>,
-    extensions: Option<Value>,
+    unlit: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct Pbr {
-    #[serde(rename = "baseColorFactor")]
     base_color_factor: Option<[f32; 4]>,
 }
 
-#[derive(Deserialize)]
 struct TopExtensions {
-    #[serde(rename = "EXT_structural_metadata")]
     structural: Option<StructuralMetadata>,
 }
 
-#[derive(Deserialize)]
 struct StructuralMetadata {
-    #[serde(default, rename = "propertyTables")]
     property_tables: Vec<PropertyTable>,
 }
 
-#[derive(Deserialize)]
 struct PropertyTable {
     count: usize,
-    #[serde(default)]
-    properties: HashMap<String, Property>,
+    properties: Vec<(String, Property)>,
 }
 
-#[derive(Deserialize)]
+impl PropertyTable {
+    fn prop(&self, name: &str) -> Option<&Property> {
+        self.properties.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+}
+
 struct Property {
     values: usize,
-    #[serde(rename = "stringOffsets")]
     string_offsets: Option<usize>,
-    #[serde(rename = "stringOffsetType")]
     string_offset_type: Option<String>,
+}
+
+#[inline(never)]
+fn parse_node_extras(r: &mut jv::JsonSlice<'_>) -> Result<Option<Box<NodeExtras>>, String> {
+    if r.peek() != Some(b'{') {
+        r.skip_value()?;
+        return Ok(None);
+    }
+    let mut top_unit: [Option<String>; 3] = [None, None, None];
+    let mut kanizu_unit: [Option<String>; 3] = [None, None, None];
+    let mut floor = None;
+    let mut ordinal = None;
+    let mut is_shaft = false;
+    let mut from_ordinal = None;
+    let mut to_ordinal = None;
+    let mut bus_stops = Vec::new();
+    let mut any = false;
+    r.object(&mut |k, r| {
+        match k {
+            "unit_id" | "unitId" | "kanizuId" => {
+                let idx = if k == "unit_id" {
+                    0
+                } else if k == "unitId" {
+                    1
+                } else {
+                    2
+                };
+                if r.peek() == Some(b'"') {
+                    top_unit[idx] = Some(r.read_string()?);
+                    any = true;
+                } else {
+                    r.skip_value()?;
+                }
+            }
+            "kanizu" => {
+                if r.peek() == Some(b'{') {
+                    r.object(&mut |kk, r| {
+                        match kk {
+                            "unit_id" | "unitId" | "kanizuId" => {
+                                let idx = if kk == "unit_id" {
+                                    0
+                                } else if kk == "unitId" {
+                                    1
+                                } else {
+                                    2
+                                };
+                                if r.peek() == Some(b'"') {
+                                    kanizu_unit[idx] = Some(r.read_string()?);
+                                    any = true;
+                                } else {
+                                    r.skip_value()?;
+                                }
+                            }
+                            "floor" => {
+                                if let Some(v) = r.try_read_i64()? {
+                                    floor = Some(v as i32);
+                                    any = true;
+                                }
+                            }
+                            "ordinal" => {
+                                if let Some(v) = r.try_read_i64()? {
+                                    ordinal = Some(v as i32);
+                                    any = true;
+                                }
+                            }
+                            "servedOrdinals" => {
+                                is_shaft = true;
+                                any = true;
+                                r.skip_value()?;
+                            }
+                            "kind" => {
+                                if r.peek() == Some(b'"') {
+                                    if r.read_str()? == "elevator" {
+                                        is_shaft = true;
+                                        any = true;
+                                    }
+                                } else {
+                                    r.skip_value()?;
+                                }
+                            }
+                            "fromOrdinal" => {
+                                if let Some(v) = r.try_read_i64()? {
+                                    from_ordinal = Some(v);
+                                    any = true;
+                                }
+                            }
+                            "toOrdinal" => {
+                                if let Some(v) = r.try_read_i64()? {
+                                    to_ordinal = Some(v);
+                                    any = true;
+                                }
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    r.skip_value()?;
+                }
+            }
+            "staNaviBus" => {
+                if r.peek() == Some(b'{') {
+                    r.object(&mut |bk, r| {
+                        if bk == "stops" && r.peek() == Some(b'[') {
+                            r.array(&mut |r| {
+                                if r.peek() == Some(b'"') {
+                                    bus_stops.push(r.read_string()?);
+                                    any = true;
+                                } else {
+                                    r.skip_value()?;
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            r.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    r.skip_value()?;
+                }
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    if !any {
+        return Ok(None);
+    }
+    let unit_id = top_unit.into_iter().flatten().next().or_else(|| kanizu_unit.into_iter().flatten().next());
+    Ok(Some(Box::new(NodeExtras { unit_id, floor_ordinal: floor.or(ordinal), bus_stops, is_shaft, from_ordinal, to_ordinal })))
+}
+
+#[inline(never)]
+fn parse_compressed_view(r: &mut jv::JsonSlice<'_>) -> Result<CompressedView, String> {
+    let (mut buffer, mut byte_offset) = (0usize, 0usize);
+    let (mut byte_length, mut byte_stride, mut count, mut mode, mut filter) = (None, None, None, None, None);
+    let mut seen = 0u32;
+    r.object(&mut |k, r| {
+        match k {
+            "buffer" => {
+                jv::mark(&mut seen, 0, k)?;
+                buffer = r.read_usize()?;
+            }
+            "byteOffset" => {
+                jv::mark(&mut seen, 1, k)?;
+                byte_offset = r.read_usize()?;
+            }
+            "byteLength" => {
+                jv::mark(&mut seen, 2, k)?;
+                byte_length = Some(r.read_usize()?);
+            }
+            "byteStride" => {
+                jv::mark(&mut seen, 3, k)?;
+                byte_stride = Some(r.read_usize()?);
+            }
+            "count" => {
+                jv::mark(&mut seen, 4, k)?;
+                count = Some(r.read_usize()?);
+            }
+            "mode" => {
+                jv::mark(&mut seen, 5, k)?;
+                mode = Some(r.read_string()?);
+            }
+            "filter" => {
+                jv::mark(&mut seen, 6, k)?;
+                filter = r.opt_string()?;
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(CompressedView {
+        buffer,
+        byte_offset,
+        byte_length: byte_length.ok_or_else(|| "missing `byteLength`".to_owned())?,
+        byte_stride: byte_stride.ok_or_else(|| "missing `byteStride`".to_owned())?,
+        count: count.ok_or_else(|| "missing `count`".to_owned())?,
+        mode: mode.ok_or_else(|| "missing `mode`".to_owned())?,
+        filter,
+    })
+}
+
+#[inline(never)]
+fn parse_buffer_view(r: &mut jv::JsonSlice<'_>) -> Result<BufferView, String> {
+    let (mut buffer, mut byte_offset) = (0usize, 0usize);
+    let (mut byte_length, mut byte_stride, mut extensions) = (None, None, None);
+    let mut seen = 0u32;
+    r.object(&mut |k, r| {
+        match k {
+            "buffer" => {
+                jv::mark(&mut seen, 0, k)?;
+                buffer = r.read_usize()?;
+            }
+            "byteOffset" => {
+                jv::mark(&mut seen, 1, k)?;
+                byte_offset = r.read_usize()?;
+            }
+            "byteLength" => {
+                jv::mark(&mut seen, 2, k)?;
+                byte_length = Some(r.read_usize()?);
+            }
+            "byteStride" => {
+                jv::mark(&mut seen, 3, k)?;
+                byte_stride = r.opt_usize()?;
+            }
+            "extensions" => {
+                jv::mark(&mut seen, 4, k)?;
+                if !r.eat_null() {
+                    let mut meshopt = None;
+                    let mut eseen = 0u32;
+                    r.object(&mut |ek, r| {
+                        if ek == "EXT_meshopt_compression" {
+                            jv::mark(&mut eseen, 0, ek)?;
+                            if !r.eat_null() {
+                                meshopt = Some(parse_compressed_view(r)?);
+                            }
+                        } else {
+                            r.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                    extensions = Some(ViewExtensions { meshopt });
+                }
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(BufferView { buffer, byte_offset, byte_length: byte_length.ok_or_else(|| "missing `byteLength`".to_owned())?, byte_stride, extensions })
+}
+
+#[inline(never)]
+fn parse_gltf(bytes: &[u8]) -> Result<Gltf, String> {
+    let mut r = jv::JsonSlice::new(bytes);
+    let mut gltf = Gltf::default();
+    let mut seen = 0u32;
+    r.object(&mut |k, r| {
+        match k {
+            "scene" => {
+                jv::mark(&mut seen, 0, k)?;
+                gltf.scene = r.opt_usize()?;
+            }
+            "scenes" => {
+                jv::mark(&mut seen, 1, k)?;
+                r.array(&mut |r| {
+                    let mut nodes = Vec::new();
+                    let mut sseen = 0u32;
+                    r.object(&mut |sk, r| {
+                        if sk == "nodes" {
+                            jv::mark(&mut sseen, 0, sk)?;
+                            nodes = r.read_vec_usize()?;
+                        } else {
+                            r.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                    gltf.scenes.push(GltfScene { nodes });
+                    Ok(())
+                })?;
+            }
+            "nodes" => {
+                jv::mark(&mut seen, 2, k)?;
+                r.array(&mut |r| {
+                    let mut node = Node::default();
+                    let mut nseen = 0u32;
+                    r.object(&mut |nk, r| {
+                        match nk {
+                            "children" => {
+                                jv::mark(&mut nseen, 0, nk)?;
+                                node.children = r.read_vec_usize()?;
+                            }
+                            "mesh" => {
+                                jv::mark(&mut nseen, 1, nk)?;
+                                node.mesh = r.opt_usize()?;
+                            }
+                            "matrix" => {
+                                jv::mark(&mut nseen, 2, nk)?;
+                                node.matrix = r.opt_f32_arr("matrix")?;
+                            }
+                            "translation" => {
+                                jv::mark(&mut nseen, 3, nk)?;
+                                node.translation = r.opt_f32_arr("translation")?;
+                            }
+                            "rotation" => {
+                                jv::mark(&mut nseen, 4, nk)?;
+                                node.rotation = r.opt_f32_arr("rotation")?;
+                            }
+                            "scale" => {
+                                jv::mark(&mut nseen, 5, nk)?;
+                                node.scale = r.opt_f32_arr("scale")?;
+                            }
+                            "extras" => {
+                                jv::mark(&mut nseen, 6, nk)?;
+                                node.extras = parse_node_extras(r)?;
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    gltf.nodes.push(node);
+                    Ok(())
+                })?;
+            }
+            "meshes" => {
+                jv::mark(&mut seen, 3, k)?;
+                r.array(&mut |r| {
+                    let mut primitives = None;
+                    let mut mseen = 0u32;
+                    r.object(&mut |mk, r| {
+                        if mk == "primitives" {
+                            jv::mark(&mut mseen, 0, mk)?;
+                            let mut list = Vec::new();
+                            r.array(&mut |r| {
+                                let (mut attributes, mut indices, mut material, mut mode) = (None, None, None, None);
+                                let mut pseen = 0u32;
+                                r.object(&mut |pk, r| {
+                                    match pk {
+                                        "attributes" => {
+                                            jv::mark(&mut pseen, 0, pk)?;
+                                            let mut attrs: Vec<(String, usize)> = Vec::new();
+                                            r.object(&mut |ak, r| {
+                                                let idx = r.read_usize()?;
+                                                if let Some(slot) = attrs.iter_mut().find(|(k, _)| k == ak) {
+                                                    slot.1 = idx;
+                                                } else {
+                                                    attrs.push((ak.to_owned(), idx));
+                                                }
+                                                Ok(())
+                                            })?;
+                                            attributes = Some(attrs);
+                                        }
+                                        "indices" => {
+                                            jv::mark(&mut pseen, 1, pk)?;
+                                            indices = r.opt_usize()?;
+                                        }
+                                        "material" => {
+                                            jv::mark(&mut pseen, 2, pk)?;
+                                            material = r.opt_usize()?;
+                                        }
+                                        "mode" => {
+                                            jv::mark(&mut pseen, 3, pk)?;
+                                            mode = r.opt_u32()?;
+                                        }
+                                        _ => r.skip_value()?,
+                                    }
+                                    Ok(())
+                                })?;
+                                list.push(Primitive { attributes: attributes.ok_or_else(|| "missing `attributes`".to_owned())?, indices, material, mode });
+                                Ok(())
+                            })?;
+                            primitives = Some(list);
+                        } else {
+                            r.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                    gltf.meshes.push(Mesh { primitives: primitives.ok_or_else(|| "missing `primitives`".to_owned())? });
+                    Ok(())
+                })?;
+            }
+            "accessors" => {
+                jv::mark(&mut seen, 4, k)?;
+                r.array(&mut |r| {
+                    let (mut buffer_view, mut byte_offset, mut component_type, mut count, mut kind, mut normalized) = (None, 0usize, None, None, None, false);
+                    let mut aseen = 0u32;
+                    r.object(&mut |ak, r| {
+                        match ak {
+                            "bufferView" => {
+                                jv::mark(&mut aseen, 0, ak)?;
+                                buffer_view = r.opt_usize()?;
+                            }
+                            "byteOffset" => {
+                                jv::mark(&mut aseen, 1, ak)?;
+                                byte_offset = r.read_usize()?;
+                            }
+                            "componentType" => {
+                                jv::mark(&mut aseen, 2, ak)?;
+                                component_type = Some(r.read_u32()?);
+                            }
+                            "count" => {
+                                jv::mark(&mut aseen, 3, ak)?;
+                                count = Some(r.read_usize()?);
+                            }
+                            "type" => {
+                                jv::mark(&mut aseen, 4, ak)?;
+                                kind = Some(r.read_string()?);
+                            }
+                            "normalized" => {
+                                jv::mark(&mut aseen, 5, ak)?;
+                                normalized = r.read_bool()?;
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    gltf.accessors.push(Accessor {
+                        buffer_view,
+                        byte_offset,
+                        component_type: component_type.ok_or_else(|| "missing `componentType`".to_owned())?,
+                        count: count.ok_or_else(|| "missing `count`".to_owned())?,
+                        kind: kind.ok_or_else(|| "missing `type`".to_owned())?,
+                        normalized,
+                    });
+                    Ok(())
+                })?;
+            }
+            "bufferViews" => {
+                jv::mark(&mut seen, 5, k)?;
+                r.array(&mut |r| {
+                    gltf.buffer_views.push(parse_buffer_view(r)?);
+                    Ok(())
+                })?;
+            }
+            "materials" => {
+                jv::mark(&mut seen, 6, k)?;
+                r.array(&mut |r| {
+                    let mut mat = Material::default();
+                    let mut mseen = 0u32;
+                    r.object(&mut |mk, r| {
+                        match mk {
+                            "name" => {
+                                jv::mark(&mut mseen, 0, mk)?;
+                                mat.name = r.opt_string()?;
+                            }
+                            "alphaMode" => {
+                                jv::mark(&mut mseen, 1, mk)?;
+                                mat.alpha_mode = r.opt_string()?;
+                            }
+                            "pbrMetallicRoughness" => {
+                                jv::mark(&mut mseen, 2, mk)?;
+                                if !r.eat_null() {
+                                    let mut base_color_factor = None;
+                                    let mut pseen = 0u32;
+                                    r.object(&mut |pk, r| {
+                                        if pk == "baseColorFactor" {
+                                            jv::mark(&mut pseen, 0, pk)?;
+                                            base_color_factor = r.opt_f32_arr("baseColorFactor")?;
+                                        } else {
+                                            r.skip_value()?;
+                                        }
+                                        Ok(())
+                                    })?;
+                                    mat.pbr = Some(Pbr { base_color_factor });
+                                }
+                            }
+                            "extensions" => {
+                                jv::mark(&mut mseen, 3, mk)?;
+                                if r.peek() == Some(b'{') {
+                                    r.object(&mut |ek, r| {
+                                        if ek == "KHR_materials_unlit" {
+                                            mat.unlit = true;
+                                        }
+                                        r.skip_value()
+                                    })?;
+                                } else {
+                                    r.skip_value()?;
+                                }
+                            }
+                            _ => r.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    gltf.materials.push(mat);
+                    Ok(())
+                })?;
+            }
+            "extensionsRequired" => {
+                jv::mark(&mut seen, 7, k)?;
+                gltf.extensions_required = r.read_vec_str()?;
+            }
+            "extensions" => {
+                jv::mark(&mut seen, 8, k)?;
+                if !r.eat_null() {
+                    let mut structural = None;
+                    let mut eseen = 0u32;
+                    r.object(&mut |ek, r| {
+                        if ek == "EXT_structural_metadata" {
+                            jv::mark(&mut eseen, 0, ek)?;
+                            if !r.eat_null() {
+                                let mut property_tables = Vec::new();
+                                let mut sseen = 0u32;
+                                r.object(&mut |sk, r| {
+                                    if sk == "propertyTables" {
+                                        jv::mark(&mut sseen, 0, sk)?;
+                                        r.array(&mut |r| {
+                                            let mut count = None;
+                                            let mut properties: Vec<(String, Property)> = Vec::new();
+                                            let mut tseen = 0u32;
+                                            r.object(&mut |tk, r| {
+                                                match tk {
+                                                    "count" => {
+                                                        jv::mark(&mut tseen, 0, tk)?;
+                                                        count = Some(r.read_usize()?);
+                                                    }
+                                                    "properties" => {
+                                                        jv::mark(&mut tseen, 1, tk)?;
+                                                        r.object(&mut |pk, r| {
+                                                            let (mut values, mut string_offsets, mut string_offset_type) = (None, None, None);
+                                                            let mut pseen = 0u32;
+                                                            r.object(&mut |fk, r| {
+                                                                match fk {
+                                                                    "values" => {
+                                                                        jv::mark(&mut pseen, 0, fk)?;
+                                                                        values = Some(r.read_usize()?);
+                                                                    }
+                                                                    "stringOffsets" => {
+                                                                        jv::mark(&mut pseen, 1, fk)?;
+                                                                        string_offsets = r.opt_usize()?;
+                                                                    }
+                                                                    "stringOffsetType" => {
+                                                                        jv::mark(&mut pseen, 2, fk)?;
+                                                                        string_offset_type = r.opt_string()?;
+                                                                    }
+                                                                    _ => r.skip_value()?,
+                                                                }
+                                                                Ok(())
+                                                            })?;
+                                                            let prop = Property {
+                                                                values: values.ok_or_else(|| "missing `values`".to_owned())?,
+                                                                string_offsets,
+                                                                string_offset_type,
+                                                            };
+                                                            if let Some(slot) = properties.iter_mut().find(|(k, _)| k == pk) {
+                                                                slot.1 = prop;
+                                                            } else {
+                                                                properties.push((pk.to_owned(), prop));
+                                                            }
+                                                            Ok(())
+                                                        })?;
+                                                    }
+                                                    _ => r.skip_value()?,
+                                                }
+                                                Ok(())
+                                            })?;
+                                            property_tables.push(PropertyTable { count: count.ok_or_else(|| "missing `count`".to_owned())?, properties });
+                                            Ok(())
+                                        })?;
+                                    } else {
+                                        r.skip_value()?;
+                                    }
+                                    Ok(())
+                                })?;
+                                structural = Some(StructuralMetadata { property_tables });
+                            }
+                        } else {
+                            r.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                    gltf.extensions = Some(TopExtensions { structural });
+                }
+            }
+            _ => r.skip_value()?,
+        }
+        Ok(())
+    })?;
+    r.finish()?;
+    Ok(gltf)
 }
 
 /// Required extensions that change how buffers are stored, and that this decoder does not read.
@@ -436,6 +974,9 @@ impl Default for DecodeOptions<'_> {
 pub struct NodeTag {
     /// `extras.kanizu.floor` (context tracks) or `extras.kanizu.ordinal` (floors).
     pub floor_ordinal: Option<i32>,
+    /// POI ids of the bus stops whose artwork this node already draws: its own
+    /// `extras.staNaviBus.stops` and those of its ancestors in the scene.
+    pub bus_stops: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -553,7 +1094,7 @@ impl<'a> Reader<'a> {
             return Err(fail("first chunk is not JSON"));
         }
         let json_end = 20usize.checked_add(json_len).filter(|&e| e <= total).ok_or_else(|| fail("JSON chunk exceeds the file"))?;
-        let gltf: Gltf = serde_json::from_slice(&bytes[20..json_end]).map_err(|e| SceneError::glb(entry, format!("glTF JSON: {e}")))?;
+        let gltf: Gltf = parse_gltf(&bytes[20..json_end]).map_err(|e| SceneError::glb(entry, format!("glTF JSON: {e}")))?;
         let bin = match u32_at(json_end) {
             Some(len) if bytes.get(json_end + 4..json_end + 8) == Some(b"BIN\0") => {
                 let start = json_end + 8;
@@ -652,35 +1193,45 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `(node index, world matrix, inherited unit id)` of every mesh node, in scene order.
-    fn mesh_nodes(&self) -> Result<Vec<(usize, Mat4, Option<String>)>, SceneError> {
+    /// Every mesh node reachable from the scene, in scene order.
+    fn mesh_nodes(&self) -> Result<Vec<SceneNode>, SceneError> {
         let roots: Vec<usize> = match self.gltf.scenes.get(self.gltf.scene.unwrap_or(0)) {
             Some(scene) => scene.nodes.clone(),
             None => (0..self.gltf.nodes.len()).collect(),
         };
         let mut out = Vec::new();
-        let mut stack: Vec<(usize, Mat4, Option<String>, u32)> = roots.into_iter().rev().map(|n| (n, Mat4::IDENTITY, None, 0)).collect();
+        // Each entry: the node to visit, carrying what it inherits from its parent.
+        let mut stack: Vec<(SceneNode, u32)> =
+            roots.into_iter().rev().map(|index| (SceneNode { index, world: Mat4::IDENTITY, unit: None, tag: NodeTag::default() }, 0)).collect();
         let mut visited = 0usize;
-        while let Some((index, parent, unit, depth)) = stack.pop() {
-            let node = self.gltf.nodes.get(index).ok_or_else(|| self.fail("node index out of range"))?;
+        while let Some((mut visit, depth)) = stack.pop() {
+            let node = self.gltf.nodes.get(visit.index).ok_or_else(|| self.fail("node index out of range"))?;
             visited += 1;
             if depth > 64 || visited > self.gltf.nodes.len().saturating_mul(2) + 16 {
                 return Err(self.fail("node hierarchy is cyclic or too deep"));
             }
-            let world = parent * self.node_matrix(node);
-            let unit = node_unit_id(node).or(unit);
-            if node.mesh.is_some() {
-                out.push((index, world, unit.clone()));
+            visit.world = visit.world * self.node_matrix(node);
+            visit.unit = node_unit_id(node).or(visit.unit);
+            // A group node's list covers the artwork of every mesh below it.
+            for id in node_bus_stops(node) {
+                if !visit.tag.bus_stops.contains(&id) {
+                    visit.tag.bus_stops.push(id);
+                }
             }
             for &child in node.children.iter().rev() {
-                stack.push((child, world, unit.clone(), depth + 1));
+                let inherited = NodeTag { floor_ordinal: None, bus_stops: visit.tag.bus_stops.clone() };
+                stack.push((SceneNode { index: child, world: visit.world, unit: visit.unit.clone(), tag: inherited }, depth + 1));
+            }
+            if node.mesh.is_some() {
+                visit.tag.floor_ordinal = node_floor_ordinal(node);
+                out.push(visit);
             }
         }
         Ok(out)
     }
 
     fn strings(&self, table: &PropertyTable, name: &str) -> Result<Option<Vec<Box<str>>>, SceneError> {
-        let Some(prop) = table.properties.get(name) else { return Ok(None) };
+        let Some(prop) = table.prop(name) else { return Ok(None) };
         let Some(offsets_view) = prop.string_offsets else { return Ok(None) };
         let (values, _) = self.view_bytes(prop.values)?;
         let (offsets, _) = self.view_bytes(offsets_view)?;
@@ -711,7 +1262,7 @@ impl<'a> Reader<'a> {
     }
 
     fn floats(&self, table: &PropertyTable, name: &str) -> Result<Option<Vec<f32>>, SceneError> {
-        let Some(prop) = table.properties.get(name) else { return Ok(None) };
+        let Some(prop) = table.prop(name) else { return Ok(None) };
         let (values, _) = self.view_bytes(prop.values)?;
         if table.count.checked_mul(4).is_none_or(|needed| values.len() < needed) {
             return Ok(None);
@@ -720,19 +1271,33 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn kanizu(node: &Node) -> Option<&Value> {
-    node.extras.as_ref()?.get("kanizu")
-}
-
 fn node_unit_id(node: &Node) -> Option<String> {
-    let extras = node.extras.as_ref()?;
-    let pick = |v: &Value| ["unit_id", "unitId", "kanizuId"].iter().find_map(|k| v.get(*k)?.as_str().map(str::to_owned));
-    pick(extras).or_else(|| extras.get("kanizu").and_then(pick))
+    node.extras.as_deref()?.unit_id.clone()
 }
 
-fn node_tag(node: &Node) -> NodeTag {
-    let ordinal = |key: &str| kanizu(node)?.get(key)?.as_i64().map(|v| v as i32);
-    NodeTag { floor_ordinal: ordinal("floor").or_else(|| ordinal("ordinal")) }
+/// A mesh node reachable from the scene.
+struct SceneNode {
+    index: usize,
+    world: Mat4,
+    /// Its own unit id, or the nearest ancestor's.
+    unit: Option<String>,
+    /// Its own metadata. Bus stops listed on its ancestors apply to it too.
+    tag: NodeTag,
+}
+
+/// The bus stops a floor GLB's scene already draws, read without inflating any mesh buffers:
+/// ground and floor jobs can finish in either order. Nodes outside the scene are not drawn and do not count.
+pub(crate) fn authored_bus_stops(path: &str, data: &[u8]) -> Result<Vec<String>, SceneError> {
+    let reader = Reader::parse(path, data)?;
+    Ok(reader.mesh_nodes()?.into_iter().flat_map(|n| n.tag.bus_stops).collect())
+}
+
+fn node_floor_ordinal(node: &Node) -> Option<i32> {
+    node.extras.as_deref()?.floor_ordinal
+}
+
+fn node_bus_stops(node: &Node) -> Vec<String> {
+    node.extras.as_deref().map_or_else(Vec::new, |e| e.bus_stops.clone())
 }
 
 /// Storeys spanned by one circulation feature.
@@ -764,13 +1329,11 @@ fn circulation_spans(
     let children = &reader.gltf.nodes[mesh_node].children;
     (0..feature_count)
         .map(|f| {
-            let meta = children.get(f).and_then(|&c| reader.gltf.nodes.get(c)).and_then(kanizu);
-            if let Some(meta) = meta {
-                if meta.get("servedOrdinals").is_some() || meta.get("kind").and_then(Value::as_str) == Some("elevator") {
+            if let Some(meta) = children.get(f).and_then(|&c| reader.gltf.nodes.get(c)).and_then(|n| n.extras.as_deref()) {
+                if meta.is_shaft {
                     return Span::Shaft;
                 }
-                let ord = |key: &str| meta.get(key).and_then(Value::as_i64).and_then(|o| floor_y(floors, o));
-                if let (Some(a), Some(b)) = (ord("fromOrdinal"), ord("toOrdinal")) {
+                if let (Some(a), Some(b)) = (meta.from_ordinal.and_then(|o| floor_y(floors, o)), meta.to_ordinal.and_then(|o| floor_y(floors, o))) {
                     return Span::Flight(Band { lo_y: a.min(b), hi_y: a.max(b) });
                 }
             }
@@ -802,7 +1365,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
         .as_ref()
         .and_then(|e| e.structural.as_ref())
         .and_then(|s| s.property_tables.first())
-        .map(|table| table.properties.values().flat_map(|p| [Some(p.values), p.string_offsets]).flatten().collect())
+        .map(|table| table.properties.iter().flat_map(|(_, p)| [Some(p.values), p.string_offsets]).flatten().collect())
         .unwrap_or_default();
     let mut z_min = None;
     let mut z_max = None;
@@ -829,7 +1392,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
     // Ids interned from node extras, which only a GLB without a property table has.
     let mut interned: HashMap<Box<str>, u32> = HashMap::new();
 
-    for (node_index, world, unit) in reader.mesh_nodes()? {
+    for SceneNode { index: node_index, world, unit, tag } in reader.mesh_nodes()? {
         let mesh_index = reader.gltf.nodes[node_index].mesh.unwrap_or(usize::MAX);
         if reader.gltf.meshes.get(mesh_index).is_none() {
             return Err(reader.fail("mesh index out of range"));
@@ -853,10 +1416,8 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                 continue;
             }
             let material = prim.material.and_then(|m| reader.gltf.materials.get(m));
-            let class = material.map_or(MaterialClass::Matte, |m| {
-                let unlit = m.extensions.as_ref().is_some_and(|e| e.get("KHR_materials_unlit").is_some());
-                MaterialClass::classify(m.name.as_deref(), m.alpha_mode.as_deref() == Some("BLEND"), unlit)
-            });
+            let class =
+                material.map_or(MaterialClass::Matte, |m| MaterialClass::classify(m.name.as_deref(), m.alpha_mode.as_deref() == Some("BLEND"), m.unlit));
             let base_color = material.and_then(|m| m.pbr.as_ref()).and_then(|p| p.base_color_factor).unwrap_or([1.0; 4]);
             drawn.push((class, base_color, k));
         }
@@ -903,7 +1464,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                     Ok::<(), SceneError>(())
                 })?;
             }
-            out.parts.push(MeshPart { tag: node_tag(&reader.gltf.nodes[node_index]), chunks: chunker.finish() });
+            out.parts.push(MeshPart { tag, chunks: chunker.finish() });
             if options.collect_pick && !pick.triangles.is_empty() {
                 out.pick.push(pick);
             }
@@ -912,7 +1473,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
 
         let views = {
             let primitives = &reader.gltf.meshes[mesh_index].primitives;
-            reader.views_of(drawn.iter().flat_map(|&(_, _, k)| primitives[k].attributes.values().copied().chain(primitives[k].indices)))
+            reader.views_of(drawn.iter().flat_map(|&(_, _, k)| primitives[k].attributes.iter().map(|(_, v)| *v).chain(primitives[k].indices)))
         };
         reader.inflate(views.iter().copied())?;
         let mut prims: Vec<(MaterialClass, DecodedPrimitive)> = Vec::new();
@@ -986,7 +1547,7 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                 }
             }
         }
-        out.parts.push(MeshPart { tag: node_tag(&reader.gltf.nodes[node_index]), chunks: chunker.finish() });
+        out.parts.push(MeshPart { tag, chunks: chunker.finish() });
         if options.collect_pick && !pick.triangles.is_empty() {
             out.pick.push(pick);
         }
@@ -1053,7 +1614,7 @@ impl DirectPrim<'_> {
 
 /// The layout of `prim` when it is the exporter's own; see [`DirectPrim`].
 fn direct_prim<'a>(reader: &Reader<'a>, prim: &Primitive) -> Option<DirectPrim<'a>> {
-    let accessor = |name: &str| reader.gltf.accessors.get(*prim.attributes.get(name)?);
+    let accessor = |name: &str| reader.gltf.accessors.get(prim.attr(name)?);
     let (position, normal, color, feature) = (accessor("POSITION")?, accessor("NORMAL")?, accessor("COLOR_0")?, accessor("_FEATURE_ID_0")?);
     let (count, view) = (position.count, position.buffer_view?);
     // (accessor, componentType, type, byteOffset, normalized if it matters)
@@ -1191,14 +1752,14 @@ fn decode_primitive(
     base_color: [f32; 4],
     node_feature: Option<u32>,
 ) -> Result<DecodedPrimitive, SceneError> {
-    let position = reader.accessor(*prim.attributes.get("POSITION").ok_or_else(|| reader.fail("primitive has no POSITION"))?)?;
+    let position = reader.accessor(prim.attr("POSITION").ok_or_else(|| reader.fail("primitive has no POSITION"))?)?;
     if position.comps != 3 {
         return Err(reader.fail("POSITION must be VEC3"));
     }
     let count = position.count;
     let attribute = |name: &str| -> Result<Option<View<'_>>, SceneError> {
-        match prim.attributes.get(name) {
-            Some(&index) => {
+        match prim.attr(name) {
+            Some(index) => {
                 let view = reader.accessor(index)?;
                 if view.count < count {
                     return Err(reader.fail(format!("{name} has fewer elements than POSITION")));
@@ -1537,7 +2098,8 @@ mod tests {
         let views: Vec<BufferView> = (0..3)
             .map(|i| {
                 let packed = serde_json::json!({ "buffer": 0, "byteOffset": i * stream.len(), "byteLength": stream.len(), "byteStride": 20, "count": 2, "mode": "ATTRIBUTES" });
-                serde_json::from_value(serde_json::json!({ "buffer": 1, "byteLength": 40, "extensions": { "EXT_meshopt_compression": packed } })).unwrap()
+                let raw = serde_json::to_vec(&serde_json::json!({ "buffer": 1, "byteLength": 40, "extensions": { "EXT_meshopt_compression": packed } })).unwrap();
+                parse_buffer_view(&mut jv::JsonSlice::new(&raw)).unwrap()
             })
             .collect();
         let inflated = inflate_views("x.glb", &views, &bin, 120).unwrap();

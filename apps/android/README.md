@@ -9,6 +9,10 @@ What it does:
 
 - Draws the station with `KnzMap` on a `SurfaceView` (wgpu: Vulkan, with GLES 3 as the fallback).
   Labels and the position dot are drawn by Compose at the positions each frame reports.
+- In demo mode, the map opens close to the blue dot. **Locate** returns to that view after you pan.
+- The 3D map places bus signs at boarding points with map coordinates. It paints a numbered bay
+  when the floor drawing has a matching outline. A sign alone means the bay outline is unavailable or ambiguous.
+  A stop that the floor model already draws keeps that artwork.
 - Gestures: drag with one finger to pan. With two fingers, pinch to zoom, twist to rotate,
   and slide up or down side by side to tilt in 3D. Tap to pick a POI.
 - Floor rail, 2D/3D toggle, and search (`search.query`, ja/en).
@@ -26,8 +30,10 @@ The chrome, the sheets and the menu follow the [iOS shell](../ios/README.md), wh
 
 - `ui/Tokens.kt` holds the same colour, type, spacing, radius and shadow values as the iOS `UI/Tokens.swift`.
   Type sizes are those of the Dynamic Type styles iOS names, in sp.
-- One persistent bottom sheet with the iOS detents for each phase (`ui/StationSheet.kt`): station 150,
-  place 230, navigation 200, and the system's medium and large heights. Fixed heights grow with the font scale.
+- The bottom sheet in `ui/StationSheet.kt` opens at 188 dp for the station (with a dedicated 48 dp grabber band above the chips), 230 dp for a place,
+  and 132 dp for navigation (expanding to fit active warnings and 48 dp actions, and switching to Flat/Tight compact layouts on short windows). These heights grow with the font scale.
+  Search results and route previews open at medium height. Drag the handle down to uncover the map.
+  Tap the strip or drag it up to restore the sheet.
   Search is the sheet at its large height. The map stays live up to the medium height and dims above it.
 - The menu is a second sheet over it, laid out as a grouped list (`ui/MenuSheet.kt`), not a drawer.
 - Icons are drawn in `ui/Icons.kt` after the SF Symbols iOS uses in the same places. No icon font is bundled.

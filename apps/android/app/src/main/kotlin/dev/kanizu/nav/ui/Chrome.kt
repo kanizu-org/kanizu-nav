@@ -6,9 +6,11 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,6 +61,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -73,6 +78,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.FloorGroup
@@ -81,19 +89,24 @@ import dev.kanizu.nav.core.TransitionState
 import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.sensors.FieldTraceRecorder
+import dev.kanizu.nav.state.ConnectorViewsIndex
 import dev.kanizu.nav.state.CutawayMode
 import dev.kanizu.nav.state.FloorGroupKey
 import dev.kanizu.nav.state.FloorRailModel
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RailFloor
+import dev.kanizu.nav.state.ResolvedTransitionMetadata
 import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.ScreenReaderCue
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.state.Toast
 import dev.kanizu.nav.state.ToastAction
+import dev.kanizu.nav.state.TransitionStopStrings
 import dev.kanizu.nav.state.UiState
+import dev.kanizu.nav.state.resolveTransitionMetadata
+import dev.kanizu.nav.state.resolvedStopsSummaryText
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -107,6 +120,8 @@ fun TopChrome(
     onSearch: () -> Unit,
     modifier: Modifier = Modifier,
     heroForPoi: @Composable (String) -> ImageBitmap? = { null },
+    layout: NavLayout = NavLayout.Stacked,
+    resolvedTransition: ResolvedTransitionMetadata? = null,
 ) {
     val lang = state.lang
     Row(modifier, verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
@@ -114,7 +129,14 @@ fun TopChrome(
         SnIconButton(SnIcons.menu, Str.menu.get(lang), Modifier.material(CircleShape), onMenu)
         val nav = state.phase as? Phase.Navigating
         if (nav != null) {
-            NavBanner(nav, lang, Modifier.weight(1f), heroForPoi = heroForPoi)
+            NavBanner(
+                nav = nav,
+                lang = lang,
+                modifier = Modifier.weight(1f),
+                heroForPoi = heroForPoi,
+                layout = layout,
+                resolvedTransition = resolvedTransition,
+            )
         } else {
             SearchField(state.station?.name?.get(lang).orEmpty(), lang, onSearch, Modifier.weight(1f))
         }
@@ -154,16 +176,25 @@ fun NavBanner(
     lang: Lang,
     modifier: Modifier = Modifier,
     heroForPoi: @Composable (String) -> ImageBitmap? = { null },
+    layout: NavLayout = NavLayout.Stacked,
+    resolvedTransition: ResolvedTransitionMetadata? = null,
 ) {
     val state = nav.nav
     val banner = state?.banner
     val transition = state?.transition
+    val effectiveTransition = resolvedTransition ?: transition?.let {
+        resolveTransitionMetadata(it, station = null, connectorViews = ConnectorViewsIndex.EMPTY)
+    }
     val steps = nav.plan.guidance?.steps.orEmpty()
     val currentStep = state?.stepIndex?.let { steps.getOrNull(it) }
     val destPoiId = (nav.destination as? RouteEndpoint.Place)?.poi?.poiId
-    val bannerThumbPoiId = banner?.anchors?.firstOrNull { !it.isNullOrBlank() }
-        ?: currentStep?.landmarkPoiId
-        ?: if (nav.arrived || currentStep?.maneuver == "arrive") destPoiId else null
+    val bannerThumbPoiId = if (layout == NavLayout.Stacked) {
+        banner?.anchors?.firstOrNull { !it.isNullOrBlank() }
+            ?: currentStep?.landmarkPoiId
+            ?: if (nav.arrived || currentStep?.maneuver == "arrive") destPoiId else null
+    } else {
+        null
+    }
     val bannerThumbHero = bannerThumbPoiId?.let { heroForPoi(it) }
     val bgColor = when {
         banner != null -> when (banner.tone) {
@@ -175,102 +206,154 @@ fun NavBanner(
         else -> SnColor.route
     }
     val shape = RoundedCornerShape(SnRadius.lg)
+    val verticalPad = if (layout == NavLayout.Stacked) SnSpace.s3 else SnSpace.s2
+    val anchorJa = banner?.anchorJa?.takeIf { lang != Lang.Ja && it.isNotBlank() && it != banner.primary.text }
+    val tightOmittedSummary = if (layout == NavLayout.Tight && banner != null) {
+        compactBannerOmittedSummary(anchorJa, banner.lookahead, effectiveTransition, lang)
+    } else {
+        null
+    }
     Row(
         modifier
             .testTag("nav.banner")
+            .then(if (layout == NavLayout.Tight) Modifier.defaultMinSize(minHeight = 48.dp) else Modifier)
             .softShadow(shape, SnShadow.banner)
             .clip(shape)
             .background(bgColor)
-            .padding(horizontal = SnSpace.s3, vertical = SnSpace.s3)
-            .semantics(mergeDescendants = true) {},
+            .padding(horizontal = SnSpace.s3, vertical = verticalPad)
+            .semantics(mergeDescendants = true) {
+                if (tightOmittedSummary != null) stateDescription = tightOmittedSummary
+            },
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = if (layout == NavLayout.Tight) Alignment.CenterVertically else Alignment.Top,
     ) {
         if (banner != null) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                SnIcon(SnIcons.navGlyph(banner.glyph), SnColor.onAccent, size = 34.sp)
-                banner.chained?.let { chained ->
-                    SnIcon(SnIcons.navGlyph(chained), SnColor.onAccent.copy(alpha = 0.85f), size = 18.sp)
+            val countdownText = banner.countdownM?.let { meters ->
+                when {
+                    meters == 0 -> Str.navNow.get(lang)
+                    banner.approximate -> "~${Format.metres(meters.toDouble())}"
+                    else -> Format.metres(meters.toDouble())
                 }
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                banner.countdownM?.let { meters ->
-                    val countdownText = when {
-                        meters == 0 -> Str.navNow.get(lang)
-                        banner.approximate -> "~${Format.metres(meters.toDouble())}"
-                        else -> Format.metres(meters.toDouble())
+            if (layout == NavLayout.Stacked) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    SnIcon(SnIcons.navGlyph(banner.glyph), SnColor.onAccent, size = 34.sp)
+                    banner.chained?.let { chained ->
+                        SnIcon(SnIcons.navGlyph(chained), SnColor.onAccent.copy(alpha = 0.85f), size = 18.sp)
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    countdownText?.let { text ->
+                        Text(
+                            text,
+                            style = SnText.display.copy(fontFeatureSettings = "tnum"),
+                            color = SnColor.onAccent,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("nav.banner.countdown"),
+                        )
                     }
                     Text(
-                        countdownText,
-                        style = SnText.display.copy(fontFeatureSettings = "tnum"),
+                        banner.primary.text,
+                        style = SnText.headline,
                         color = SnColor.onAccent,
-                        maxLines = 1,
-                        modifier = Modifier.testTag("nav.banner.countdown"),
-                    )
-                }
-                Text(
-                    banner.primary.text,
-                    style = SnText.headline,
-                    color = SnColor.onAccent,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.testTag("nav.banner.primary"),
-                )
-                val anchorJa = banner.anchorJa
-                if (lang != Lang.Ja && !anchorJa.isNullOrBlank() && anchorJa != banner.primary.text) {
-                    Text(
-                        anchorJa,
-                        style = SnText.caption,
-                        color = SnColor.onAccent.copy(alpha = 0.88f),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("nav.banner.anchorJa"),
+                        modifier = Modifier.testTag("nav.banner.primary"),
                     )
-                }
-                banner.lookahead?.let { look ->
-                    Row(
-                        modifier = Modifier.padding(top = 2.dp).testTag("nav.banner.lookahead"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        SnIcon(SnIcons.navGlyph(look.glyph), SnColor.onAccent.copy(alpha = 0.9f), size = 14.sp)
+                    if (anchorJa != null) {
                         Text(
-                            look.text.text,
+                            anchorJa,
                             style = SnText.caption,
-                            color = SnColor.onAccent.copy(alpha = 0.92f),
+                            color = SnColor.onAccent.copy(alpha = 0.88f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("nav.banner.anchorJa"),
+                        )
+                    }
+                    banner.lookahead?.let { look ->
+                        Row(
+                            modifier = Modifier.padding(top = 2.dp).testTag("nav.banner.lookahead"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            SnIcon(SnIcons.navGlyph(look.glyph), SnColor.onAccent.copy(alpha = 0.9f), size = 14.sp)
+                            Text(
+                                look.text.text,
+                                style = SnText.caption,
+                                color = SnColor.onAccent.copy(alpha = 0.92f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (effectiveTransition != null) {
+                        TransitionCueRow(effectiveTransition, lang)
+                    }
+                }
+                if (bannerThumbHero != null) {
+                    Image(
+                        bitmap = bannerThumbHero,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(SnRadius.sm))
+                            .testTag("nav.banner.sidecarThumb"),
+                    )
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    SnIcon(SnIcons.navGlyph(banner.glyph), SnColor.onAccent, size = 28.sp)
+                    banner.chained?.let { chained ->
+                        SnIcon(SnIcons.navGlyph(chained), SnColor.onAccent.copy(alpha = 0.85f), size = 16.sp)
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(Modifier.fillMaxWidth()) {
+                        countdownText?.let { text ->
+                            Text(
+                                text,
+                                style = SnText.display.copy(fontFeatureSettings = "tnum"),
+                                color = SnColor.onAccent,
+                                maxLines = 1,
+                                modifier = Modifier.alignByBaseline().testTag("nav.banner.countdown"),
+                            )
+                            Spacer(Modifier.width(SnSpace.s3))
+                        }
+                        Text(
+                            banner.primary.text,
+                            style = SnText.headline,
+                            color = SnColor.onAccent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).alignByBaseline().testTag("nav.banner.primary"),
+                        )
+                    }
+                    if (layout == NavLayout.Flat) {
+                        FlatBannerLine2(
+                            anchorJa = anchorJa,
+                            lookahead = banner.lookahead,
+                            resolvedTransition = effectiveTransition,
+                            lang = lang,
                         )
                     }
                 }
-                if (transition != null) {
-                    TransitionCueRow(transition, lang)
-                }
-            }
-            if (bannerThumbHero != null) {
-                Image(
-                    bitmap = bannerThumbHero,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(SnRadius.sm))
-                        .testTag("nav.banner.sidecarThumb"),
-                )
             }
         } else {
             // Brief fallback when a fake session doesn't emit NavState.
-            val steps = nav.plan.guidance?.steps.orEmpty()
             val idx = nav.progress?.stepIndex?.coerceIn(0, (steps.size - 1).coerceAtLeast(0)) ?: 0
             val step = steps.getOrNull(idx)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (nav.arrived) {
                     Text(Str.arrived.get(lang), style = SnText.title, color = SnColor.onAccent)
                     Text(nav.destination.label(lang), style = SnText.callout, color = SnColor.onAccent.copy(alpha = 0.9f))
-                } else {
+                } else if (layout == NavLayout.Stacked) {
                     Text(
                         Format.metres(nav.progress?.remainingM ?: (nav.walk.totalM - nav.walk.progressM)),
                         style = SnText.display.copy(fontFeatureSettings = "tnum"),
@@ -283,26 +366,275 @@ fun NavBanner(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                } else {
+                    Row(Modifier.fillMaxWidth()) {
+                        Text(
+                            Format.metres(nav.progress?.remainingM ?: (nav.walk.totalM - nav.walk.progressM)),
+                            style = SnText.display.copy(fontFeatureSettings = "tnum"),
+                            color = SnColor.onAccent,
+                            maxLines = 1,
+                            modifier = Modifier.alignByBaseline(),
+                        )
+                        Spacer(Modifier.width(SnSpace.s3))
+                        Text(
+                            step?.instruction?.get(lang).orEmpty(),
+                            style = SnText.headline,
+                            color = SnColor.onAccent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).alignByBaseline(),
+                        )
+                    }
+                    if (layout == NavLayout.Flat) {
+                        val density = LocalDensity.current
+                        val reservedHeight = with(density) { SnText.caption.lineHeight.toDp() + 4.dp }
+                        Spacer(Modifier.height(reservedHeight))
+                    }
                 }
             }
         }
     }
 }
 
-@Composable
-private fun TransitionCueRow(transition: TransitionState, lang: Lang) {
-    val wrongStopText = if (transition.stage == "wrong_stop" && transition.observedStop != null) {
+internal fun transitionFloorBadgeText(transition: TransitionState, lang: Lang): String =
+    if (transition.stage == "wrong_stop" && transition.observedStop != null) {
         Str.wrongStopBadge(transition.observedStop.shortName, transition.to.shortName).get(lang)
     } else {
         "${transition.from.shortName} → ${transition.to.shortName}"
     }
-    val doorHint = when (transition.door?.exit) {
+
+internal fun transitionDoorHintText(exitDoorSide: String?, lang: Lang): String? =
+    when (exitDoorSide) {
         "rear" -> Str.doorRear.get(lang)
         "front" -> Str.doorFront.get(lang)
         "left" -> Str.doorLeft.get(lang)
         "right" -> Str.doorRight.get(lang)
         else -> null
     }
+
+internal fun transitionDoorHintText(resolved: ResolvedTransitionMetadata, lang: Lang): String? =
+    transitionDoorHintText(resolved.exitDoorSide, lang)
+
+internal fun transitionDoorHintText(transition: TransitionState, lang: Lang): String? =
+    transitionDoorHintText(transition.door?.exit, lang)
+
+internal fun compactBannerOmittedSummary(
+    anchorJa: String?,
+    lookahead: dev.kanizu.nav.core.NavLookahead?,
+    resolvedTransition: ResolvedTransitionMetadata?,
+    lang: Lang,
+): String? {
+    val parts = buildList {
+        if (!anchorJa.isNullOrBlank()) add(anchorJa)
+        lookahead?.text?.text?.takeIf { it.isNotBlank() }?.let(::add)
+        if (resolvedTransition != null) {
+            add(transitionFloorBadgeText(resolvedTransition.transition, lang))
+            transitionDoorHintText(resolvedTransition, lang)?.let(::add)
+            resolvedStopsSummaryText(resolvedTransition.stops, lang)?.let(::add)
+        }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(", ")
+}
+
+internal fun compactBannerOmittedSummary(
+    anchorJa: String?,
+    lookahead: dev.kanizu.nav.core.NavLookahead?,
+    transition: TransitionState?,
+    lang: Lang,
+): String? = compactBannerOmittedSummary(
+    anchorJa = anchorJa,
+    lookahead = lookahead,
+    resolvedTransition = transition?.let { resolveTransitionMetadata(it, station = null, connectorViews = ConnectorViewsIndex.EMPTY) },
+    lang = lang,
+)
+
+@Composable
+private fun FlatBannerLine2(
+    anchorJa: String?,
+    lookahead: dev.kanizu.nav.core.NavLookahead?,
+    resolvedTransition: ResolvedTransitionMetadata?,
+    lang: Lang,
+) {
+    val density = LocalDensity.current
+    val minHeightPx = with(density) { (SnText.caption.lineHeight.toPx() + 4.dp.toPx()).roundToInt() }
+    val gapPx = with(density) { 6.dp.roundToPx() }
+    val minLookaheadPx = with(density) { 56.dp.roundToPx() }
+    val floorBadge = resolvedTransition?.let { transitionFloorBadgeText(it.transition, lang) }
+    val doorHint = resolvedTransition?.let { transitionDoorHintText(it, lang) }
+    val stops = resolvedTransition?.stops.orEmpty()
+    val stopsSummary = resolvedStopsSummaryText(stops, lang)
+
+    @Composable
+    fun StopsGroup(resolved: ResolvedTransitionMetadata) {
+        val tr = resolved.transition
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (stop in resolved.stops) {
+                val isTarget = stop.levelId == tr.to.levelId || stop.shortName == tr.to.shortName
+                val isObserved = tr.observedStop?.let { stop.levelId == it.levelId || stop.shortName == it.shortName } == true
+                val shape = RoundedCornerShape(SnRadius.xs)
+                val bg = when {
+                    isTarget -> SnColor.onAccent
+                    isObserved -> SnColor.danger
+                    stop.isStop -> SnColor.onAccent.copy(alpha = 0.16f)
+                    else -> Color.Transparent
+                }
+                val fg = when {
+                    isTarget -> SnColor.ink
+                    isObserved -> SnColor.onAccent
+                    stop.isStop -> SnColor.onAccent
+                    else -> SnColor.onAccent.copy(alpha = 0.58f)
+                }
+                Text(
+                    stop.shortName,
+                    style = SnText.micro,
+                    color = fg,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(shape)
+                        .background(bg)
+                        .then(
+                            if (!stop.isStop && !isTarget && !isObserved) {
+                                Modifier
+                                    .border(1.dp, SnColor.onAccent.copy(alpha = 0.35f), shape)
+                                    .semantics {
+                                        contentDescription = TransitionStopStrings.passThroughChip(stop.shortName).get(lang)
+                                    }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+
+    @Composable
+    fun FloorPill(text: String) {
+        Text(
+            text,
+            style = SnText.caption,
+            color = SnColor.onAccent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .testTag("nav.banner.transition")
+                .clip(CircleShape)
+                .background(SnColor.onAccent.copy(alpha = 0.2f))
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+
+    SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+        val maxW = constraints.maxWidth
+        val unbounded = Constraints(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = Constraints.Infinity)
+
+        val anchorW = if (anchorJa != null) {
+            subcompose("m_anchor") {
+                Text(anchorJa, style = SnText.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }.firstOrNull()?.measure(unbounded)?.width ?: 0
+        } else {
+            0
+        }
+        val floorW = if (floorBadge != null) {
+            subcompose("m_floor") { FloorPill(floorBadge) }.firstOrNull()?.measure(unbounded)?.width ?: 0
+        } else {
+            0
+        }
+        val doorW = if (doorHint != null) {
+            subcompose("m_door") {
+                Text(doorHint, style = SnText.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }.firstOrNull()?.measure(unbounded)?.width ?: 0
+        } else {
+            0
+        }
+        val stopsW = if (resolvedTransition != null && stops.isNotEmpty()) {
+            subcompose("m_stops") { StopsGroup(resolvedTransition) }.firstOrNull()?.measure(unbounded)?.width ?: 0
+        } else {
+            0
+        }
+
+        val fixedWidths = listOf(anchorW, floorW, doorW).filter { it > 0 }
+        val fixedCount = fixedWidths.size + (if (lookahead != null) 1 else 0)
+        val neededWithStops = fixedWidths.sum() +
+            (if (lookahead != null) minLookaheadPx else 0) +
+            stopsW +
+            gapPx * (fixedCount + (if (stopsW > 0) 0 else -1)).coerceAtLeast(0)
+        val stopsToShow = if (stops.isNotEmpty() && neededWithStops <= maxW) resolvedTransition else null
+
+        val contentPlaceables = subcompose("visible") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = with(density) { minHeightPx.toDp() })
+                    .then(
+                        if (stopsToShow == null && stopsSummary != null) {
+                            Modifier.semantics { stateDescription = stopsSummary }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (anchorJa != null) {
+                    Text(
+                        anchorJa,
+                        style = SnText.caption,
+                        color = SnColor.onAccent.copy(alpha = 0.88f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("nav.banner.anchorJa"),
+                    )
+                }
+                if (lookahead != null) {
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false).testTag("nav.banner.lookahead"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        SnIcon(SnIcons.navGlyph(lookahead.glyph), SnColor.onAccent.copy(alpha = 0.9f), size = 14.sp)
+                        Text(
+                            lookahead.text.text,
+                            style = SnText.caption,
+                            color = SnColor.onAccent.copy(alpha = 0.92f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (floorBadge != null) {
+                    FloorPill(floorBadge)
+                }
+                if (doorHint != null) {
+                    Text(
+                        doorHint,
+                        style = SnText.caption,
+                        color = SnColor.onAccent.copy(alpha = 0.92f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (stopsToShow != null) {
+                    StopsGroup(stopsToShow)
+                }
+            }
+        }.map { it.measure(Constraints(minWidth = maxW, maxWidth = maxW, minHeight = minHeightPx, maxHeight = Constraints.Infinity)) }
+
+        val h = maxOf(minHeightPx, contentPlaceables.maxOfOrNull { it.height } ?: 0)
+        layout(maxW, h) {
+            for (p in contentPlaceables) {
+                p.placeRelative(0, (h - p.height) / 2)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransitionCueRow(resolved: ResolvedTransitionMetadata, lang: Lang) {
+    val transition = resolved.transition
+    val wrongStopText = transitionFloorBadgeText(transition, lang)
+    val doorHint = transitionDoorHintText(resolved, lang)
     Column(
         Modifier.padding(top = 4.dp).testTag("nav.banner.transition"),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -332,24 +664,42 @@ private fun TransitionCueRow(transition: TransitionState, lang: Lang) {
                 )
             }
         }
-        if (transition.stops.isNotEmpty()) {
+        if (resolved.stops.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (stop in transition.stops) {
-                    val isTarget = stop == transition.to.shortName
-                    val isObserved = stop == transition.observedStop?.shortName
+                for (stop in resolved.stops) {
+                    val isTarget = stop.levelId == transition.to.levelId || stop.shortName == transition.to.shortName
+                    val isObserved = transition.observedStop?.let { stop.levelId == it.levelId || stop.shortName == it.shortName } == true
+                    val shape = RoundedCornerShape(SnRadius.xs)
                     val bg = when {
                         isTarget -> SnColor.onAccent
                         isObserved -> SnColor.danger
-                        else -> SnColor.onAccent.copy(alpha = 0.16f)
+                        stop.isStop -> SnColor.onAccent.copy(alpha = 0.16f)
+                        else -> Color.Transparent
                     }
-                    val fg = if (isTarget) SnColor.ink else SnColor.onAccent
+                    val fg = when {
+                        isTarget -> SnColor.ink
+                        isObserved -> SnColor.onAccent
+                        stop.isStop -> SnColor.onAccent
+                        else -> SnColor.onAccent.copy(alpha = 0.58f)
+                    }
                     Text(
-                        stop,
+                        stop.shortName,
                         style = SnText.micro,
                         color = fg,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(SnRadius.xs))
+                            .clip(shape)
                             .background(bg)
+                            .then(
+                                if (!stop.isStop && !isTarget && !isObserved) {
+                                    Modifier
+                                        .border(1.dp, SnColor.onAccent.copy(alpha = 0.35f), shape)
+                                        .semantics {
+                                            contentDescription = TransitionStopStrings.passThroughChip(stop.shortName).get(lang)
+                                        }
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
@@ -393,58 +743,130 @@ fun MapControls(
     onLocate: () -> Unit = {},
     /** Compass button action (`map.reset_north`). */
     onResetNorth: () -> Unit = {},
+    /** Unobscured vertical room above the live sheet edge and system insets; unspecified keeps the full vertical stack. */
+    maxHeight: Dp = Dp.Unspecified,
+    /** Narrow constrained navigation window: keep only the compact floor chip and Locate/Recenter (112 dp wide). */
+    primaryControlsOnly: Boolean = false,
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.End) {
+    BoxWithConstraints(modifier) {
+        val density = LocalDensity.current
+        val boundedHeightDp = if (maxHeight != Dp.Unspecified) maxHeight.value else null
+        val boundedWidthDp = if (constraints.hasBoundedWidth) this.maxWidth.value else null
         val shown = if (railFloors == null) rail else rail.filter { it.index in railFloors }
         val stacked = if (is3D && cutawayMode == CutawayMode.Stack) FloorRailModel.stackedFloors(rail, activeFloor) else emptySet()
+        val showCompass = !primaryControlsOnly && StationController.isCompassVisible(cameraAzimuthRad, is3D)
+        val showMode = !primaryControlsOnly
+        val showLayers = !primaryControlsOnly && is3D
+        val plan = planMapControls(
+            availableHeightDp = boundedHeightDp,
+            availableWidthDp = boundedWidthDp,
+            floorCount = shown.size,
+            showCompass = showCompass,
+            showLayers = showLayers,
+            fontScale = density.fontScale,
+        )
+        val spacingPx = with(density) { SnSpace.s2.roundToPx() }
+        val maxHeightPx = boundedHeightDp?.let { with(density) { it.dp.roundToPx() } } ?: Int.MAX_VALUE
         val control = RoundedCornerShape(SnRadius.md)
-        if (StationController.isCompassVisible(cameraAzimuthRad, is3D)) {
-            Box(
-                Modifier
-                    .testTag("map.compass")
-                    .obstacle("compass", onObstacle)
-                    .size(SnSpace.hit + SnSpace.s1)
-                    .material(control)
-                    .clickable(role = Role.Button, onClick = onResetNorth)
-                    .semantics { contentDescription = Str.northUp.get(lang) },
-                contentAlignment = Alignment.Center,
-            ) {
-                SnIcon(
-                    SnIcons.compassNeedle,
-                    SnColor.dest,
-                    modifier = Modifier.graphicsLayer { rotationZ = Math.toDegrees(cameraAzimuthRad).toFloat() },
-                    size = 20.sp,
-                )
-            }
-        }
-        FloorRail(floors, shown, activeFloor, routeFloors, counts, stacked, lang, onFloor, Modifier.obstacle("rail", onObstacle), navigating, hereFloor)
-        val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
-        Box(
-            Modifier
-                .obstacle("mode", onObstacle)
-                .size(SnSpace.hit + SnSpace.s1)
-                .material(control)
-                .clickable(role = Role.Button, onClick = onMode)
-                .semantics { contentDescription = modeLabel }
-                .padding(horizontal = SnSpace.s1),
-            contentAlignment = Alignment.Center,
-        ) {
-            // The button keeps its size at a large font scale; the label shrinks to fit it.
-            Text(if (is3D) "2D" else "3D", style = SnText.sign, color = SnColor.ink, maxLines = 1, autoSize = signAutoSize)
-        }
-        if (is3D) {
-            LayersControl(rail, activeFloor, cutawayMode, explode, lang, onCutawayMode, onExplode, Modifier.obstacle("layers", onObstacle))
-        }
-        if (showRecenter) {
-            SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.testTag("map.recenter").obstacle("recenter", onObstacle).material(control), onRecenter)
-        } else {
-            SnIconButton(
-                SnIcons.location,
-                Str.locate.get(lang),
-                Modifier.testTag("map.locate").obstacle("locate", onObstacle).material(control),
-                onLocate,
-                tint = if (hereFloor != null) SnColor.route else SnColor.ink2,
+
+        Layout(
+            content = {
+                if (showCompass) {
+                    Box(
+                        Modifier
+                            .testTag("map.compass")
+                            .obstacle("compass", onObstacle)
+                            .size(SnSpace.hit + SnSpace.s1)
+                            .material(control)
+                            .clickable(role = Role.Button, onClick = onResetNorth)
+                            .semantics { contentDescription = Str.northUp.get(lang) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SnIcon(
+                            SnIcons.compassNeedle,
+                            SnColor.dest,
+                            modifier = Modifier.graphicsLayer { rotationZ = Math.toDegrees(cameraAzimuthRad).toFloat() },
+                            size = 20.sp,
+                        )
+                    }
+                }
+                if (shown.isNotEmpty()) {
+                    FloorRail(
+                        floors = floors,
+                        rail = shown,
+                        activeFloor = activeFloor,
+                        routeFloors = routeFloors,
+                        counts = counts,
+                        stacked = stacked,
+                        lang = lang,
+                        onFloor = onFloor,
+                        modifier = Modifier.obstacle("rail", onObstacle),
+                        navigating = navigating,
+                        hereFloor = hereFloor,
+                        compact = plan.compactFloorRail,
+                    )
+                }
+                if (showMode) {
+                    val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
+                    Box(
+                        Modifier
+                            .obstacle("mode", onObstacle)
+                            .size(SnSpace.hit + SnSpace.s1)
+                            .material(control)
+                            .clickable(role = Role.Button, onClick = onMode)
+                            .semantics { contentDescription = modeLabel }
+                            .padding(horizontal = SnSpace.s1),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // The button keeps its size at a large font scale; the label shrinks to fit it.
+                        Text(if (is3D) "2D" else "3D", style = SnText.sign, color = SnColor.ink, maxLines = 1, autoSize = signAutoSize)
+                    }
+                }
+                if (showLayers) {
+                    LayersControl(
+                        rail = rail,
+                        activeFloor = activeFloor,
+                        mode = cutawayMode,
+                        explode = explode,
+                        lang = lang,
+                        onMode = onCutawayMode,
+                        onExplode = onExplode,
+                        modifier = Modifier.obstacle("layers", onObstacle),
+                        compact = plan.compactLayersButton,
+                        maxPopupWidthDp = boundedWidthDp,
+                    )
+                }
+                if (showRecenter) {
+                    SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.testTag("map.recenter").obstacle("recenter", onObstacle).material(control), onRecenter)
+                } else {
+                    SnIconButton(
+                        SnIcons.location,
+                        Str.locate.get(lang),
+                        Modifier.testTag("map.locate").obstacle("locate", onObstacle).material(control),
+                        onLocate,
+                        tint = if (hereFloor != null) SnColor.route else SnColor.ink2,
+                    )
+                }
+            },
+        ) { measurables, layoutConstraints ->
+            val childConstraints = Constraints(
+                minWidth = 0,
+                maxWidth = layoutConstraints.maxWidth,
+                minHeight = 0,
+                maxHeight = Constraints.Infinity,
             )
+            val placeables = measurables.map { it.measure(childConstraints) }
+            val sizes = placeables.map { IntSize(it.width, it.height) }
+            val placement = placeMapControls(sizes, maxHeightPx = maxHeightPx, spacingPx = spacingPx)
+            val width = placement.width.coerceIn(layoutConstraints.minWidth, layoutConstraints.maxWidth)
+            val height = placement.height.coerceIn(layoutConstraints.minHeight, layoutConstraints.maxHeight)
+            val xShift = width - placement.width
+            layout(width, height) {
+                placeables.forEachIndexed { index, placeable ->
+                    val pos = placement.positions[index]
+                    placeable.placeRelative(pos.x + xShift, pos.y)
+                }
+            }
         }
     }
 }
@@ -464,6 +886,8 @@ private fun LayersControl(
     onMode: (CutawayMode) -> Unit,
     onExplode: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    maxPopupWidthDp: Float? = null,
 ) {
     val stack = mode == CutawayMode.Stack
     val storeys = FloorRailModel.stackStoreys(rail, activeFloor)
@@ -485,20 +909,24 @@ private fun LayersControl(
                         contentDescription = "${Str.floorLayers.get(lang)}: ${(if (stack) Str.allFloors else Str.singleFloor).get(lang)}"
                         stateDescription = if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang)
                     }
-                    .padding(horizontal = SnSpace.s2),
+                    .padding(horizontal = if (compact) SnSpace.s1 else SnSpace.s2),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
+                horizontalArrangement = Arrangement.spacedBy(SnSpace.s1, Alignment.CenterHorizontally),
             ) {
                 SnIcon(SnIcons.layers, SnColor.ink, size = 18.sp)
-                Text(
-                    if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang),
-                    style = SnText.micro, color = SnColor.ink, maxLines = 1,
-                )
+                if (!compact) {
+                    Text(
+                        if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang),
+                        style = SnText.micro, color = SnColor.ink, maxLines = 1,
+                    )
+                }
             }
             if (open) {
-                val popupOffsetY = with(androidx.compose.ui.platform.LocalDensity.current) {
+                val popupDensity = LocalDensity.current
+                val popupOffsetY = with(popupDensity) {
                     (SnSpace.hit + SnSpace.s1 + SnSpace.s2).roundToPx()
                 }
+                val popupWidth = layersPopupWidthDp(popupDensity.fontScale, maxPopupWidthDp).dp
                 androidx.compose.ui.window.Popup(
                     alignment = Alignment.TopEnd,
                     offset = androidx.compose.ui.unit.IntOffset(0, popupOffsetY),
@@ -508,7 +936,7 @@ private fun LayersControl(
                     Column(
                         Modifier
                             .testTag("layers-popup")
-                            .width(210.dp)
+                            .width(popupWidth)
                             .material(RoundedCornerShape(SnRadius.md))
                             .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
                         verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
@@ -524,23 +952,30 @@ private fun LayersControl(
                             val opts = listOf(CutawayMode.SingleFloor to Str.singleFloor, CutawayMode.Stack to Str.allFloors)
                             for ((m, str) in opts) {
                                 val selected = mode == m
-                                Text(
-                                    str.get(lang),
-                                    style = SnText.caption,
-                                    color = if (selected) SnColor.ink else SnColor.ink2,
-                                    maxLines = 1,
+                                Box(
                                     modifier = Modifier
                                         .testTag(if (m == CutawayMode.SingleFloor) "layers-mode-single" else "layers-mode-stack")
                                         .weight(1f)
+                                        .defaultMinSize(minHeight = SnSpace.hit)
                                         .selectable(selected = selected, role = Role.Tab) {
                                             onMode(m)
                                             if (m == CutawayMode.SingleFloor) open = false
                                         }
                                         .then(if (selected) Modifier.background(SnColor.surface, RoundedCornerShape(SnRadius.sm)) else Modifier)
-                                        .padding(vertical = SnSpace.s1)
-                                        .padding(horizontal = SnSpace.s2),
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                )
+                                        .padding(horizontal = SnSpace.s2, vertical = SnSpace.s1),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        str.get(lang),
+                                        style = SnText.caption,
+                                        color = if (selected) SnColor.ink else SnColor.ink2,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        autoSize = layersTabAutoSize,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                }
                             }
                         }
                         if (stack) {
@@ -582,6 +1017,7 @@ private fun Modifier.obstacle(name: String, report: (String, FloatArray?) -> Uni
 }
 
 private val signAutoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)
+private val layersTabAutoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = SnText.caption.fontSize, stepSize = 0.5.sp)
 
 /**
  * Floor switcher (`FloorRail.tsx`): top storey first; the one in view is an ink tag; storeys the
@@ -606,10 +1042,13 @@ fun FloorRail(
     modifier: Modifier = Modifier,
     navigating: Boolean = false,
     hereFloor: Int? = null,
+    /** True when limited vertical space collapses the rail to its compact chip and opens [AllFloorsSheet] on tap. */
+    compact: Boolean = false,
 ) {
+    if (rail.isEmpty() || floors.isEmpty()) return
     val activePosition = rail.indexOfFirst { it.index == activeFloor }.coerceAtLeast(0)
-    // Entering or leaving active navigation collapses the rail to its chip and closes the grid.
-    var expanded by remember(navigating) { mutableStateOf(false) }
+    // Entering or leaving active navigation or space-constrained compact mode collapses the inline rail.
+    var expanded by remember(navigating, compact) { mutableStateOf(false) }
     var gridOpen by remember(navigating) { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -622,10 +1061,12 @@ fun FloorRail(
         }
     }
 
-    if (navigating && !expanded && floors.size > 1) {
+    val showCompactChip = rail.size > 1 && (compact || (navigating && !expanded))
+    if (showCompactChip) {
         val idx = activeFloor.coerceIn(0, floors.lastIndex)
         val name = floors[idx].shortName
         val onRoute = idx in routeFloors
+        val activeCount = counts[idx] ?: 0
         Box(
             modifier
                 .testTag("nav.floorChip")
@@ -637,9 +1078,17 @@ fun FloorRail(
                     .padding(SnSpace.s1)
                     .size(width = 48.dp, height = SnSpace.hit)
                     .clip(RoundedCornerShape(SnRadius.md))
-                    .clickable(role = Role.Button) { expanded = true }
+                    .clickable(role = Role.Button) {
+                        if (compact) gridOpen = true else expanded = true
+                    }
                     .background(SnColor.ink)
-                    .semantics { contentDescription = "${Str.floor.get(lang)} $name, ${Str.expandFloors.get(lang)}" },
+                    .semantics {
+                        contentDescription = listOfNotNull(
+                            "${Str.floor.get(lang)} $name",
+                            Str.expandFloors.get(lang),
+                            activeCount.takeIf { it > 0 }?.toString(),
+                        ).joinToString(", ")
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(name, style = SnText.sign, color = SnColor.onAccent, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
@@ -654,26 +1103,25 @@ fun FloorRail(
                             .background(SnColor.surface),
                     )
                 }
+                if (activeCount > 0) CountBadge(activeCount, Modifier.align(Alignment.TopEnd))
             }
         }
-        return
-    }
+    } else {
+        val scrollable = FloorRailModel.isScrollable(rail.size)
 
-    val scrollable = FloorRailModel.isScrollable(rail.size)
-
-    Box(
-        modifier
-            .testTag("floor-rail")
-            .material(RoundedCornerShape(SnRadius.rail)),
-    ) {
-        RailPointerBarrier(Modifier.matchParentSize())
-        Column(
-            Modifier
-                .padding(SnSpace.s1)
-                .semantics { contentDescription = Str.floors.get(lang) }
-                .selectableGroup(),
-            horizontalAlignment = Alignment.CenterHorizontally,
+        Box(
+            modifier
+                .testTag("floor-rail")
+                .material(RoundedCornerShape(SnRadius.rail)),
         ) {
+            RailPointerBarrier(Modifier.matchParentSize())
+            Column(
+                Modifier
+                    .padding(SnSpace.s1)
+                    .semantics { contentDescription = Str.floors.get(lang) }
+                    .selectableGroup(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
             if (scrollable) {
                 val viewportHeight = SnSpace.hit * FloorRailModel.RAIL_VISIBLE_ROWS
                 val rowHeightPx = with(density) { SnSpace.hit.toPx() }
@@ -821,6 +1269,7 @@ fun FloorRail(
                         expanded = false
                         onFloor(index)
                     }
+                }
                 }
             }
         }

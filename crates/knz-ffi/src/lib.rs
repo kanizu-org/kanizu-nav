@@ -25,6 +25,7 @@
 
 pub mod api;
 pub mod bridge;
+mod json_parse;
 #[cfg(feature = "map")]
 pub mod map;
 mod position;

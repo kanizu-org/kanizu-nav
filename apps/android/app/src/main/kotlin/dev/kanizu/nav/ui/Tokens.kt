@@ -108,9 +108,11 @@ object SnShadow {
 
 /** Sheet heights: the detents of the iOS shell's `StationSheet`. The fixed ones grow with the font scale. */
 object SnSheet {
-    val browse = 164.dp
+    val browse = 188.dp
     val detail = 230.dp
     val navigating = 132.dp
+    /** The map peek under Results and Preview: room for the full 48 dp grabber over the gesture bar. */
+    val peek = 48.dp
     /** The system's medium detent, as a fraction of the screen's height. */
     const val MEDIUM = 0.53f
     /** What the large detent leaves under the status bar. */
@@ -118,6 +120,8 @@ object SnSheet {
     val grabberWidth = 36.dp
     val grabberHeight = 5.dp
     val grabberTop = 5.dp
+    val grabberTouchWidth = 64.dp
+    val grabberTouchHeight = 48.dp
 }
 
 /** Motion: one spring for anything that follows the finger, as the system sheet's. */
