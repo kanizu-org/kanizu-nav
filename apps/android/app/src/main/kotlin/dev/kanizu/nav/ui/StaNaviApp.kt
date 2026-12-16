@@ -129,6 +129,12 @@ fun StaNaviApp(vm: StationViewModel) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         controller?.onSensorPermissionResult(granted = locationOk)
     }
+    val packagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            menuOpen = false
+            vm.importPackage(uri)
+        }
+    }
     // A sidecar `.zip` of place content for the station on show (Storage Access Framework, no permission).
     val sidecarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::importSidecar)
@@ -705,6 +711,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     abiVersion = vm.abiVersion,
                     onClose = { menuOpen = false },
                     onPackage = vm::open,
+                    onImportPackage = { packagePicker.launch(arrayOf("*/*")) },
                     onLang = vm::setLang,
                     onAutoWalk = { controller?.setAutoWalk(it) },
                     onShowDemoControls = { controller?.setShowDemoControls(it) },

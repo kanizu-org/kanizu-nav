@@ -3,6 +3,7 @@ package dev.kanizu.nav
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -50,7 +51,10 @@ import dev.kanizu.nav.state.Sidecars
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.HeroPhotoCache
 import dev.kanizu.nav.ui.PackageEntry
+import dev.kanizu.nav.ui.PackageImportStrings
+import dev.kanizu.nav.ui.PackageSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -62,6 +66,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -111,7 +116,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val sideloadStore = SideloadStore(File(app.filesDir, SideloadStore.DIR))
     private val gpuBackendPrefs = GpuBackendPrefs.of(app)
     private val thermalMonitor = ThermalMonitor(app) { tier -> mapHost.setThermalTier(tier) }
-    private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.Default)
+    private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.IO)
     private val guidancePrefs = SharedPrefsGuidanceStore(app)
     private val mySpotsStore = MySpotStore(FileMySpotPersistence(File(app.filesDir, "my_spots.json")))
     private val guidanceHaptics = GuidanceHaptics(app)
@@ -150,6 +155,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val _catalog = MutableStateFlow<List<LabelInfo>>(emptyList())
     val catalog: StateFlow<List<LabelInfo>> = _catalog
 
+    private var packageRefresh: Job? = null
     private val _packages = MutableStateFlow<List<PackageEntry>>(emptyList())
     val packages: StateFlow<List<PackageEntry>> = _packages
 
@@ -185,11 +191,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         mapHost.onFirstAttach = { attached -> loaded?.takeIf { it.map === attached }?.controller?.onMapAttached() == true }
         mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
         mapHost.onAzimuthDelta = { dAz -> _controller.value?.onGestureAzimuthDelta(dAz) }
-        viewModelScope.launch {
-            val entries = withContext(Dispatchers.IO) { Packages.list(getApplication()) }
-            _packages.value = entries
-            entries.firstOrNull()?.let { open(it) }
-        }
+        refreshPackages()
     }
 
     /**
@@ -240,7 +242,13 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshPackages() {
-        viewModelScope.launch { _packages.value = withContext(Dispatchers.IO) { Packages.list(getApplication()) } }
+        // A scan started on return from the picker must not replace the post-import list.
+        packageRefresh?.cancel()
+        packageRefresh = viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) { Packages.list(getApplication()) }
+            _packages.value = entries
+            if (loaded == null && !_loading.value && _error.value == null) entries.firstOrNull()?.let(::open)
+        }
     }
 
     fun setLang(next: Lang) {
@@ -319,6 +327,31 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    fun importPackage(uri: Uri) {
+        _loading.value = true
+        loads.start(
+            build = {
+                val app = getApplication<Application>()
+                val resolver = app.contentResolver
+                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
+                }
+                Packages.importDocument(app.filesDir, name, { resolver.openInputStream(uri) }) { entry, staged ->
+                    load(entry, staged, null, null, KnzPackage.open(staged))
+                }
+            },
+            install = {
+                install(it)
+                refreshPackages()
+            },
+            failed = {
+                _loading.value = false
+                _error.value = PackageImportStrings.failed.get(lang)
+            },
+        )
+    }
+
     private fun install(next: Loaded) {
         _controller.value?.shutdownSensors()
         guidanceSpeaker.cancel()
@@ -357,7 +390,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     // the file is remembered only once its map was built too. Sideloaded packages go through
     // the immutable content-addressed SideloadStore with 1-step rollback on corrupt bundles.
     private fun build(entry: PackageEntry): Loaded {
-        if (entry.bundled) {
+        if (entry.source != PackageSource.Pushed) {
             val file = entry.file
             return verified.open(file, { KnzPackage.open(file, it) }) { pkg -> load(entry, file, null, null, pkg) }
         }
@@ -433,7 +466,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 it.load(info, pois, lang, connectorViews)
                 Sidecars.find(entry.title, sidecarDirs())?.let { sidecar -> it.loadSidecar(sidecar.path, announce = false) }
             }
-            return Loaded(entry, file, contentHash, stationKey, info.stationId, pkg, session, dispatcher, map, catalog, controller)
+            val backingFile = if (stationKey == null) entry.file else file
+            return Loaded(entry, backingFile, contentHash, stationKey, info.stationId, pkg, session, dispatcher, map, catalog, controller)
         } catch (e: Throwable) {
             map?.close()
             if (dispatcher != null) {
@@ -461,14 +495,16 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val app = getApplication<Application>()
             val target = Sidecars.imported(app.filesDir, active.entry.title)
-            val tmp = withContext(Dispatchers.IO) { runCatching { copyBounded(uri, target.parentFile!!.apply { mkdirs() }) }.getOrNull() }
+            val tmp = withContext(Dispatchers.IO) {
+                runCatching { copyBounded(target.parentFile!!, Sidecars.MAX_BYTES) { app.contentResolver.openInputStream(uri) } }.getOrNull()
+            }
             // The controller is driven from the main thread; the core reads only the index and `stores.json` here.
             val took = tmp != null && loaded === active && active.controller.loadSidecar(tmp.path)
             if (tmp == null) active.controller.loadSidecarFailed()
             if (took) heroPhotos.clear()
             withContext(Dispatchers.IO) {
                 // The core keeps the file open: moving it into place leaves that handle valid.
-                if (took) Files.move(tmp!!.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) else tmp?.delete()
+                if (took) Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) else tmp?.delete()
             }
         }
     }
@@ -479,31 +515,6 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         heroPhotos.clear()
         active.controller.clearSidecar()
         viewModelScope.launch(Dispatchers.IO) { Sidecars.imported(getApplication<Application>().filesDir, active.entry.title).delete() }
-    }
-
-    /** A private copy of [uri] in [dir], refused past [Sidecars.MAX_BYTES]. */
-    private fun copyBounded(uri: Uri, dir: File): File {
-        val tmp = File.createTempFile("sidecar", ".tmp", dir)
-        try {
-            val input = getApplication<Application>().contentResolver.openInputStream(uri) ?: error("cannot read $uri")
-            input.use { src ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = src.read(buf)
-                        if (n < 0) break
-                        total += n
-                        check(total <= Sidecars.MAX_BYTES) { "sidecar over ${Sidecars.MAX_BYTES} B" }
-                        out.write(buf, 0, n)
-                    }
-                }
-            }
-            return tmp
-        } catch (e: Throwable) {
-            tmp.delete()
-            throw e
-        }
     }
 
     override fun onCleared() {
@@ -725,26 +736,85 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
+private fun copyBounded(dir: File, maxBytes: Long, openInput: () -> InputStream?): File {
+    val tmp = File.createTempFile("import", ".tmp", dir.apply { mkdirs() })
+    try {
+        checkNotNull(openInput()).use { src ->
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = src.read(buf)
+                    if (n < 0) break
+                    total += n
+                    check(total <= maxBytes) { "document over $maxBytes B" }
+                    out.write(buf, 0, n)
+                }
+                out.fd.sync()
+            }
+        }
+        return tmp
+    } catch (e: Throwable) {
+        tmp.delete()
+        throw e
+    }
+}
+
 /** Where `.knznav` packages come from. */
 object Packages {
     private const val FIXTURES = "fixtures"
-
     private const val OPENED = "opened"
+    private const val IMPORTED = "imported"
+    private const val MAX_PACKAGE_BYTES = 512L shl 20 // KNZ_MAX_PACKAGE_BYTES
 
-    /** The bundled synthetic fixtures first, then whatever was pushed to the app's external files folder. */
     fun list(context: Context): List<PackageEntry> {
-        val bundled = installBundled(context).map { PackageEntry(it, bundled = true) }
-        val pushed = context.getExternalFilesDir(null)
-            ?.listFiles { f -> f.isFile && f.extension == "knznav" }
-            ?.sortedBy { it.name }
-            ?.map { PackageEntry(it, bundled = false) }
-            .orEmpty()
+        val bundled = installBundled(context).map { PackageEntry(it, PackageSource.Bundled) }
+        val pushed = entries(context.getExternalFilesDir(null), PackageSource.Pushed)
         pruneCopies(context.filesDir, keep = pushed.map { it.file.name }.toSet())
-        return bundled + pushed
+        return bundled + imported(context.filesDir) + pushed
     }
 
-    /** The file to open for [entry]: a bundled fixture where it is, a pushed package from its [openableCopy]. */
-    fun openable(context: Context, entry: PackageEntry): File = if (entry.bundled) entry.file else openableCopy(entry.file, context.filesDir)
+    internal fun imported(root: File) = entries(File(root, IMPORTED), PackageSource.Imported)
+
+    private fun entries(dir: File?, source: PackageSource) = dir
+        ?.listFiles { f -> f.isFile && f.extension == "knznav" }
+        ?.sortedBy { it.name }
+        ?.map { PackageEntry(it, source) }
+        .orEmpty()
+
+    /** Build the entire station before publishing it. Rename keeps both old and new mappings valid. */
+    internal fun <T : AutoCloseable> importDocument(
+        root: File,
+        displayName: String?,
+        openInput: () -> InputStream?,
+        open: (PackageEntry, File) -> T,
+    ): T {
+        val leaf = displayName.orEmpty().substringAfterLast('/').substringAfterLast('\\').trim()
+        require(leaf.isBlank() || leaf.endsWith(".knznav", ignoreCase = true))
+        // Leave room for UTF-8 names and suffixes such as .sidecar.zip within 255 bytes.
+        val stem = leaf.substringBeforeLast('.').filter { it.isLetterOrDigit() || it in "-_. " }
+            .replace(Regex("\\.{2,}"), "").take(72).trim(' ', '.').ifBlank { "station" }
+        val dir = File(root, IMPORTED)
+        val entry = PackageEntry(File(dir, "$stem.knznav"), PackageSource.Imported)
+        val tmp = copyBounded(dir, MAX_PACKAGE_BYTES, openInput)
+        try {
+            SideloadStore.validateZipManifest(tmp)
+            val loaded = open(entry, tmp)
+            try {
+                Files.move(tmp.toPath(), entry.file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: Throwable) {
+                loaded.close()
+                throw e
+            }
+            return loaded
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Only externally writable packages need an [openableCopy]. */
+    fun openable(context: Context, entry: PackageEntry): File =
+        if (entry.source == PackageSource.Pushed) openableCopy(entry.file, context.filesDir) else entry.file
 
     /**
      * A private copy of a pushed package, under [root] (the app's own files),

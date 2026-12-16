@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.BuildConfig
+import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
@@ -66,8 +67,20 @@ import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.launch
 import java.io.File
 
-/** A `.knznav` the app can open: one of the bundled synthetic fixtures, or one pushed to its files folder. */
-data class PackageEntry(val file: File, val bundled: Boolean) {
+internal object PackageImportStrings {
+    val action = L10n(ja = ".knznav をインポート", en = "Import .knznav", zhHant = "匯入 .knznav", zhHans = "导入 .knznav", ko = ".knznav 가져오기")
+    val failed = L10n(
+        ja = "ファイルを読み込めませんでした。有効な .knznav ファイルを選んでください。",
+        en = "Could not read this file. Choose a valid .knznav station package.",
+        zhHant = "無法讀取檔案。請選擇有效的 .knznav 車站資料檔。",
+        zhHans = "无法读取文件。请选择有效的 .knznav 车站数据文件。",
+        ko = "파일을 읽을 수 없습니다. 올바른 .knznav 역 데이터 파일을 선택하세요.",
+    )
+}
+
+enum class PackageSource { Bundled, Imported, Pushed }
+
+data class PackageEntry(val file: File, val source: PackageSource) {
     val title: String get() = file.nameWithoutExtension
 }
 
@@ -85,6 +98,7 @@ fun MenuSheet(
     abiVersion: Int,
     onClose: () -> Unit,
     onPackage: (PackageEntry) -> Unit,
+    onImportPackage: () -> Unit,
     onLang: (Lang) -> Unit,
     onAutoWalk: (Boolean) -> Unit,
     onShowDemoControls: (Boolean) -> Unit = {},
@@ -160,7 +174,7 @@ fun MenuSheet(
                 MenuSection(
                     Str.dataPackage.get(lang),
                     choice = true,
-                    footer = if (state.station != null && current?.bundled == true) {
+                    footer = if (state.station != null && current?.source == PackageSource.Bundled) {
                         { Text(Str.synthetic.get(lang)) }
                     } else {
                         null
@@ -169,6 +183,7 @@ fun MenuSheet(
                     for (entry in packages) {
                         row { PackageRow(entry, entry == current, lang) { onPackage(entry); close() } }
                     }
+                    row { ButtonRow(PackageImportStrings.action.get(lang), tag = "menu.package.import", onClick = onImportPackage) }
                 }
             }
 
@@ -630,7 +645,7 @@ private fun PackageRow(entry: PackageEntry, active: Boolean, lang: Lang, onClick
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(entry.title, style = SnText.row, color = if (active) SnColor.brandInk else SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text((if (entry.bundled) Str.bundled else Str.onDevice).get(lang), style = SnText.caption, color = SnColor.ink3)
+            Text((if (entry.source == PackageSource.Bundled) Str.bundled else Str.onDevice).get(lang), style = SnText.caption, color = SnColor.ink3)
         }
         if (active) SnIcon(SnIcons.check, SnColor.brand)
     }
