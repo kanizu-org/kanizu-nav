@@ -4,11 +4,17 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipException
+import java.util.zip.ZipOutputStream
 
 class PackagesTest {
     @get:Rule val dir = TemporaryFolder()
@@ -17,6 +23,65 @@ class PackagesTest {
     private val private by lazy { dir.newFolder("files") }
 
     private fun pkg(name: String, bytes: ByteArray): File = File(pushed, name).apply { writeBytes(bytes) }
+
+    private fun bundle(version: Int) = ByteArrayOutputStream().apply {
+        ZipOutputStream(this).use { zip ->
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.write("""{"station_id":"demo","version":$version}""".encodeToByteArray())
+        }
+    }.toByteArray()
+
+    private fun importBytes(name: String?, bytes: ByteArray) =
+        Packages.importDocument(private, name, { bytes.inputStream() }) { _, staged -> staged.inputStream() }
+
+    @Test
+    fun importedSyntheticFixtureIsListedAndReadableAfterThePickerCloses() {
+        val fixture = File("build/generated/knz/assets/fixtures/sample-interchange.knznav")
+        assumeTrue("-x knzNative skips fixture generation", fixture.isFile)
+        val bytes = fixture.readBytes()
+        importBytes(fixture.name, bytes).close()
+        val entry = Packages.imported(private).single()
+        assertEquals("sample-interchange", entry.title)
+        assertArrayEquals(bytes, entry.file.readBytes())
+    }
+
+    @Test
+    fun importsUseOnlySafeLeafNamesAndHandleMissingMetadata() {
+        val bytes = bundle(1)
+        importBytes("../../folder\\駅..\u0000名.KNZNAV", bytes).close()
+        importBytes(null, bytes).close()
+        importBytes("   ", bytes).close()
+        assertEquals(setOf("駅名.knznav", "station.knznav"), Packages.imported(private).map { it.file.name }.toSet())
+    }
+
+    @Test
+    fun invalidOrUnreadableDocumentsLeaveNoTempsAndDoNotReplaceAStation() {
+        val name = "test.knznav"
+        val original = bundle(1)
+        importBytes(name, original).close()
+        val file = Packages.imported(private).single().file
+        assertThrows(IllegalArgumentException::class.java) { importBytes("wrong.zip", original) }
+        assertThrows(ZipException::class.java) { importBytes(name, "bad".encodeToByteArray()) }
+        assertThrows(IllegalStateException::class.java) {
+            Packages.importDocument(private, name, { bundle(2).inputStream() }) { _, _ -> error("native open failed") }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            Packages.importDocument(private, name, { null }) { _, staged -> staged.inputStream() }
+        }
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+        assertArrayEquals(original, file.readBytes())
+    }
+
+    @Test
+    fun reimportReplacesOneEntryWithoutChangingAnOpenReader() {
+        val first = bundle(1)
+        val second = bundle(2)
+        importBytes("demo.knznav", first).use { old ->
+            importBytes("demo.knznav", second).close()
+            assertArrayEquals(first, old.readBytes())
+            assertArrayEquals(second, Packages.imported(private).single().file.readBytes())
+        }
+    }
 
     @Test
     fun aPushedPackageOpensFromAPrivateCopyThatAnUnchangedFileReuses() {
