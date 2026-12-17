@@ -85,24 +85,24 @@ impl CutawayMode {
 
 /// Most storeys (distinct ordinals) a [`CutawayMode::Stack`] shows: the active one and four below.
 pub const STACK_WINDOW: usize = 5;
-/// Maximum elevation difference (metres) for sibling wings of different buildings to align on the same storey.
+/// Maximum elevation difference for wings with different floor numbers.
 pub const SIBLING_ELEV_TOLERANCE_M: f32 = 1.5;
+const SAME_ORDINAL_SPLIT_TOLERANCE_M: f32 = 3.5;
 
-/// True when two distinct storeys belong to sibling wings at the same physical elevation (`|z_a - z_b| <= 1.5 m`).
-///
-/// Multi-building stations often number wings differently (`1F` vs `GF`, ordinal `0` vs `1`) or sit on
-/// sloped terrain where two wings share an ordinal yet differ by a full storey in `z_m`. When both storeys
-/// declare buildings, elevation proximity aligns storeys of disjoint buildings, and a storey sharing any
-/// building with the other is stacked over or under it, however close: a mezzanine, or one of the
-/// storeys a GLB shared by several buildings stands for. When buildings are absent (legacy
-/// single-building packages), matching ordinals still require elevation proximity so mismatched wings
-/// never merge falsely.
+fn in_disjoint_buildings(a: &crate::assets::FloorAsset, b: &crate::assets::FloorAsset) -> bool {
+    !a.buildings.is_empty() && !b.buildings.is_empty() && !a.buildings.iter().any(|building| b.buildings.contains(building))
+}
+
+/// Disjoint wings align within 1.5 m, or 3.5 m for split levels with the same ordinal.
+/// Shared buildings keep mezzanines separate. Without building IDs, both the ordinal
+/// and the tighter elevation tolerance must match.
 pub fn floors_are_siblings(a: &crate::assets::FloorAsset, b: &crate::assets::FloorAsset) -> bool {
-    let same_elev = (a.y - b.y).abs() <= SIBLING_ELEV_TOLERANCE_M;
+    let delta = (a.y - b.y).abs();
     if a.buildings.is_empty() || b.buildings.is_empty() {
-        return a.ordinal == b.ordinal && same_elev;
+        return a.ordinal == b.ordinal && delta <= SIBLING_ELEV_TOLERANCE_M;
     }
-    same_elev && !a.buildings.iter().any(|building| b.buildings.contains(building))
+    let tolerance = if a.ordinal == b.ordinal { SAME_ORDINAL_SPLIT_TOLERANCE_M } else { SIBLING_ELEV_TOLERANCE_M };
+    delta <= tolerance && in_disjoint_buildings(a, b)
 }
 /// The floor spread a new scene asks for: what "All floors" opens at.
 pub const DEFAULT_EXPLODE: f32 = 1.4;
@@ -1524,25 +1524,36 @@ impl Scene {
         let touches_route = |floor: usize| route_touches_floor_in(assets, route, floor);
         let route_stack_active = self.cutaway == CutawayMode::RouteStack && (0..floors.len()).any(&touches_route);
         let is_active_sibling = |i: usize| i == self.active || active_floor.is_some_and(|act| floors_are_siblings(&floors[i], act));
-        // Storey ranks below the active one: distinct elevation-aligned storeys counted downwards.
+        // A nearby wing on another storey takes precedence over a distant ordinal match.
+        let at_active_rank: Vec<bool> = floors
+            .iter()
+            .enumerate()
+            .map(|(i, floor)| {
+                if is_active_sibling(i) {
+                    return true;
+                }
+                active_floor.is_some_and(|act| floor.ordinal == act.ordinal && in_disjoint_buildings(floor, act))
+                    && !floors
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| (floor.y - other.y).abs() <= SIBLING_ELEV_TOLERANCE_M && in_disjoint_buildings(floor, other) && !is_active_sibling(j))
+            })
+            .collect();
         let steps_below = |target: usize| -> u32 {
             let target_y = floors[target].y;
-            let between =
-                |j: usize| !is_active_sibling(j) && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
+            let between = |j: usize| !at_active_rank[j] && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
             (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         let route_steps_from_active = |target: usize| -> u32 {
             let target_y = floors[target].y;
             let (lo, hi) = if target_y < active_y { (target_y, active_y) } else { (active_y, target_y) };
-            let between = |j: usize| {
-                !is_active_sibling(j) && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j)
-            };
+            let between =
+                |j: usize| !at_active_rank[j] && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j);
             (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         for (i, floor) in floors.iter().enumerate() {
             let sibling = is_active_sibling(i);
             let above = !sibling && floor.y > active_y + crate::mesh::LEVEL_EPS;
-            let steps = if above || sibling { 0 } else { steps_below(i).max(1) };
             let (goal, recede) = match (mode, self.cutaway) {
                 // A plan shows one storey: the active floor and its elevation-aligned siblings in other buildings.
                 (ViewMode::Plan2d, _) => (f32::from(u8::from(sibling)), 0.0),
@@ -1552,19 +1563,17 @@ impl Scene {
                 (ViewMode::Oblique3d, CutawayMode::RouteStack) if !route_stack_active => (f32::from(u8::from(sibling)), 0.0),
                 // RouteStack with an active route shows only the active storey and storeys touched by the route.
                 (ViewMode::Oblique3d, CutawayMode::RouteStack) => {
-                    if sibling {
-                        (1.0, 0.0)
-                    } else if touches_route(i) {
-                        (1.0, recession(route_steps_from_active(i).max(1)))
+                    if sibling || touches_route(i) {
+                        let steps = if at_active_rank[i] { 0 } else { route_steps_from_active(i).max(1) };
+                        (1.0, recession(steps))
                     } else {
                         (0.0, 0.0)
                     }
                 }
                 // A stack cuts the building at the active floor, whatever the spread, and keeps a window below it.
                 (ViewMode::Oblique3d, _) if !above => {
-                    if sibling {
-                        (1.0, 0.0)
-                    } else if (steps as usize) < STACK_WINDOW {
+                    let steps = if at_active_rank[i] { 0 } else { steps_below(i).max(1) };
+                    if (steps as usize) < STACK_WINDOW {
                         (1.0, recession(steps))
                     } else {
                         (0.0, 0.0)
@@ -3513,6 +3522,8 @@ mod tests {
 
     #[test]
     fn sibling_building_floors_align_by_elevation_proximity_not_raw_ordinal() {
+        use crate::route::RoutePoint;
+
         let bounds = Aabb { min: vec3(-60.0, -5.0, -30.0), max: vec3(60.0, 12.0, 30.0) };
         let wing_floor = |idx: u16, building: &str, short: &str, ordinal: i32, y: f32, x0: f32, x1: f32| FloorAsset {
             group: idx,
@@ -3559,14 +3570,83 @@ mod tests {
         assert!(!scene.is_floor_shown(2));
         assert!(!scene.is_floor_shown(3));
 
-        // 3D Stack at Wing A 2F (y = 5.0): Wing C 1F (y = 6.0, |6 - 5| = 1.0 <= 1.5) aligns as sibling!
-        scene.set_cutaway_mode(CutawayMode::Stack);
+        scene.set_route(Some(RoutePath {
+            points: vec![
+                RoutePoint { enu: [-15.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [5.0, 0.0, 0.8], dist_m: 20.0, hop_floor_y: [0.8, 0.8] },
+            ],
+            length_m: 20.0,
+            legs: Vec::new(),
+        }));
+        for cutaway in [CutawayMode::Stack, CutawayMode::RouteStack] {
+            scene.set_cutaway_mode(cutaway);
+            for active in [2, 3] {
+                scene.set_active_floor(active);
+                scene.settle();
+                let floors = scene.snapshot().floors;
+                assert!(floors.iter().all(|floor| floor.state == FloorState::Opaque));
+                assert_eq!([floors[0].recede, floors[1].recede], [0.38, 0.38], "{cutaway:?} active {active}");
+            }
+        }
+    }
+
+    fn basement_wings(split: f32) -> Scene {
+        let bounds = Aabb { min: vec3(-40.0, -8.0, -30.0), max: vec3(40.0, 3.0, 30.0) };
+        let wing =
+            |level, building: &str, ordinal, y| FloorAsset { level, levels: vec![level], buildings: vec![building.to_owned()], y, ..storey(ordinal, bounds) };
+        let floors = vec![wing(0, "A", -2, -8.0), wing(1, "B", -1, -split), wing(2, "A", -1, 0.0)];
+        Scene::new(Arc::new(SceneAssets { floors, bounds, ..SceneAssets::default() }), 1280, 800)
+    }
+
+    #[test]
+    fn split_level_basement_wings_share_visibility_and_color() {
+        let mut scene = basement_wings(2.2);
+        for active in [1, 2] {
+            scene.set_active_floor(active);
+            for (mode, cutaway) in [
+                (ViewMode::Plan2d, CutawayMode::SingleFloor),
+                (ViewMode::Oblique3d, CutawayMode::SingleFloor),
+                (ViewMode::Oblique3d, CutawayMode::Stack),
+                (ViewMode::Oblique3d, CutawayMode::StackGhost),
+            ] {
+                scene.set_mode(mode);
+                scene.set_cutaway_mode(cutaway);
+                scene.settle();
+                let floors = scene.snapshot().floors;
+                for wing in &floors[1..] {
+                    assert_eq!((wing.state, wing.recede), (FloorState::Opaque, 0.0), "{mode:?} {cutaway:?} active {active}");
+                }
+                if cutaway.is_stack() {
+                    assert_eq!((floors[0].state, floors[0].recede), (FloorState::Opaque, recession(1)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distant_basement_wings_share_color_and_rank_only_when_visible() {
+        use crate::route::RoutePoint;
+
+        let mut scene = basement_wings(4.5);
+        scene.set_mode(ViewMode::Oblique3d);
         scene.set_active_floor(2);
-        scene.settle();
-        assert!(scene.is_floor_shown(2), "Wing A 2F active");
-        assert!(scene.is_floor_shown(3), "Wing C 1F at 6.0 m aligns with Wing A 2F at 5.0 m");
-        assert!(scene.is_floor_shown(0), "Wing A 1F below in stack");
-        assert!(scene.is_floor_shown(1), "Wing B GF below in stack");
+        scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        assert!(!scene.is_floor_shown(1));
+        scene.set_route(Some(RoutePath {
+            points: vec![
+                RoutePoint { enu: [0.0, 0.0, -8.0], dist_m: 0.0, hop_floor_y: [-8.0, -8.0] },
+                RoutePoint { enu: [0.0, 0.0, -4.5], dist_m: 3.5, hop_floor_y: [-4.5, -4.5] },
+            ],
+            length_m: 3.5,
+            legs: Vec::new(),
+        }));
+        for cutaway in [CutawayMode::Stack, CutawayMode::RouteStack] {
+            scene.set_cutaway_mode(cutaway);
+            scene.settle();
+            let floors = scene.snapshot().floors;
+            assert!(floors.iter().all(|floor| floor.state == FloorState::Opaque));
+            assert_eq!([floors[0].recede, floors[1].recede, floors[2].recede], [recession(1), 0.0, 0.0], "{cutaway:?}");
+        }
     }
 
     fn landing_ghost_test_scene() -> Scene {
