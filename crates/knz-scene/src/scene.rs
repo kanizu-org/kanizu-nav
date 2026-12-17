@@ -3569,6 +3569,65 @@ mod tests {
         assert!(scene.is_floor_shown(1), "Wing B GF below in stack");
     }
 
+    fn basement_wings(split: f32) -> Scene {
+        let bounds = Aabb { min: vec3(-40.0, -8.0, -30.0), max: vec3(40.0, 3.0, 30.0) };
+        let wing =
+            |level, building: &str, ordinal, y| FloorAsset { level, levels: vec![level], buildings: vec![building.to_owned()], y, ..storey(ordinal, bounds) };
+        let floors = vec![wing(0, "A", -2, -8.0), wing(1, "B", -1, -split), wing(2, "A", -1, 0.0)];
+        Scene::new(Arc::new(SceneAssets { floors, bounds, ..SceneAssets::default() }), 1280, 800)
+    }
+
+    #[test]
+    fn split_level_basement_wings_share_visibility_and_color() {
+        let mut scene = basement_wings(2.2);
+        for active in [1, 2] {
+            scene.set_active_floor(active);
+            for (mode, cutaway) in [
+                (ViewMode::Plan2d, CutawayMode::SingleFloor),
+                (ViewMode::Oblique3d, CutawayMode::SingleFloor),
+                (ViewMode::Oblique3d, CutawayMode::Stack),
+                (ViewMode::Oblique3d, CutawayMode::StackGhost),
+            ] {
+                scene.set_mode(mode);
+                scene.set_cutaway_mode(cutaway);
+                scene.settle();
+                let floors = scene.snapshot().floors;
+                for wing in &floors[1..] {
+                    assert_eq!((wing.state, wing.recede), (FloorState::Opaque, 0.0), "{mode:?} {cutaway:?} active {active}");
+                }
+                if cutaway.is_stack() {
+                    assert_eq!((floors[0].state, floors[0].recede), (FloorState::Opaque, recession(1)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distant_basement_wings_share_color_and_rank_only_when_visible() {
+        use crate::route::RoutePoint;
+
+        let mut scene = basement_wings(4.5);
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_active_floor(2);
+        scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        assert!(!scene.is_floor_shown(1));
+        scene.set_route(Some(RoutePath {
+            points: vec![
+                RoutePoint { enu: [0.0, 0.0, -8.0], dist_m: 0.0, hop_floor_y: [-8.0, -8.0] },
+                RoutePoint { enu: [0.0, 0.0, -4.5], dist_m: 3.5, hop_floor_y: [-4.5, -4.5] },
+            ],
+            length_m: 3.5,
+            legs: Vec::new(),
+        }));
+        for cutaway in [CutawayMode::Stack, CutawayMode::RouteStack] {
+            scene.set_cutaway_mode(cutaway);
+            scene.settle();
+            let floors = scene.snapshot().floors;
+            assert!(floors.iter().all(|floor| floor.state == FloorState::Opaque));
+            assert_eq!([floors[0].recede, floors[1].recede], [recession(1), 0.0], "{cutaway:?}");
+        }
+    }
+
     fn landing_ghost_test_scene() -> Scene {
         let bounds = Aabb { min: vec3(-60.0, -6.0, -30.0), max: vec3(60.0, 10.0, 30.0) };
         let make_floor = |idx: u16, short: &str, ordinal: i32, y: f32| FloorAsset {
