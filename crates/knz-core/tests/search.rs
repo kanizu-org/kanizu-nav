@@ -382,7 +382,7 @@ fn quick_chips_and_paid_filter_match_package_zones_and_counts() {
     assert!(run(&zoneless, &SearchQuery { paid: PaidFilter::Free, ..SearchQuery::new("") }).is_empty());
 
     // 3. Canonical Sta.Navi icon mapping matches Kanizu's Icon::of conventions.
-    assert_eq!(stanavi_icon_of_raw("restroom.wheelchair"), Some("toilet"));
+    assert_eq!(stanavi_icon_of_raw("restroom.wheelchair"), Some("multipurpose_toilet"));
     assert_eq!(stanavi_icon_of_raw("coinlocker"), Some("locker"));
     assert_eq!(stanavi_icon_of_raw("mothersroom"), Some("baby"));
     assert_eq!(stanavi_icon_of_raw("vendingmachine.trainticket"), Some("ticket"));
@@ -391,6 +391,24 @@ fn quick_chips_and_paid_filter_match_package_zones_and_counts() {
     assert_eq!(stanavi_icon_of_raw("stairs_down"), Some("stair"));
     let cafe_poi = pkg.pois().get(pkg.pois().index_of("poi-cafe").unwrap());
     assert_eq!(stanavi_icon_of_poi(cafe_poi), "shop");
+}
+
+#[test]
+fn authored_facility_icons_refine_generic_categories() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let pois = fixture.pois["pois"].as_array_mut().unwrap();
+    let restroom = pois.iter_mut().find(|p| p["poi_id"] == "poi-restroom-m").unwrap();
+    restroom["category"] = json!("restroom");
+    restroom["icon_id"] = json!("icon/map_elements/map/facility/map_facility_toilet_man.svg");
+    let ticket = pois.iter_mut().find(|p| p["poi_id"] == "poi-ticket-office").unwrap();
+    ticket["icon_id"] = json!(null);
+    ticket["marker"] = json!("map_facility_midori_no_madoguchi");
+    let pkg = open(&fixture);
+    let poi = |id| pkg.pois().get(pkg.pois().index_of(id).unwrap());
+    assert_eq!(stanavi_icon_of_poi(poi("poi-restroom-m")), "toilet_man");
+    assert_eq!(stanavi_icon_of_poi(poi("poi-ticket-office")), "midori_no_madoguchi");
+    assert_eq!(poi("poi-restroom-m").category, PoiCategory::Restroom);
+    assert_eq!(poi("poi-ticket-office").category, PoiCategory::Ticketing);
 }
 
 #[test]

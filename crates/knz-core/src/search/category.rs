@@ -53,15 +53,15 @@ pub fn classify(raw: &str) -> Classified {
     let lower = raw.trim().to_ascii_lowercase();
     let mut parts = lower.split('.');
     let base = parts.next().unwrap_or("");
-    let wheelchair = parts.any(|sub| matches!(sub, "wheelchair" | "accessible" | "multipurpose" | "barrierfree"));
+    let wheelchair = base == "multipurpose_toilet" || parts.any(|sub| matches!(sub, "wheelchair" | "accessible" | "multipurpose" | "barrierfree"));
     let category = match base {
-        "restroom" | "restrooms" | "toilet" | "toilets" | "wc" => PoiCategory::Restroom,
+        "restroom" | "restrooms" | "toilet" | "toilets" | "wc" | "toilet_man" | "toilet_woman" | "multipurpose_toilet" => PoiCategory::Restroom,
         "coinlocker" | "coin_locker" | "locker" | "lockers" | "baggagestorage" | "storage" => PoiCategory::Locker,
         "elevator" | "lift" | "mv" => PoiCategory::Elevator,
         "escalator" => PoiCategory::Escalator,
         "stairs" | "steps" | "stairway" => PoiCategory::Stairs,
         "faregate" | "fare_gate" | "gate" | "ticket_gate" | "ticketgate" => PoiCategory::Gate,
-        "ticketing" | "ticket" | "tickets" | "ticketoffice" => PoiCategory::Ticketing,
+        "ticketing" | "ticket" | "tickets" | "ticketoffice" | "midori_no_madoguchi" => PoiCategory::Ticketing,
         "information" | "info" | "informationdesk" | "guestservices" => PoiCategory::Information,
         "atm" | "bank" => PoiCategory::Atm,
         "bus" | "busstop" | "bus_stop" => PoiCategory::Bus,
@@ -412,7 +412,7 @@ impl QuickChip {
         }
     }
 
-    /// Canonical Sta.Navi icon identifier (matches `assets/icons/stanavi/poi/poi_default_<id>.svg`).
+    /// Canonical Sta.Navi icon stem, without the asset prefix.
     pub fn icon_id(self) -> &'static str {
         match self {
             Self::Restroom => "toilet",
@@ -546,21 +546,23 @@ fn poi_has_any(poi: &Poi, needles: &[&str]) -> bool {
         || poi.keywords.iter().any(|k| check(k))
 }
 
-/// Maps a raw IMDF / Sta.Navi category or icon string to its canonical Sta.Navi
-/// icon stem (`assets/icons/stanavi/{poi/poi_default_,floor_access/map_floor_access_}<id>.svg`),
-/// aligned with Kanizu's `Icon::of` mapping.
+/// Maps an IMDF category, marker token or SVG path to a canonical Sta.Navi icon stem.
 pub fn stanavi_icon_of_raw(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower == "vendingmachine.trainticket" {
-        return Some("ticket");
-    }
-    let direct = match lower.as_str() {
+    let file = lower.rsplit('/').next()?;
+    let stem = file.strip_suffix(".svg").unwrap_or(file);
+    let stem = stem.strip_prefix("marker_").unwrap_or(stem);
+    let token = ["poi_default_", "map_facility_", "map_floor_access_"].iter().find_map(|prefix| stem.strip_prefix(prefix)).unwrap_or(stem);
+    let direct = match token {
         "info" => Some("information"),
-        "male" | "female" | "multipurpose" | "wc" => Some("toilet"),
-        "ticket" | "ticket_office" | "reserved_seat" | "mv" => Some("ticket"),
+        "male" | "toilet_man" | "restroom.male" | "toilet.male" => Some("toilet_man"),
+        "female" | "toilet_woman" | "restroom.female" | "toilet.female" => Some("toilet_woman"),
+        "multipurpose" | "multipurpose_toilet" | "restroom.multipurpose" | "restroom.wheelchair" | "restroom.accessible" | "restroom.barrierfree" => {
+            Some("multipurpose_toilet")
+        }
+        "wc" => Some("toilet"),
+        "midori_no_madoguchi" => Some("midori_no_madoguchi"),
+        "ticket" | "ticket_office" | "reserved_seat" | "mv" | "vendingmachine.trainticket" => Some("ticket"),
         "baby" => Some("baby"),
         "smoking" => Some("smoking"),
         "coin_locker" => Some("locker"),
@@ -580,7 +582,7 @@ pub fn stanavi_icon_of_raw(raw: &str) -> Option<&'static str> {
     if direct.is_some() {
         return direct;
     }
-    let base = lower.split('.').next().unwrap_or(lower.as_str());
+    let base = token.split('.').next()?;
     match base {
         "restroom" | "restrooms" | "toilet" | "toilets" => Some("toilet"),
         "information" | "informationdesk" | "concierge" | "guestservices" => Some("information"),
@@ -610,7 +612,7 @@ pub fn stanavi_icon_of_raw(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Canonical Sta.Navi icon stem for a closed [`PoiCategory`].
+/// Default icon for a category. Only individual POIs distinguish restroom and ticket-office variants.
 pub fn stanavi_icon_of_category(category: PoiCategory) -> &'static str {
     match category {
         PoiCategory::Restroom => "toilet",
@@ -633,11 +635,12 @@ pub fn stanavi_icon_of_category(category: PoiCategory) -> &'static str {
     }
 }
 
-/// Canonical Sta.Navi icon stem for a [`Poi`], checking its raw category and
-/// authored `icon_id` before falling back to its normalised [`PoiCategory`].
+/// An authored icon can specify a more precise facility than the category alone.
 pub fn stanavi_icon_of_poi(poi: &Poi) -> &'static str {
-    stanavi_icon_of_raw(&poi.category_raw)
-        .or_else(|| poi.icon_id.as_deref().and_then(stanavi_icon_of_raw))
+    poi.icon_id
+        .as_deref()
+        .and_then(stanavi_icon_of_raw)
+        .or_else(|| stanavi_icon_of_raw(&poi.category_raw))
         .unwrap_or_else(|| stanavi_icon_of_category(poi.category))
 }
 
@@ -872,6 +875,29 @@ mod tests {
             m | c.bit()
         });
         assert_eq!(all.count_ones() as usize, QuickChip::ALL.len());
+    }
+
+    #[test]
+    fn stanavi_icon_tokens_resolve_to_canonical_stems() {
+        for stem in ["bus", "information", "locker", "midori_no_madoguchi", "multipurpose_toilet", "smoking", "ticket", "toilet_man", "toilet_woman"] {
+            assert_eq!(stanavi_icon_of_raw(stem), Some(stem));
+            assert_eq!(stanavi_icon_of_raw(&format!("map_facility_{stem}")), Some(stem));
+            assert_eq!(stanavi_icon_of_raw(&format!("icon/map_elements/map/facility/map_facility_{stem}.svg")), Some(stem));
+        }
+        for (raw, stem) in [
+            ("marker_toilet_man", "toilet_man"),
+            ("restroom.male", "toilet_man"),
+            ("restroom.female", "toilet_woman"),
+            ("restroom.multipurpose", "multipurpose_toilet"),
+            ("restroom.unisex", "toilet"),
+            ("poi_default_atm.svg", "atm"),
+            (" MAP_FLOOR_ACCESS_ELEVATOR_UP.SVG ", "elevator_up"),
+            ("map_floor_access_elevator_down", "elevator_down"),
+        ] {
+            assert_eq!(stanavi_icon_of_raw(raw), Some(stem), "{raw}");
+        }
+        assert_eq!(stanavi_icon_of_raw("marker_default"), None);
+        assert_eq!(stanavi_icon_of_raw("map_facility_unknown.svg"), None);
     }
 
     #[test]

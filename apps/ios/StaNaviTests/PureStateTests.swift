@@ -251,6 +251,14 @@ final class CoreModelsTests: XCTestCase {
     }
 
     func testStaNaviIconResolvesCanonicalIdsAndFallbacks() {
+        for stem in ["bus", "information", "locker", "midori_no_madoguchi", "multipurpose_toilet",
+                     "smoking", "ticket", "toilet_man", "toilet_woman"] {
+            let path = "icon/map_elements/map/facility/map_facility_\(stem).svg"
+            XCTAssertEqual(StaNaviIcon.assetName(iconId: path), "stanavi_\(stem)")
+            XCTAssertEqual(StaNaviIcon.assetName(iconId: nil, category: stem), "stanavi_\(stem)")
+        }
+        XCTAssertEqual(StaNaviIcon.assetName(iconId: "marker_toilet_man"), "stanavi_toilet_man")
+        XCTAssertEqual(StaNaviIcon.assetName(iconId: "map_floor_access_elevator_down"), "stanavi_elevator_down")
         XCTAssertEqual(StaNaviIcon.assetName(iconId: "poi_default_toilet"), "stanavi_toilet")
         XCTAssertEqual(StaNaviIcon.assetName(iconId: "map_floor_access_elevator"), "stanavi_elevator")
         XCTAssertEqual(StaNaviIcon.assetName(iconId: nil, category: "locker"), "stanavi_locker")

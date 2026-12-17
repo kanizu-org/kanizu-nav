@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 
 /**
- * Canonical Sta.Navi POI & floor-access pictograms bundled from `assets/icons/stanavi/`.
+ * Sta.Navi pictograms bundled from `assets/icons/stanavi/`.
  * Loaded as asset URLs (`<img>`) so SVG `<filter>` / `<mask>` IDs never collide across pins.
  */
 const svgModules = import.meta.glob<string>('../../../../assets/icons/stanavi/**/*.svg', {
@@ -10,75 +10,60 @@ const svgModules = import.meta.glob<string>('../../../../assets/icons/stanavi/**
   eager: true,
 });
 
-const URL_BY_STEM = new Map<string, string>();
-for (const [path, url] of Object.entries(svgModules)) {
-  const file = path.split('/').pop() ?? '';
-  const stem = file
-    .replace(/\.svg$/i, '')
-    .replace(/^poi_default_/, '')
-    .replace(/^map_floor_access_/, '');
-  if (stem) URL_BY_STEM.set(stem, url);
+function iconStem(raw: string): string {
+  return raw.trim().toLowerCase()
+    .replace(/^.*\//, '')
+    .replace(/\.svg$/, '')
+    .replace(/^marker_/, '')
+    .replace(/^(poi_default|map_facility|map_floor_access|stanavi)_/, '');
 }
 
-function stemForCategory(category?: string | null): string {
-  switch (category?.toLowerCase()) {
+const URL_BY_STEM = new Map<string, string>();
+for (const [path, url] of Object.entries(svgModules)) {
+  const stem = iconStem(path);
+  // Facility squares take precedence over POI pins regardless of glob order.
+  if (path.includes('/facility/') || !URL_BY_STEM.has(stem)) URL_BY_STEM.set(stem, url);
+}
+
+function stemForCategory(category: string): string {
+  switch (category) {
     case 'restroom':
-    case 'toilet':
       return 'toilet';
-    case 'locker':
     case 'coinlocker':
       return 'locker';
     case 'ticket_office':
     case 'reserved_seat':
     case 'ticketing':
       return 'ticket';
-    case 'atm':
-      return 'atm';
     case 'souvenir_bento':
     case 'convenience':
     case 'cafe':
     case 'takeout':
-    case 'shop':
     case 'retail':
     case 'food':
     case 'restaurant':
       return 'shop';
-    case 'elevator':
-      return 'elevator';
-    case 'escalator':
-      return 'escalator';
     case 'stairs':
-    case 'stair':
       return 'stair';
-    case 'gate':
     case 'faregate':
     case 'exit':
     case 'entrance':
     case 'platform':
       return 'gate';
     case 'info':
-    case 'information':
       return 'information';
     case 'firstaid':
     case 'first_aid':
-    case 'clinic':
       return 'clinic';
     default:
-      return 'other';
+      return category;
   }
 }
 
 export function resolveStaNaviIconUrl(iconId?: string | null, category?: string | null): string {
-  if (iconId) {
-    const trimmed = iconId
-      .trim()
-      .replace(/^poi_default_/, '')
-      .replace(/^map_floor_access_/, '')
-      .replace(/^stanavi_/, '');
-    const hit = URL_BY_STEM.get(trimmed);
-    if (hit) return hit;
-  }
-  return URL_BY_STEM.get(stemForCategory(category)) ?? URL_BY_STEM.get('other') ?? '';
+  return URL_BY_STEM.get(iconStem(iconId ?? ''))
+    ?? URL_BY_STEM.get(stemForCategory(iconStem(category ?? '')))
+    ?? URL_BY_STEM.get('other') ?? '';
 }
 
 export function StaNaviIcon({

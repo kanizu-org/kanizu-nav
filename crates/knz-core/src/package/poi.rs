@@ -175,6 +175,8 @@ struct RawPoi {
     offset_t: Option<f64>,
     unit_id: Option<String>,
     icon_id: Option<String>,
+    #[serde(default)]
+    marker: serde_json::Value,
     accessible: Option<bool>,
     priority: Option<f64>,
     #[serde(default)]
@@ -287,7 +289,10 @@ impl PoiTable {
                 xyz,
                 lon_lat: position,
                 unit_id: non_empty(p.unit_id),
-                icon_id: non_empty(p.icon_id),
+                icon_id: non_empty(p.icon_id).or_else(|| match p.marker {
+                    serde_json::Value::String(marker) => non_empty(Some(marker)),
+                    _ => None,
+                }),
                 edge,
                 offset_t: p.offset_t.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0) as f32),
                 zone,
