@@ -1524,19 +1524,31 @@ impl Scene {
         let touches_route = |floor: usize| route_touches_floor_in(assets, route, floor);
         let route_stack_active = self.cutaway == CutawayMode::RouteStack && (0..floors.len()).any(&touches_route);
         let is_active_sibling = |i: usize| i == self.active || active_floor.is_some_and(|act| floors_are_siblings(&floors[i], act));
-        // A distant wing can share the active floor's color without sharing its visibility.
-        let at_active_rank =
-            |i: usize| is_active_sibling(i) || active_floor.is_some_and(|act| floors[i].ordinal == act.ordinal && in_disjoint_buildings(&floors[i], act));
+        // A nearby wing on another storey takes precedence over a distant ordinal match.
+        let at_active_rank: Vec<bool> = floors
+            .iter()
+            .enumerate()
+            .map(|(i, floor)| {
+                if is_active_sibling(i) {
+                    return true;
+                }
+                active_floor.is_some_and(|act| floor.ordinal == act.ordinal && in_disjoint_buildings(floor, act))
+                    && !floors
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| (floor.y - other.y).abs() <= SIBLING_ELEV_TOLERANCE_M && in_disjoint_buildings(floor, other) && !is_active_sibling(j))
+            })
+            .collect();
         let steps_below = |target: usize| -> u32 {
             let target_y = floors[target].y;
-            let between = |j: usize| !at_active_rank(j) && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
+            let between = |j: usize| !at_active_rank[j] && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
             (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         let route_steps_from_active = |target: usize| -> u32 {
             let target_y = floors[target].y;
             let (lo, hi) = if target_y < active_y { (target_y, active_y) } else { (active_y, target_y) };
             let between =
-                |j: usize| !at_active_rank(j) && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j);
+                |j: usize| !at_active_rank[j] && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j);
             (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         for (i, floor) in floors.iter().enumerate() {
@@ -1552,7 +1564,7 @@ impl Scene {
                 // RouteStack with an active route shows only the active storey and storeys touched by the route.
                 (ViewMode::Oblique3d, CutawayMode::RouteStack) => {
                     if sibling || touches_route(i) {
-                        let steps = if at_active_rank(i) { 0 } else { route_steps_from_active(i).max(1) };
+                        let steps = if at_active_rank[i] { 0 } else { route_steps_from_active(i).max(1) };
                         (1.0, recession(steps))
                     } else {
                         (0.0, 0.0)
@@ -1560,7 +1572,7 @@ impl Scene {
                 }
                 // A stack cuts the building at the active floor, whatever the spread, and keeps a window below it.
                 (ViewMode::Oblique3d, _) if !above => {
-                    let steps = if at_active_rank(i) { 0 } else { steps_below(i).max(1) };
+                    let steps = if at_active_rank[i] { 0 } else { steps_below(i).max(1) };
                     if (steps as usize) < STACK_WINDOW {
                         (1.0, recession(steps))
                     } else {
@@ -3510,6 +3522,8 @@ mod tests {
 
     #[test]
     fn sibling_building_floors_align_by_elevation_proximity_not_raw_ordinal() {
+        use crate::route::RoutePoint;
+
         let bounds = Aabb { min: vec3(-60.0, -5.0, -30.0), max: vec3(60.0, 12.0, 30.0) };
         let wing_floor = |idx: u16, building: &str, short: &str, ordinal: i32, y: f32, x0: f32, x1: f32| FloorAsset {
             group: idx,
@@ -3556,14 +3570,24 @@ mod tests {
         assert!(!scene.is_floor_shown(2));
         assert!(!scene.is_floor_shown(3));
 
-        // 3D Stack at Wing A 2F (y = 5.0): Wing C 1F (y = 6.0, |6 - 5| = 1.0 <= 1.5) aligns as sibling!
-        scene.set_cutaway_mode(CutawayMode::Stack);
-        scene.set_active_floor(2);
-        scene.settle();
-        assert!(scene.is_floor_shown(2), "Wing A 2F active");
-        assert!(scene.is_floor_shown(3), "Wing C 1F at 6.0 m aligns with Wing A 2F at 5.0 m");
-        assert!(scene.is_floor_shown(0), "Wing A 1F below in stack");
-        assert!(scene.is_floor_shown(1), "Wing B GF below in stack");
+        scene.set_route(Some(RoutePath {
+            points: vec![
+                RoutePoint { enu: [-15.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [5.0, 0.0, 0.8], dist_m: 20.0, hop_floor_y: [0.8, 0.8] },
+            ],
+            length_m: 20.0,
+            legs: Vec::new(),
+        }));
+        for cutaway in [CutawayMode::Stack, CutawayMode::RouteStack] {
+            scene.set_cutaway_mode(cutaway);
+            for active in [2, 3] {
+                scene.set_active_floor(active);
+                scene.settle();
+                let floors = scene.snapshot().floors;
+                assert!(floors.iter().all(|floor| floor.state == FloorState::Opaque));
+                assert_eq!([floors[0].recede, floors[1].recede], [0.38, 0.38], "{cutaway:?} active {active}");
+            }
+        }
     }
 
     fn basement_wings(split: f32) -> Scene {
@@ -3621,7 +3645,7 @@ mod tests {
             scene.settle();
             let floors = scene.snapshot().floors;
             assert!(floors.iter().all(|floor| floor.state == FloorState::Opaque));
-            assert_eq!([floors[0].recede, floors[1].recede], [recession(1), 0.0], "{cutaway:?}");
+            assert_eq!([floors[0].recede, floors[1].recede, floors[2].recede], [recession(1), 0.0, 0.0], "{cutaway:?}");
         }
     }
 
