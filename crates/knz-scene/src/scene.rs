@@ -85,24 +85,24 @@ impl CutawayMode {
 
 /// Most storeys (distinct ordinals) a [`CutawayMode::Stack`] shows: the active one and four below.
 pub const STACK_WINDOW: usize = 5;
-/// Maximum elevation difference (metres) for sibling wings of different buildings to align on the same storey.
+/// Maximum elevation difference for wings with different floor numbers.
 pub const SIBLING_ELEV_TOLERANCE_M: f32 = 1.5;
+const SAME_ORDINAL_SPLIT_TOLERANCE_M: f32 = 3.5;
 
-/// True when two distinct storeys belong to sibling wings at the same physical elevation (`|z_a - z_b| <= 1.5 m`).
-///
-/// Multi-building stations often number wings differently (`1F` vs `GF`, ordinal `0` vs `1`) or sit on
-/// sloped terrain where two wings share an ordinal yet differ by a full storey in `z_m`. When both storeys
-/// declare buildings, elevation proximity aligns storeys of disjoint buildings, and a storey sharing any
-/// building with the other is stacked over or under it, however close: a mezzanine, or one of the
-/// storeys a GLB shared by several buildings stands for. When buildings are absent (legacy
-/// single-building packages), matching ordinals still require elevation proximity so mismatched wings
-/// never merge falsely.
+fn in_disjoint_buildings(a: &crate::assets::FloorAsset, b: &crate::assets::FloorAsset) -> bool {
+    !a.buildings.is_empty() && !b.buildings.is_empty() && !a.buildings.iter().any(|building| b.buildings.contains(building))
+}
+
+/// Disjoint wings align within 1.5 m, or 3.5 m for split levels with the same ordinal.
+/// Shared buildings keep mezzanines separate. Without building IDs, both the ordinal
+/// and the tighter elevation tolerance must match.
 pub fn floors_are_siblings(a: &crate::assets::FloorAsset, b: &crate::assets::FloorAsset) -> bool {
-    let same_elev = (a.y - b.y).abs() <= SIBLING_ELEV_TOLERANCE_M;
+    let delta = (a.y - b.y).abs();
     if a.buildings.is_empty() || b.buildings.is_empty() {
-        return a.ordinal == b.ordinal && same_elev;
+        return a.ordinal == b.ordinal && delta <= SIBLING_ELEV_TOLERANCE_M;
     }
-    same_elev && !a.buildings.iter().any(|building| b.buildings.contains(building))
+    let tolerance = if a.ordinal == b.ordinal { SAME_ORDINAL_SPLIT_TOLERANCE_M } else { SIBLING_ELEV_TOLERANCE_M };
+    delta <= tolerance && in_disjoint_buildings(a, b)
 }
 /// The floor spread a new scene asks for: what "All floors" opens at.
 pub const DEFAULT_EXPLODE: f32 = 1.4;
@@ -1524,25 +1524,24 @@ impl Scene {
         let touches_route = |floor: usize| route_touches_floor_in(assets, route, floor);
         let route_stack_active = self.cutaway == CutawayMode::RouteStack && (0..floors.len()).any(&touches_route);
         let is_active_sibling = |i: usize| i == self.active || active_floor.is_some_and(|act| floors_are_siblings(&floors[i], act));
-        // Storey ranks below the active one: distinct elevation-aligned storeys counted downwards.
+        // A distant wing can share the active floor's color without sharing its visibility.
+        let at_active_rank =
+            |i: usize| is_active_sibling(i) || active_floor.is_some_and(|act| floors[i].ordinal == act.ordinal && in_disjoint_buildings(&floors[i], act));
         let steps_below = |target: usize| -> u32 {
             let target_y = floors[target].y;
-            let between =
-                |j: usize| !is_active_sibling(j) && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
+            let between = |j: usize| !at_active_rank(j) && floors[j].y <= active_y + crate::mesh::LEVEL_EPS && floors[j].y >= target_y - crate::mesh::LEVEL_EPS;
             (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         let route_steps_from_active = |target: usize| -> u32 {
             let target_y = floors[target].y;
             let (lo, hi) = if target_y < active_y { (target_y, active_y) } else { (active_y, target_y) };
-            let between = |j: usize| {
-                !is_active_sibling(j) && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j)
-            };
+            let between =
+                |j: usize| !at_active_rank(j) && floors[j].y >= lo - crate::mesh::LEVEL_EPS && floors[j].y <= hi + crate::mesh::LEVEL_EPS && touches_route(j);
             (0..floors.len()).filter(|&j| between(j) && !(0..j).any(|k| between(k) && floors_are_siblings(&floors[k], &floors[j]))).count() as u32
         };
         for (i, floor) in floors.iter().enumerate() {
             let sibling = is_active_sibling(i);
             let above = !sibling && floor.y > active_y + crate::mesh::LEVEL_EPS;
-            let steps = if above || sibling { 0 } else { steps_below(i).max(1) };
             let (goal, recede) = match (mode, self.cutaway) {
                 // A plan shows one storey: the active floor and its elevation-aligned siblings in other buildings.
                 (ViewMode::Plan2d, _) => (f32::from(u8::from(sibling)), 0.0),
@@ -1552,19 +1551,17 @@ impl Scene {
                 (ViewMode::Oblique3d, CutawayMode::RouteStack) if !route_stack_active => (f32::from(u8::from(sibling)), 0.0),
                 // RouteStack with an active route shows only the active storey and storeys touched by the route.
                 (ViewMode::Oblique3d, CutawayMode::RouteStack) => {
-                    if sibling {
-                        (1.0, 0.0)
-                    } else if touches_route(i) {
-                        (1.0, recession(route_steps_from_active(i).max(1)))
+                    if sibling || touches_route(i) {
+                        let steps = if at_active_rank(i) { 0 } else { route_steps_from_active(i).max(1) };
+                        (1.0, recession(steps))
                     } else {
                         (0.0, 0.0)
                     }
                 }
                 // A stack cuts the building at the active floor, whatever the spread, and keeps a window below it.
                 (ViewMode::Oblique3d, _) if !above => {
-                    if sibling {
-                        (1.0, 0.0)
-                    } else if (steps as usize) < STACK_WINDOW {
+                    let steps = if at_active_rank(i) { 0 } else { steps_below(i).max(1) };
+                    if (steps as usize) < STACK_WINDOW {
                         (1.0, recession(steps))
                     } else {
                         (0.0, 0.0)
