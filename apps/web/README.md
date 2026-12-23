@@ -143,6 +143,18 @@ Three rules keep the surface quiet:
 `apps/ops-console/src/styles/tokens.css` is a byte-for-byte copy of this file;
 copy it across after any edit (`npm run check:tokens` there enforces it).
 
+When you review a screen, follow the shared Kanizu design guide. The `--sn-*`
+tokens (`--sn-font-sans`, `--sn-font-sign`, fills, and `.sn-material`), the
+sunlit-paper rules above, and the routing and accessibility contracts below win
+where a cross-repo or desktop-specific rule disagrees.
+
+- [Kanizu design system guide (`docs/STYLE.md`)](https://github.com/kanizu-org/kanizu/blob/main/docs/STYLE.md)
+  is the canonical guide for copy, minimal chrome, layout, waiting states, safe
+  URL state (`?lang`, `?poi`, `?gps=off` without private paths or unsaved data),
+  and design review across desktop, web, and native views. Work from its
+  **UI design and review checklist** section under **Pre-release verification
+  checklist** alongside the Sta.Navi checks in this file.
+
 ### Primitives
 
 Accessible behaviour comes from Base UI (`Switch`, `Slider`, `ToggleGroup`,
