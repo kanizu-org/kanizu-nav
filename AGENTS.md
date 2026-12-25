@@ -16,6 +16,10 @@ Supporting roles:
 
 For trivial or single-file fixes, skip the multi-stage design loop and run a single implementation pass plus one blocking-bugs-only review. Check model availability and credits before delegating; if a requested model is unavailable or out of quota, tell the user before switching. Do not substitute silently.
 
+## Pick up a job
+
+Jobs that are ready for an agent are in [`.agents/jobs/`](.agents/jobs/README.md). When Daniel names a job id such as `N-1`, read that folder's `README.md` and the job's file before you do anything else, and claim the job the way the README says.
+
 ## Run an arena
 
 Use Astra, Opus and Neon as the default candidates and cross-judge pool. Exclude Fable from both roles to control cost unless the user explicitly requests it. Set evaluation criteria first, give each candidate the same brief and a separate workspace, and choose a cross-judge from a different model family than the coordinator. Explain the deciding tradeoff and verify the combined result.
