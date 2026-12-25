@@ -548,10 +548,7 @@ fn connector_exit_bearing_relocks_gyro_yaw_on_first_step() {
         },
     );
     let offset_after_up = engine.heading_filter().offset_deg();
-    assert!(
-        offset_after_up.abs() < 12.0,
-        "1st exit step with end_bearing_deg=90° must pull +35° offset close to 0°, got {offset_after_up}"
-    );
+    assert!(offset_after_up.abs() < 12.0, "1st exit step with end_bearing_deg=90° must pull +35° offset close to 0°, got {offset_after_up}");
 
     // Now test reversed traversal (2F → 1F, exiting at `from` with start_bearing_deg = 180°):
     // re-introduce a -30° offset error via pose reset + biased seed, ride back down, step South.
@@ -806,8 +803,5 @@ fn terminal_elevator_plateau_preserves_authored_exit_bearing() {
         },
     );
     let offset_after = engine.heading_filter().offset_deg();
-    assert!(
-        offset_after.abs() < 12.0,
-        "4 s terminal plateau must preserve authored end_bearing_deg=90° for 1st exit step, got offset {offset_after}"
-    );
+    assert!(offset_after.abs() < 12.0, "4 s terminal plateau must preserve authored end_bearing_deg=90° for 1st exit step, got offset {offset_after}");
 }

@@ -350,11 +350,7 @@ fn is_landmark_visible(
         let e = graph.edge(edge_idx);
         !e.fare_gate && (poi.node == e.from || poi.node == e.to || poi.entrances.contains(&e.from) || poi.entrances.contains(&e.to))
     });
-    if poi.node == v_node
-        || poi.entrances.contains(&v_node)
-        || on_hop_edge
-        || poi.unit_id.as_deref().is_some_and(|u| graph.node_unit_id(v_node) == Some(u))
-    {
+    if poi.node == v_node || poi.entrances.contains(&v_node) || on_hop_edge || poi.unit_id.as_deref().is_some_and(|u| graph.node_unit_id(v_node) == Some(u)) {
         return true;
     }
 
@@ -402,10 +398,7 @@ fn is_landmark_visible(
         }
         for (edge_idx, next) in graph.node_edges(cur) {
             let edge = graph.edge(edge_idx);
-            let is_vertical = matches!(
-                edge.connector,
-                Some(ConnectorKind::Stairs | ConnectorKind::Escalator | ConnectorKind::Elevator | ConnectorKind::Ramp)
-            );
+            let is_vertical = matches!(edge.connector, Some(ConnectorKind::Stairs | ConnectorKind::Escalator | ConnectorKind::Elevator | ConnectorKind::Ramp));
             if is_vertical || !levels.same_floor(v_level, graph.node_level(next)) {
                 continue;
             }
@@ -569,10 +562,7 @@ fn mid_leg_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRout
         }
         let hop_idx = route.points[seg + 1].hop as usize;
         let hop_edge = route.hop_edges.get(hop_idx).copied();
-        let v_zone = hop_edge
-            .map(|e| pkg.graph().edge(e))
-            .filter(|e| !e.fare_gate)
-            .map_or_else(|| pkg.graph().node_zone(step.from_node), |e| e.zone);
+        let v_zone = hop_edge.map(|e| pkg.graph().edge(e)).filter(|e| !e.fare_gate).map_or_else(|| pkg.graph().node_zone(step.from_node), |e| e.zone);
         let mid = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
         let radius = seg_len * 0.5 + LATERAL_M;
         let u = [dx / seg_len, dy / seg_len];
@@ -613,10 +603,7 @@ fn turn_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute, 
     let v_idx = step.point_range.0 as usize;
     let hop_idx = route.points.get(v_idx + 1).map(|p| p.hop as usize).unwrap_or_else(|| route.points[v_idx].hop as usize);
     let hop_edge = route.hop_edges.get(hop_idx).copied();
-    let v_zone = hop_edge
-        .map(|e| pkg.graph().edge(e))
-        .filter(|e| !e.fare_gate)
-        .map_or_else(|| pkg.graph().node_zone(step.from_node), |e| e.zone);
+    let v_zone = hop_edge.map(|e| pkg.graph().edge(e)).filter(|e| !e.fare_gate).map_or_else(|| pkg.graph().node_zone(step.from_node), |e| e.zone);
     let v_node = nearest_route_node(pkg, level, hop_edge, step.from_node, v);
     let reach = AFTER_M.max(BEFORE_M).hypot(LATERAL_M);
     let mut candidates: Vec<(PoiIdx, Relation, f32, bool, PoiCategory)> = Vec::new();

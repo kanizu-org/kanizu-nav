@@ -98,9 +98,7 @@ fn replays_v2_user_fix_sensors_and_scores_all_four_gates() {
     let base_unix: i64 = 1_700_000_000_000;
     let est0 = reference_engine.pin_node(&mask, node_a, base_unix + 100);
     let _ = reference_engine.on_barometer(&mask, knz_position::BaroSample { timestamp_ms: base_unix + 500, pressure_hpa: 1013.25 });
-    let est_step = reference_engine
-        .on_step(&mask, knz_position::PdrStep::simple(base_unix + 1_000, 0.7, 90.0, 15.0))
-        .unwrap_or_else(|| est0.clone());
+    let est_step = reference_engine.on_step(&mask, knz_position::PdrStep::simple(base_unix + 1_000, 0.7, 90.0, 15.0)).unwrap_or_else(|| est0.clone());
 
     let lines = vec![
         json!({
@@ -332,9 +330,7 @@ fn seeds_v2_trace_from_initial_snapshot_when_recording_starts_after_pin() {
     let mut ref_engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
     let _ = ref_engine.pin_node(&mask, node_a, base_unix + 50);
     let _ = ref_engine.on_barometer(&mask, knz_position::BaroSample { timestamp_ms: base_unix + 500, pressure_hpa: 1013.25 });
-    let est_after = ref_engine
-        .on_step(&mask, knz_position::PdrStep::simple(base_unix + 500, 0.7, 90.0, 15.0))
-        .expect("step after seed must produce estimate");
+    let est_after = ref_engine.on_step(&mask, knz_position::PdrStep::simple(base_unix + 500, 0.7, 90.0, 15.0)).expect("step after seed must produce estimate");
 
     // v2 trace with ZERO `user_fix` events: opens with forced `engine_snapshot` carrying `node_id`,
     // followed by an equal-timestamp baro+step flush and two GT marks.

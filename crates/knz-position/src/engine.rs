@@ -1435,10 +1435,7 @@ impl PositionEngine {
                 .filter(|&&(edge, _)| graph.edge(edge).connector == Some(ConnectorKind::Elevator) && !self.gate.is_blocked(edge))
                 .count();
             if err <= eff_tol && best.is_none_or(|(be, _)| err < be) {
-                best = Some((
-                    err,
-                    StopMatch { group: g_u, level: graph.node_level(u), z_m: zu, is_terminal: elev_deg <= 1, edge_id: eid },
-                ));
+                best = Some((err, StopMatch { group: g_u, level: graph.node_level(u), z_m: zu, is_terminal: elev_deg <= 1, edge_id: eid }));
             }
             for &(edge, v) in self.topo.incident(u) {
                 if graph.edge(edge).connector != Some(ConnectorKind::Elevator) || self.gate.is_blocked(edge) {
@@ -1530,9 +1527,7 @@ impl PositionEngine {
             if let Some(peek) = self.baro.quarantine_peek(sample.timestamp_ms) {
                 baro_violent = peek.violent;
                 let sparse_baro = self.baro.median_dt_ms() >= 800;
-                let sparse_ok = !sparse_baro
-                    || self.has_recent_elevator_impulse(sample.timestamp_ms, 15_000)
-                    || peek.age_ms >= 6_000;
+                let sparse_ok = !sparse_baro || self.has_recent_elevator_impulse(sample.timestamp_ms, 15_000) || peek.age_ms >= 6_000;
                 if !self.baro_ref_provisional
                     && !peek.violent
                     && peek.monotonic
@@ -1673,8 +1668,8 @@ impl PositionEngine {
         let was_vertical = top.is_some_and(|h| h.in_cab || self.topo.motion(h.edge).vertical());
         let prev_locked = self.locked;
         let length = step.step_length_m * self.stride_scale;
-        let in_elevator = top
-            .is_some_and(|h| h.in_cab || (self.pkg.graph().edge(h.edge).connector == Some(ConnectorKind::Elevator) && h.t > 1e-4 && h.t < 1.0 - 1e-4));
+        let in_elevator =
+            top.is_some_and(|h| h.in_cab || (self.pkg.graph().edge(h.edge).connector == Some(ConnectorKind::Elevator) && h.t > 1e-4 && h.t < 1.0 - 1e-4));
         let is_outdoor = top.is_some_and(|h| self.pkg.graph().edge(h.edge).outdoor);
         let (heading_deg, sigma_deg) = self.heading_filter.on_step(&step, length, in_elevator, is_outdoor);
         self.hmm.step(ctx(&self.pkg, &self.topo, &self.gate), length, heading_deg, sigma_deg);
@@ -1886,11 +1881,8 @@ impl PositionEngine {
                 let locked_z = self.pkg.levels().groups()[locked as usize].z_m as f32;
                 let gap = (locked_z - cand_z).abs().max(1.0);
                 let base = (0.35 * gap).clamp(1.2, 2.5);
-                let tolerance = if self.storey_pair_estimated(locked, cand_group) {
-                    2.5_f32.min(0.48 * gap.min(self.topo.min_storey_gap_m)).max(base)
-                } else {
-                    base
-                };
+                let tolerance =
+                    if self.storey_pair_estimated(locked, cand_group) { 2.5_f32.min(0.48 * gap.min(self.topo.min_storey_gap_m)).max(base) } else { base };
                 !quarantined && (z - cand_z).abs() <= tolerance
             }
             None => true,

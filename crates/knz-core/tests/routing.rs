@@ -15,8 +15,7 @@ use knz_core::routing::graph::{ConnectorKind, NodeIdx};
 use knz_core::routing::overlay::{Freshness, GraphOverlayMask, OverlayError, STALE_AFTER_MS};
 use knz_core::routing::{
     plan, BlockSource, FarePolicy, Fence, NoRouteReason, Profile, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch, StepFreeBlocked,
-    ASSISTED_ELEVATOR_WAIT_FACTOR, ASSISTED_STAIRS_FACTOR, DEFAULT_ASSISTED_WIDTH_M, DEFAULT_STEP_FREE_WIDTH_M, INTERMEDIATE_ELEVATOR_DWELL_S,
-    OUTDOOR_PENALTY,
+    ASSISTED_ELEVATOR_WAIT_FACTOR, ASSISTED_STAIRS_FACTOR, DEFAULT_ASSISTED_WIDTH_M, DEFAULT_STEP_FREE_WIDTH_M, INTERMEDIATE_ELEVATOR_DWELL_S, OUTDOOR_PENALTY,
 };
 use knz_core::search::category::PoiCategory;
 use knz_core::session::{DetourError, FenceTracker, NavSession, PackageSlot};
@@ -1108,11 +1107,8 @@ impl Reference<'_> {
             }
             let mult = self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0);
             let wait_factor = if req.profile == Profile::Assisted { f64::from(ASSISTED_ELEVATOR_WAIT_FACTOR) } else { 1.0 };
-            let mut boarding = if edge.connector == Some(ConnectorKind::Elevator) {
-                f64::from(graph.time_model().elevator_overhead_s) * wait_factor * mult
-            } else {
-                0.0
-            };
+            let mut boarding =
+                if edge.connector == Some(ConnectorKind::Elevator) { f64::from(graph.time_model().elevator_overhead_s) * wait_factor * mult } else { 0.0 };
             let mut dwell = if edge.connector == Some(ConnectorKind::Elevator) && edge.boarding_s > 0.0 {
                 f64::from(INTERMEDIATE_ELEVATOR_DWELL_S.min(edge.boarding_s)) * mult
             } else {
@@ -1129,11 +1125,8 @@ impl Reference<'_> {
             }
             let ride = (req.profile != Profile::Shortest && edge.connector == Some(ConnectorKind::Elevator)).then_some((edge.asset, boarding, dwell));
             let flipped = asset_known && edge.reversible && self.mask.is_flipped(edge.asset);
-            let stairs_factor = if req.profile == Profile::Assisted && edge.connector == Some(ConnectorKind::Stairs) {
-                f64::from(ASSISTED_STAIRS_FACTOR)
-            } else {
-                1.0
-            };
+            let stairs_factor =
+                if req.profile == Profile::Assisted && edge.connector == Some(ConnectorKind::Stairs) { f64::from(ASSISTED_STAIRS_FACTOR) } else { 1.0 };
             let push = |out: &mut [Vec<RefArc>], tail: NodeIdx, head: NodeIdx| {
                 let dz = graph.node_xyz(head)[2] - graph.node_xyz(tail)[2];
                 let effort = if req.profile == Profile::Shortest { 1.0 } else { ref_effort_factor(edge.connector, dz) * stairs_factor };

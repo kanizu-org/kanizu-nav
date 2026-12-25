@@ -234,15 +234,9 @@ fn apple_indoor_floor_level_skips_mezzanine_levels() {
     let [lon, lat] = to_lon_lat(&pkg, 10.0, 0.0);
 
     // AppleIndoorProvider::decode must skip M2F and MB1F so CLFloor.level never shifts upper/lower floors.
-    for (cl_floor, expected) in [
-        (-3, None),
-        (-2, Some("level-b2f")),
-        (-1, Some("level-b1f")),
-        (0, Some("level-1f")),
-        (1, Some("level-2f")),
-        (2, Some("level-3f")),
-        (3, None),
-    ] {
+    for (cl_floor, expected) in
+        [(-3, None), (-2, Some("level-b2f")), (-1, Some("level-b1f")), (0, Some("level-1f")), (1, Some("level-2f")), (2, Some("level-3f")), (3, None)]
+    {
         let fix = AppleIndoorFix { timestamp_ms: 1_000, lon, lat, horizontal_accuracy_m: 3.0, floor_level: Some(cl_floor), course_deg: None };
         let obs = AppleIndoorProvider.decode(&pkg, &fix).unwrap();
         assert_eq!(obs.level_id.as_deref(), expected, "CLFloor.level={cl_floor} mapped to {:?}", obs.level_id);
@@ -337,7 +331,7 @@ fn apple_indoor_mezzanine_filter_avoids_false_positives_and_preserves_ordinal_ga
 
     for (cl_floor, expected) in [
         (-3, Some("level-b3f")),
-        (-2, None), // Missing B2F must NOT silently collapse onto B3F!
+        (-2, None),              // Missing B2F must NOT silently collapse onto B3F!
         (-1, Some("level-b1f")), // "GM" is NOT a mezzanine.
         (0, Some("level-1f")),   // "Main" is NOT a mezzanine.
         (1, Some("level-2f")),   // Skips "中2F"; "Mall" is NOT a mezzanine.
