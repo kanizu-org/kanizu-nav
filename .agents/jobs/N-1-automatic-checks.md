@@ -1,7 +1,7 @@
 ---
 id: N-1
 title: Run the Linux checks on every PR again
-status: claimed
+status: done
 waits_on:
 agent: antigravity (2026-12-25T12:17Z)
 ---
