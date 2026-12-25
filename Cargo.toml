@@ -8,6 +8,14 @@ edition = "2021"
 rust-version = "1.82"
 publish = false
 
+# Keep file:line backtraces in workspace crates while dropping bulky DWARF debuginfo
+# from third-party dependencies (also inherited by `[profile.test]`).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 # ADR-01 size gate, on the stripped linked `knz-ffi` library per architecture:
 # <= 2.0 MB for the core, < 6.0 MB with the renderer (`crates/knz-ffi/size-gate.sh`).
 # Size-optimise everything except the routing/search hot paths.
