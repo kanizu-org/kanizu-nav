@@ -4,11 +4,12 @@ Native 2D/3D indoor station navigation architecture, Rust workspace, web prototy
 
 ## Internal builds
 
-Target PRs at `main`. A push never publishes the app. Run the CI, Android APK or iOS workflow
-manually on `main` with `source_commit` set to the full SHA of a tested main commit. Each job
-verifies that commit and records it in its summary. Leave the input blank for an ordinary run
-on the selected branch. Android and iOS previews are internal artifacts. Store distribution
-requires a separate signing and release process.
+Target PRs at `main`. Linux CI runs automatically on pull requests and pushes to `main`. A push
+never publishes a store release. Run the Android APK or iOS workflow (or CI on demand) manually
+on `main` with `source_commit` set to the full SHA of a tested main commit. Each job verifies
+that commit and records it in its summary. Leave the input blank for an ordinary run on the
+selected branch. Android and iOS previews are internal artifacts. Store distribution requires a
+separate signing and release process.
 
 ## Overview
 

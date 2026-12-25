@@ -42,8 +42,8 @@ jobs:
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --target aarch64-linux-android
-          rustup default stable
+          rustup toolchain install
+          rustup target add aarch64-linux-android
           rustc --version
           cargo --version
 

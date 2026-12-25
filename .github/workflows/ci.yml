@@ -1,12 +1,15 @@
 # Linux CI on ubuntu-latest: Rust workspace checks and FFI/WASM gates, Android
 # Kotlin compilation and JVM unit tests, and Web/Ops Console checks.
 #
-# GitHub Actions minutes are reserved strictly for macOS/iOS builds, so Linux
-# CI runs only on demand (workflow_dispatch) while PRs and pushes are verified
-# locally. Three jobs run in parallel.
+# Runs automatically on pull requests and pushes to main, and on demand via
+# workflow_dispatch (with optional source_commit pinning). Three jobs run in
+# parallel.
 name: CI
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       source_commit:
@@ -16,7 +19,7 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -42,8 +45,8 @@ jobs:
 
       - name: Toolchains
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
-          rustup default stable
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
           rustc --version
           cargo --version
           cargo clippy --version
@@ -154,8 +157,8 @@ jobs:
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-          rustup default stable
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
           rustc --version
           cargo --version
 
