@@ -696,12 +696,7 @@ mod tests {
             let (h, _) = f.on_step(&mk(t, 135.0, 0.0, 48.0), 0.7, false, false);
             assert!(angle_diff_deg(h, 90.0).abs() < 1.0, "step {k}: indoor heading drifted to {h}");
         }
-        assert!(
-            angle_diff_deg(f.offset_deg(), locked_offset).abs() < 1.0,
-            "indoor gyro offset corrupted: {} vs {}",
-            f.offset_deg(),
-            locked_offset
-        );
+        assert!(angle_diff_deg(f.offset_deg(), locked_offset).abs() < 1.0, "indoor gyro offset corrupted: {} vs {}", f.offset_deg(), locked_offset);
 
         // Now step outdoors with clean geomagnetic field (|B| = 46 µT) and a gentle 18° true correction:
         // once the indoor steel-zone innovation window clears, outdoor periodic fusion gently pulls offset.

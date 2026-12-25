@@ -879,11 +879,8 @@ mod tests {
                                 let b = graph.node_xyz(to);
                                 let dxy = ((f64::from(a[0] - b[0])).powi(2) + (f64::from(a[1] - b[1])).powi(2)).sqrt();
                                 let dz = f64::from(a[2] - b[2]).abs();
-                                let (h_xy, h_z) = if profile == Profile::Shortest {
-                                    (graph.h_len_xy, graph.h_len_z)
-                                } else {
-                                    (graph.h_time_xy, graph.h_time_z)
-                                };
+                                let (h_xy, h_z) =
+                                    if profile == Profile::Shortest { (graph.h_len_xy, graph.h_len_z) } else { (graph.h_time_xy, graph.h_time_z) };
                                 let h = dxy * h_xy + dz * h_z;
                                 assert!(h <= d_g + 1e-6, "heuristic inadmissible for {from}->{to} ({profile:?}): h={h} > d_g={d_g}");
                                 assert!((a_g - d_g).abs() < 1e-4, "A* {a_g} != Dijkstra {d_g} for {from}->{to} ({profile:?})");

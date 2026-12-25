@@ -1,0 +1,6 @@
+# Pin the Rust toolchain so clippy and rustfmt agree locally and in CI.
+# rustup installs it on first use. Bump it here, in one PR, when moving to a newer release.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

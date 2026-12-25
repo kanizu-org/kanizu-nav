@@ -997,10 +997,7 @@ fn wall_occluded_poi_behind_solid_wall_or_long_detour_is_rejected() {
     let pkg_open = open(&station(&g, vec![behind_detour]));
     let guided_open = guide(&pkg_open, 1, 3, Profile::Fastest);
     let turn_idx = guided_open.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
-    assert_eq!(
-        select(&pkg_open, &LandmarkIndex::build(&pkg_open), &guided_open)[turn_idx].as_ref().map(|l| l.id.as_str()),
-        Some("poi-behind-detour")
-    );
+    assert_eq!(select(&pkg_open, &LandmarkIndex::build(&pkg_open), &guided_open)[turn_idx].as_ref().map(|l| l.id.as_str()), Some("poi-behind-detour"));
 }
 
 #[test]
@@ -1032,10 +1029,7 @@ fn opposite_fare_zone_poi_is_rejected_at_turn() {
     let pkg2 = open(&station(&g, vec![paid_wc, unpaid_shop]));
     let guided2 = guide(&pkg2, 1, 3, Profile::Fastest);
     let turn_idx2 = guided2.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
-    assert_eq!(
-        select(&pkg2, &LandmarkIndex::build(&pkg2), &guided2)[turn_idx2].as_ref().map(|l| l.id.as_str()),
-        Some("poi-unpaid-shop")
-    );
+    assert_eq!(select(&pkg2, &LandmarkIndex::build(&pkg2), &guided2)[turn_idx2].as_ref().map(|l| l.id.as_str()), Some("poi-unpaid-shop"));
 }
 
 #[test]
@@ -1096,10 +1090,7 @@ fn thin_partition_wall_poi_within_1_5m_without_frontage_is_rejected() {
     let pkg_open = open(&station(&g, vec![detour_poi]));
     let guided_open = guide(&pkg_open, 1, 3, Profile::Fastest);
     let turn_idx = guided_open.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
-    assert_eq!(
-        select(&pkg_open, &LandmarkIndex::build(&pkg_open), &guided_open)[turn_idx].as_ref().map(|l| l.id.as_str()),
-        Some("poi-thin-detour")
-    );
+    assert_eq!(select(&pkg_open, &LandmarkIndex::build(&pkg_open), &guided_open)[turn_idx].as_ref().map(|l| l.id.as_str()), Some("poi-thin-detour"));
 }
 
 #[test]
@@ -1123,10 +1114,7 @@ fn unobstructed_mid_leg_poi_snapped_to_hop_endpoint_on_long_edge_is_selected() {
     assert_eq!(loaded.edge, None, "test POI must have poi.edge == None");
     let guided = guide(&pkg, 1, 2, Profile::Fastest);
     let cont_idx = guided.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
-    assert_eq!(
-        select(&pkg, &LandmarkIndex::build(&pkg), &guided)[cont_idx].as_ref().map(|l| l.id.as_str()),
-        Some("poi-mid-shop")
-    );
+    assert_eq!(select(&pkg, &LandmarkIndex::build(&pkg), &guided)[cont_idx].as_ref().map(|l| l.id.as_str()), Some("poi-mid-shop"));
 
     // Back-facing frontage on the same endpoint-snapped POI is still rejected by Check 2.
     let mut back_facing = mid_shop;
@@ -1169,10 +1157,7 @@ fn gate_poi_on_opposite_side_of_fare_gate_is_visible_while_non_gate_poi_is_rejec
     assert_ne!(loaded_gate.zone, pkg_gate.graph().node_zone(node_2), "gate POI must be in the opposite fare zone");
     let guided_gate = guide(&pkg_gate, 1, 3, Profile::Fastest);
     let turn_idx = guided_gate.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
-    assert_eq!(
-        select(&pkg_gate, &LandmarkIndex::build(&pkg_gate), &guided_gate)[turn_idx].as_ref().map(|l| l.id.as_str()),
-        Some("poi-east-gate")
-    );
+    assert_eq!(select(&pkg_gate, &LandmarkIndex::build(&pkg_gate), &guided_gate)[turn_idx].as_ref().map(|l| l.id.as_str()), Some("poi-east-gate"));
 
     // 2. Non-gate POIs (Shop & Restroom) on the opposite side of that same gate edge (node 10)
     //    are REJECTED.

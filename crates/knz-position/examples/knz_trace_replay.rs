@@ -459,12 +459,7 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
 
     let mask = GraphOverlayMask::new(pkg.graph());
     let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
-    let mut tl = ReplayTimeline {
-        entries: Vec::new(),
-        last_engine_ts: None,
-        piston_spike_rejected_events: 0,
-        max_spikes_rejected_total: 0,
-    };
+    let mut tl = ReplayTimeline { entries: Vec::new(), last_engine_ts: None, piston_spike_rejected_events: 0, max_spikes_rejected_total: 0 };
     let mut live_snapshots: Vec<LiveSnapshotRecord> = Vec::new();
     let mut mark_elapsed_by_seq: HashMap<usize, i64> = HashMap::new();
     let mut gt_checkpoints: Vec<GtCheckpoint> = Vec::new();
@@ -864,13 +859,7 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
         Some(_) => GateStatus::Fail,
         None => GateStatus::NotApplicable,
     };
-    let gate1 = Gate1FloorAccuracy {
-        status: g1_status,
-        threshold_pct: GATE1_FLOOR_ACC_MIN_PCT,
-        evaluated: g1_eval,
-        correct: g1_correct,
-        accuracy_pct: g1_acc,
-    };
+    let gate1 = Gate1FloorAccuracy { status: g1_status, threshold_pct: GATE1_FLOOR_ACC_MIN_PCT, evaluated: g1_eval, correct: g1_correct, accuracy_pct: g1_acc };
 
     // Gate 2: Piston / False Floor Flips (0 false flips between consecutive same-floor GT checkpoints)
     let mut same_floor_intervals = 0usize;
@@ -960,12 +949,9 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
             .map(|t| t.elapsed_ms)
             .next_back()
             .unwrap_or(a.elapsed_ms);
-        let first_lock = timeline.iter().find(|t| {
-            t.elapsed_ms > search_after_ms
-                && t.elapsed_ms <= window_end
-                && same_floor(pkg, fb, &t.estimate.level_id)
-                && t.estimate.floor_locked
-        });
+        let first_lock = timeline
+            .iter()
+            .find(|t| t.elapsed_ms > search_after_ms && t.elapsed_ms <= window_end && same_floor(pkg, fb, &t.estimate.level_id) && t.estimate.floor_locked);
         match first_lock {
             Some(tick) => {
                 let lat_ms = tick.elapsed_ms.saturating_sub(b.elapsed_ms).max(0);
@@ -994,14 +980,7 @@ pub fn replay_trace(pkg: &Arc<LoadedPackage>, trace_jsonl: &str, external_gt: &[
         max_s: g4_max,
     };
 
-    let all_applicable_gates_passed = [
-        &gate1.status,
-        &gate2.status,
-        &gate3.status,
-        &gate4.status,
-    ]
-    .into_iter()
-    .all(|s| *s != GateStatus::Fail);
+    let all_applicable_gates_passed = [&gate1.status, &gate2.status, &gate3.status, &gate4.status].into_iter().all(|s| *s != GateStatus::Fail);
 
     ReplayReport {
         metadata: meta,
@@ -1044,7 +1023,10 @@ pub fn format_human_report(r: &ReplayReport) -> String {
     out.push_str("| Gate | Metric | Result | Target | Status |\n");
     out.push_str("|---|---|---|---|---|\n");
 
-    let g1_val = r.gate1_floor_accuracy.accuracy_pct.map_or_else(|| "—".to_owned(), |v| format!("{v:.2}% ({}/{})", r.gate1_floor_accuracy.correct, r.gate1_floor_accuracy.evaluated));
+    let g1_val = r
+        .gate1_floor_accuracy
+        .accuracy_pct
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}% ({}/{})", r.gate1_floor_accuracy.correct, r.gate1_floor_accuracy.evaluated));
     out.push_str(&format!(
         "| Gate 1 | Floor Accuracy | {g1_val} | >= {:.1}% | {} |\n",
         r.gate1_floor_accuracy.threshold_pct,
@@ -1053,15 +1035,9 @@ pub fn format_human_report(r: &ReplayReport) -> String {
 
     let g2_val = format!(
         "{} flips ({} intervals; baro spikes rejected: {})",
-        r.gate2_false_flips.false_floor_flips,
-        r.gate2_false_flips.same_floor_intervals,
-        r.gate2_false_flips.baro_spikes_rejected_total
+        r.gate2_false_flips.false_floor_flips, r.gate2_false_flips.same_floor_intervals, r.gate2_false_flips.baro_spikes_rejected_total
     );
-    out.push_str(&format!(
-        "| Gate 2 | False Floor Flips | {g2_val} | {} | {} |\n",
-        r.gate2_false_flips.max_allowed,
-        r.gate2_false_flips.status.as_display()
-    ));
+    out.push_str(&format!("| Gate 2 | False Floor Flips | {g2_val} | {} | {} |\n", r.gate2_false_flips.max_allowed, r.gate2_false_flips.status.as_display()));
 
     let g3_val = match (r.gate3_horizontal_error.ce50_m, r.gate3_horizontal_error.ce75_m, r.gate3_horizontal_error.ce95_m) {
         (Some(c50), Some(c75), Some(c95)) => format!("CE50={c50:.2}m CE75={c75:.2}m CE95={c95:.2}m (n={})", r.gate3_horizontal_error.evaluated),
@@ -1074,8 +1050,12 @@ pub fn format_human_report(r: &ReplayReport) -> String {
     ));
 
     let g4_val = match (r.gate4_transition_latency.median_s, r.gate4_transition_latency.max_s) {
-        (Some(med), Some(mx)) => format!("median={med:.2}s max={mx:.2}s (missed={}/{})", r.gate4_transition_latency.missed_transitions, r.gate4_transition_latency.transitions_total),
-        _ if r.gate4_transition_latency.transitions_total > 0 => format!("missed={}/{}", r.gate4_transition_latency.missed_transitions, r.gate4_transition_latency.transitions_total),
+        (Some(med), Some(mx)) => {
+            format!("median={med:.2}s max={mx:.2}s (missed={}/{})", r.gate4_transition_latency.missed_transitions, r.gate4_transition_latency.transitions_total)
+        }
+        _ if r.gate4_transition_latency.transitions_total > 0 => {
+            format!("missed={}/{}", r.gate4_transition_latency.missed_transitions, r.gate4_transition_latency.transitions_total)
+        }
         _ => "—".to_owned(),
     };
     out.push_str(&format!(

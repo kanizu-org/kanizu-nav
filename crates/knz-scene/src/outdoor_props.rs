@@ -102,10 +102,7 @@ pub struct OutdoorPropBatch {
 
 impl OutdoorPropBatch {
     pub fn raw(&self) -> Vec<InstanceRaw> {
-        self.instances
-            .iter()
-            .map(|i| [i.position.x, i.position.y, i.position.z, i.yaw_rad, i.scale[0], i.scale[1], i.scale[2], i.street_y])
-            .collect()
+        self.instances.iter().map(|i| [i.position.x, i.position.y, i.position.z, i.yaw_rad, i.scale[0], i.scale[1], i.scale[2], i.street_y]).collect()
     }
 }
 

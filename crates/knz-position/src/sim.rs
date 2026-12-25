@@ -456,11 +456,7 @@ pub fn synthetic_estimated_height_station() -> Fixture {
     g.node(u64::from(landing(3, EV_MAIN)), 60.0, 4.0, EST_2F, "elevator");
     g.edge(u64::from(corridor_a(2, 6)), u64::from(landing(2, EV_MAIN)), wide.clone());
     g.edge(u64::from(landing(3, EV_MAIN)), u64::from(corridor_b(3, 6)), wide);
-    g.edge(
-        u64::from(landing(2, EV_MAIN)),
-        u64::from(landing(3, EV_MAIN)),
-        json!({ "connector": "elevator", "asset_id": "ev-est-main", "width_m": 1.2 }),
-    );
+    g.edge(u64::from(landing(2, EV_MAIN)), u64::from(landing(3, EV_MAIN)), json!({ "connector": "elevator", "asset_id": "ev-est-main", "width_m": 1.2 }));
 
     let floors = vec![
         json!({

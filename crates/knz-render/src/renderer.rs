@@ -782,7 +782,18 @@ impl MeshUpload {
             plan_bytes,
             buffers: vertex_pages.len() + index_pages.len() + prop_instances.len() + outdoor_prop_instances.len() + plan_buffers,
         };
-        Ok(Self { vertex_pages, index_pages, meshes: slots, prop_meshes, prop_instances, outdoor_prop_meshes, outdoor_prop_instances, plans, plan_shell, stats })
+        Ok(Self {
+            vertex_pages,
+            index_pages,
+            meshes: slots,
+            prop_meshes,
+            prop_instances,
+            outdoor_prop_meshes,
+            outdoor_prop_instances,
+            plans,
+            plan_shell,
+            stats,
+        })
     }
 
     pub fn stats(&self) -> UploadStats {
@@ -1793,11 +1804,8 @@ impl Renderer {
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
         let outdoor_drawable = self.outdoor_prop_meshes.len() > LAMP_GLOW_POOL_SLOT;
         let outdoor_prop_draws = if outdoor_drawable { frame.outdoor_props.len() } else { 0 };
-        let dark_lamp_pools = if outdoor_drawable && frame.dark_remap > 0.01 {
-            frame.outdoor_props.iter().filter(|d| d.kind == OutdoorPropKind::StreetLamp).count()
-        } else {
-            0
-        };
+        let dark_lamp_pools =
+            if outdoor_drawable && frame.dark_remap > 0.01 { frame.outdoor_props.iter().filter(|d| d.kind == OutdoorPropKind::StreetLamp).count() } else { 0 };
         let lists: [&[DrawItem]; 8] = [
             &frame.opaque,
             &frame.opaque_clipped,
@@ -1808,26 +1816,25 @@ impl Renderer {
             &frame.landing_ghost,
             &frame.landing_active,
         ];
-        let has_fg_buildings = !frame.buildings.is_empty()
-            && ((frame.bldg_protect_box[2] > 0.0 && frame.bldg_protect_box[3] > 0.0) || frame.bldg_protect_params[3] > 0.0);
+        let has_fg_buildings =
+            !frame.buildings.is_empty() && ((frame.bldg_protect_box[2] > 0.0 && frame.bldg_protect_box[3] > 0.0) || frame.bldg_protect_params[3] > 0.0);
         let fg_buildings_slots = if has_fg_buildings { frame.buildings.len() } else { 0 };
         let pip_lists: [&[DrawItem]; 3] = if should_render_pip { [&frame.pip.opaque, &frame.pip.opaque_cutback, &frame.pip.glass] } else { [&[], &[], &[]] };
         // The plans this frame draws that are on the GPU, shell first.
         let plan_alpha = frame.plan.as_ref().map_or(1.0, |p| p.alpha.clamp(0.0, 1.0));
-        let plan_lg = frame.plan.as_ref().and_then(|p| p.landing_ghost).filter(|lg| {
-            plan_alpha >= 0.995 && lg.opacity > 0.005 && self.plans.get(lg.floor).and_then(Option::as_ref).is_some()
-        });
+        let plan_lg = frame
+            .plan
+            .as_ref()
+            .and_then(|p| p.landing_ghost)
+            .filter(|lg| plan_alpha >= 0.995 && lg.opacity > 0.005 && self.plans.get(lg.floor).and_then(Option::as_ref).is_some());
         let plan_2d_down = plan_lg.is_some_and(|lg| lg.going_down);
         let plan_2d_up = plan_lg.is_some_and(|lg| !lg.going_down);
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
             if plan.draw_shell {
                 if let Some(shell) = &self.plan_shell {
-                    let (underlay_y, shell_y, shell_hl) = if plan_2d_down {
-                        (plan.shell_y - 0.20, plan.shell_y - 0.15, -64.0)
-                    } else {
-                        (plan.shell_y - UNDERLAY_DROP_M, plan.shell_y, -8.0)
-                    };
+                    let (underlay_y, shell_y, shell_hl) =
+                        if plan_2d_down { (plan.shell_y - 0.20, plan.shell_y - 0.15, -64.0) } else { (plan.shell_y - UNDERLAY_DROP_M, plan.shell_y, -8.0) };
                     if shell.underlay_indices > 0 || shell.underlay_segments > 0 {
                         self.plan_draws.push(PlanDrawSlot { floor: None, underlay: true, y: underlay_y, highlight: shell_hl, opacity: plan_alpha, role: 0 });
                     }
@@ -1862,7 +1869,8 @@ impl Renderer {
                 });
             }
         }
-        let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + outdoor_prop_draws + dark_lamp_pools + self.plan_draws.len();
+        let main_slots =
+            lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + outdoor_prop_draws + dark_lamp_pools + self.plan_draws.len();
         let pip_slots = pip_lists.iter().map(|l| l.len()).sum::<usize>();
         let slot_count = main_slots + pip_slots;
         self.scratch.clear();
@@ -2128,52 +2136,49 @@ impl Renderer {
             // Three layers, each painted whole (fills then outlines) before the
             // next: the underlay, the shell, then the storeys. No street line is
             // drawn over the station, and no shell outline over a storey's fills.
-            let draw_plan_role = |pass: &mut wgpu::RenderPass<'_>,
-                                  fill_pipe: &wgpu::RenderPipeline,
-                                  seg_pipe: &wgpu::RenderPipeline,
-                                  role_filter: Option<u8>|
-             -> (u32, u64) {
-                let (mut draws, mut triangles) = (0u32, 0u64);
-                pass.set_bind_group(2, &self.inks_bind, &[]);
-                let layer_of = |e: &PlanDrawSlot| match (e.underlay, e.floor) {
-                    (true, _) => 0u8,
-                    (false, None) => 1,
-                    (false, Some(_)) => 2,
+            let draw_plan_role =
+                |pass: &mut wgpu::RenderPass<'_>, fill_pipe: &wgpu::RenderPipeline, seg_pipe: &wgpu::RenderPipeline, role_filter: Option<u8>| -> (u32, u64) {
+                    let (mut draws, mut triangles) = (0u32, 0u64);
+                    pass.set_bind_group(2, &self.inks_bind, &[]);
+                    let layer_of = |e: &PlanDrawSlot| match (e.underlay, e.floor) {
+                        (true, _) => 0u8,
+                        (false, None) => 1,
+                        (false, Some(_)) => 2,
+                    };
+                    for layer in 0..3u8 {
+                        pass.set_pipeline(fill_pipe);
+                        for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| layer_of(e) == layer && role_filter.is_none_or(|r| e.role == r)) {
+                            let Some(plan) = plan_of(entry) else { continue };
+                            let (fills, _) = ranges(entry, plan);
+                            if fills.is_empty() {
+                                continue;
+                            }
+                            pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
+                            pass.set_vertex_buffer(0, plan.vertices.slice(..));
+                            pass.set_index_buffer(plan.indices.slice(..), wgpu::IndexFormat::Uint32);
+                            triangles += u64::from((fills.end - fills.start) / 3);
+                            draw_indexed(pass, fills, 1);
+                            draws += 1;
+                        }
+                        pass.set_pipeline(seg_pipe);
+                        for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| layer_of(e) == layer && role_filter.is_none_or(|r| e.role == r)) {
+                            let Some(plan) = plan_of(entry) else { continue };
+                            let (_, segments) = ranges(entry, plan);
+                            if segments.is_empty() {
+                                continue;
+                            }
+                            pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
+                            // A slice instead of `first_instance`, which WebGL2 lacks.
+                            let count = segments.end - segments.start;
+                            let stride = PLAN_SEGMENT_STRIDE as u64;
+                            pass.set_vertex_buffer(0, plan.segments.slice(u64::from(segments.start) * stride..u64::from(segments.end) * stride));
+                            pass.draw(0..6, 0..count);
+                            draws += 1;
+                            triangles += 2 * u64::from(count);
+                        }
+                    }
+                    (draws, triangles)
                 };
-                for layer in 0..3u8 {
-                    pass.set_pipeline(fill_pipe);
-                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| layer_of(e) == layer && role_filter.is_none_or(|r| e.role == r)) {
-                        let Some(plan) = plan_of(entry) else { continue };
-                        let (fills, _) = ranges(entry, plan);
-                        if fills.is_empty() {
-                            continue;
-                        }
-                        pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
-                        pass.set_vertex_buffer(0, plan.vertices.slice(..));
-                        pass.set_index_buffer(plan.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        triangles += u64::from((fills.end - fills.start) / 3);
-                        draw_indexed(pass, fills, 1);
-                        draws += 1;
-                    }
-                    pass.set_pipeline(seg_pipe);
-                    for (k, &entry) in self.plan_draws.iter().enumerate().filter(|(_, e)| layer_of(e) == layer && role_filter.is_none_or(|r| e.role == r)) {
-                        let Some(plan) = plan_of(entry) else { continue };
-                        let (_, segments) = ranges(entry, plan);
-                        if segments.is_empty() {
-                            continue;
-                        }
-                        pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
-                        // A slice instead of `first_instance`, which WebGL2 lacks.
-                        let count = segments.end - segments.start;
-                        let stride = PLAN_SEGMENT_STRIDE as u64;
-                        pass.set_vertex_buffer(0, plan.segments.slice(u64::from(segments.start) * stride..u64::from(segments.end) * stride));
-                        pass.draw(0..6, 0..count);
-                        draws += 1;
-                        triangles += 2 * u64::from(count);
-                    }
-                }
-                (draws, triangles)
-            };
 
             if !self.plan_draws.is_empty() && !plan_blended {
                 if plan_2d_down {

@@ -1845,12 +1845,7 @@ mod tests {
             };
             let w_fwd = best_on(east_edge, true);
             let w_back = best_on(west_edge, true);
-            let w_still = hmm
-                .hypotheses()
-                .iter()
-                .filter(|h| ctx.pos(h.edge, h.t)[0].abs() <= 0.2)
-                .map(|h| h.logw)
-                .fold(f32::NEG_INFINITY, f32::max);
+            let w_still = hmm.hypotheses().iter().filter(|h| ctx.pos(h.edge, h.t)[0].abs() <= 0.2).map(|h| h.logw).fold(f32::NEG_INFINITY, f32::max);
             (w_fwd - w_still, w_fwd - w_back, w_fwd)
         };
 
@@ -1867,6 +1862,9 @@ mod tests {
         // Even at 25 m open plaza, forward diagonal travel still clearly outranks standing still AND backward reversal!
         assert!(adv_wide_plaza > 0.5, "wide plaza diagonal step must advance smoothly over stand-still: {adv_wide_plaza}");
         assert!(gap_wide_plaza > 0.3, "wide plaza keeps directional preference over backward step: {gap_wide_plaza}");
-        assert!(gap_narrow > gap_mid_plaza && gap_mid_plaza > gap_wide_plaza, "angular gap shrinks smoothly: {gap_narrow} > {gap_mid_plaza} > {gap_wide_plaza}");
+        assert!(
+            gap_narrow > gap_mid_plaza && gap_mid_plaza > gap_wide_plaza,
+            "angular gap shrinks smoothly: {gap_narrow} > {gap_mid_plaza} > {gap_wide_plaza}"
+        );
     }
 }

@@ -129,13 +129,8 @@ pub(crate) fn build_renderer(gpu: &Gpu, format: wgpu::TextureFormat, options: Re
     // keyed by shader/layout fingerprint + vendor/device ID, bounded <= 16 MiB,
     // written atomically with fsync + rename, and `fallback: true` so wgpu recovers
     // cleanly with a fresh cache if the driver rejects the blob.
-    let cache = unsafe {
-        gpu.device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some("knz-pso"),
-            data: existing.as_deref(),
-            fallback: true,
-        })
-    };
+    let cache =
+        unsafe { gpu.device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("knz-pso"), data: existing.as_deref(), fallback: true }) };
 
     let renderer = gpu.validated(|| Renderer::new_with_cache(gpu, format, options, Some(&cache)))?;
 

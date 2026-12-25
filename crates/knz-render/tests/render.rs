@@ -1014,7 +1014,11 @@ fn static_buildings_sightline_ghost_preserves_height_and_keeps_station_and_route
                 n += 3;
             }
         }
-        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
+        if n == 0 {
+            0.0
+        } else {
+            sum as f64 / n as f64
+        }
     };
 
     // Default azimuth = 0 looks North (-Z) from South (+Z):
@@ -1112,11 +1116,7 @@ fn static_buildings_sightline_ghost_preserves_height_and_keeps_station_and_route
         );
         let flank_visible = differing_in(&px_fg_bg, &px_base, flank_rect, 8);
         assert!(flank_visible > 80, "{theme:?}: flanking tower must visibly render inside flank_rect (visible={flank_visible})");
-        assert_eq!(
-            differing_in(&px_fg_bg, &px_solid_fg, flank_rect, 1),
-            0,
-            "{theme:?}: flanking tower outside sightline must stay 100% solid in Slot A"
-        );
+        assert_eq!(differing_in(&px_fg_bg, &px_solid_fg, flank_rect, 1), 0, "{theme:?}: flanking tower outside sightline must stay 100% solid in Slot A");
 
         // Verify orbit role swap (azimuth = PI): the south tower (now BEHIND the station) renders visibly,
         // 100% solid, and bit-identical to protection-OFF!
@@ -1139,10 +1139,7 @@ fn static_buildings_sightline_ghost_preserves_height_and_keeps_station_and_route
             "{theme:?}: south_now_bg_rect must project non-vacuously inside viewport, got {south_now_bg_rect:?}"
         );
         let south_bg_visible = differing_in(&px_orbited, &px_orbited_base, south_now_bg_rect, 8);
-        assert!(
-            south_bg_visible > 80,
-            "{theme:?}: after 180° orbit, south tower must visibly render inside south_now_bg_rect (visible={south_bg_visible})"
-        );
+        assert!(south_bg_visible > 80, "{theme:?}: after 180° orbit, south tower must visibly render inside south_now_bg_rect (visible={south_bg_visible})");
         assert_eq!(
             differing_in(&px_orbited, &px_orbited_solid, south_now_bg_rect, 1),
             0,
@@ -1225,7 +1222,11 @@ fn mega_station_concave_notch_keeps_low_buildings_solid_while_ghosting_tall_fore
                 n += 3;
             }
         }
-        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
+        if n == 0 {
+            0.0
+        } else {
+            sum as f64 / n as f64
+        }
     };
 
     // High oblique 3D overview looking North (-Z) from South (+Z) across a wide 600 m concave station AABB:
@@ -1431,7 +1432,11 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
                 n += 3;
             }
         }
-        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
+        if n == 0 {
+            0.0
+        } else {
+            sum as f64 / n as f64
+        }
     };
 
     let target = Offscreen::new(&gpu, W, H, FORMAT, RendererOptions::default().sample_count);
@@ -1566,10 +1571,7 @@ fn sightline_router_handles_near_camera_perspective_and_long_corridor_conservati
         (b2_back_pt.y.ceil() as i32 + 10).clamp(0, H as i32) as u32,
     ];
     assert!(b2_back_rect[2] > b2_back_rect[0] + 8 && b2_back_rect[3] > b2_back_rect[1] + 8, "B2 back rect must lie inside viewport: {b2_back_rect:?}");
-    assert!(
-        differing_in(&px_b2, &px_b2_base, b2_back_rect, 8) > 60,
-        "B2 positive control: building behind 60 m corridor must visibly render"
-    );
+    assert!(differing_in(&px_b2, &px_b2_base, b2_back_rect, 8) > 60, "B2 positive control: building behind 60 m corridor must visibly render");
     assert_eq!(
         differing_in(&px_b2, &px_b2_solid, b2_back_rect, 1),
         0,
@@ -1669,9 +1671,7 @@ fn outdoor_context_props_render_in_3d_light_and_dark_with_night_lamp_glow_and_hi
     assert!(!dark_frame.outdoor_props.is_empty());
     let dark_diff = differing(&dark_with, &dark_base, 8);
     assert!(dark_diff > 400, "3D Dark outdoor props must visibly render (diff={dark_diff})");
-    let warm_amber = |rgba: &[u8]| {
-        count(rgba, |p| p[0] > 110 && p[1] > 75 && p[0] > p[1] + 15 && p[1] > p[2] + 20)
-    };
+    let warm_amber = |rgba: &[u8]| count(rgba, |p| p[0] > 110 && p[1] > 75 && p[0] > p[1] + 15 && p[1] > p[2] + 20);
     let warm_dark_with = warm_amber(&dark_with);
     let warm_dark_base = warm_amber(&dark_base);
     assert!(
@@ -1694,12 +1694,7 @@ fn outdoor_context_props_render_in_3d_light_and_dark_with_night_lamp_glow_and_hi
 
 /// Builds a single 20 m × 20 m quad `MeshChunk` centered at the origin with
 /// uniform vertex normal, linear RGBA `COLOR_0`, and `MaterialClass`.
-fn synthetic_quad_chunk(
-    corners: [[f32; 3]; 4],
-    normal: [f32; 3],
-    color: [u8; 4],
-    material: knz_scene::mesh::MaterialClass,
-) -> knz_scene::mesh::MeshChunk {
+fn synthetic_quad_chunk(corners: [[f32; 3]; 4], normal: [f32; 3], color: [u8; 4], material: knz_scene::mesh::MaterialClass) -> knz_scene::mesh::MeshChunk {
     use knz_scene::math::{vec3, Aabb, Mat4};
     use knz_scene::mesh::{quantize_normal, quantize_snorm16, IndexGroup, MeshChunk, Vertex, NO_FEATURE};
 
@@ -1819,10 +1814,7 @@ fn vertex_ao_darkens_monotonically_in_light_and_dark_modes() {
         let paper_255 = linear_luminance(shoot_mesh(4, theme));
         assert!(paper_0 < paper_255, "{theme_name} paper AO must darken monotonically: lum(0)={paper_0:.5}, lum(255)={paper_255:.5}");
         let paper_ratio = paper_0 / paper_255;
-        assert!(
-            (paper_ratio - 0.42).abs() < 0.03,
-            "{theme_name} paper AO ratio lum(0)/lum(255) = {paper_ratio:.4}, expected ~0.42"
-        );
+        assert!((paper_ratio - 0.42).abs() < 0.03, "{theme_name} paper AO ratio lum(0)/lum(255) = {paper_ratio:.4}, expected ~0.42");
     }
 }
 
@@ -1953,10 +1945,7 @@ fn ghost_fresnel_boosts_grazing_silhouette_and_leaves_opaque_unaffected() {
         alpha_grazing_20 > alpha_flat_20 + 0.15,
         "grazing ghost wall must boost silhouette opacity vs flat face at opacity=0.20: grazing={alpha_grazing_20:.4}, flat={alpha_flat_20:.4}"
     );
-    assert!(
-        (alpha_flat_20 - 0.14).abs() < 0.02,
-        "flat face at opacity=0.20 should attenuate to ~0.140 (0.20 * 0.70), got {alpha_flat_20:.4}"
-    );
+    assert!((alpha_flat_20 - 0.14).abs() < 0.02, "flat face at opacity=0.20 should attenuate to ~0.140 (0.20 * 0.70), got {alpha_flat_20:.4}");
     assert!(
         alpha_grazing_20 > 0.30 && alpha_grazing_20 <= 0.48,
         "grazing wall at opacity=0.20 should boost near ~0.343 (capped at 0.48), got {alpha_grazing_20:.4}"
@@ -2172,10 +2161,7 @@ fn landing_ghost_2d_onion_skin_inside_vs_outside() {
         p
     };
 
-    let assets = SceneAssets {
-        plans: PlanSet { shell: FloorPlan::default(), floors: vec![make_plan(0), make_plan(1)] },
-        ..SceneAssets::default()
-    };
+    let assets = SceneAssets { plans: PlanSet { shell: FloorPlan::default(), floors: vec![make_plan(0), make_plan(1)] }, ..SceneAssets::default() };
 
     let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
     renderer.upload(&gpu, &assets);
@@ -2211,10 +2197,7 @@ fn landing_ghost_2d_onion_skin_inside_vs_outside() {
     };
     let (base_rgba, _) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &base_frame, &target)).expect("no validation error").expect("readback");
 
-    let ghost_plan = PlanFrame {
-        landing_ghost: Some(PlanLandingGhost { floor: 1, opacity: 0.30, going_down: false }),
-        ..base_plan
-    };
+    let ghost_plan = PlanFrame { landing_ghost: Some(PlanLandingGhost { floor: 1, opacity: 0.30, going_down: false }), ..base_plan };
     let ghost_frame = FrameSnapshot {
         camera: cam_snap,
         mode: ViewMode::Plan2d,

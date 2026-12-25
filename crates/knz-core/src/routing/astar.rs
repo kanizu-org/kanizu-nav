@@ -255,11 +255,7 @@ fn arc_weight(spec: &SearchSpec, mask: &GraphOverlayMask, arc: &HalfEdge, riding
     let mult = mask.edge_multiplier[arc.edge as usize];
     let seconds = arc.seconds(riding) * mult;
     let mut weight = if spec.time_weighted {
-        let obj_s = if riding || arc.board_s == 0.0 {
-            seconds
-        } else {
-            ((arc.time_s - arc.board_s) + arc.board_s * spec.elevator_wait_factor) * mult
-        };
+        let obj_s = if riding || arc.board_s == 0.0 { seconds } else { ((arc.time_s - arc.board_s) + arc.board_s * spec.elevator_wait_factor) * mult };
         let mut w = obj_s * arc.effort_factor;
         if arc.flags & arc_flag::STAIRS != 0 {
             w *= spec.stairs_factor;

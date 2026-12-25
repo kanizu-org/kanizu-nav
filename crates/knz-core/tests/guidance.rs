@@ -607,15 +607,7 @@ fn out_of_gate_transfer_hints_only_for_distinct_paid_zones_across_unpaid_concour
 fn double_hop_exit_gate_in_out_of_gate_transfer_hints_both_hops_consistently() {
     let mut g = GraphAuthor::new();
     // 1 --(zone-a)--> 2 ==(exit1)==> 3 ==(exit2)==> 4 --(unpaid)--> 5 ==(enter)==> 6 --(zone-b)--> 7
-    for (id, x, kind) in [
-        (1, 0.0, "walk"),
-        (2, 15.0, "gate"),
-        (3, 16.0, "gate"),
-        (4, 17.0, "gate"),
-        (5, 35.0, "gate"),
-        (6, 37.0, "gate"),
-        (7, 55.0, "walk"),
-    ] {
+    for (id, x, kind) in [(1, 0.0, "walk"), (2, 15.0, "gate"), (3, 16.0, "gate"), (4, 17.0, "gate"), (5, 35.0, "gate"), (6, 37.0, "gate"), (7, 55.0, "walk")] {
         g.node(id, x, 0.0, LEVEL_1F, kind);
     }
     g.edge(1, 2, json!({ "fare_zone_id": "zone-a" }));
@@ -735,10 +727,7 @@ fn step_free_tight_clearance_warning_on_walk_gate_connector_and_multi_leg_isolat
     // Walk leg 2 (2 -> 3, width 0.85 m): emits tight-clearance warning ONLY on this leg!
     let leg2 = &sf.steps[2];
     assert_eq!(leg2.maneuver, Maneuver::TurnLeft);
-    assert_eq!(
-        leg2.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
-        Some(("通路幅がやや狭め（85cm）", "Tight clearance (85 cm)"))
-    );
+    assert_eq!(leg2.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("通路幅がやや狭め（85cm）", "Tight clearance (85 cm)")));
 
     // Gate (3 -> 4, width 0.85 m): combines cleanly with gate detail + lookahead.
     let gate = sf.steps.iter().find(|s| s.asset_id.as_deref() == Some("gate-tight")).unwrap();
@@ -750,10 +739,7 @@ fn step_free_tight_clearance_warning_on_walk_gate_connector_and_multi_leg_isolat
 
     // Elevator (4 -> 5, width 0.84 m): combines cleanly with floor span detail.
     let ev = sf.steps.iter().find(|s| s.asset_id.as_deref() == Some("ev-tight")).unwrap();
-    assert_eq!(
-        ev.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())),
-        Some(("1F → 2F・通路幅がやや狭め（84cm）", "1F → 2F · tight clearance (84 cm)"))
-    );
+    assert_eq!(ev.detail.as_ref().map(|d| (d.ja.as_str(), d.en.as_str())), Some(("1F → 2F・通路幅がやや狭め（84cm）", "1F → 2F · tight clearance (84 cm)")));
 
     // Walk legs after elevator (5 -> 6 width 0.90 m, 6 -> 7 unknown width): NEITHER emits warning!
     let ev_idx = sf.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-tight")).unwrap();

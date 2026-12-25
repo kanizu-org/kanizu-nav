@@ -585,14 +585,8 @@ fn bilingual_station_search_synonyms_resolve_expected_categories() {
             ],
             "poi-ticket-office",
         ),
-        (
-            &["乗り換え改札", "乗換改札", "連絡改札", "IC専用改札", "transfer gate", "interchange gate", "换乘闸机", "轉乘閘門", "환승 개찰구"],
-            "poi-gate",
-        ),
-        (
-            &["手荷物預かり", "手荷物", "クローク", "cloakroom", "baggage storage", "left luggage", "行李寄放", "수하물 보관", "물품 보관"],
-            "poi-locker",
-        ),
+        (&["乗り換え改札", "乗換改札", "連絡改札", "IC専用改札", "transfer gate", "interchange gate", "换乘闸机", "轉乘閘門", "환승 개찰구"], "poi-gate"),
+        (&["手荷物預かり", "手荷物", "クローク", "cloakroom", "baggage storage", "left luggage", "行李寄放", "수하물 보관", "물품 보관"], "poi-locker"),
         (&["観光案内所", "遺失物", "忘れ物", "lost and found", "concierge", "失物招领", "분실물"], "poi-info"),
         (&["おむつ交換", "ベビーチェア", "baby changing", "changing table", "換尿布", "기저귀"], "poi-nursing"),
     ];
