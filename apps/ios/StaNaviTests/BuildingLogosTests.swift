@@ -11,12 +11,62 @@ final class BuildingLogosTests: XCTestCase {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = false
+        format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
         let image = renderer.image { ctx in
             UIColor(red: 0.13, green: 0.4, blue: 0.67, alpha: 1.0).setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         }
         return try XCTUnwrap(image.pngData())
+    }
+
+    /// A PNG of seeded noise, so its pixel data barely compresses and fills a long `IDAT` chunk.
+    private func makeNoisePngData(width: Int, height: Int) throws -> Data {
+        var seed: UInt32 = 0x2545_F491
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for i in bytes.indices {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            bytes[i] = i % 4 == 3 ? 0xFF : UInt8(truncatingIfNeeded: seed >> 24)
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+        let image = try XCTUnwrap(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        return try XCTUnwrap(UIImage(cgImage: image).pngData())
+    }
+
+    private func logoReply(_ data: Data) -> LabelLogoReply {
+        LabelLogoReply(logo: LabelLogo(path: "logos/test.png", mime: "image/png", base64: data.base64EncodedString()))
+    }
+
+    /// The RGBA bytes of the centre pixel of `image`, read by drawing it into a 1×1 context.
+    private func centrePixel(_ image: CGImage) throws -> [UInt8] {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let drawn = pixel.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: -image.width / 2, y: -image.height / 2, width: image.width, height: image.height))
+            return true
+        }
+        XCTAssertTrue(drawn)
+        return pixel
     }
 
     func testLabelInfoAndCatalogDecodeLogoWhenPresentOrAbsent() throws {
@@ -270,5 +320,64 @@ final class BuildingLogosTests: XCTestCase {
         cache.set(keyWithLogo, image: withLogo)
         let cachedWithLogo = try XCTUnwrap(cache.get(keyWithLogo))
         XCTAssertGreaterThan(cachedWithLogo.size.width, nameOnly.size.width)
+    }
+
+    func testDecoderMakesBoundedThumbnailKeepingAspectWithoutUpscaling() throws {
+        let cases: [(width: Int, height: Int, expected: (Int, Int))] = [
+            (2048, 2048, (64, 64)),
+            (1000, 250, (64, 16)),
+            (120, 480, (16, 64)),
+            (24, 12, (24, 12)),
+        ]
+        for c in cases {
+            let png = try makeTestPngData(width: c.width, height: c.height)
+            let image = try XCTUnwrap(BuildingLogoDecoder.decodePng(reply: logoReply(png)), "\(c.width)×\(c.height)")
+            let cg = try XCTUnwrap(image.cgImage)
+            XCTAssertEqual(cg.width, c.expected.0, "\(c.width)×\(c.height)")
+            XCTAssertEqual(cg.height, c.expected.1, "\(c.width)×\(c.height)")
+            XCTAssertEqual(image.scale, 1)
+            XCTAssertEqual(image.size, CGSize(width: c.expected.0, height: c.expected.1))
+        }
+
+        let solidPng = try makeTestPngData(width: 300, height: 300)
+        let solid = try XCTUnwrap(BuildingLogoDecoder.decodePng(reply: logoReply(solidPng))?.cgImage)
+        let pixel = try centrePixel(solid)
+        XCTAssertEqual(Double(pixel[0]), 0.13 * 255, accuracy: 3)
+        XCTAssertEqual(Double(pixel[1]), 0.40 * 255, accuracy: 3)
+        XCTAssertEqual(Double(pixel[2]), 0.67 * 255, accuracy: 3)
+        XCTAssertEqual(pixel[3], 255)
+    }
+
+    func testDecoderFallsBackOnPngWithReadableHeaderButMissingPixels() throws {
+        let png = try makeNoisePngData(width: 64, height: 64)
+        XCTAssertNotNil(BuildingLogoDecoder.decodePng(reply: logoReply(png)))
+
+        let idatType = Data("IDAT".utf8)
+        let typeRange = try XCTUnwrap(png.range(of: idatType))
+        let lengthBytes = png[(typeRange.lowerBound - 4)..<typeRange.lowerBound]
+        let idatLength = lengthBytes.reduce(0) { $0 << 8 | Int($1) }
+        XCTAssertGreaterThan(idatLength, 1024)
+
+        let cutInsideIdat = png.prefix(typeRange.upperBound + idatLength / 2)
+        XCTAssertNil(BuildingLogoDecoder.decodePng(reply: logoReply(Data(cutInsideIdat))))
+        XCTAssertNil(BuildingLogoDecoder.decodePng(reply: logoReply(Data(png.dropLast(12)))))
+        XCTAssertNil(BuildingLogoDecoder.decodePng(reply: logoReply(Data(png.prefix(33)))))
+    }
+
+    func testCacheReplacesLogoWhenPackageChangesPixelsAtSamePath() throws {
+        let catalog = [LabelInfo(labelId: 0, kind: "building", logo: "logos/tower.png")]
+        var png = try makeTestPngData(width: 40, height: 20)
+        let fetch: (Int) -> String? = { _ in
+            #"{"logo":{"path":"logos/tower.png","mime":"image/png","base64":"\#(png.base64EncodedString())"}}"#
+        }
+        let cache = BuildingLogoCache()
+
+        let first = try XCTUnwrap(cache.loadAll(generation: 1, catalog: catalog, fetch: fetch)["logos/tower.png"])
+        XCTAssertEqual(first.cgImage?.width, 40)
+
+        png = try makeTestPngData(width: 10, height: 30)
+        let second = try XCTUnwrap(cache.loadAll(generation: 2, catalog: catalog, fetch: fetch)["logos/tower.png"])
+        XCTAssertEqual(second.cgImage?.width, 10)
+        XCTAssertEqual(second.cgImage?.height, 30)
     }
 }

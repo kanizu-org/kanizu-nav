@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import UIKit
 
 /// Building logo sizing and aspect-fit geometry matching the web map (`buildingLabels.ts`).
@@ -65,14 +66,21 @@ enum BuildingLogoLayout {
     }
 }
 
-/// Decodes PNG building logos returned by `map.label_logo`.
-/// Missing, non-PNG (including SVG), corrupt base64, and undecodable payloads return `nil`.
+/// Decodes PNG building logos returned by `map.label_logo` to small, fully decoded thumbnails.
+/// Missing, non-PNG (including SVG), corrupt base64, truncated, and undecodable payloads return `nil`.
 enum BuildingLogoDecoder {
-    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    /// Android's bound (16 dp at xxxhdpi); a 16 pt logo needs 48 pixels at 3×, however large the PNG.
+    static let maxPixelSize = 64
 
+    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    /// The zero-length `IEND` chunk with its CRC, which ends every complete PNG.
+    private static let pngTrailer: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]
+
+    /// True when `data` starts with the PNG signature and ends with the `IEND` chunk.
     static func isPng(_ data: Data) -> Bool {
-        guard data.count >= pngSignature.count else { return false }
-        return data.prefix(pngSignature.count).elementsEqual(pngSignature)
+        data.count >= pngSignature.count + pngTrailer.count
+            && data.prefix(pngSignature.count).elementsEqual(pngSignature)
+            && data.suffix(pngTrailer.count).elementsEqual(pngTrailer)
     }
 
     static func decodePng(reply: LabelLogoReply?) -> UIImage? {
@@ -80,9 +88,28 @@ enum BuildingLogoDecoder {
         guard logo.mime.lowercased() == "image/png" else { return nil }
         let trimmed = logo.base64.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = Data(base64Encoded: trimmed) else { return nil }
-        guard isPng(data) else { return nil }
-        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
-        return image
+        guard isPng(data), let thumbnail = thumbnail(data) else { return nil }
+        return UIImage(cgImage: thumbnail)
+    }
+
+    /// Decodes `data` straight to pixels that fit `maxPixelSize` on the long side, keeping the
+    /// aspect ratio and never upscaling, so drawing the label never decodes the image.
+    static func thumbnail(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else { return nil }
+        let fit = HeroPhotoDecoding.fitWithin(width, height, maxW: maxPixelSize, maxH: maxPixelSize)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(fit.width, fit.height),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }
 
