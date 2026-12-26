@@ -3066,7 +3066,8 @@ class StationController(
 
         clearSelection()
         val restoredTotalM = restoredGuidance.totalM
-        val mustRebase = s.liveSensorsEnabled || restoredTotalM < snap.walk.totalM - 0.5
+        // Progress marks a spot only along the route it was measured on: a different way there is walked from its start.
+        val mustRebase = s.liveSensorsEnabled || restoredGuidance.points != snap.phase.plan.guidance?.points
         val restoredWalk = if (mustRebase) {
             DemoWalk(
                 progressM = 0.0,
@@ -3123,6 +3124,8 @@ class StationController(
             progress = restoredProgress,
             nav = liveNav,
             resolvedOrigin = if (mustRebase) resolveNavOrigin(replanOrigin, liveHere) else snap.phase.resolvedOrigin,
+            // Without guidance the core started the route just planned: its revision is no news to catch up on.
+            routeRevision = started.routeRevision?.takeIf { started.guidance == null } ?: snap.phase.routeRevision,
         )
         _state.update { it.copy(phase = restoredPhase, toast = null) }
         syncRouteRevision(started.routeRevision, started.guidance, progressM = started.nav?.progressM)

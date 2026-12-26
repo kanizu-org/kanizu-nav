@@ -3,9 +3,15 @@ package dev.kanizu.nav.state
 import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzJson
+import dev.kanizu.nav.sensors.SessionDispatcher
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import org.junit.rules.ExternalResource
 
 /**
  * A straight-then-turn route on 1F of an invented station: 30 m north, then
@@ -93,8 +99,8 @@ class FakeSession(
     var navRerouteAcceptJson: String? = null,
     /** Extra members for `nav.tick` replies, such as a `route_revision` moved elsewhere. */
     var navTickExtraJson: String = "",
-    /** The `nav.guidance` reply. */
-    var navGuidanceJson: String = """{"guidance":$GUIDANCE_JSON,"route_revision":1}""",
+    /** Replaces the `nav.guidance` reply, which otherwise is the guidance of the route last planned. */
+    var navGuidanceJson: String? = null,
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
@@ -105,6 +111,8 @@ class FakeSession(
     private var navPaused = false
     private var navActive = false
     private var navLocale = "ja"
+    private var routeRevision = 0L
+    private var activeGuidance: JsonElement = JsonNull
 
     private fun navJson(
         phaseJson: String = if (navPaused) """{"kind":"paused","resume":"manual_or_auto"}"""
@@ -125,7 +133,33 @@ class FakeSession(
     override fun call(method: String, payload: String): String {
         val body = payload.takeIf { it.isNotBlank() }?.let { KnzJson.parseToJsonElement(it).jsonObject }
         calls += method to body
-        return when (method) {
+        return withRouteRevision(method, body, reply(method, body))
+    }
+
+    /**
+     * Adds `route_revision` where the core does (`Session::dispatch`): to every `nav.*` reply, to
+     * `position.*` ones while there is a route or a trip, and to any that planned, replaced or cleared
+     * the route, which moves it. A revision the test wrote into a reply is the core's from then on.
+     */
+    private fun withRouteRevision(method: String, body: JsonObject?, reply: String): String {
+        if (listOf("nav.", "position.", "route.").none(method::startsWith)) return reply
+        val out = KnzJson.parseToJsonElement(reply).jsonObject
+        val replaced = when (method) {
+            "route.clear" -> true
+            // Planned without guidance, a route is only previewed: the active one stays.
+            "route.plan" -> body?.get("guidance")?.jsonPrimitive?.content != "false"
+            "nav.guidance" -> false
+            else -> "guidance" in out
+        }
+        if (replaced) activeGuidance = out["guidance"] ?: JsonNull
+        val written = out["route_revision"]?.jsonPrimitive?.long
+        routeRevision = written ?: if (replaced) routeRevision + 1 else routeRevision
+        val followsRoute = method.startsWith("nav.") || (method.startsWith("position.") && (navActive || activeGuidance != JsonNull))
+        return if (replaced || followsRoute) JsonObject(out + ("route_revision" to JsonPrimitive(routeRevision))).toString() else reply
+    }
+
+    private fun reply(method: String, body: JsonObject?): String =
+        when (method) {
             "position.pin" -> {
                 val s = ++seq
                 if (navActive && noActiveRoute) {
@@ -233,7 +267,7 @@ class FakeSession(
                 }
                 """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
             }
-            "nav.guidance" -> navGuidanceJson
+            "nav.guidance" -> navGuidanceJson ?: """{"guidance":$activeGuidance}"""
             "nav.reroute.accept" -> navRerouteAcceptJson ?: """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
             "nav.reroute.decline" -> """{"nav":${navJson()}}"""
             "nav.confirm_arrival" -> {
@@ -297,7 +331,6 @@ class FakeSession(
             }
             else -> error("unexpected session method $method")
         }
-    }
 
     /** Whether `content.load_sidecar` took a sidecar that is still loaded. */
     var sidecarLoaded = false
@@ -312,6 +345,19 @@ class FakeSession(
     fun count(method: String) = calls.count { it.first == method }
 
     fun last(method: String) = calls.lastOrNull { it.first == method }?.second
+}
+
+/**
+ * How a controller under test reaches its [FakeSession]: directly, or with [throughDispatcher] as in
+ * the app, through a [SessionDispatcher] (closed after the test).
+ */
+class SessionRule(private val throughDispatcher: Boolean) : ExternalResource() {
+    private val dispatchers = mutableListOf<SessionDispatcher>()
+
+    fun open(session: FakeSession): JsonCaller =
+        if (throughDispatcher) SessionDispatcher(session).also { dispatchers += it } else session
+
+    override fun after() = dispatchers.forEach { it.close() }
 }
 
 /** A sidecar path [FakeSession] refuses as not a zip. */

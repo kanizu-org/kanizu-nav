@@ -17,13 +17,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
 
 /**
  * Live mode never takes the demo's made-up position as the traveller's, and every route shows
  * what it cannot vouch for: outage data that is not fresh, and widths it does not state.
  */
-class LivePositionAndRouteWarningsTest {
+@RunWith(Parameterized::class)
+class LivePositionAndRouteWarningsTest(throughDispatcher: Boolean) {
+    @get:Rule val sessions = SessionRule(throughDispatcher)
     private var session = FakeSession()
     private var map = FakeMap()
     private var screenReader = false
@@ -36,7 +41,7 @@ class LivePositionAndRouteWarningsTest {
             override fun setLiveSensorsEnabled(enabled: Boolean) { liveSensors = enabled }
         }
         return StationController(
-            session,
+            sessions.open(session),
             prefs = prefs,
             isScreenReaderActive = { screenReader },
             onAnnounce = { text, _, _ -> announced += text },
@@ -338,5 +343,11 @@ class LivePositionAndRouteWarningsTest {
         c.refreshRouteWarnings()
         assertEquals(RouteWarnings(), c.navigating?.warnings)
         assertTrue("clearing warnings announces nothing", announced.isEmpty())
+    }
+
+    companion object {
+        @JvmStatic
+        @Parameterized.Parameters(name = "throughDispatcher={0}")
+        fun sessionPaths() = listOf(false, true)
     }
 }

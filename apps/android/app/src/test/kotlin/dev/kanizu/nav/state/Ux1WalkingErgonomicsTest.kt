@@ -7,6 +7,8 @@ import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -140,6 +142,57 @@ class Ux1WalkingErgonomicsTest {
         controller.consumeToast(secondToast.id)
         controller.undoEndNav()
         assertEquals("expired undo snapshot must not restore nav", Phase.Browse, controller.state.value.phase)
+    }
+
+    private val navigating get() = controller.state.value.phase as Phase.Navigating
+
+    /** A demo walk ended at 35 of its 70 m, 5 m past the corner. */
+    private fun endDemoWalkHalfway() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.scrubDemoProgress(35.0)
+        controller.endNav()
+    }
+
+    @Test
+    fun undo_halfway_walks_on_from_the_same_spot() {
+        endDemoWalkHalfway()
+        controller.undoEndNav()
+
+        assertEquals(35.0, navigating.walk.progressM, 1e-9)
+        assertEquals("the same route: its guidance is not fetched again", 0, session.count("nav.guidance"))
+
+        repeat(4) { controller.tick(0.25) }
+        val walked = 35.0 + DemoWalk.WALK_MPS
+        assertEquals(walked, navigating.walk.progressM, 1e-9)
+        assertEquals(walked, session.last("position.scrub")!!["progress_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals("past the corner, on the way east", walked - 30.0, controller.state.value.here!!.xyz[0], 1e-9)
+    }
+
+    @Test
+    fun undo_on_a_route_the_core_replanned_at_the_start_walks_the_new_guidance_from_its_start() {
+        endDemoWalkHalfway()
+        val elevatorB = GUIDANCE_JSON.replace("Turn right, walk 40 m", "Take elevator B")
+        session.navStartJson = """{"nav":null,"outcome":"route","guidance":$elevatorB}"""
+        controller.undoEndNav()
+
+        assertEquals("Take elevator B", navigating.plan.guidance!!.steps[2].instruction.en)
+        assertEquals(0.0, navigating.walk.progressM, 1e-9)
+        repeat(4) { controller.tick(0.25) }
+        assertEquals(DemoWalk.WALK_MPS, navigating.walk.progressM, 1e-9)
+    }
+
+    @Test
+    fun undo_on_a_longer_way_round_walks_it_from_its_start() {
+        endDemoWalkHalfway()
+        // An outage in between: the way there now goes round.
+        session.guidanceOverrideJson = GUIDANCE_JSON
+            .replace("[0.0,30.0,30.0,70.0]", "[0.0,40.0,90.0,130.0]")
+            .replace("""{"level":1,"xyz":[0.0,30.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]}""", """{"level":1,"xyz":[-40.0,0.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]}""")
+        controller.undoEndNav()
+
+        assertEquals(130.0, navigating.walk.totalM, 1e-9)
+        assertEquals("35 m along another way is another spot", 0.0, navigating.walk.progressM, 1e-9)
     }
 
     @Test

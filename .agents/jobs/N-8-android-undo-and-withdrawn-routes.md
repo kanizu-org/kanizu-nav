@@ -1,9 +1,9 @@
 ---
 id: N-8
 title: On Android, Undo goes back to the same spot and withdrawn routes are noticed
-status: open
+status: done
 waits_on:
-agent:
+agent: Claude (2026-12-26T07:35Z)
 ---
 
 # N-8: On Android, Undo goes back to the same spot and withdrawn routes are noticed
