@@ -676,6 +676,84 @@ fn blackout_hysteresis_demo_pause_shift_prev_step_reset_and_undo_end() {
     assert!(matches!(st_reenter.phase, TripPhase::Transition { stage: RideStage::Approach, .. }), "transition must re-enter after PrevStep reset");
 }
 
+/// Ticks once a second over `seconds`; the cues raised, each with its second.
+fn tick_seconds(trip: &mut Trip, pkg: &LoadedPackage, seconds: std::ops::RangeInclusive<i64>) -> Vec<(i64, CueKind)> {
+    seconds.flat_map(|s| trip.tick(pkg, s * 1_000).cues.iter().map(|c| (s, c.kind)).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn a_paused_trip_does_not_lose_its_signal() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+
+    // With a position before the pause, and without one.
+    for fix in [Some(make_fix(1, 4_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None)), None] {
+        let mut trip = Trip::start(&pkg, guided.clone(), TripOptions::default(), 0);
+        if let Some(fix) = &fix {
+            trip.on_estimate(&pkg, fix);
+        }
+        let confidence = trip.state().confidence;
+        trip.command(&pkg, TripCommand::Pause, 5_000).unwrap();
+        assert_eq!(tick_seconds(&mut trip, &pkg, 6..=65), []);
+        let paused = trip.state();
+        assert_eq!((paused.mode, paused.confidence, &paused.prompt), (NavMode::Live, confidence, &None));
+
+        // Silence counts from the moment of resuming, and is announced once.
+        trip.command(&pkg, TripCommand::Resume, 65_000).unwrap();
+        assert_eq!(tick_seconds(&mut trip, &pkg, 66..=84), []);
+        assert_eq!(trip.state().mode, NavMode::Live);
+        assert_eq!(tick_seconds(&mut trip, &pkg, 85..=120), [(85, CueKind::ModeChanged)]);
+        assert_eq!(trip.state().mode, NavMode::StepThrough);
+    }
+}
+
+#[test]
+fn every_way_out_of_a_pause_or_an_end_restarts_the_silence() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let paused = || {
+        let mut trip = Trip::start(&pkg, guided.clone(), TripOptions::default(), 0);
+        trip.on_estimate(&pkg, &make_fix(1, 4_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+        trip.command(&pkg, TripCommand::Pause, 5_000).unwrap();
+        trip
+    };
+    // The host may not tick at all while the trip is paused.
+    let mut stepped = paused();
+    stepped.command(&pkg, TripCommand::NextStep, 65_000).unwrap();
+    let mut rerouted = paused();
+    rerouted.replace_route(&pkg, guided.clone(), knz_nav::RerouteReason::Detour, 65_000);
+    let mut resumed = paused();
+    for (seq, t, x) in [(2, 64_000, 6.0), (3, 65_000, 26.0)] {
+        resumed.on_estimate(&pkg, &make_fix(seq, t, [x, 0.0, 0.0], f1, 2.0, 100, None));
+    }
+    // An ended trip takes no fixes either.
+    let mut undone = Trip::start(&pkg, guided.clone(), TripOptions::default(), 45_000);
+    undone.on_estimate(&pkg, &make_fix(1, 46_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+    undone.command(&pkg, TripCommand::End, 61_000).unwrap();
+    undone.command(&pkg, TripCommand::UndoEnd, 65_000).unwrap();
+
+    for (way, trip) in [("step", &mut stepped), ("new route", &mut rerouted), ("walking on", &mut resumed), ("undo", &mut undone)] {
+        assert!(!matches!(trip.state().phase, TripPhase::Paused { .. } | TripPhase::Ended), "{way}");
+        tick_seconds(trip, &pkg, 66..=84);
+        assert_eq!(trip.state().mode, NavMode::Live, "{way}");
+        assert_eq!(tick_seconds(trip, &pkg, 85..=85), [(85, CueKind::ModeChanged)], "{way}");
+    }
+}
+
+#[test]
+fn an_arrived_trip_does_not_lose_its_signal() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let mut trip = Trip::start(&pkg, guide(&pkg, 100, 241, Profile::StepFree), TripOptions::default(), 0);
+    trip.on_estimate(&pkg, &make_fix(1, 4_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+    trip.command(&pkg, TripCommand::ConfirmArrival, 5_000).unwrap();
+    assert_eq!(tick_seconds(&mut trip, &pkg, 6..=65), []);
+    let arrived = trip.state();
+    assert_eq!((&arrived.phase, arrived.mode, arrived.confidence, &arrived.prompt), (&TripPhase::Arrived, NavMode::Live, Confidence::High, &None));
+}
+
 #[test]
 fn heaviest_nav_state_json_stays_under_2kb() {
     // 6-storey station with a 6-stop elevator, multi-floor strip, Japanese locale,
@@ -1133,6 +1211,62 @@ fn directional_haptics_emit_turn_left_turn_right_off_route_wrong_floor_and_arriv
     let st_sr = slight_trip.on_estimate(&slight_pkg, &make_fix(2, 20_000, [30.6, 10.6, 0.0], sf1, 1.5, 2, None)).clone();
     let sr_cue = st_sr.cues.iter().find(|c| c.kind == CueKind::Imminent && c.step_index == Some(sr_step)).expect("slight right cue");
     assert_eq!(sr_cue.haptic, Some(Haptic::TurnRight));
+}
+
+#[test]
+fn the_strip_puts_each_connector_on_the_floor_it_leaves() {
+    use ConnectorKind::{Elevator, Escalator, Stairs};
+    const ANNEX: (&str, f64) = ("level-1f-annex", 1.0);
+
+    // One corridor, 10 m between nodes; a connector joins each node to the next where one is named.
+    let check = |stops: &[((&str, f64), Option<&str>)], want: &[(&str, Option<ConnectorKind>)]| {
+        let mut g = GraphAuthor::new();
+        for (i, &(level, _)) in stops.iter().enumerate() {
+            g.node(i as u64 + 1, i as f64 * 10.0, 0.0, level, "walk");
+        }
+        for (i, &(_, connector)) in stops[..stops.len() - 1].iter().enumerate() {
+            let edge = connector.map_or(json!({}), |kind| json!({ "connector": kind, "asset_id": format!("c-{i}") }));
+            g.edge(i as u64 + 1, i as u64 + 2, edge);
+        }
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.graph = g.graph("1.1");
+        fixture.pois = json!({ "pois": [] });
+        fixture.manifest.as_object_mut().unwrap().remove("portals");
+        let pkg = open(&fixture);
+        let trip = Trip::start(&pkg, guide(&pkg, 1, stops.len() as u32, Profile::Fastest), TripOptions::default(), 0);
+        let strip = &trip.state().hud.strip;
+        assert_eq!(strip.iter().map(|s| (&*s.short_name, s.connector)).collect::<Vec<_>>(), want);
+        assert!((strip.iter().map(|s| s.share).sum::<f32>() - 1.0).abs() < 1e-5, "{strip:?}");
+    };
+
+    // The route ends where the lift lets out: that floor is there, with nothing to walk on it.
+    check(&[(LEVEL_1F, None), (LEVEL_1F, Some("elevator")), (LEVEL_2F, None)], &[("1F", Some(Elevator)), ("2F", None)]);
+
+    // Stairs between two levels of 1F don't leave it. The lift after them does.
+    check(
+        &[(LEVEL_1F, None), (LEVEL_1F, Some("stairs")), (ANNEX, None), (ANNEX, Some("elevator")), (LEVEL_2F, None), (LEVEL_2F, None)],
+        &[("1F", Some(Elevator)), ("2F", None)],
+    );
+
+    // Two escalators in a row are one transition, and pass 1F.
+    check(
+        &[(LEVEL_B1, Some("escalator")), (LEVEL_1F, Some("escalator")), (LEVEL_2F, None), (LEVEL_2F, Some("elevator")), (LEVEL_1F, None), (LEVEL_1F, None)],
+        &[("B1F", Some(Escalator)), ("1F", None), ("2F", Some(Elevator)), ("1F", None)],
+    );
+
+    // Back on its first floor, the route leaves it again another way.
+    check(
+        &[
+            (LEVEL_1F, None),
+            (LEVEL_1F, Some("stairs")),
+            (LEVEL_B1, None),
+            (LEVEL_B1, Some("elevator")),
+            (LEVEL_1F, None),
+            (LEVEL_1F, Some("escalator")),
+            (LEVEL_2F, None),
+        ],
+        &[("1F", Some(Stairs)), ("B1F", Some(Elevator)), ("1F", Some(Escalator)), ("2F", None)],
+    );
 }
 
 #[test]
