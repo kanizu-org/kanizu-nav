@@ -1,7 +1,7 @@
 ---
 id: N-7
 title: A paused or finished trip doesn't report a lost signal
-status: claimed
+status: done
 waits_on:
 agent: Claude (2026-12-26T07:35Z)
 ---
