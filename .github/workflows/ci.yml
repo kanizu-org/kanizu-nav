@@ -76,6 +76,9 @@ jobs:
           shared-key: ci-linux
           cache-on-failure: true
 
+      - name: Pinned main checkout script
+        run: bash scripts/checkout-release.test.sh
+
       - name: Format check
         run: cargo fmt --check
 
