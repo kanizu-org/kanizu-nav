@@ -1,7 +1,7 @@
 ---
 id: N-10
 title: The web app passes on every cue that it doesn't speak itself
-status: claimed
+status: done
 waits_on:
 agent: Claude (2026-12-26T07:35Z)
 ---
