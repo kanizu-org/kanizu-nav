@@ -1342,8 +1342,8 @@ impl Trip {
             (tr.step_indices.first().copied().unwrap_or(0), tr.kind, tr.from_level, tr.to_level, tr.start_m, tr.end_m, tr.point_range.0 as usize)
         };
         let entry_xyz = self.route.points.get(tr_point_start).map_or([0.0; 3], |p| p.xyz);
-        let from_z = levels.get(tr_from_level).z_m as f32;
-        let to_z = levels.get(tr_to_level).z_m as f32;
+        let from_z = pkg.level_package_z_m(tr_from_level);
+        let to_z = pkg.level_package_z_m(tr_to_level);
         let dir_sign = if to_z >= from_z { 1.0f32 } else { -1.0f32 };
         let horiz_to_entry = (est.xyz[0] - entry_xyz[0]).hypot(est.xyz[1] - entry_xyz[1]);
         let on_from_floor = est.level.is_some_and(|l| levels.same_floor(l, tr_from_level));
@@ -1453,7 +1453,7 @@ impl Trip {
                     self.enter_alight(ti, now_ms);
                 } else if tr_kind == ConnectorKind::Elevator {
                     // Check for intermediate floor WrongStop.
-                    let intermediate = self.detect_wrong_stop(levels, &self.route.transitions[ti], est, now_ms);
+                    let intermediate = self.detect_wrong_stop(pkg, &self.route.transitions[ti], est, now_ms);
                     if let Some(obs_lvl) = intermediate {
                         self.wrong_stop_level = Some(obs_lvl);
                         self.state.phase = TripPhase::Transition { transition: ti as u32, stage: RideStage::WrongStop };
@@ -1515,7 +1515,8 @@ impl Trip {
         true
     }
 
-    fn detect_wrong_stop(&self, levels: &Levels, tr: &RouteTransition, est: &PositionEstimateView, now_ms: i64) -> Option<LevelIdx> {
+    fn detect_wrong_stop(&self, pkg: &LoadedPackage, tr: &RouteTransition, est: &PositionEstimateView, now_ms: i64) -> Option<LevelIdx> {
+        let levels = pkg.levels();
         // Direct signal from the vertical classifier while stopped inside an elevator cab.
         if est.vertical_mode == VerticalMode::Stopped {
             if let Some(obs) = est.stop_level.or(est.level) {
@@ -1547,7 +1548,7 @@ impl Trip {
         if let Some(alt) = est.baro_altitude_m {
             for &stop in &tr.stop_levels {
                 if !levels.same_floor(stop, tr.from_level) && !levels.same_floor(stop, tr.to_level) {
-                    let stop_z = levels.get(stop).z_m as f32;
+                    let stop_z = pkg.level_package_z_m(stop);
                     if (alt - stop_z).abs() <= 1.2 {
                         return Some(levels.canonical(stop));
                     }

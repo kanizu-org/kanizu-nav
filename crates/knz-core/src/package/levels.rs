@@ -37,7 +37,10 @@ pub struct Level {
     /// Schema 1.4: the manifest building this level belongs to.
     pub building_id: Option<String>,
     pub ordinal: i32,
-    /// Datum-relative elevation, as authored.
+    /// Datum-relative elevation in metres, as authored (height above the
+    /// vertical datum, not the package frame). Use
+    /// [`LoadedPackage::level_package_z_m`](super::LoadedPackage::level_package_z_m)
+    /// when comparing against graph nodes, position estimates or barometer altitude.
     pub z_m: f64,
     #[serde(skip_serializing_if = "ElevationSource::is_unknown")]
     pub elevation_source: ElevationSource,
@@ -61,6 +64,7 @@ pub struct FloorGroup {
     pub canonical_level: LevelIdx,
     pub members: Vec<LevelIdx>,
     pub short_name: String,
+    /// Datum-relative elevation in metres, as authored (same scale as [`Level::z_m`]).
     pub z_m: f64,
 }
 

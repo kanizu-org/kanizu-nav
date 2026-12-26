@@ -1191,3 +1191,197 @@ fn a_blocked_trip_follows_no_route_until_one_replaces_it() {
     assert_eq!(no_route.cues[0].haptic, Some(Haptic::Warning));
     assert!(no_route.banner.primary.text.contains("closed"), "{:?}", no_route.banner.primary);
 }
+
+fn three_floor_elevator_station(anchor_elev_m: f64) -> Arc<LoadedPackage> {
+    use knz_core::testkit::{fake_glb, ANCHOR};
+
+    let l1 = ("level-1f", anchor_elev_m);
+    let l2 = ("level-2f", anchor_elev_m + 4.0);
+    let l3 = ("level-3f", anchor_elev_m + 8.0);
+    let mut g = GraphAuthor::new();
+    for (id, x, y, lvl, kind) in [
+        (1, 0.0, 0.0, l1, "walk"),
+        (2, 15.0, 0.0, l1, "elevator"),
+        (3, 15.0, 0.0, l2, "elevator"),
+        (4, 30.0, 0.0, l2, "walk"),
+        (5, 15.0, 0.0, l3, "elevator"),
+        (6, 30.0, 0.0, l3, "walk"),
+    ] {
+        g.node(id, x, y, lvl, kind);
+    }
+    g.edge(1, 2, json!({ "width_m": 3.0 }));
+    g.edge(2, 3, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-scale" }));
+    g.edge(3, 4, json!({ "width_m": 3.0 }));
+    g.edge(3, 5, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-scale" }));
+    g.edge(5, 6, json!({ "width_m": 3.0 }));
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "demo-central",
+            "name": { "ja": "模擬高さ駅", "en": "Synthetic Height Station" },
+            "generated_at": rfc3339(NOW_MS - 86_400_000),
+            "generator": { "tool": "kanizu", "version": "0.0.0-test" },
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": anchor_elev_m },
+            "frame": "station-local-tp",
+            "floors": [
+                { "level_id": l1.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": l1.1, "glb_path": "3d/1f.glb" },
+                { "level_id": l2.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": l2.1, "glb_path": "3d/2f.glb" },
+                { "level_id": l3.0, "ordinal": 2, "short_name": "3F", "name": { "ja": "3F", "en": "3F" }, "z_m": l3.1, "glb_path": "3d/3f.glb" }
+            ],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic non-zero anchor height fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/1f.glb".into(), fake_glb(64, 1)), ("3d/2f.glb".into(), fake_glb(64, 2)), ("3d/3f.glb".into(), fake_glb(64, 3))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    open(&fixture)
+}
+
+#[test]
+fn elevator_ride_down_uses_package_height_scale() {
+    for anchor_elev_m in [35.0, 4.0, -10.0] {
+        let pkg = three_floor_elevator_station(anchor_elev_m);
+        let levels = pkg.levels();
+        let f2 = levels.index_of("level-2f").unwrap();
+        let guided = guide(&pkg, 4, 1, Profile::StepFree);
+        let mut trip = Trip::start(&pkg, guided, TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+
+        // Waiting at the 2F lift doors with barometer at 2F package height (4.0 m) must stay Waiting, never Riding.
+        let mut wait_fix = make_fix(1, 1_000, [15.5, 0.0, 4.0], f2, 1.5, 3, None);
+        wait_fix.motion = MotionState::Stationary;
+        wait_fix.speed_mps = Some(0.0);
+        wait_fix.baro_altitude_m = Some(4.0);
+        let st = trip.on_estimate(&pkg, &wait_fix).clone();
+        assert_eq!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::Waiting },
+            "anchor_elev_m={anchor_elev_m}: standing at 2F lift must wait, not ride"
+        );
+
+        // Halfway down toward 1F (package height 2.0 m) must enter Riding with ~0.5 ride fraction.
+        let mut mid_fix = make_fix(2, 4_000, [15.0, 0.0, 2.0], f2, 1.5, 3, None);
+        mid_fix.motion = MotionState::Stationary;
+        mid_fix.speed_mps = Some(0.0);
+        mid_fix.baro_altitude_m = Some(2.0);
+        let st = trip.on_estimate(&pkg, &mid_fix).clone();
+        assert_eq!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::Riding },
+            "anchor_elev_m={anchor_elev_m}: descending baro must enter Riding"
+        );
+        let frac = trip.nav_view().ride_fraction;
+        assert!((frac - 0.5).abs() < 0.05, "anchor_elev_m={anchor_elev_m}: expected ~0.5 ride_fraction, got {frac}");
+    }
+}
+
+#[test]
+fn elevator_ride_up_uses_package_height_scale() {
+    for anchor_elev_m in [35.0, 4.0, -10.0] {
+        let pkg = three_floor_elevator_station(anchor_elev_m);
+        let levels = pkg.levels();
+        let f1 = levels.index_of("level-1f").unwrap();
+        let guided = guide(&pkg, 1, 4, Profile::StepFree);
+        let mut trip = Trip::start(&pkg, guided, TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+
+        // Waiting at the 1F lift doors with barometer at 1F package height (0.0 m) must stay Waiting, never Riding.
+        let mut wait_fix = make_fix(1, 1_000, [14.5, 0.0, 0.0], f1, 1.5, 2, None);
+        wait_fix.motion = MotionState::Stationary;
+        wait_fix.speed_mps = Some(0.0);
+        wait_fix.baro_altitude_m = Some(0.0);
+        let st = trip.on_estimate(&pkg, &wait_fix).clone();
+        assert_eq!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::Waiting },
+            "anchor_elev_m={anchor_elev_m}: standing at 1F lift must wait, not ride"
+        );
+
+        // Halfway up toward 2F (package height 2.0 m) must enter Riding with ~0.5 ride fraction.
+        let mut mid_fix = make_fix(2, 4_000, [15.0, 0.0, 2.0], f1, 1.5, 2, None);
+        mid_fix.motion = MotionState::Stationary;
+        mid_fix.speed_mps = Some(0.0);
+        mid_fix.baro_altitude_m = Some(2.0);
+        let st = trip.on_estimate(&pkg, &mid_fix).clone();
+        assert_eq!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::Riding },
+            "anchor_elev_m={anchor_elev_m}: ascending baro must enter Riding"
+        );
+        let frac = trip.nav_view().ride_fraction;
+        assert!((frac - 0.5).abs() < 0.05, "anchor_elev_m={anchor_elev_m}: expected ~0.5 ride_fraction, got {frac}");
+    }
+}
+
+#[test]
+fn elevator_1f_to_3f_does_not_say_stay_on_at_3f() {
+    for anchor_elev_m in [35.0, 4.0, -10.0] {
+        let pkg = three_floor_elevator_station(anchor_elev_m);
+        let levels = pkg.levels();
+        let f1 = levels.index_of("level-1f").unwrap();
+        let f2 = levels.index_of("level-2f").unwrap();
+        let guided = guide(&pkg, 1, 6, Profile::StepFree);
+        assert!(
+            guided.transitions[0].stop_levels.iter().any(|&s| levels.same_floor(s, f2)),
+            "1F->3F elevator transition should record 2F as an intermediate stop"
+        );
+        let mut trip = Trip::start(&pkg, guided, TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+
+        // Approach and board the elevator on 1F (package height 0.0 m).
+        let mut wait_fix = make_fix(1, 1_000, [14.5, 0.0, 0.0], f1, 1.5, 2, None);
+        wait_fix.motion = MotionState::Stationary;
+        wait_fix.speed_mps = Some(0.0);
+        wait_fix.baro_altitude_m = Some(0.0);
+        trip.on_estimate(&pkg, &wait_fix);
+
+        // Cab begins rising (package height 1.5 m -> Riding).
+        let mut rise_fix = make_fix(2, 3_000, [15.0, 0.0, 1.5], f1, 1.5, 2, None);
+        rise_fix.motion = MotionState::Riding;
+        rise_fix.speed_mps = Some(0.0);
+        rise_fix.baro_altitude_m = Some(1.5);
+        let st = trip.on_estimate(&pkg, &rise_fix).clone();
+        assert_eq!(st.phase, TripPhase::Transition { transition: 0, stage: RideStage::Riding }, "anchor_elev_m={anchor_elev_m}: must enter Riding");
+
+        // Pausing at the real intermediate stop 2F (package height 4.0 m) triggers WrongStop.
+        let mut at_2f = make_fix(3, 5_000, [15.0, 0.0, 4.0], f1, 1.5, 2, None);
+        at_2f.motion = MotionState::Stationary;
+        at_2f.speed_mps = Some(0.0);
+        at_2f.baro_altitude_m = Some(4.0);
+        let st = trip.on_estimate(&pkg, &at_2f).clone();
+        assert_eq!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::WrongStop },
+            "anchor_elev_m={anchor_elev_m}: stopping at intermediate 2F must trigger WrongStop"
+        );
+
+        // Cab resumes rising past 2F (package height 6.0 m -> back to Riding).
+        let mut resume_fix = make_fix(4, 7_000, [15.0, 0.0, 6.0], f1, 1.5, 2, None);
+        resume_fix.motion = MotionState::Riding;
+        resume_fix.speed_mps = Some(0.0);
+        resume_fix.baro_altitude_m = Some(6.0);
+        let st = trip.on_estimate(&pkg, &resume_fix).clone();
+        assert_eq!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::Riding },
+            "anchor_elev_m={anchor_elev_m}: resuming past 2F must return to Riding"
+        );
+
+        // Cab stops at the true destination 3F (package height 8.0 m) while floor lock is still on 1F.
+        // At anchor_elev_m = 4.0, datum 2F z_m is also 8.0 m, so a datum/package mix wrongly says "stay on".
+        let mut at_3f = make_fix(5, 9_000, [15.0, 0.0, 8.0], f1, 1.5, 2, None);
+        at_3f.motion = MotionState::Stationary;
+        at_3f.speed_mps = Some(0.0);
+        at_3f.baro_altitude_m = Some(8.0);
+        let st = trip.on_estimate(&pkg, &at_3f).clone();
+        assert_ne!(
+            st.phase,
+            TripPhase::Transition { transition: 0, stage: RideStage::WrongStop },
+            "anchor_elev_m={anchor_elev_m}: arriving at 3F must not trigger WrongStop"
+        );
+        assert!(!st.cues.iter().any(|c| c.kind == CueKind::WrongStop), "anchor_elev_m={anchor_elev_m}: arriving at 3F must not emit WrongStop cue");
+    }
+}
