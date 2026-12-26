@@ -178,6 +178,8 @@ pub struct Trip {
     started_ms: i64,
     last_now_ms: i64,
     last_fix_ms: Option<i64>,
+    /// The latest moment the trip was paused, arrived or ended, and expected no fix.
+    idle_ms: Option<i64>,
     had_fix: bool,
     cue_seq: u64,
     last_non_warning_haptic_ms: Option<i64>,
@@ -358,6 +360,7 @@ impl Trip {
             started_ms: now_ms,
             last_now_ms: now_ms,
             last_fix_ms: None,
+            idle_ms: None,
             had_fix: false,
             cue_seq: 0,
             last_non_warning_haptic_ms: None,
@@ -513,8 +516,7 @@ impl Trip {
     #[inline(never)]
     pub fn on_estimate(&mut self, pkg: &LoadedPackage, estimate: &PositionEstimateView) -> &NavState {
         self.state.cues.clear();
-        let now_ms = estimate.timestamp_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(estimate.timestamp_ms);
 
         if matches!(self.state.phase, TripPhase::Ended) {
             return &self.state;
@@ -673,8 +675,7 @@ impl Trip {
     #[inline(never)]
     pub fn tick(&mut self, pkg: &LoadedPackage, now_ms: i64) -> &NavState {
         self.state.cues.clear();
-        let now_ms = now_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(now_ms);
 
         // Expire UndoEnd window.
         if matches!(self.state.phase, TripPhase::Ended) {
@@ -694,16 +695,12 @@ impl Trip {
             return self.on_estimate(pkg, &sample);
         }
 
-        // Age confidence in Live mode.
-        if self.options.mode == NavMode::Live {
+        // Age confidence in Live mode, while a fix is expected.
+        if self.options.mode == NavMode::Live && self.expects_fixes() {
             let raw_conf = self.classify_confidence(now_ms, self.last_estimate);
             self.update_confidence(raw_conf, now_ms, false);
 
-            let age_ms = match self.last_fix_ms {
-                Some(t) => now_ms.saturating_sub(t),
-                None => now_ms.saturating_sub(self.started_ms),
-            };
-            if age_ms >= self.config.fix_none_age_ms {
+            if self.silence_ms(now_ms) >= self.config.fix_none_age_ms {
                 self.confidence = Confidence::None;
                 self.pending_confidence = None;
                 self.high_since_ms = None;
@@ -767,8 +764,7 @@ impl Trip {
     #[inline(never)]
     pub fn command(&mut self, pkg: &LoadedPackage, cmd: TripCommand, now_ms: i64) -> Result<&NavState, NavError> {
         self.state.cues.clear();
-        let now_ms = now_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(now_ms);
 
         match cmd {
             TripCommand::Pause => {
@@ -953,8 +949,7 @@ impl Trip {
     #[inline(never)]
     pub fn evaluate_reroute(&mut self, pkg: &LoadedPackage, candidate: GuidedRoute, now_ms: i64) -> RerouteDecision {
         self.reroute_needed = false;
-        let now_ms = now_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(now_ms);
 
         if !self.reroute_allowed() || self.declined_reroute_until_ms.is_some_and(|until| now_ms < until) {
             return RerouteDecision::Suppressed;
@@ -1010,8 +1005,7 @@ impl Trip {
     /// destination remains for it to describe.
     #[inline(never)]
     pub fn record_step_free_blocked(&mut self, pkg: &LoadedPackage, now_ms: i64) -> &NavState {
-        let now_ms = now_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(now_ms);
         self.reroute_needed = false;
         if self.pending_offer.take().is_some() && matches!(self.state.phase, TripPhase::OffRoute { offer: Some(_) }) {
             self.state.phase = TripPhase::OffRoute { offer: None };
@@ -1032,8 +1026,7 @@ impl Trip {
     #[inline(never)]
     pub fn block(&mut self, pkg: &LoadedPackage, step_free: bool, now_ms: i64) -> &NavState {
         self.state.cues.clear();
-        let now_ms = now_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(now_ms);
         // Taken before the snapshot goes blank: the step paged to counts with no fix.
         self.withdrawn = Some(Withdrawn { origin: self.current_origin_node(pkg) });
         self.reroute_needed = false;
@@ -1066,8 +1059,7 @@ impl Trip {
     /// Replaces the active route mid-trip while keeping `cue_seq` and session history intact.
     #[inline(never)]
     pub fn replace_route(&mut self, pkg: &LoadedPackage, guided: GuidedRoute, reason: RerouteReason, now_ms: i64) -> &NavState {
-        let now_ms = now_ms.max(self.last_now_ms);
-        self.last_now_ms = now_ms;
+        let now_ms = self.advance_clock(now_ms);
         let step_count = guided.steps.len();
         let tr_count = guided.transitions.len();
         let (destination_edge_ids, destination_node_id, destination_from_node_id, destination_zone) = destination_guard_metadata(pkg.graph(), &guided);
@@ -1165,6 +1157,26 @@ impl Trip {
 
     // ---- Internal helpers -------------------------------------------------------
 
+    /// Moves the clock to `now_ms`, never back, and returns it. Every way out
+    /// of a pause goes through here first, so none of them counts the pause as silence.
+    fn advance_clock(&mut self, now_ms: i64) -> i64 {
+        self.last_now_ms = now_ms.max(self.last_now_ms);
+        if !self.expects_fixes() {
+            self.idle_ms = Some(self.last_now_ms);
+        }
+        self.last_now_ms
+    }
+
+    /// Whether going without a fix means the signal is lost.
+    fn expects_fixes(&self) -> bool {
+        !matches!(self.state.phase, TripPhase::Paused { .. } | TripPhase::Arrived | TripPhase::Ended)
+    }
+
+    /// How long a fix has been missing while the trip expected one.
+    fn silence_ms(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_sub(self.last_fix_ms.max(self.idle_ms).unwrap_or(self.started_ms))
+    }
+
     fn shift_started_for_pause(&mut self, now_ms: i64) {
         if let Some(paused_at) = self.paused_at_ms.take() {
             self.started_ms = self.started_ms.saturating_add(now_ms.saturating_sub(paused_at));
@@ -1223,7 +1235,7 @@ impl Trip {
         let Some(est) = estimate else {
             return Confidence::None;
         };
-        let age_ms = now_ms.saturating_sub(self.last_fix_ms.unwrap_or(est.timestamp_ms));
+        let age_ms = self.silence_ms(now_ms);
         if age_ms >= self.config.fix_none_age_ms {
             return Confidence::None;
         }

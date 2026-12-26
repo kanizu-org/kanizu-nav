@@ -676,6 +676,84 @@ fn blackout_hysteresis_demo_pause_shift_prev_step_reset_and_undo_end() {
     assert!(matches!(st_reenter.phase, TripPhase::Transition { stage: RideStage::Approach, .. }), "transition must re-enter after PrevStep reset");
 }
 
+/// Ticks once a second over `seconds`; the cues raised, each with its second.
+fn tick_seconds(trip: &mut Trip, pkg: &LoadedPackage, seconds: std::ops::RangeInclusive<i64>) -> Vec<(i64, CueKind)> {
+    seconds.flat_map(|s| trip.tick(pkg, s * 1_000).cues.iter().map(|c| (s, c.kind)).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn a_paused_trip_does_not_lose_its_signal() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+
+    // With a position before the pause, and without one.
+    for fix in [Some(make_fix(1, 4_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None)), None] {
+        let mut trip = Trip::start(&pkg, guided.clone(), TripOptions::default(), 0);
+        if let Some(fix) = &fix {
+            trip.on_estimate(&pkg, fix);
+        }
+        let confidence = trip.state().confidence;
+        trip.command(&pkg, TripCommand::Pause, 5_000).unwrap();
+        assert_eq!(tick_seconds(&mut trip, &pkg, 6..=65), []);
+        let paused = trip.state();
+        assert_eq!((paused.mode, paused.confidence, &paused.prompt), (NavMode::Live, confidence, &None));
+
+        // Silence counts from the moment of resuming, and is announced once.
+        trip.command(&pkg, TripCommand::Resume, 65_000).unwrap();
+        assert_eq!(tick_seconds(&mut trip, &pkg, 66..=84), []);
+        assert_eq!(trip.state().mode, NavMode::Live);
+        assert_eq!(tick_seconds(&mut trip, &pkg, 85..=120), [(85, CueKind::ModeChanged)]);
+        assert_eq!(trip.state().mode, NavMode::StepThrough);
+    }
+}
+
+#[test]
+fn every_way_out_of_a_pause_or_an_end_restarts_the_silence() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let paused = || {
+        let mut trip = Trip::start(&pkg, guided.clone(), TripOptions::default(), 0);
+        trip.on_estimate(&pkg, &make_fix(1, 4_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+        trip.command(&pkg, TripCommand::Pause, 5_000).unwrap();
+        trip
+    };
+    // The host may not tick at all while the trip is paused.
+    let mut stepped = paused();
+    stepped.command(&pkg, TripCommand::NextStep, 65_000).unwrap();
+    let mut rerouted = paused();
+    rerouted.replace_route(&pkg, guided.clone(), knz_nav::RerouteReason::Detour, 65_000);
+    let mut resumed = paused();
+    for (seq, t, x) in [(2, 64_000, 6.0), (3, 65_000, 26.0)] {
+        resumed.on_estimate(&pkg, &make_fix(seq, t, [x, 0.0, 0.0], f1, 2.0, 100, None));
+    }
+    // An ended trip takes no fixes either.
+    let mut undone = Trip::start(&pkg, guided.clone(), TripOptions::default(), 45_000);
+    undone.on_estimate(&pkg, &make_fix(1, 46_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+    undone.command(&pkg, TripCommand::End, 61_000).unwrap();
+    undone.command(&pkg, TripCommand::UndoEnd, 65_000).unwrap();
+
+    for (way, trip) in [("step", &mut stepped), ("new route", &mut rerouted), ("walking on", &mut resumed), ("undo", &mut undone)] {
+        assert!(!matches!(trip.state().phase, TripPhase::Paused { .. } | TripPhase::Ended), "{way}");
+        tick_seconds(trip, &pkg, 66..=84);
+        assert_eq!(trip.state().mode, NavMode::Live, "{way}");
+        assert_eq!(tick_seconds(trip, &pkg, 85..=85), [(85, CueKind::ModeChanged)], "{way}");
+    }
+}
+
+#[test]
+fn an_arrived_trip_does_not_lose_its_signal() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let mut trip = Trip::start(&pkg, guide(&pkg, 100, 241, Profile::StepFree), TripOptions::default(), 0);
+    trip.on_estimate(&pkg, &make_fix(1, 4_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+    trip.command(&pkg, TripCommand::ConfirmArrival, 5_000).unwrap();
+    assert_eq!(tick_seconds(&mut trip, &pkg, 6..=65), []);
+    let arrived = trip.state();
+    assert_eq!((&arrived.phase, arrived.mode, arrived.confidence, &arrived.prompt), (&TripPhase::Arrived, NavMode::Live, Confidence::High, &None));
+}
+
 #[test]
 fn heaviest_nav_state_json_stays_under_2kb() {
     // 6-storey station with a 6-stop elevator, multi-floor strip, Japanese locale,
