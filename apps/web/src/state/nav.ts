@@ -2,7 +2,7 @@ import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
 import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import type { RustNavState, ViewMode } from '../wasm/types.ts';
-import { CueDispatcher, cancelSpeech, speakCue, vibrateCue, type AnnouncePriority, type VoicePreference } from './cueDispatcher.ts';
+import { CueDispatcher, canSpeakCues, cancelSpeech, speakCue, vibrateCue, type AnnouncePriority, type VoicePreference } from './cueDispatcher.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
 
@@ -89,7 +89,7 @@ export function setRustNavState(next: RustNavState | null): void {
 
   if (next && next.cues.length > 0 && voicePrefGetter) {
     const pref = voicePrefGetter();
-    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, pref);
+    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, pref, false, canSpeakCues());
     for (const action of actions) {
       if (action.haptic) {
         vibrateCue(action.haptic);

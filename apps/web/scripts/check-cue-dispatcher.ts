@@ -8,7 +8,8 @@ import {
   voiceLocale,
   type HapticKind,
 } from '../src/state/cueDispatcher.ts';
-import type { RustNavCue } from '../src/wasm/types.ts';
+import { getCueAnnouncement, initVoicePref, setRustNavState } from '../src/state/nav.ts';
+import type { RustNavCue, RustNavState } from '../src/wasm/types.ts';
 import { strict as assert } from 'node:assert';
 
 function makeCue(seq: number, overrides: Partial<RustNavCue> = {}): RustNavCue {
@@ -165,54 +166,88 @@ assert.equal(voiceLocale('fr'), 'fr');
   assert.equal(r.length, 2, 'only new cue_seqs should produce actions');
 }
 
-// --- Screen-reader mode: exactly 1 announcement per cue and 0 TTS calls ---
+const urgentKinds = ['act', 'off_route', 'wrong_floor', 'wrong_way', 'wrong_stop', 'arrived', 'step_free_blocked'] as const;
+const politeKinds = ['prepare', 'imminent', 'route_updated'] as const;
+
+// --- Voice set to alerts: an ordinary cue isn't spoken and is announced once in the polite area ---
 {
   const d = new CueDispatcher();
-  const urgentKinds = ['act', 'off_route', 'wrong_floor', 'wrong_way', 'wrong_stop', 'arrived', 'step_free_blocked'] as const;
-  const politeKinds = ['prepare', 'imminent', 'route_updated'] as const;
+  const cue = makeCue(100, { kind: 'prepare', voice_level: 'full' });
+  const r = d.dispatch([cue], 0, 'alerts');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, false);
+  assert.equal(r[0].announce, 'polite', 'an ordinary cue should be announced in alerts mode');
+  assert.equal(r[0].text, 'Cue 100');
+  assert.equal(d.dispatch([cue], 0, 'alerts').length, 0, 'a repeated cue must not be announced again');
 
-  let seq = 100;
+  const textless = d.dispatch(
+    [
+      makeCue(101, { voice_level: 'full', spoken: undefined }),
+      makeCue(102, { voice_level: 'full', spoken: { text: '', lang: 'ja' } }),
+    ],
+    0,
+    'alerts',
+  );
+  assert.deepEqual(textless.map((a) => a.announce), [null, null], 'a cue without text must not be announced');
+}
+
+// --- Voice set to alerts or full: a cue that the app speaks isn't announced ---
+{
+  const alerts = new CueDispatcher().dispatch([makeCue(110)], 0, 'alerts');
+  assert.deepEqual([alerts[0].speak, alerts[0].announce], [true, null]);
+  const full = new CueDispatcher().dispatch([makeCue(111), makeCue(112, { kind: 'imminent', voice_level: 'full' })], 0, 'full');
+  assert.deepEqual(full.map((a) => [a.speak, a.announce]), [[true, null], [true, null]]);
+}
+
+// --- No speechSynthesis: every cue with text is announced exactly once, and urgent kinds are assertive ---
+for (const voicePref of ['alerts', 'full'] as const) {
+  const d = new CueDispatcher();
+  let seq = 120;
   const cues = [
     ...urgentKinds.map((kind) => makeCue(seq++, { kind, voice_level: 'alerts' })),
     ...politeKinds.map((kind) => makeCue(seq++, { kind, voice_level: 'full' })),
   ];
-
-  const actions = d.dispatch(cues, 0, 'full', false, true);
+  const actions = d.dispatch(cues, 0, voicePref, false, false);
   assert.equal(actions.length, cues.length, 'every cue should produce 1 action');
-
-  let ttsCalls = 0;
-  let announcements = 0;
   for (let i = 0; i < actions.length; i++) {
-    const a = actions[i];
-    if (a.speak) ttsCalls++;
-    if (a.announce != null) announcements++;
     const expected = i < urgentKinds.length ? 'assertive' : 'polite';
-    assert.equal(a.announce, expected, `cue kind ${cues[i].kind} should announce ${expected}`);
+    assert.equal(actions[i].speak, false, 'nothing can be spoken without speechSynthesis');
+    assert.equal(actions[i].announce, expected, `cue kind ${cues[i].kind} should announce ${expected}`);
   }
-  assert.equal(ttsCalls, 0, 'screen-reader mode must make 0 TTS calls');
-  assert.equal(announcements, cues.length, 'screen-reader mode must trigger exactly 1 announcement per cue');
-
-  // Re-dispatching same cues must trigger 0 additional announcements.
-  const dup = d.dispatch(cues, 0, 'full', false, true);
-  assert.equal(dup.length, 0);
+  assert.equal(d.dispatch(cues, 0, voicePref, false, false).length, 0, 'repeated cues must not be announced again');
 }
 
-// --- Muted voice stays silent even under screen-reader mode (no double-speaking when muted) ---
-{
+// --- Voice off: the dispatcher announces nothing, because NavBanner announces the banner itself ---
+for (const canSpeak of [true, false]) {
   const d = new CueDispatcher();
-  const r = d.dispatch([makeCue(200, { kind: 'act' })], 0, 'off', false, true);
-  assert.equal(r.length, 1);
-  assert.equal(r[0].speak, false);
-  assert.equal(r[0].announce, null);
+  const r = d.dispatch([makeCue(200), makeCue(201, { kind: 'prepare', voice_level: 'full' })], 0, 'off', false, canSpeak);
+  assert.deepEqual(r.map((a) => [a.speak, a.announce]), [[false, null], [false, null]]);
 }
 
-// --- Standard (non-screen-reader) mode uses TTS only and never double-announces ---
+// --- setRustNavState finds out for itself whether the browser can speak ---
 {
-  const d = new CueDispatcher();
-  const r = d.dispatch([makeCue(201, { kind: 'act' })], 0, 'full', false, false);
-  assert.equal(r.length, 1);
-  assert.equal(r[0].speak, true);
-  assert.equal(r[0].announce, null);
+  const spoken: string[] = [];
+  const g = globalThis as Record<string, unknown>;
+  const navWith = (cue: RustNavCue) => ({ cues: [cue], progress_m: 0 }) as unknown as RustNavState;
+  initVoicePref(() => 'full');
+  try {
+    setRustNavState(navWith(makeCue(210)));
+    assert.deepEqual([getCueAnnouncement()?.text, getCueAnnouncement()?.priority], ['Cue 210', 'assertive']);
+
+    g.SpeechSynthesisUtterance = class {
+      text: string;
+      constructor(text: string) {
+        this.text = text;
+      }
+    };
+    g.window = { speechSynthesis: { cancel() {}, speak: (u: { text: string }) => spoken.push(u.text) } };
+    setRustNavState(navWith(makeCue(211)));
+    assert.deepEqual(spoken, ['Cue 211']);
+    assert.equal(getCueAnnouncement()?.text, 'Cue 210', 'a spoken cue must not be announced as well');
+  } finally {
+    delete g.window;
+    delete g.SpeechSynthesisUtterance;
+  }
 }
 
 assert.equal(cueAnnouncePriority('act'), 'assertive');

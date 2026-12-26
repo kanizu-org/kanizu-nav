@@ -38,7 +38,7 @@ export class CueDispatcher {
     progressM: number,
     voicePref: VoicePreference,
     prepareTick = false,
-    screenReaderActive = false,
+    canSpeak = true,
   ): CueAction[] {
     const effectiveMode = resolveVoiceMode(voicePref);
     const actions: CueAction[] = [];
@@ -56,9 +56,11 @@ export class CueDispatcher {
         shouldSpeak = cue.voice_level === 'alerts';
       }
 
-      const hasContent = shouldSpeak && cue.spoken != null;
-      const speak = hasContent && !screenReaderActive;
-      const announce: AnnouncePriority | null = hasContent && screenReaderActive ? cueAnnouncePriority(cue.kind) : null;
+      const speak = shouldSpeak && canSpeak && cue.spoken != null;
+      // A page can't tell whether a screen reader is running, so whatever the app doesn't speak goes
+      // to the ARIA live regions. With voice off, NavBanner fills them from the banner instead.
+      const announce: AnnouncePriority | null =
+        effectiveMode !== 'mute' && !speak && cue.spoken?.text ? cueAnnouncePriority(cue.kind) : null;
       const haptic = resolveEffectiveHaptic(cue, prepareTick);
 
       actions.push({
@@ -99,8 +101,12 @@ export function voiceLocale(lang: string): string {
   return BCP47_MAP[lang] ?? lang;
 }
 
+export function canSpeakCues(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.speechSynthesis);
+}
+
 export function speakCue(text: string, lang: string): void {
-  if (typeof window === 'undefined' || !window.speechSynthesis) return;
+  if (!canSpeakCues()) return;
   cancelSpeech();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = voiceLocale(lang);
@@ -109,7 +115,7 @@ export function speakCue(text: string, lang: string): void {
 }
 
 export function cancelSpeech(): void {
-  if (typeof window === 'undefined' || !window.speechSynthesis) return;
+  if (!canSpeakCues()) return;
   window.speechSynthesis.cancel();
 }
 
