@@ -1,9 +1,9 @@
 ---
 id: N-7
 title: A paused or finished trip doesn't report a lost signal
-status: open
+status: claimed
 waits_on:
-agent:
+agent: Claude (2026-12-26T07:35Z)
 ---
 
 # N-7: A paused or finished trip doesn't report a lost signal
