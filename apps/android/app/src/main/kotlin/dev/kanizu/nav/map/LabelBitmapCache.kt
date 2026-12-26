@@ -8,7 +8,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 /**
  * Byte-budgeted LRU cache of pre-rendered haloed label bitmaps keyed by
  * `(packageGeneration, locale, theme, dpr)` plus per-label
- * `(labelId, degrade, routeFloor, selected, fontScale)`, strictly capped at 4 MiB.
+ * `(labelId, degrade, routeFloor, selected, fontScale, hasLogo)`, strictly capped at 4 MiB.
  */
 class LabelBitmapCache(private val maxBytes: Int = MAX_BYTES) {
     data class Key(
@@ -17,6 +17,7 @@ class LabelBitmapCache(private val maxBytes: Int = MAX_BYTES) {
         val routeFloor: Boolean,
         val selected: Boolean,
         val fontScale: Float,
+        val hasLogo: Boolean = false,
     )
 
     class Entry(

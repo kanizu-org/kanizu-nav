@@ -13,6 +13,7 @@ struct MapOverlay: View {
     let lang: Lang
     var relocatedSeq: Int = 0
     var externalBitmapCache: LabelBitmapCache? = nil
+    var buildingLogos: [String: UIImage] = [:]
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
@@ -149,24 +150,30 @@ struct MapOverlay: View {
             let name = (rawName != nil && !(rawName!.isBlank)) ? rawName! : ""
             if name.isEmpty && degrade != MapFrame.degradeIcon { continue }
 
+            let logo: UIImage? = (info.isBuilding && !label.floorTag && degrade != MapFrame.degradeIcon)
+                ? info.logo.flatMap { buildingLogos[$0] }
+                : nil
             let key = LabelBitmapCache.Key(
                 labelId: label.labelId,
                 degrade: degrade,
                 routeFloor: label.routeFloor,
                 selected: label.selected,
-                fontScale: scale
+                fontScale: scale,
+                hasLogo: logo != nil
             )
             let image: UIImage
             if let cached = bitmapCache.get(key) {
                 image = cached
             } else {
-                let rendered = rasterizeLabel(
+                let rendered = Self.rasterizeLabel(
                     label: label,
                     info: info,
                     name: name,
+                    lang: lang,
                     degrade: degrade,
                     scale: scale,
-                    displayScale: max(displayScale, 1)
+                    displayScale: max(displayScale, 1),
+                    logo: logo
                 )
                 bitmapCache.set(key, image: rendered)
                 image = rendered
@@ -207,7 +214,7 @@ struct MapOverlay: View {
         }
     }
 
-    private func uiFont(_ label: MapFrame.LabelAnchor, scale: CGFloat) -> UIFont {
+    private static func uiFont(_ label: MapFrame.LabelAnchor, scale: CGFloat) -> UIFont {
         let tier = label.stickyTier
         let size: CGFloat
         let weight: UIFont.Weight
@@ -227,13 +234,16 @@ struct MapOverlay: View {
         return UIFont.systemFont(ofSize: size * scale, weight: weight)
     }
 
-    private func rasterizeLabel(
+    @MainActor
+    static func rasterizeLabel(
         label: MapFrame.LabelAnchor,
         info: LabelInfo,
         name: String,
+        lang: Lang,
         degrade: UInt8,
         scale: CGFloat,
-        displayScale: CGFloat
+        displayScale: CGFloat,
+        logo: UIImage? = nil
     ) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = displayScale
@@ -326,11 +336,14 @@ struct MapOverlay: View {
 
         let haloPad: CGFloat = 3
         let poiDot = degrade == MapFrame.degradeFull && !info.isBuilding
-        let dotLead: CGFloat = poiDot ? 11 : 0
-        let canvasSize = CGSize(
-            width: ceil(dotLead + textSize.width + haloPad * 2),
-            height: ceil(textSize.height + haloPad * 2)
+        let hasLogo = info.isBuilding && logo != nil
+        let sprite = BuildingLogoLayout.spriteLayout(
+            textSize: textSize,
+            haloPad: haloPad,
+            poiDot: poiDot,
+            hasLogo: hasLogo
         )
+        let canvasSize = sprite.size
         let paperColor = UIColor(SnColor.paper)
         let haloAttrs: [NSAttributedString.Key: Any] = [
             .font: font,
@@ -347,7 +360,22 @@ struct MapOverlay: View {
             cg.setLineJoin(.round)
             cg.setLineCap(.round)
 
-            if poiDot {
+            if hasLogo, let logo {
+                let srcWidth = logo.cgImage.map { CGFloat($0.width) } ?? (logo.size.width * max(logo.scale, 1))
+                let srcHeight = logo.cgImage.map { CGFloat($0.height) } ?? (logo.size.height * max(logo.scale, 1))
+                let fit = BuildingLogoLayout.fitLogoBox(
+                    naturalWidth: srcWidth,
+                    naturalHeight: srcHeight,
+                    box: sprite.logoBox
+                )
+                let logoRect = CGRect(
+                    x: haloPad + fit.x,
+                    y: (canvasSize.height - sprite.logoBox) * 0.5 + fit.y,
+                    width: fit.width,
+                    height: fit.height
+                )
+                logo.draw(in: logoRect)
+            } else if poiDot {
                 let dotCenter = CGPoint(x: haloPad + 4, y: canvasSize.height / 2)
                 paperColor.setFill()
                 UIBezierPath(
@@ -360,7 +388,10 @@ struct MapOverlay: View {
                 ).fill()
             }
 
-            let textOrigin = CGPoint(x: haloPad + dotLead, y: haloPad)
+            let textOrigin = CGPoint(
+                x: haloPad + sprite.lead,
+                y: hasLogo ? (canvasSize.height - textSize.height) * 0.5 : haloPad
+            )
             haloStr.draw(at: textOrigin)
             fillStr.draw(at: textOrigin)
         }

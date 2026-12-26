@@ -48,7 +48,8 @@ struct StationScreen: View {
                 catalog: store.catalog,
                 lang: lang,
                 relocatedSeq: state.relocatedSeq,
-                externalBitmapCache: store.labelBitmapCache
+                externalBitmapCache: store.labelBitmapCache,
+                buildingLogos: store.buildingLogos
             )
                 .ignoresSafeArea()
 

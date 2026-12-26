@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import Observation
 import os
+import UIKit
 
 /// Owns the native handles of the station on show — package, session, map —
 /// and the `MapHost` that draws it. A package switch builds the new set off
@@ -20,6 +21,7 @@ final class StationStore {
 
     private(set) var controller: StationController?
     private(set) var catalog: [LabelInfo] = []
+    private(set) var buildingLogos: [String: UIImage] = [:]
     private(set) var packages: [PackageEntry] = []
     private(set) var current: PackageEntry?
     private(set) var error: String?
@@ -54,8 +56,9 @@ final class StationStore {
         let info: PackageInfo
         let pois: [Poi]
         let catalog: [LabelInfo]
+        let buildingLogos: [String: UIImage]
 
-        init(entry: PackageEntry, url: URL, contentHash: String?, stationKey: String?, package: Knz.Package, session: Knz.Session, sessionQueue: SessionQueue, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
+        init(entry: PackageEntry, url: URL, contentHash: String?, stationKey: String?, package: Knz.Package, session: Knz.Session, sessionQueue: SessionQueue, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo], buildingLogos: [String: UIImage]) {
             self.entry = entry
             self.url = url
             self.contentHash = contentHash
@@ -67,6 +70,7 @@ final class StationStore {
             self.info = info
             self.pois = pois
             self.catalog = catalog
+            self.buildingLogos = buildingLogos
         }
 
         /// Frees a set the host never took. Once installed, the host owns `map`.
@@ -260,6 +264,7 @@ final class StationStore {
             controller.loadSidecar(path: sidecar.path, announce: false)
         }
         catalog = next.catalog
+        buildingLogos = next.buildingLogos
         current = next.entry
         error = nil
         loading = false
@@ -404,11 +409,15 @@ final class StationStore {
                 // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
                 store?.openOverlay(stationId: info.stationId, entryTitle: entry.title, searchDirs: Sidecars.searchDirs(), session: s)
                 let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
-                let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
+                let catalogReply = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", ""))
+                let catalog = catalogReply.labels
+                let buildingLogos = BuildingLogoCache().loadAll(generation: catalogReply.packageGeneration, catalog: catalog) { labelId in
+                    try? m.call("map.label_logo", KnzJSON.encode(["label_id": labelId]))
+                }
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
                 if themeScheme != "light" { _ = try m.call("map.set_theme", KnzJSON.encode(["scheme": themeScheme])) }
                 let sessionQueue = SessionQueue(session: s)
-                return Loaded(entry: entry, url: url, contentHash: contentHash, stationKey: stationKey, package: package, session: s, sessionQueue: sessionQueue, map: m, info: info, pois: pois, catalog: catalog)
+                return Loaded(entry: entry, url: url, contentHash: contentHash, stationKey: stationKey, package: package, session: s, sessionQueue: sessionQueue, map: m, info: info, pois: pois, catalog: catalog, buildingLogos: buildingLogos)
             } catch {
                 map?.close()
                 session?.close()

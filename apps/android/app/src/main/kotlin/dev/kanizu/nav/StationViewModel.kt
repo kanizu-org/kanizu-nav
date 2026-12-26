@@ -2,6 +2,7 @@ package dev.kanizu.nav
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -22,6 +23,7 @@ import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.GuidanceHaptics
 import dev.kanizu.nav.guidance.GuidanceSpeaker
 import dev.kanizu.nav.guidance.VoicePreference
+import dev.kanizu.nav.map.BuildingLogoCache
 import dev.kanizu.nav.map.GpuBackendPrefs
 import dev.kanizu.nav.map.LabelBitmapCache
 import dev.kanizu.nav.map.MapHost
@@ -101,6 +103,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         val dispatcher: SessionDispatcher,
         val map: KnzMap,
         val catalog: List<LabelInfo>,
+        val buildingLogos: Map<String, Bitmap>,
         val controller: StationController,
     ) : AutoCloseable {
         /** Frees a set the host never took. Once installed, the host owns [map] and the rest is freed in [install]'s order. */
@@ -154,6 +157,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _catalog = MutableStateFlow<List<LabelInfo>>(emptyList())
     val catalog: StateFlow<List<LabelInfo>> = _catalog
+
+    private val _buildingLogos = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
+    val buildingLogos: StateFlow<Map<String, Bitmap>> = _buildingLogos
 
     private var packageRefresh: Job? = null
     private val _packages = MutableStateFlow<List<PackageEntry>>(emptyList())
@@ -375,6 +381,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         }
         heroPhotos.clear()
         _catalog.value = next.catalog
+        _buildingLogos.value = next.buildingLogos
         _current.value = next.entry
         _error.value = null
         _loading.value = false
@@ -438,7 +445,12 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             // Restore the last accepted offline overlay.json, then offer any newer sideloaded one.
             sideloadStore.openOverlay(info.stationId, entry.title, sidecarDirs(), session)
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
-            val catalog = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", "")).labels
+            val catalogReply = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", ""))
+            val catalog = catalogReply.labels
+            val loadedMap = map
+            val buildingLogos = BuildingLogoCache.forBitmaps().loadAll(catalogReply.packageGeneration, catalog) { labelId ->
+                loadedMap.call("map.label_logo", """{"label_id":$labelId}""")
+            }
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
             val scheme = themeScheme
             if (scheme != "light") map.call("map.set_theme", """{"scheme":"$scheme"}""")
@@ -467,7 +479,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 Sidecars.find(entry.title, sidecarDirs())?.let { sidecar -> it.loadSidecar(sidecar.path, announce = false) }
             }
             val backingFile = if (stationKey == null) entry.file else file
-            return Loaded(entry, backingFile, contentHash, stationKey, info.stationId, pkg, session, dispatcher, map, catalog, controller)
+            return Loaded(entry, backingFile, contentHash, stationKey, info.stationId, pkg, session, dispatcher, map, catalog, buildingLogos, controller)
         } catch (e: Throwable) {
             map?.close()
             if (dispatcher != null) {
@@ -527,6 +539,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         guidanceSpeaker.shutdown()
         heroPhotos.clear()
         labelBitmapCache.clear()
+        _buildingLogos.value = emptyMap()
         mapHost.release()
         loaded?.let {
             it.dispatcher.closeSession(it.session)

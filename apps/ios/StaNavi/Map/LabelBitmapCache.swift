@@ -3,7 +3,7 @@ import UIKit
 
 /// Deterministic, strictly byte-budgeted LRU cache of rendered label bitmaps keyed by
 /// `(packageGeneration, locale, theme, dpr)` and per-label
-/// `(labelId, degrade, routeFloor, selected, fontScale)`, capped at 4 MiB.
+/// `(labelId, degrade, routeFloor, selected, fontScale, hasLogo)`, capped at 4 MiB.
 @MainActor
 final class LabelBitmapCache {
     struct Key: Hashable {
@@ -12,6 +12,23 @@ final class LabelBitmapCache {
         let routeFloor: Bool
         let selected: Bool
         let fontScale: CGFloat
+        let hasLogo: Bool
+
+        init(
+            labelId: Int,
+            degrade: UInt8,
+            routeFloor: Bool,
+            selected: Bool,
+            fontScale: CGFloat,
+            hasLogo: Bool = false
+        ) {
+            self.labelId = labelId
+            self.degrade = degrade
+            self.routeFloor = routeFloor
+            self.selected = selected
+            self.fontScale = fontScale
+            self.hasLogo = hasLogo
+        }
     }
 
     private final class Node {

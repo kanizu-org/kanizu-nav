@@ -592,13 +592,28 @@ data class LabelInfo(
     @SerialName("poi_id") val poiId: String? = null,
     val category: String? = null,
     @SerialName("stanavi_icon") val stanaviIcon: String? = null,
+    val logo: String? = null,
 ) {
     /** A building's name around the station: centred on its point, with no POI dot. */
     val isBuilding: Boolean get() = kind == "building"
 }
 
 @Serializable
-data class LabelCatalog(val labels: List<LabelInfo> = emptyList())
+data class LabelCatalog(
+    @SerialName("package_generation") val packageGeneration: Long = 0L,
+    val labels: List<LabelInfo> = emptyList(),
+)
+
+/** A building logo payload returned by `map.label_logo`. */
+@Serializable
+data class LabelLogo(
+    val path: String = "",
+    val mime: String = "",
+    val base64: String = "",
+)
+
+@Serializable
+data class LabelLogoReply(val logo: LabelLogo? = null)
 
 @Serializable
 data class PickResult(val hit: PickHit? = null)
