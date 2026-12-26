@@ -1,10 +1,12 @@
 package dev.kanizu.nav.map
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.LabelLogoReply
+import dev.kanizu.nav.ui.HeroPhotoCache
+import java.nio.ByteBuffer
 import java.util.Base64
 import kotlin.math.ceil
 import kotlin.math.max
@@ -96,8 +98,17 @@ internal fun <T : Any> decodeBuildingLogoPng(
     return runCatching { decode(bytes) }.getOrNull()
 }
 
-internal fun decodeAndroidPng(bytes: ByteArray): Bitmap? =
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.takeIf { it.width > 0 && it.height > 0 }
+/** A 16 dp logo needs at most 64 pixels at xxxhdpi, even when the PNG is thousands of pixels wide. */
+internal fun logoDecodeSize(width: Int, height: Int): Pair<Int, Int> =
+    HeroPhotoCache.fitWithin(width, height, maxW = 64, maxH = 64)
+
+private fun decodeAndroidPng(bytes: ByteArray): Bitmap =
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+        val (width, height) = logoDecodeSize(info.size.width, info.size.height)
+        decoder.setTargetSize(width, height)
+        // The label sprite is rasterized on a software Canvas.
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+    }
 
 /**
  * Per-package cache of decoded building logos keyed by the catalog's `logo` path.

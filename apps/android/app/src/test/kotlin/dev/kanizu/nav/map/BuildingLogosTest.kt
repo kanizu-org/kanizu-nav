@@ -135,6 +135,15 @@ class BuildingLogosTest {
     }
 
     @Test
+    fun logo_decode_size_bounds_both_axes_without_upscaling() {
+        assertEquals(64 to 64, logoDecodeSize(4096, 4096))
+        assertEquals(64 to 32, logoDecodeSize(4096, 2048))
+        assertEquals(32 to 64, logoDecodeSize(2048, 4096))
+        assertEquals(1 to 64, logoDecodeSize(1, 4096))
+        assertEquals(24 to 12, logoDecodeSize(24, 12))
+    }
+
+    @Test
     fun fit_logo_box_preserves_aspect_ratio_centered_inside_square() {
         val square = fitLogoBox(32f, 32f, 16f)
         assertEquals(LogoBox(0f, 0f, 16f, 16f), square)
