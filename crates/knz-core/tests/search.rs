@@ -394,6 +394,27 @@ fn quick_chips_and_paid_filter_match_package_zones_and_counts() {
 }
 
 #[test]
+fn an_mv_place_is_a_ticket_office_not_a_lift() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let author = GraphAuthor::new();
+    let pois = fixture.pois["pois"].as_array_mut().unwrap();
+    pois.push(author.poi("poi-mv", json!({ "ja": "北窓口" }), "mv", LEVEL_1F, (5.0, 5.0), 100));
+    pois.push(author.poi("poi-mv-upper", json!({ "ja": "南窓口" }), "MV", LEVEL_1F, (6.0, 5.0), 100));
+    let mut stated = author.poi("poi-mv-accessible", json!({ "ja": "東窓口" }), "mv", LEVEL_1F, (7.0, 5.0), 100);
+    stated["accessible"] = json!(true);
+    pois.push(stated);
+    let pkg = open(&fixture);
+
+    for (id, accessible) in [("poi-mv", false), ("poi-mv-upper", false), ("poi-mv-accessible", true)] {
+        let index = pkg.pois().index_of(id).unwrap();
+        let poi = pkg.pois().get(index);
+        assert_eq!((poi.category, poi.accessible, stanavi_icon_of_poi(poi)), (PoiCategory::Ticketing, accessible, "ticket"), "{id}");
+        assert!(pkg.pois().staff_desks().contains(&index), "{id}");
+    }
+    assert_eq!(find(&pkg, "lift"), ["poi-elevator-a"]);
+}
+
+#[test]
 fn authored_facility_icons_refine_generic_categories() {
     let mut fixture = demo_station(&DemoOptions::v1_1());
     let pois = fixture.pois["pois"].as_array_mut().unwrap();

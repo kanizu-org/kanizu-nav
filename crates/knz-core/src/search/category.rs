@@ -57,11 +57,11 @@ pub fn classify(raw: &str) -> Classified {
     let category = match base {
         "restroom" | "restrooms" | "toilet" | "toilets" | "wc" | "toilet_man" | "toilet_woman" | "multipurpose_toilet" => PoiCategory::Restroom,
         "coinlocker" | "coin_locker" | "locker" | "lockers" | "baggagestorage" | "storage" => PoiCategory::Locker,
-        "elevator" | "lift" | "mv" => PoiCategory::Elevator,
+        "elevator" | "lift" => PoiCategory::Elevator,
         "escalator" => PoiCategory::Escalator,
         "stairs" | "steps" | "stairway" => PoiCategory::Stairs,
         "faregate" | "fare_gate" | "gate" | "ticket_gate" | "ticketgate" => PoiCategory::Gate,
-        "ticketing" | "ticket" | "tickets" | "ticketoffice" | "midori_no_madoguchi" => PoiCategory::Ticketing,
+        "ticketing" | "ticket" | "tickets" | "ticketoffice" | "midori_no_madoguchi" | "mv" => PoiCategory::Ticketing,
         "information" | "info" | "informationdesk" | "guestservices" => PoiCategory::Information,
         "atm" | "bank" => PoiCategory::Atm,
         "bus" | "busstop" | "bus_stop" => PoiCategory::Bus,
