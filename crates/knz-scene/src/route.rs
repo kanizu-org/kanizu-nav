@@ -17,8 +17,9 @@
 //!   a spot the view does not show.
 //!
 //! - In a **single-floor** 3D view only the stretches walked on the active
-//!   storey are the ribbon proper; every other stretch follows it in the index
-//!   buffer from [`RibbonMesh::on_floor_end`], for a backend to hint faintly.
+//!   storey, and on the wings shown level with it, are the ribbon proper; every
+//!   other stretch follows it in the index buffer from
+//!   [`RibbonMesh::on_floor_end`], for a backend to hint faintly.
 //!
 //! Each vertex carries the real walked distance and its position across the
 //! ribbon; backends animate direction chevrons and the "walked so far" tint
@@ -237,6 +238,20 @@ impl RibbonParams {
     fn single_floor_3d(&self) -> bool {
         self.single_floor && self.mode == ViewMode::Oblique3d
     }
+
+    /// The view shows the active storey alone, with the wings level with it: a plan, or a single floor in 3D.
+    pub fn one_storey(&self) -> bool {
+        self.single_floor || self.mode == ViewMode::Plan2d
+    }
+
+    /// The storey at real elevation `y` is on show, as far as the parameters alone can tell.
+    fn shows(&self, y: f32) -> bool {
+        if self.one_storey() {
+            (y - self.active_y).abs() <= LEVEL_EPS
+        } else {
+            y <= self.max_visible_y + LEVEL_EPS
+        }
+    }
 }
 
 /// Which end of the route a pin marks.
@@ -454,8 +469,7 @@ fn lifted(p: &RoutePoint, params: &RibbonParams) -> RunPoint {
 /// An end is judged by the floor it is on, not by the hop it belongs to: the
 /// origin at the foot of a stair that climbs out of view is still in view.
 pub fn visible_pins(path: &RoutePath, params: &RibbonParams) -> Vec<RoutePin> {
-    let cut = params.max_visible_y + LEVEL_EPS;
-    visible_pins_where(path, params, |y| y <= cut)
+    visible_pins_where(path, params, |y| params.shows(y))
 }
 
 /// Like [`visible_pins`], using an explicit predicate for whether the storey at
@@ -470,10 +484,7 @@ fn visible_pins_dyn(path: &RoutePath, params: &RibbonParams, floor_shown: &dyn F
         return Vec::new();
     }
     let cut = params.max_visible_y + LEVEL_EPS;
-    let in_view = |point: &RoutePoint, floor_y: f32| match params.mode {
-        ViewMode::Oblique3d if !params.single_floor => floor_y <= cut && floor_shown(floor_y) && point.enu[2] <= cut,
-        _ => (floor_y - params.active_y).abs() <= LEVEL_EPS,
-    };
+    let in_view = |point: &RoutePoint, floor_y: f32| floor_shown(floor_y) && (params.one_storey() || (floor_y <= cut && point.enu[2] <= cut));
     [(PinKind::Origin, first, first.hop_floor_y[0]), (PinKind::Destination, last, last.hop_floor_y[1])]
         .into_iter()
         .filter(|(_, point, floor_y)| in_view(point, *floor_y))
@@ -487,15 +498,13 @@ fn visible_pins_dyn(path: &RoutePath, params: &RibbonParams, floor_shown: &dyn F
 
 /// The stretches of `path` that the current view shows.
 pub fn visible_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
-    let cut = params.max_visible_y + LEVEL_EPS;
-    runs_where(path, params, true, &|y| y <= cut).0
+    runs_where(path, params, true, &|y| params.shows(y)).0
 }
 
 /// In a single-floor 3D view, the stretches on other storeys; none otherwise.
 pub fn off_floor_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
     if params.single_floor_3d() {
-        let cut = params.max_visible_y + LEVEL_EPS;
-        runs_where(path, params, false, &|y| y <= cut).0
+        runs_where(path, params, false, &|y| params.shows(y)).0
     } else {
         Vec::new()
     }
@@ -569,15 +578,13 @@ fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool, floor_shown:
             }
             continue;
         }
+        let visible_y = |y: f32| y <= cut && floor_shown(y);
+        // The level run-up to a connector, on a shown storey.
+        let on_shown = |y: f32| visible_y(y) && (prev.enu[2] - y).abs() <= 0.05 && (p.enu[2] - y).abs() <= 0.05;
         let on = match params.mode {
-            // Single floor: what is walked on the active storey, and the level run-up to a connector leaving it.
-            ViewMode::Oblique3d if params.single_floor => {
-                let near = |y: f32| (y - params.active_y).abs() <= LEVEL_EPS;
-                let level = |y: f32| (y - params.active_y).abs() <= 0.05;
-                (near(la) && near(lb)) || ((near(la) || near(lb)) && level(prev.enu[2]) && level(p.enu[2]))
-            }
+            // Single floor: what is walked on the storeys shown, and the level run-up to a connector leaving them.
+            ViewMode::Oblique3d if params.single_floor => (visible_y(la) && visible_y(lb)) || on_shown(la) || on_shown(lb),
             ViewMode::Oblique3d => {
-                let visible_y = |y: f32| y <= cut && floor_shown(y);
                 if steep {
                     // Steep elevator flights bridge hidden intermediate storeys inside a glass hoistway,
                     // up to the highest shown storey.
@@ -589,14 +596,13 @@ fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool, floor_shown:
                     }
                 } else if !visible_y(la) || !visible_y(lb) {
                     // Non-steep hop touching a hidden storey: keep only its level run-up on a shown storey.
-                    let on_shown = |y: f32| visible_y(y) && (prev.enu[2] - y).abs() <= 0.05 && (p.enu[2] - y).abs() <= 0.05;
                     on_shown(la) || on_shown(lb)
                 } else {
                     prev.enu[2] <= cut && p.enu[2] <= cut
                 }
             }
-            // A plan shows one floor: the stretches on it, and the foot of any connector leaving it.
-            ViewMode::Plan2d => (la - params.active_y).abs() <= LEVEL_EPS || (lb - params.active_y).abs() <= LEVEL_EPS,
+            // A plan shows one floor and the wings level with it: the stretches on them, and the foot of any connector leaving them.
+            ViewMode::Plan2d => floor_shown(la) || floor_shown(lb),
         };
         if on == shown {
             push_seg(&mut runs, &mut open, a, b);
@@ -781,14 +787,15 @@ const PIN_FOOT_M: f32 = 0.03;
 
 /// Builds the ribbon for the current view state.
 pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
-    let cut = params.max_visible_y + LEVEL_EPS;
-    build_ribbon_where(path, params, |y| y <= cut)
+    build_ribbon_where(path, params, |y| params.shows(y))
 }
 
 /// Builds the ribbon using an explicit predicate for whether the storey at real
 /// elevation `y` is currently shown (so non-contiguous visibility modes such as
 /// `CutawayMode::RouteStack` clip upward non-steep hops whenever their
 /// destination storey is hidden, not only above `max_visible_y`).
+/// In a plan and a single-floor view it names the storeys shown together: the
+/// active one and the wings level with it.
 pub fn build_ribbon_where(path: &RoutePath, params: &RibbonParams, floor_shown: impl Fn(f32) -> bool) -> RibbonMesh {
     build_ribbon_dyn(path, params, &floor_shown)
 }

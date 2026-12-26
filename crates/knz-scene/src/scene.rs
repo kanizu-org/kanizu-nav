@@ -631,7 +631,7 @@ struct RibbonKey {
     single_floor: bool,
     include_off_floor: bool,
     explode: u32,
-    active_y: u32,
+    active: usize,
     max_visible_y: u32,
     visible_hash: u64,
 }
@@ -1593,6 +1593,17 @@ impl Scene {
         self.fades.get(floor).is_some_and(|f| f.goal > 0.5)
     }
 
+    /// In a view of one storey: a floor at elevation `y` is on show, the active one or a wing level with it.
+    /// The route knows only heights, so where a hidden floor of the active floor's own building is just as
+    /// high as a shown wing, that height does not count.
+    fn shown_with_active(&self, y: f32) -> bool {
+        let floors = &self.assets.floors;
+        let near = |floor_y: f32| (floor_y - y).abs() <= crate::mesh::LEVEL_EPS;
+        let at = || (0..floors.len()).filter(|&i| near(floors[i].y));
+        near(self.active_y())
+            || (at().any(|i| self.is_floor_shown(i)) && at().all(|i| self.is_floor_shown(i) || in_disjoint_buildings(&floors[i], &floors[self.active])))
+    }
+
     /// Jumps every animation to its goal.
     pub fn settle(&mut self) {
         self.camera.snap();
@@ -1743,7 +1754,7 @@ impl Scene {
             single_floor,
             include_off_floor,
             explode: params.explode.to_bits(),
-            active_y: params.active_y.to_bits(),
+            active: self.active,
             max_visible_y: params.max_visible_y.to_bits(),
             visible_hash,
         };
@@ -1753,6 +1764,7 @@ impl Scene {
                 let assets = &*self.assets;
                 let fades = &self.fades;
                 let mesh = Arc::new(build_ribbon_where(route, &params, |y| match assets.floor_at(y) {
+                    _ if params.one_storey() => self.shown_with_active(y),
                     Some(f) => fades.get(f).is_some_and(|fade| fade.goal > 0.5),
                     None => y <= max_visible_y + crate::mesh::LEVEL_EPS,
                 }));
@@ -3620,6 +3632,130 @@ mod tests {
                     assert_eq!((floors[0].state, floors[0].recede), (FloorState::Opaque, recession(1)));
                 }
             }
+        }
+    }
+
+    /// Side by side at ordinal 0: wing A at 0 m with a second floor above and a basement below, and wing B at
+    /// `split`; the route walks from A into B.
+    fn route_into_wing_b(split: f32, upper: f32) -> Scene {
+        use crate::route::RoutePoint;
+
+        let bounds = Aabb { min: vec3(-40.0, -5.0, -30.0), max: vec3(40.0, 9.0, 30.0) };
+        let wing =
+            |level, building: &str, ordinal, y| FloorAsset { level, levels: vec![level], buildings: vec![building.to_owned()], y, ..storey(ordinal, bounds) };
+        let floors = vec![wing(0, "A", 0, 0.0), wing(1, "B", 0, split), wing(2, "A", 1, upper), wing(3, "A", -1, -5.0)];
+        let mut scene = Scene::new(Arc::new(SceneAssets { floors, bounds, ..SceneAssets::default() }), 1280, 800);
+        scene.set_route(Some(RoutePath {
+            points: vec![
+                RoutePoint { enu: [-20.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [-5.0, 0.0, 0.0], dist_m: 15.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [5.0, 0.0, split], dist_m: 25.0, hop_floor_y: [0.0, split] },
+                RoutePoint { enu: [20.0, 0.0, split], dist_m: 40.0, hop_floor_y: [split, split] },
+            ],
+            length_m: 40.0,
+            legs: Vec::new(),
+        }));
+        scene
+    }
+
+    /// The heights and the walked distances the ribbon proper covers, and its pins.
+    fn on_floor_ribbon(scene: &mut Scene) -> ([f32; 2], [f32; 2], Vec<crate::route::PinKind>) {
+        scene.settle();
+        let mesh = scene.snapshot().route.as_ref().expect("a route").mesh.clone();
+        let (mut y, mut along) = ([f32::MAX, f32::MIN], [f32::MAX, f32::MIN]);
+        for v in mesh.indices[..mesh.on_floor_end as usize].iter().map(|&i| &mesh.vertices[i as usize]).filter(|v| !v.is_pin()) {
+            y = [y[0].min(v.position[1]), y[1].max(v.position[1])];
+            along = [along[0].min(v.along_m), along[1].max(v.along_m)];
+        }
+        (y, along, mesh.pins.iter().map(|p| p.kind).collect())
+    }
+
+    const ONE_STOREY_VIEWS: [ViewMode; 2] = [ViewMode::Plan2d, ViewMode::Oblique3d];
+
+    #[test]
+    fn the_route_runs_on_into_a_wing_shown_level_with_the_active_floor() {
+        use crate::route::PinKind::{Destination, Origin};
+
+        for split in [0.8, -0.8, 3.0] {
+            let mut scene = route_into_wing_b(split, 5.0);
+            let lift = RibbonParams::new(ViewMode::Plan2d, 1.0, 0.0, 0.0).lift_m;
+            for mode in ONE_STOREY_VIEWS {
+                scene.set_mode(mode);
+                scene.set_cutaway_mode(CutawayMode::SingleFloor);
+                for active in [0, 1] {
+                    scene.set_active_floor(active);
+                    let (y, along, pins) = on_floor_ribbon(&mut scene);
+                    let case = format!("split {split} {mode:?} active {active}");
+                    assert_eq!(along, [0.0, 40.0], "{case}: the line runs from end to end");
+                    assert_eq!(pins, [Origin, Destination], "{case}");
+                    // Each wing's stretch lies at its own height, and so do the pins.
+                    let k = scene.explode();
+                    assert!((y[0] - (split.min(0.0) * k + lift)).abs() < 1e-3 && (y[1] - (split.max(0.0) * k + lift)).abs() < 1e-3, "{case}: {y:?}");
+                    let pins = scene.snapshot().route.as_ref().unwrap().mesh.pins.clone();
+                    assert!((pins[1].position.y - pins[0].position.y - split * k).abs() < 1e-3, "{case}: {pins:?}");
+                }
+                // The second floor above and the basement below in wing A carry none of it.
+                for active in [2, 3] {
+                    scene.set_active_floor(active);
+                    assert!(!scene.is_floor_shown(1));
+                    let (_, along, pins) = on_floor_ribbon(&mut scene);
+                    assert!(along[0] > along[1] && pins.is_empty(), "split {split} {mode:?} active {active}: {along:?} {pins:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_storey_of_the_same_building_shows_only_its_own_part_of_the_route() {
+        use crate::route::{PinKind, RoutePoint};
+
+        // Wing A's second floor stands clear of wing B, or exactly as high.
+        for (split, upper) in [(0.8, 5.0), (3.0, 3.0)] {
+            let mut scene = route_into_wing_b(split, upper);
+            scene.set_cutaway_mode(CutawayMode::SingleFloor);
+            // Up the stairs inside wing A: 1F, then 2F.
+            scene.set_route(Some(RoutePath {
+                points: vec![
+                    RoutePoint { enu: [-20.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                    RoutePoint { enu: [-10.0, 0.0, 0.0], dist_m: 10.0, hop_floor_y: [0.0, 0.0] },
+                    RoutePoint { enu: [-10.0, 10.0, upper], dist_m: 22.0, hop_floor_y: [0.0, upper] },
+                    RoutePoint { enu: [-20.0, 10.0, upper], dist_m: 32.0, hop_floor_y: [upper, upper] },
+                ],
+                length_m: 32.0,
+                legs: Vec::new(),
+            }));
+            assert!(scene.is_floor_shown(1) && !scene.is_floor_shown(2));
+            // A plan draws the stairs from either end; the 2F walk behind them stays off the 1F plan.
+            let (_, along, pins) = on_floor_ribbon(&mut scene);
+            assert_eq!((along, pins), ([0.0, 22.0], vec![PinKind::Origin]), "2F at {upper} m");
+            scene.set_mode(ViewMode::Oblique3d);
+            let (y, _, pins) = on_floor_ribbon(&mut scene);
+            assert!(y[1] <= UPWARD_CLIP_HEIGHT_M + 1e-3, "2F at {upper} m: the climb is cut at head height, {y:?}");
+            assert_eq!(pins, [PinKind::Origin], "2F at {upper} m");
+        }
+    }
+
+    #[test]
+    fn the_route_line_changes_when_other_wings_are_shown_at_the_same_active_height() {
+        use crate::route::PinKind;
+
+        // Wing C is level with wing A but shares a building with wing B, so B is on show beside A and not beside C.
+        let mut scene = route_into_wing_b(-0.8, 5.0);
+        let mut assets = (*scene.assets).clone();
+        assets.floors[2] = FloorAsset { buildings: vec!["C".into(), "B".into()], ordinal: 0, y: 0.0, ..assets.floors[2].clone() };
+        let route = scene.route.clone();
+        scene = Scene::new(Arc::new(assets), 1280, 800);
+        scene.set_route(route);
+        for mode in ONE_STOREY_VIEWS {
+            scene.set_mode(mode);
+            scene.set_cutaway_mode(CutawayMode::SingleFloor);
+            scene.set_active_floor(0);
+            assert_eq!(on_floor_ribbon(&mut scene).2, [PinKind::Origin, PinKind::Destination], "{mode:?}");
+            let before = scene.snapshot().route.as_ref().unwrap().generation;
+            scene.set_active_floor(2);
+            assert!(!scene.is_floor_shown(1));
+            assert_eq!(on_floor_ribbon(&mut scene).2, [PinKind::Origin], "{mode:?}: wing B left the view, and its part of the route with it");
+            assert!(scene.snapshot().route.as_ref().unwrap().generation > before);
         }
     }
 
