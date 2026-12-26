@@ -1,9 +1,9 @@
 ---
 id: N-5
 title: The automatic checks test the ops console and all of the web app
-status: open
+status: done
 waits_on:
-agent:
+agent: Claude (2026-12-26T07:35Z)
 ---
 
 # N-5: The automatic checks test the ops console and all of the web app

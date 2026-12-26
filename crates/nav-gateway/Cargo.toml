@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["demo"]
 # Synthetic stations and an in-process mock `v0200` upstream, for local

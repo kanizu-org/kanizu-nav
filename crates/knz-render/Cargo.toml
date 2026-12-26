@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 knz-scene = { path = "../knz-scene" }
 # The browser backends (`webgpu`, `webgl`) are the embedder's choice: `knz-ffi`'s

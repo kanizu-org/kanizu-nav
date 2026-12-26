@@ -5,8 +5,14 @@ members = ["crates/knz-core", "crates/knz-nav", "crates/knz-ffi", "crates/knz-sc
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.100.0"
 publish = false
+
+# Clippy asks for both since rust-version reached 1.100, in about 80 places (mesh decoding,
+# colour conversion). Remove these lines together with that clean-up.
+[workspace.lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+manual_is_multiple_of = "allow"
 
 # Keep file:line backtraces in workspace crates while dropping bulky DWARF debuginfo
 # from third-party dependencies (also inherited by `[profile.test]`).

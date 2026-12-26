@@ -219,12 +219,7 @@ impl wgpu::rwh::HasDisplayHandle for WebDisplay {
 /// block on a promise; wgpu-core (WebGL2) resolves error scopes at once.
 #[cfg(target_arch = "wasm32")]
 fn poll_once<F: std::future::Future>(future: F) -> Option<F::Output> {
-    struct Noop;
-    impl std::task::Wake for Noop {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-    let waker = std::task::Waker::from(std::sync::Arc::new(Noop));
-    match std::pin::pin!(future).poll(&mut std::task::Context::from_waker(&waker)) {
+    match std::pin::pin!(future).poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
         std::task::Poll::Ready(output) => Some(output),
         std::task::Poll::Pending => None,
     }
