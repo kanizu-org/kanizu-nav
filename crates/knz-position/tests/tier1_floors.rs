@@ -905,3 +905,99 @@ fn floor_change_rejected_more_than_half_storey_away_with_nonzero_anchor() {
     }
     assert_eq!(engine.estimate().unwrap().level_id, l2.0, "barometer at 2F must commit 2F");
 }
+
+#[test]
+fn short_escalator_one_step_stays_downstairs_and_walk_suggests_floor() {
+    use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, LEVEL_1F, LEVEL_2F, NOW_MS};
+    use knz_position::types::PdrStep;
+    use serde_json::json;
+
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 5.0, 0.0, LEVEL_1F, "escalator");
+    // Escalator drawn only 0.3 m long horizontally while rising 5.0 m to 2F.
+    g.node(3, 5.3, 0.0, LEVEL_2F, "escalator");
+    g.node(4, 15.3, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0 }));
+    let esc_edge_id = g.edge(2, 3, json!({ "connector": "escalator", "one_way": true, "width_m": 1.2 })) as u32;
+    g.edge(3, 4, json!({ "width_m": 3.0 }));
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-short-escalator",
+            "name": { "ja": "模擬エスカレーター", "en": "Synthetic Short Escalator" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [
+                { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/0.glb" },
+                { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": LEVEL_2F.1, "glb_path": "3d/1.glb" }
+            ],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic short escalator fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let group_2f = sim::group_of(&pkg, sim::node(&pkg, 3));
+    let esc_edge = pkg.graph().edge_index(esc_edge_id).unwrap();
+
+    // Start at the foot of the escalator with no barometer.
+    engine.pin_node(&mask, sim::node(&pkg, 2), 1_000);
+
+    // One step past its foot must put no position guess upstairs.
+    engine.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 1_500,
+            step_length_m: 0.7,
+            heading_deg: 90.0,
+            heading_accuracy_deg: 10.0,
+            heading_true: true,
+            yaw_rel_deg: None,
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    let graph = pkg.graph();
+    let any_upstairs = engine.hmm().hypotheses().iter().any(|h| {
+        let e = graph.edge(h.edge);
+        let on_2f_edge = sim::group_of(&pkg, e.from) == group_2f && sim::group_of(&pkg, e.to) == group_2f;
+        let at_top_of_esc = h.edge == esc_edge && h.t >= 0.99;
+        on_2f_edge || at_top_of_esc
+    });
+    assert!(!any_upstairs, "one step past the foot of a 0.3 m escalator must put no guess upstairs: {:?}", engine.hmm().hypotheses());
+
+    // Continuing to walk up the escalator without a barometer still ends in a 2F suggestion.
+    let mut t = 2_000;
+    for _ in 0..20 {
+        engine.on_step(
+            &mask,
+            PdrStep {
+                timestamp_ms: t,
+                step_length_m: 0.7,
+                heading_deg: 90.0,
+                heading_accuracy_deg: 10.0,
+                heading_true: true,
+                yaw_rel_deg: None,
+                pose_changed: false,
+                mag_field_ut: Some(45.0),
+            },
+        );
+        t += 500;
+    }
+    assert_eq!(
+        engine.estimate().unwrap().suggested_level_id.as_deref(),
+        Some(LEVEL_2F.0),
+        "walking up a short escalator without a barometer must still suggest 2F"
+    );
+}
