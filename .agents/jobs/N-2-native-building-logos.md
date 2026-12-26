@@ -1,8 +1,8 @@
 ---
 id: N-2
 title: Show building logos on Android and iOS
-status: waiting
-waits_on: N-1 merged
+status: open
+waits_on:
 agent:
 ---
 
@@ -10,7 +10,7 @@ agent:
 
 ## Why
 
-A `.knznav` package can carry a logo for a building near the station. The web app draws it to the left of the building's name. Android and iOS draw only the name. Checked at `37dceb0`: neither app calls `map.label_logo`, and their `LabelInfo` models don't read the catalog's `logo` field.
+A `.knznav` package can carry a logo for a building near the station. The web app draws it to the left of the building's name. Android and iOS draw only the name. Checked at `dbf53d1`: neither app calls `map.label_logo`, and their `LabelInfo` models don't read the catalog's `logo` field.
 
 ## What exists
 
