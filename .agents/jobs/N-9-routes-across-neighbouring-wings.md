@@ -1,9 +1,9 @@
 ---
 id: N-9
 title: The route line stays visible across neighbouring wings
-status: open
+status: claimed
 waits_on:
-agent:
+agent: Claude (2026-12-26T07:35Z)
 ---
 
 # N-9: The route line stays visible across neighbouring wings
