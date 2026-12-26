@@ -1,8 +1,8 @@
 # Linux CI on ubuntu-latest: Rust workspace checks and FFI/WASM gates, Android
-# Kotlin compilation and JVM unit tests, and Web/Ops Console checks.
+# Kotlin compilation and JVM unit tests, web app checks, and Ops Console checks.
 #
 # Runs automatically on pull requests and pushes to main, and on demand via
-# workflow_dispatch (with optional source_commit pinning). Three jobs run in
+# workflow_dispatch (with optional source_commit pinning). Four jobs run in
 # parallel.
 name: CI
 
@@ -138,7 +138,7 @@ jobs:
         run: ./gradlew compileDebugKotlin testDebugUnitTest -x knzNative
 
   web:
-    name: Web & Ops Console
+    name: Web
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -205,6 +205,46 @@ jobs:
         working-directory: apps/web
         run: npm run build
 
-      - name: Check ops-console design tokens
+  ops-console:
+    name: Ops Console
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
         working-directory: apps/ops-console
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ inputs.source_commit && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned main commit
+        if: inputs.source_commit != ''
+        shell: bash
+        working-directory: .
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: bash scripts/checkout-release.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/ops-console/package-lock.json
+
+      - name: Install ops-console dependencies
+        run: npm ci
+
+      - name: Design tokens match apps/web
         run: npm run check:tokens
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Helmert solver tests
+        run: npm run test:helmert
+
+      - name: Console logic tests
+        run: npm run test:logic
+
+      - name: Build
+        run: npm run build
