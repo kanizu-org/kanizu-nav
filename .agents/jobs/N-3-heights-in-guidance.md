@@ -1,7 +1,7 @@
 ---
 id: N-3
 title: Lift, escalator and stair guidance uses one height scale
-status: claimed
+status: done
 waits_on:
 agent: antigravity (2026-12-26T03:02Z)
 ---
