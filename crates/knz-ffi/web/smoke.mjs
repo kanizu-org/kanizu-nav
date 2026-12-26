@@ -29,6 +29,8 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
+import { FRAME_BYTES } from "./knz-web.js";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(`--${name}`);
@@ -110,7 +112,7 @@ const MIN_INTERIOR_SHARE = 0.5;
 /** In the page: sets up `shot`, draws it settled, and compares it with the reference, in the same task as the frame. */
 async function shotPixels(page, shot) {
   return page.evaluate(
-    async ({ shot, reference, rule }) => {
+    async ({ shot, reference, rule, frameBytes }) => {
       const h = window.knzHarness;
       const call = (method, payload) => JSON.parse(h.map.call(method, payload ? JSON.stringify(payload) : ""));
       const settle = () => {
@@ -132,7 +134,7 @@ async function shotPixels(page, shot) {
         call("map.frame_route");
         settle();
       }
-      const status = new DataView(h.memory.buffer, h.map.framePtr(), 72).getUint8(7);
+      const status = new DataView(h.memory.buffer, h.map.framePtr(), frameBytes).getUint8(7);
       const { width, height } = h.canvas;
       const read = (source) => {
         const ctx = new OffscreenCanvas(width, height).getContext("2d", { colorSpace: "srgb" });
@@ -190,7 +192,7 @@ async function shotPixels(page, shot) {
       const corner = (x, y) => [...got.slice(at(x, y), at(x, y) + 3)];
       return { status, size: [width, height], referenceSize: [png.width, png.height], interior, edge, hist, backdrop: { got: corner(1, 1), want: [...want.slice(at(1, 1), at(1, 1) + 3)] }, dump };
     },
-    { shot, reference: references[shot], rule: { flatRange: FLAT_RANGE, interiorTolerance: INTERIOR_TOLERANCE, edgeTolerance: EDGE_TOLERANCE, dump: Boolean(option("dump")) } },
+    { shot, reference: references[shot], rule: { flatRange: FLAT_RANGE, interiorTolerance: INTERIOR_TOLERANCE, edgeTolerance: EDGE_TOLERANCE, dump: Boolean(option("dump")) }, frameBytes: FRAME_BYTES },
   );
 }
 
@@ -335,10 +337,10 @@ async function run({ browserType, launch, backend, only, hardware, rasteriser })
     assert.deepEqual(page.modulesFetched, [backend], `${label}: wasm modules fetched`);
 
     // Labels: records in wasm memory, mirrored as DOM, and a pick on one of them.
-    const labels = await page.evaluate(() => {
+    const labels = await page.evaluate((frameBytes) => {
       const h = window.knzHarness;
       const shown = h.map.renderFrame(0);
-      const frame = new DataView(h.memory.buffer, h.map.framePtr(), 72);
+      const frame = new DataView(h.memory.buffer, h.map.framePtr(), frameBytes);
       const records = new DataView(h.memory.buffer, h.map.labelsPtr(), shown * 20);
       const catalog = JSON.parse(h.map.call("map.labels_catalog", "")).labels;
       const list = Array.from({ length: shown }, (_, i) => ({
@@ -360,8 +362,8 @@ async function run({ browserType, launch, backend, only, hardware, rasteriser })
         picked: poi ? [catalog[poi.id].poi_id, hit?.poi_id] : null,
         view: JSON.parse(h.map.describe()).view,
       };
-    });
-    assert.equal(labels.frameSize, 72);
+    }, FRAME_BYTES);
+    assert.equal(labels.frameSize, FRAME_BYTES);
     assert.ok(labels.shown > 0 && labels.shown === labels.visible && labels.total >= labels.visible, `${label}: ${labels.shown} labels`);
     for (const l of labels.list) {
       assert.equal(l.size, 20);
