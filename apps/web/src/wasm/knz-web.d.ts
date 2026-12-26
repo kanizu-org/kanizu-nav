@@ -99,6 +99,7 @@ declare module '*knz-web.js' {
     resetGpu(): void;
     onGpuLost(listener?: (() => void) | null): void;
     takeGpuError(): string | undefined;
+    takeBuildError?(): string | undefined;
     gpuDescription(): string | undefined;
     setViewport(
       widthPx: number,

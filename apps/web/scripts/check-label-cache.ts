@@ -3,7 +3,7 @@
  * Run: `npm --prefix apps/web run test:labels`
  */
 import assert from 'node:assert/strict';
-import { DOT_PALETTE, dotColor, LabelBitmapCache, MAX_LABEL_CACHE_BYTES } from '../src/components/map/labelCache.ts';
+import { commitRenderedLabel, DOT_PALETTE, dotColor, LabelBitmapCache, MAX_LABEL_CACHE_BYTES, placeLabelCacheKey } from '../src/components/map/labelCache.ts';
 import {
   DEGRADE,
   LABEL_DEGRADE_MASK,
@@ -126,5 +126,59 @@ const packedFlags = LABEL_FLOOR_TAG | (DEGRADE.ICON << LABEL_DEGRADE_SHIFT) | LA
 assert.equal((packedFlags & LABEL_DEGRADE_MASK) >> LABEL_DEGRADE_SHIFT, DEGRADE.ICON);
 assert.notEqual(packedFlags & LABEL_LEAVING, 0);
 assert.notEqual(packedFlags & LABEL_ROUTE_FLOOR, 0);
+
+// 7. Language switch en -> ko while a place label is still being drawn leaves no English label in cache or drawn set
+{
+  const langCache = new LabelBitmapCache();
+  const gen = 7n;
+  const theme = 'light';
+  const dpr = 200;
+
+  // Frame 1 (en): label 10 is already cached; label 11 starts drawing asynchronously in English.
+  langCache.invalidateIfNeeded(gen, theme, 'en', dpr);
+  const enKey10 = placeLabelCacheKey('en', 10, DEGRADE.FULL, false, 1);
+  const enKey11 = placeLabelCacheKey('en', 11, DEGRADE.FULL, false, 1);
+  const enBitmap10 = new MockBitmap();
+  assert.equal(commitRenderedLabel(langCache, gen, theme, 'en', dpr, enKey10, { bitmap: asBitmap(enBitmap10), bytes: 1024, widthPt: 64, heightPt: 20 }), true);
+
+  let finishEn11!: (bitmap: MockBitmap) => void;
+  const pendingEn11 = new Promise<MockBitmap>((resolve) => {
+    finishEn11 = resolve;
+  });
+
+  // Switch language to Korean while label 11 is still being drawn in English.
+  langCache.invalidateIfNeeded(gen, theme, 'ko', dpr);
+  assert.equal(enBitmap10.closed, true, 'previously cached English label must be closed on en -> ko switch');
+  assert.equal(langCache.size(), 0, 'en -> ko switch must empty the cache');
+
+  // Frame 2 (ko): start drawing Korean label 11; its key must not collide with the pending English key.
+  const koKey11 = placeLabelCacheKey('ko', 11, DEGRADE.FULL, false, 1);
+  assert.notEqual(koKey11, enKey11, 'place label cache keys must include language');
+  const koBitmap11 = new MockBitmap();
+
+  // Stale English render finishes AFTER the switch to Korean.
+  const staleEn11 = new MockBitmap();
+  finishEn11(staleEn11);
+  await pendingEn11.then((bmp) => {
+    const committed = commitRenderedLabel(langCache, gen, theme, 'en', dpr, enKey11, {
+      bitmap: asBitmap(bmp),
+      bytes: 1024,
+      widthPt: 64,
+      heightPt: 20,
+    });
+    assert.equal(committed, false, 'stale English render must not commit after en -> ko switch');
+  });
+  assert.equal(staleEn11.closed, true, 'stale English bitmap must be closed');
+  assert.equal(langCache.getEntry(enKey11), undefined, 'no English label may remain in cache');
+  assert.equal(langCache.getEntry(enKey10), undefined, 'old cached English label must stay absent');
+
+  // Korean render finishes and commits cleanly; only the Korean bitmap is available to draw on the map.
+  assert.equal(commitRenderedLabel(langCache, gen, theme, 'ko', dpr, koKey11, { bitmap: asBitmap(koBitmap11), bytes: 1024, widthPt: 64, heightPt: 20 }), true);
+  assert.equal(langCache.size(), 1);
+  assert.equal(langCache.get(koKey11), asBitmap(koBitmap11));
+  assert.equal(langCache.get(enKey11), undefined);
+  assert.equal(koBitmap11.closed, false);
+  langCache.clear();
+}
 
 console.log('check-label-cache: all assertions passed');

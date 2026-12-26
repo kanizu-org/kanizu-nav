@@ -8,12 +8,52 @@ export interface CacheEntry {
   heightPt: number;
 }
 
+export interface RenderedLabelBitmap {
+  bitmap: ImageBitmap;
+  bytes: number;
+  widthPt: number;
+  heightPt: number;
+}
+
+/** Cache key for a place label bitmap, scoped by language so pending renders never collide across switches. */
+export function placeLabelCacheKey(
+  lang: string,
+  labelId: number,
+  degrade: number,
+  selected: boolean,
+  stickyTier: number,
+): string {
+  return `${lang}:${labelId}:${degrade}:${selected ? 1 : 0}:${stickyTier}`;
+}
+
+/**
+ * Inserts an asynchronously rendered label bitmap only when the cache still matches
+ * the render's `(generation, theme, lang, dpr)` context; otherwise closes the stale bitmap.
+ */
+export function commitRenderedLabel(
+  cache: LabelBitmapCache | null,
+  generation: bigint,
+  theme: string,
+  lang: string,
+  dpr: number,
+  key: string,
+  rendered: RenderedLabelBitmap | null,
+): boolean {
+  if (!rendered) return false;
+  if (!cache || !cache.matchesContext(generation, theme, lang, dpr)) {
+    rendered.bitmap.close();
+    return false;
+  }
+  cache.set(key, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
+  return true;
+}
+
 export class LabelBitmapCache {
   private cache = new Map<string, CacheEntry>();
   private totalBytes = 0;
   private generation = -1n;
   private theme = '';
-  private locale = '';
+  private lang = '';
   private dpr = 0;
   private readonly maxBytes: number;
 
@@ -21,18 +61,18 @@ export class LabelBitmapCache {
     this.maxBytes = Math.max(0, maxBytes);
   }
 
-  invalidateIfNeeded(generation: bigint, theme: string, locale: string, dpr: number): void {
-    if (!this.matchesContext(generation, theme, locale, dpr)) {
+  invalidateIfNeeded(generation: bigint, theme: string, lang: string, dpr: number): void {
+    if (!this.matchesContext(generation, theme, lang, dpr)) {
       this.clear();
       this.generation = generation;
       this.theme = theme;
-      this.locale = locale;
+      this.lang = lang;
       this.dpr = dpr;
     }
   }
 
-  matchesContext(generation: bigint, theme: string, locale: string, dpr: number): boolean {
-    return this.generation === generation && this.theme === theme && this.locale === locale && this.dpr === dpr;
+  matchesContext(generation: bigint, theme: string, lang: string, dpr: number): boolean {
+    return this.generation === generation && this.theme === theme && this.lang === lang && this.dpr === dpr;
   }
 
   get(key: string): ImageBitmap | undefined {

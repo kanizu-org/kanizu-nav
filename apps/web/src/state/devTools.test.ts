@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { devToolsEnabled } from './devTools.ts';
+import { devToolsEnabled, shouldShowDemoControls } from './devTools.ts';
 
 test('production builds hide dev tools by default', () => {
   assert.equal(devToolsEnabled('', { DEV: false }), false);
@@ -16,4 +16,11 @@ test('?dev=1 opts a production build in', () => {
 
 test('dev builds always show dev tools', () => {
   assert.equal(devToolsEnabled('', { DEV: true }), true);
+});
+
+test('playback controls never show without DEV_TOOLS even if enabled in storage', () => {
+  assert.equal(shouldShowDemoControls(true, false), false);
+  assert.equal(shouldShowDemoControls(false, false), false);
+  assert.equal(shouldShowDemoControls(false, true), false);
+  assert.equal(shouldShowDemoControls(true, true), true);
 });

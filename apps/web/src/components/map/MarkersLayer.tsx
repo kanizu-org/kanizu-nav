@@ -28,7 +28,7 @@ import {
   type FrameSnapshot,
 } from '../../wasm/runtime.ts';
 import { buildingLabelText, labelLogo, renderBuildingLabelBitmap, type LabelLogoReply } from './buildingLabels.ts';
-import { dotColor, LabelBitmapCache, renderHaloLabelBitmap } from './labelCache.ts';
+import { commitRenderedLabel, dotColor, LabelBitmapCache, placeLabelCacheKey, renderHaloLabelBitmap } from './labelCache.ts';
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT, POS_STALE } from '../../wasm/types.ts';
 
 /** Short architectural floor title for the floating 3D slab labels. */
@@ -52,7 +52,7 @@ function slabSubtitle(f: Floor, lang: Lang): string {
  * every frame writes transforms directly without React re-renders while the visible set is steady.
  */
 export function MarkersLayer() {
-  const { t, locale, lang } = useT();
+  const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const mode = useApp((s) => s.mode);
   const viewMode = useApp((s) => s.viewMode);
@@ -148,7 +148,6 @@ export function MarkersLayer() {
     pinPos,
     categoryIds,
     hasPosition,
-    locale,
     lang,
   });
   stateRef.current = {
@@ -162,7 +161,6 @@ export function MarkersLayer() {
     pinPos,
     categoryIds,
     hasPosition,
-    locale,
     lang,
   };
 
@@ -195,7 +193,7 @@ export function MarkersLayer() {
 
     const cache = labelCacheRef.current;
     if (cache) {
-      cache.invalidateIfNeeded(snap.frameOut.packageGeneration, dark ? 'dark' : 'light', s.locale, Math.round(dpr * 100));
+      cache.invalidateIfNeeded(snap.frameOut.packageGeneration, dark ? 'dark' : 'light', s.lang, Math.round(dpr * 100));
     }
     const labelCanvas = labelCanvasRef.current;
     let labelCtx: CanvasRenderingContext2D | null = null;
@@ -327,20 +325,14 @@ export function MarkersLayer() {
         pendingBitmapsRef.current.add(cacheKey);
         const gen = snap.frameOut.packageGeneration;
         const themeKey = dark ? 'dark' : 'light';
-        const loc = s.locale;
+        const langKey = s.lang;
         const dprKey = Math.round(dpr * 100);
         let shouldWake = false;
         void labelLogo(gen, entry, (labelId) => knzRuntime.mapCall<LabelLogoReply>('map.label_logo', { label_id: labelId }))
           .then((logo) => renderBuildingLabelBitmap({ text, logo, station: entry.building_kind === 'station', dpr, dark }))
           .then((rendered) => {
             if (!rendered) return;
-            const activeCache = labelCacheRef.current;
-            if (!activeCache || !activeCache.matchesContext(gen, themeKey, loc, dprKey)) {
-              rendered.bitmap.close();
-              shouldWake = true;
-              return;
-            }
-            activeCache.set(cacheKey, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
+            commitRenderedLabel(labelCacheRef.current, gen, themeKey, langKey, dprKey, cacheKey, rendered);
             shouldWake = true;
           })
           .catch(() => {})
@@ -441,7 +433,7 @@ export function MarkersLayer() {
         let drewCached = false;
         if ((tier === 'label' || tier === 'name') && cache && labelCtx) {
           const labelText = capLabel(markerLabel(poi, s.lang));
-          const cacheKey = `${rec.labelId}:${degrade}:${selected ? 1 : 0}:${stickyTier}`;
+          const cacheKey = placeLabelCacheKey(s.lang, rec.labelId, degrade, selected, stickyTier);
           const cached = cache.getEntry(cacheKey);
           if (cached) {
             const dx =
@@ -469,19 +461,18 @@ export function MarkersLayer() {
             pendingBitmapsRef.current.add(cacheKey);
             const gen = snap.frameOut.packageGeneration;
             const themeKey = dark ? 'dark' : 'light';
-            const loc = s.locale;
+            const langKey = s.lang;
             const dprKey = Math.round(dpr * 100);
-            void renderHaloLabelBitmap({ text: labelText, dpr, selected, tier: stickyTier, dark }).then((rendered) => {
-              pendingBitmapsRef.current.delete(cacheKey);
-              if (!rendered) return;
-              const activeCache = labelCacheRef.current;
-              if (!activeCache || !activeCache.matchesContext(gen, themeKey, loc, dprKey)) {
-                rendered.bitmap.close();
-                return;
-              }
-              activeCache.set(cacheKey, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
-              knzRuntime.wake();
-            });
+            void renderHaloLabelBitmap({ text: labelText, dpr, selected, tier: stickyTier, dark })
+              .then((rendered) => {
+                if (commitRenderedLabel(labelCacheRef.current, gen, themeKey, langKey, dprKey, cacheKey, rendered)) {
+                  knzRuntime.wake();
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                pendingBitmapsRef.current.delete(cacheKey);
+              });
           }
         }
         if (drewCached) {
@@ -610,7 +601,7 @@ export function MarkersLayer() {
     ro.observe(host);
     for (const el of slabEls.current.values()) ro.observe(el);
     return () => ro.disconnect();
-  }, [floorsDesc, locale, applyFrame]);
+  }, [floorsDesc, lang, applyFrame]);
 
   // Immediately position newly mounted marker buttons from the latest frame before paint.
   useLayoutEffect(() => {
@@ -621,7 +612,7 @@ export function MarkersLayer() {
   useEffect(() => {
     if (lastSnapRef.current) applyFrame(lastSnapRef.current);
     knzRuntime.wake();
-  }, [mode, viewMode, activeLevel, selectedPoiId, selectedMapPoint, savedSpots, routeTo, mapPick, categoryIds, hasPosition, locale, applyFrame]);
+  }, [mode, viewMode, activeLevel, selectedPoiId, selectedMapPoint, savedSpots, routeTo, mapPick, categoryIds, hasPosition, lang, applyFrame]);
 
   const blockedSet = useMemo(() => new Set(blocked), [blocked]);
 

@@ -54,6 +54,7 @@ let catalog = [];
 let running = false;
 let lastTime = 0;
 let recovering = false;
+let buildFailed = false;
 const cpu = [];
 const intervals = [];
 const push = (list, value) => {
@@ -85,8 +86,20 @@ function tick(now) {
     recover("the GPU device was lost");
     return;
   }
-  const stage = out.loadStage < 3 ? harness.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0) : out.loadStage;
-  if (out.pacing === PACING.IDLE && stage >= 3) {
+  let stage = out.loadStage;
+  if (!buildFailed && out.loadStage < 3) {
+    stage = harness.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0);
+    const buildError = harness.map.takeBuildError?.();
+    if (buildError) {
+      buildFailed = true;
+      harness.errors.push(buildError);
+      console.error("Map build error:", buildError);
+      status(`map build failed: ${buildError}`);
+      running = false;
+      return;
+    }
+  }
+  if (out.pacing === PACING.IDLE && (buildFailed || stage >= 3)) {
     running = false;
     return;
   }
@@ -327,6 +340,7 @@ async function recover(why) {
     harness.gpu = harness.map.gpuDescription();
     harness.timings.recoveries = (harness.timings.recoveries || 0) + 1;
     harness.timings.lastRecoveryMs = took;
+    buildFailed = false;
     status(`recovered on ${harness.backend} in ${ms(took)}`);
     wake();
   } catch (error) {
@@ -430,6 +444,7 @@ async function open(file) {
 
 function close() {
   running = false;
+  buildFailed = false;
   // Frees whatever an open in flight made, which cancels its attach and lets go of its device.
   opening?.abort();
   opening = null;

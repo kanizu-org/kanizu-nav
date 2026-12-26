@@ -13,3 +13,8 @@ export function devToolsEnabled(
 }
 
 export const DEV_TOOLS = devToolsEnabled();
+
+/** Playback controls only appear when both developer tools and the setting are on. */
+export function shouldShowDemoControls(stored: boolean, devTools: boolean = DEV_TOOLS): boolean {
+  return devTools && stored;
+}
