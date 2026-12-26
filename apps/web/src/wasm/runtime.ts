@@ -199,12 +199,23 @@ export interface OpenedStationResult {
   timings: OpenMapTimings;
 }
 
+export interface MapStopError {
+  kind: 'build' | 'gpu';
+  detail: string;
+}
+
+export interface KnzWebRuntimeOptions {
+  modules?: WasmModules;
+  recoveryRetryDelayMs?: number;
+}
+
 /**
  * Owns the active Rust wasm `KnzPackage` + `KnzSession` + `KnzMap`, the split backend loader,
  * runtime WebGPU→WebGL2 sticky fallback, the pacing-driven rAF render loop, and surface recovery.
  */
-class KnzWebRuntime {
+export class KnzWebRuntime {
   private modules: WasmModules | null = null;
+  private readonly recoveryRetryDelayMs: number;
   /** Remembered backend when WebGPU fails at runtime so later opens never pay a double open. */
   private stickyBackend: WasmBackend | undefined = queryBackendOverride();
 
@@ -231,6 +242,8 @@ class KnzWebRuntime {
   private lastAzimuthRad = Number.NaN;
   private lastLoadProgressKey = '';
   private loadNoProgressTicks = 0;
+  private buildFailed = false;
+  private mapError: MapStopError | null = null;
 
   private padding: Padding = { top: 64, right: 68, bottom: 180, left: 0 };
   private lastViewportKey = '';
@@ -243,11 +256,14 @@ class KnzWebRuntime {
   private themeScheme: 'light' | 'dark' = 'light';
   private suspended = false;
   private recovering = false;
+  private activeRecoveryReason: string | null = null;
   private pendingRecoveryReason: string | null = null;
+  private recoveryRetryTimerId: ReturnType<typeof setTimeout> | null = null;
+  private cancelRecoveryWait: (() => void) | null = null;
   private recoveryCount = 0;
 
   private rafId = 0;
-  private slowTimerId = 0;
+  private slowTimerId: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private lastTime = 0;
   private openSeq = 0;
@@ -264,11 +280,36 @@ class KnzWebRuntime {
   private lastLabelCount = 0;
 
   private frameListeners = new Set<FrameListener>();
+  private mapErrorListeners = new Set<(err: MapStopError | null) => void>();
   private bearingListener: BearingListener | null = null;
+
+  constructor(opts: KnzWebRuntimeOptions = {}) {
+    this.modules = opts.modules ?? null;
+    this.recoveryRetryDelayMs = opts.recoveryRetryDelayMs ?? 1000;
+  }
 
   private getModules(): WasmModules {
     if (!this.modules) this.modules = createWasmModules();
     return this.modules;
+  }
+
+  public getMapError(): MapStopError | null {
+    return this.mapError;
+  }
+
+  public subscribeMapError(fn: (err: MapStopError | null) => void): () => void {
+    this.mapErrorListeners.add(fn);
+    return () => {
+      this.mapErrorListeners.delete(fn);
+    };
+  }
+
+  private setMapError(err: MapStopError | null): void {
+    if (this.mapError?.kind === err?.kind && this.mapError?.detail === err?.detail) return;
+    this.mapError = err;
+    for (const listener of this.mapErrorListeners) {
+      listener(err);
+    }
   }
 
   public getBackend(): WasmBackend | null {
@@ -449,6 +490,39 @@ class KnzWebRuntime {
     else this.wake();
   }
 
+  private isTabHidden(): boolean {
+    return this.suspended || (typeof document !== 'undefined' && document.hidden);
+  }
+
+  private abortRecoveryWait(): void {
+    if (this.recoveryRetryTimerId !== null) {
+      clearTimeout(this.recoveryRetryTimerId);
+      this.recoveryRetryTimerId = null;
+    }
+    const cancel = this.cancelRecoveryWait;
+    this.cancelRecoveryWait = null;
+    cancel?.();
+  }
+
+  private waitForRecoveryRetry(): Promise<boolean> {
+    this.abortRecoveryWait();
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (proceed: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.recoveryRetryTimerId !== null) {
+          clearTimeout(this.recoveryRetryTimerId);
+          this.recoveryRetryTimerId = null;
+        }
+        this.cancelRecoveryWait = null;
+        resolve(proceed);
+      };
+      this.cancelRecoveryWait = () => finish(false);
+      this.recoveryRetryTimerId = setTimeout(() => finish(true), this.recoveryRetryDelayMs);
+    });
+  }
+
   /**
    * Handles browser `document.visibilitychange` (hidden-tab recovery):
    * pauses the render loop while hidden, and triggers clean `recover()` on resume
@@ -456,6 +530,10 @@ class KnzWebRuntime {
    */
   public handleVisibilityChange(hidden: boolean): void {
     if (hidden) {
+      if (this.recovering && this.activeRecoveryReason) {
+        this.pendingRecoveryReason = this.activeRecoveryReason;
+        this.abortRecoveryWait();
+      }
       this.setSuspended(true);
       return;
     }
@@ -464,6 +542,10 @@ class KnzWebRuntime {
     this.map.setSuspended(false);
     const reason = this.pendingRecoveryReason ?? this.detectHiddenContextLoss();
     if (reason) {
+      if (this.recovering) {
+        this.pendingRecoveryReason = reason;
+        return;
+      }
       this.pendingRecoveryReason = null;
       void this.recover(reason);
       return;
@@ -492,8 +574,7 @@ class KnzWebRuntime {
   private scheduleOrRecover(why: string, canvas: HTMLCanvasElement | null = this.canvas): void {
     if (!this.map) return;
     if (canvas && canvas !== this.canvas) return;
-    const isHidden = this.suspended || (typeof document !== 'undefined' && document.hidden);
-    if (isHidden) {
+    if (this.isTabHidden()) {
       this.pendingRecoveryReason = why;
       this.stopLoop();
       return;
@@ -525,11 +606,12 @@ class KnzWebRuntime {
   /**
    * Clean GPU / surface recovery preserving camera, active floor, view mode, route,
    * theme, markers, obstacles, and PiP state inside the existing Rust `KnzMap`.
+   * Retries once after ~1 s on failure; if both attempts fail while visible, reports a map error.
    */
   public async recover(why = 'Manual recovery', canvas: HTMLCanvasElement | null = this.canvas): Promise<void> {
     if (this.recovering || !this.map || !this.backend) return;
     if (canvas && canvas !== this.canvas) return;
-    if (this.suspended || (typeof document !== 'undefined' && document.hidden)) {
+    if (this.isTabHidden()) {
       this.pendingRecoveryReason = why;
       this.stopLoop();
       return;
@@ -538,39 +620,73 @@ class KnzWebRuntime {
     const lostCanvas = canvas;
     const targetBackend = this.backend;
     this.recovering = true;
+    this.activeRecoveryReason = why;
     this.pendingRecoveryReason = null;
     this.stopLoop();
     console.warn(`[knz-web] ${why}; recovering on ${targetBackend}`);
     try {
-      targetMap.resetGpu();
-      lostCanvas?.remove();
-      if (this.canvas === lostCanvas) this.canvas = null;
-      const result = await attachFresh(targetMap, targetBackend, this.makeCanvas);
-      if (result.cancelled) return;
-      if (this.map !== targetMap) {
-        result.canvas.remove();
-        return;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          targetMap.resetGpu();
+          if (attempt === 1) {
+            lostCanvas?.remove();
+            if (this.canvas === lostCanvas) this.canvas = null;
+          }
+          const result = await attachFresh(targetMap, targetBackend, this.makeCanvas);
+          if (result.cancelled) return;
+          if (this.map !== targetMap) {
+            result.canvas.remove();
+            return;
+          }
+          this.canvas = result.canvas;
+          this.recoveryCount++;
+          this.buildFailed = false;
+          this.setMapError(null);
+          if (this.container && result.canvas.parentElement !== this.container) {
+            this.mountCanvasInternal(result.canvas);
+          }
+          this.gpuDesc = targetMap.gpuDescription() ?? null;
+          this.lastLoadProgressKey = '';
+          this.loadNoProgressTicks = 0;
+          this.applyViewport(true);
+          if (this.isTabHidden()) {
+            targetMap.setSuspended(true);
+            return;
+          }
+          this.renderOnce(0);
+          this.publishDebugHandle();
+          this.wake();
+          return;
+        } catch (err) {
+          console.error(`[knz-web] GPU recovery failed (attempt ${attempt}/2):`, err);
+          if (this.map !== targetMap) return;
+          if (this.isTabHidden()) {
+            this.pendingRecoveryReason = why;
+            return;
+          }
+          if (attempt === 1) {
+            const proceed = await this.waitForRecoveryRetry();
+            if (!proceed || this.map !== targetMap) return;
+            if (this.isTabHidden()) {
+              this.pendingRecoveryReason = why;
+              return;
+            }
+            continue;
+          }
+          this.stopLoop();
+          this.setMapError({ kind: 'gpu', detail: err instanceof Error ? err.message : String(err) });
+          return;
+        }
       }
-      this.canvas = result.canvas;
-      this.recoveryCount++;
-      if (this.container && result.canvas.parentElement !== this.container) {
-        this.mountCanvasInternal(result.canvas);
-      }
-      this.gpuDesc = targetMap.gpuDescription() ?? null;
-      this.lastLoadProgressKey = '';
-      this.loadNoProgressTicks = 0;
-      this.applyViewport(true);
-      if (this.suspended || (typeof document !== 'undefined' && document.hidden)) {
-        targetMap.setSuspended(true);
-        return;
-      }
-      this.renderOnce(0);
-      this.publishDebugHandle();
-      this.wake();
-    } catch (err) {
-      console.error('[knz-web] GPU recovery failed:', err);
     } finally {
+      this.abortRecoveryWait();
+      this.activeRecoveryReason = null;
       this.recovering = false;
+      if (!this.isTabHidden() && this.pendingRecoveryReason && this.map === targetMap) {
+        const next = this.pendingRecoveryReason;
+        this.pendingRecoveryReason = null;
+        void this.recover(next);
+      }
     }
   }
 
@@ -800,6 +916,7 @@ class KnzWebRuntime {
   private releaseCurrent(): void {
     this.routeEpoch++;
     this.lastRouteFramed = null;
+    this.abortRecoveryWait();
     this.stopLoop();
     this.map?.onGpuLost(null);
     this.map?.free();
@@ -824,6 +941,8 @@ class KnzWebRuntime {
     this.lastAzimuthRad = Number.NaN;
     this.lastLoadProgressKey = '';
     this.loadNoProgressTicks = 0;
+    this.buildFailed = false;
+    this.setMapError(null);
     this.lastFrameOut = null;
     this.lastLabelCount = 0;
     this.lastObstaclesKey = '';
@@ -831,6 +950,7 @@ class KnzWebRuntime {
     this.lastPipResponse = null;
     this.lastResultSetKey = '';
     this.lastMarkersKey = '';
+    this.activeRecoveryReason = null;
     this.pendingRecoveryReason = null;
   }
 
@@ -867,6 +987,7 @@ class KnzWebRuntime {
       routeEpoch: () => this.routeEpoch,
       lastRouteFramed: () => this.lastRouteFramed,
       recoveryCount: () => this.recoveryCount,
+      mapError: () => this.mapError,
       recover: (why?: string) => this.recover(why ?? 'Manual recovery'),
     };
   }
@@ -874,7 +995,7 @@ class KnzWebRuntime {
   /* ─────────────────────────── render loop ─────────────────────────── */
 
   public wake(): void {
-    if (this.running || this.suspended || !this.map) return;
+    if (this.running || this.suspended || !this.map || this.mapError?.kind === 'gpu') return;
     this.running = true;
     this.lastTime = performance.now();
     this.rafId = requestAnimationFrame(this.tick);
@@ -886,15 +1007,15 @@ class KnzWebRuntime {
       cancelAnimationFrame(this.rafId);
       this.rafId = 0;
     }
-    if (this.slowTimerId) {
+    if (this.slowTimerId !== null) {
       clearTimeout(this.slowTimerId);
-      this.slowTimerId = 0;
+      this.slowTimerId = null;
     }
   }
 
   private tick = (now: number): void => {
     this.rafId = 0;
-    if (!this.map || this.suspended) {
+    if (!this.map || this.suspended || this.mapError?.kind === 'gpu') {
       this.running = false;
       return;
     }
@@ -911,22 +1032,31 @@ class KnzWebRuntime {
       return;
     }
     let stillLoading = false;
-    if (out.loadStage < LOAD_STAGE.COMPLETE) {
+    if (!this.buildFailed && out.loadStage < LOAD_STAGE.COMPLETE) {
       // Advance Stage 1 / Stage 2 within <= 4 ms and draw at least one more frame to show the new batch.
       const progressKey = `${out.loadStage}:${out.floorsPlanMask}:${out.floors3dMask}:${out.readyFloorsCount}`;
       const nextStage = this.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0);
-      const progressed = nextStage !== out.loadStage || progressKey !== this.lastLoadProgressKey;
-      this.lastLoadProgressKey = progressKey;
-      if (progressed) {
+      const buildErr = this.map.takeBuildError?.();
+      if (buildErr) {
+        console.error('[knz-web] map build failed:', buildErr);
+        this.buildFailed = true;
+        this.lastLoadProgressKey = '';
         this.loadNoProgressTicks = 0;
-        stillLoading = true;
-      } else if (
-        out.surfaceStatus !== SURFACE.SKIPPED &&
-        out.pacing !== PACING.IDLE &&
-        this.loadNoProgressTicks < Math.max(4, out.totalFloorsCount + 4)
-      ) {
-        this.loadNoProgressTicks++;
-        stillLoading = true;
+        this.setMapError({ kind: 'build', detail: buildErr });
+      } else {
+        const progressed = nextStage !== out.loadStage || progressKey !== this.lastLoadProgressKey;
+        this.lastLoadProgressKey = progressKey;
+        if (progressed) {
+          this.loadNoProgressTicks = 0;
+          stillLoading = true;
+        } else if (
+          out.surfaceStatus !== SURFACE.SKIPPED &&
+          out.pacing !== PACING.IDLE &&
+          this.loadNoProgressTicks < Math.max(4, out.totalFloorsCount + 4)
+        ) {
+          this.loadNoProgressTicks++;
+          stillLoading = true;
+        }
       }
     } else {
       this.lastLoadProgressKey = '';
@@ -942,8 +1072,8 @@ class KnzWebRuntime {
     }
     // Cooperative Stage 1/2 slicing when idle/slow: keep frames responsive while finishing quickly.
     const delayMs = stillLoading ? 16 : 33;
-    this.slowTimerId = window.setTimeout(() => {
-      this.slowTimerId = 0;
+    this.slowTimerId = setTimeout(() => {
+      this.slowTimerId = null;
       if (!this.running || !this.map || this.suspended) return;
       this.rafId = requestAnimationFrame(this.tick);
     }, delayMs);

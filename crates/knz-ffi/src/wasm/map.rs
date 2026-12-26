@@ -484,6 +484,14 @@ impl KnzMap {
         self.map.borrow().take_gpu_error()
     }
 
+    /// Why the meshes of the last renderer built could not be decoded or
+    /// uploaded, once: `"code: message"`, or `undefined` when none occurred.
+    #[wasm_bindgen(js_name = takeBuildError)]
+    pub fn take_build_error(&self) -> Option<String> {
+        let error = self.map.borrow_mut().take_build_error()?;
+        Some(format!("{}: {}", error.code, error.message))
+    }
+
     /// The adapter drawing this map, once attached.
     #[wasm_bindgen(js_name = gpuDescription)]
     pub fn gpu_description(&self) -> Option<String> {

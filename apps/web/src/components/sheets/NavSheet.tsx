@@ -24,6 +24,7 @@ import type { RouteProfile } from '../../domain/types.ts';
 import { formatStr, pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { PROFILE_SHORT } from '../../i18n/strings.ts';
 import { floorShort, mapPinName, ROUTE_COLOR, useActiveRoute, useSavedSpots } from '../../state/derived.ts';
+import { shouldShowDemoControls } from '../../state/devTools.ts';
 import { MY_SPOTS_LIMIT_MESSAGE } from '../../state/mySpots.ts';
 import { derivePositionStatus } from '../../state/positionState.ts';
 import {
@@ -490,7 +491,7 @@ export function NavHeader() {
   const navOverview = useApp((s) => s.navOverview);
   const navOptionsOpen = useApp((s) => s.navOptionsOpen);
   const playing = useApp((s) => s.playing);
-  const showDemoControls = useApp((s) => s.showDemoControls);
+  const showDemoControls = shouldShowDemoControls(useApp((s) => s.showDemoControls));
   const profile = useApp((s) => s.profile);
   const voicePref = useApp((s) => s.voicePref);
   const suggestedLevelId = useApp((s) => s.suggestedLevelId);
@@ -795,7 +796,7 @@ export function NavBody() {
   const { t, lang } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
-  const showDemoControls = useApp((s) => s.showDemoControls);
+  const showDemoControls = shouldShowDemoControls(useApp((s) => s.showDemoControls));
   const { rerouteAround, setAllowStairsPreview } = useApp.getState();
 
   if (!active) return null;

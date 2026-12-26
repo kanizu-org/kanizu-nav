@@ -2924,6 +2924,42 @@
       "ko": "패키지를 불러올 수 없습니다",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "mapStopped": {
+      "targets": ["web"],
+      "ja": "地図の表示が停止しました",
+      "en": "The map stopped",
+      "zh-Hant": "地圖已停止顯示",
+      "zh-Hans": "地图已停止显示",
+      "ko": "지도가 중지되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mapBuildFailedBody": {
+      "targets": ["web"],
+      "ja": "3Dマップを読み込めませんでした。ページを再読み込みしてください。",
+      "en": "Could not load the 3D map. Reload the page to try again.",
+      "zh-Hant": "無法載入 3D 地圖。請重新載入頁面後再試一次。",
+      "zh-Hans": "无法加载 3D 地图。请重新加载页面后再试一次。",
+      "ko": "3D 지도를 불러올 수 없습니다. 페이지를 새로고침하여 다시 시도하세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mapGpuLostBody": {
+      "targets": ["web"],
+      "ja": "グラフィック処理が中断され、復旧できませんでした。ページを再読み込みしてください。",
+      "en": "Graphics stopped and could not be restored. Reload the page to continue.",
+      "zh-Hant": "繪圖處理已中斷且無法恢復。請重新載入頁面以繼續使用。",
+      "zh-Hans": "图形处理已中断且无法恢复。请重新加载页面以继续使用。",
+      "ko": "그래픽 처리가 중단되어 복구할 수 없습니다. 계속하려면 페이지를 새로고침하세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reloadPage": {
+      "targets": ["web"],
+      "ja": "再読み込み",
+      "en": "Reload",
+      "zh-Hant": "重新載入",
+      "zh-Hans": "重新加载",
+      "ko": "새로고침",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "exportSample": {
       "targets": ["web"],
       "ja": "合成駅を .knznav で書き出す",

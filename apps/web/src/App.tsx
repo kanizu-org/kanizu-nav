@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { LoadingOverlay } from './components/chrome/LoadingOverlay.tsx';
+import { MapErrorOverlay } from './components/chrome/MapErrorOverlay.tsx';
 import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
 import { OnboardingModals } from './components/chrome/OnboardingModals.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
@@ -439,6 +440,7 @@ export function App() {
         />
         <ToastPill />
         <LoadingOverlay />
+        <MapErrorOverlay />
         {isDevBuild() && <DropOverlay />}
         <Toaster
           position="top-center"
