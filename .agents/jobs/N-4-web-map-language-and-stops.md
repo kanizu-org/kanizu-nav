@@ -1,9 +1,9 @@
 ---
 id: N-4
 title: The web map follows the language and says when it has stopped
-status: open
+status: claimed
 waits_on:
-agent:
+agent: antigravity (2026-12-26T03:31Z)
 ---
 
 # N-4: The web map follows the language and says when it has stopped
