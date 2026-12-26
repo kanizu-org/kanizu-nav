@@ -1,9 +1,9 @@
 ---
 id: N-5
 title: The automatic checks test the ops console and all of the web app
-status: open
+status: claimed
 waits_on:
-agent:
+agent: antigravity (2026-12-26T05:50Z)
 ---
 
 # N-5: The automatic checks test the ops console and all of the web app
