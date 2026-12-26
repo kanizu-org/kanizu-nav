@@ -182,13 +182,12 @@ pub(super) fn pins(assets: &SceneAssets, route: Option<&RoutePath>, nav: Option<
     set
 }
 
-/// The `N` POI labels nearest `enu` on its storey, within `radius_m`, nearest first.
+/// The `N` POI labels nearest `enu` on the floors at its height, in any wing, within `radius_m`, nearest first.
 fn nearest_pois<const N: usize>(assets: &SceneAssets, enu: [f32; 3], radius_m: f32) -> [Option<u32>; N] {
     let mut best: [Option<(f32, u32)>; N] = [None; N];
-    let Some(floor) = assets.floor_at(enu[2]) else { return [None; N] };
     for source in &assets.labels {
         let LabelKind::Poi(poi) = source.kind else { continue };
-        if source.floor != floor {
+        if !assets.floors.get(source.floor).is_some_and(|f| (f.y - enu[2]).abs() <= LEVEL_EPS) {
             continue;
         }
         let d = (source.position.x - enu[0]).hypot(-source.position.z - enu[1]);
@@ -228,6 +227,46 @@ mod tests {
         }
         assert_eq!(maneuver_along(Some(&NavView { to_maneuver_m: f32::NAN, ..nav() }), 10.0), None);
         assert_eq!(maneuver_along(Some(&NavView { active: false, ..nav() }), 10.0), None);
+    }
+
+    #[test]
+    fn landmarks_are_picked_from_every_wing_at_the_height_of_the_route() {
+        use knz_scene::assets::FloorAsset;
+        use knz_scene::labels::{LabelSource, SlabHull, SlabMask};
+        use knz_scene::math::{vec3, Aabb};
+
+        let floor = |i: u16, building: &str, y: f32| FloorAsset {
+            group: i,
+            level: i,
+            levels: vec![i],
+            short_name: "1F".to_owned(),
+            buildings: vec![building.to_owned()],
+            ordinal: 0,
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: Default::default(),
+            bounds: Aabb::EMPTY,
+            slab_bounds: Aabb::EMPTY,
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        let poi = |i: u32, floor: usize, east: f32| LabelSource { kind: LabelKind::Poi(i), position: vec3(east, 0.0, 0.0), floor, tier: 0, priority: 0.0 };
+        let assets = SceneAssets {
+            floors: vec![floor(0, "A", 0.0), floor(1, "B", 0.0), floor(2, "A", 5.0)],
+            // The nearest stands in wing B, the next in wing A, and one a storey up is nearer than both.
+            labels: vec![poi(10, 0, 4.0), poi(11, 1, 2.0), poi(12, 2, 0.0), poi(13, 1, 6.0), poi(14, 1, 30.0)],
+            ..SceneAssets::default()
+        };
+        assert_eq!(nearest_pois::<1>(&assets, [0.0; 3], END_RADIUS_M), [Some(11)]);
+        assert_eq!(nearest_pois::<4>(&assets, [0.0; 3], PIN_RADIUS_M), [Some(11), Some(10), Some(13), None]);
+        assert_eq!(nearest_pois::<2>(&assets, [0.0, 0.0, 5.0], PIN_RADIUS_M), [Some(12), None]);
+        assert_eq!(nearest_pois::<1>(&assets, [0.0, 0.0, 2.5], PIN_RADIUS_M), [None]);
+
+        // The next turn, beside wing B's place, keeps its label on the map.
+        let point = |east: f32| knz_scene::route::RoutePoint { enu: [east, 0.0, 0.0], dist_m: east + 24.0, hop_floor_y: [0.0; 2] };
+        let route = RoutePath { points: vec![point(-24.0), point(0.0), point(60.0)], length_m: 84.0, legs: Vec::new() };
+        assert!(pins(&assets, Some(&route), Some(&NavView { anchors: [u32::MAX; 2], ..nav() }), 10.0).contains(11));
     }
 
     #[test]
