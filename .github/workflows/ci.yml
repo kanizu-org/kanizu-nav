@@ -197,6 +197,10 @@ jobs:
         working-directory: apps/web
         run: npm run build:wasm
 
+      - name: Web tests
+        working-directory: apps/web
+        run: npm test
+
       - name: Routing tests
         working-directory: apps/web
         run: npm run test:routing

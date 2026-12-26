@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "check:strings": "node ../../scripts/gen-strings.mjs --check && node --experimental-strip-types scripts/check-strings.ts",
-    "test": "npm run check:strings && npm run test:stanavi-icons && npm run test:qr && npm run test:station-adapter && npm run test:wheel && npm run test:cue && npm run test:about && npm run test:honesty && npm run test:my-spots && npm run test:lockers && npm run test:place-content && npm run test:arrival && npm run test:recovery && npm run test:runtime && npm run test:ux1 && npm run test:building-labels && npm run test:dev-tools && npm run test:route-sync",
+    "test": "npm run check:strings && npm run test:stanavi-icons && npm run test:qr && npm run test:station-adapter && npm run test:wheel && npm run test:cue && npm run test:about && npm run test:honesty && npm run test:my-spots && npm run test:lockers && npm run test:place-content && npm run test:arrival && npm run test:recovery && npm run test:runtime && npm run test:ux1 && npm run test:building-labels && npm run test:dev-tools && npm run test:route-sync && npm run test:rail",
     "test:stanavi-icons": "node --experimental-strip-types scripts/check-stanavi-icons.ts",
     "test:ux1": "node --experimental-strip-types scripts/check-ux1.ts",
     "test:qr": "node --experimental-strip-types --test src/lib/qr.test.ts",
