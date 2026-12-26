@@ -588,6 +588,13 @@ impl LoadedPackage {
         &self.levels
     }
 
+    /// Height of `level` in the package frame (`Level.z_m - manifest.anchor.elev_m`),
+    /// matching graph nodes, position estimates and barometer altitude.
+    #[inline]
+    pub fn level_package_z_m(&self, level: LevelIdx) -> f32 {
+        (self.levels.get(level).z_m - self.manifest.anchor.elev_m) as f32
+    }
+
     pub fn graph(&self) -> &Graph {
         &self.graph
     }

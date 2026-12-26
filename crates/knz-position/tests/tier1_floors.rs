@@ -805,3 +805,199 @@ fn terminal_elevator_plateau_preserves_authored_exit_bearing() {
     let offset_after = engine.heading_filter().offset_deg();
     assert!(offset_after.abs() < 12.0, "4 s terminal plateau must preserve authored end_bearing_deg=90° for 1st exit step, got offset {offset_after}");
 }
+
+#[test]
+fn floor_change_rejected_more_than_half_storey_away_with_nonzero_anchor() {
+    use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
+    use knz_position::baro::pressure_at_height;
+    use knz_position::types::{BaroSample, PdrStep};
+    use serde_json::json;
+
+    let anchor_elev_m = 35.0;
+    let l1 = ("level-1f", anchor_elev_m);
+    let l2 = ("level-2f", anchor_elev_m + 3.6);
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, l1, "walk");
+    g.node(2, 3.0, 0.0, l1, "landing");
+    g.node(3, 9.0, 0.0, l2, "landing");
+    g.node(4, 35.0, 0.0, l2, "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0 }));
+    g.edge(2, 3, json!({ "connector": "stairs", "width_m": 2.0 }));
+    g.edge(3, 4, json!({ "width_m": 3.0 }));
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-nonzero-anchor-half-storey",
+            "name": { "ja": "模擬高さ確認", "en": "Synthetic Nonzero Anchor" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": anchor_elev_m },
+            "frame": "station-local-tp",
+            "floors": [
+                { "level_id": l1.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": l1.1, "glb_path": "3d/0.glb" },
+                { "level_id": l2.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": l2.1, "glb_path": "3d/1.glb" }
+            ],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic non-zero anchor floor-lock fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+
+    let p_1f = 1_013.25_f32;
+    // Half a storey is 1.8 m; 1.7 m is 1.9 m away from 2F (3.6 m), which must be rejected.
+    let target_too_low_z = 1.7_f32;
+    let p_too_low = pressure_at_height(p_1f, target_too_low_z);
+    let p_2f = pressure_at_height(p_1f, 3.6);
+
+    for k in 0..10 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 200, pressure_hpa: p_1f });
+    }
+    engine.pin_node(&mask, sim::node(&pkg, 2), 2_000);
+
+    // Walk up the stairs and well along the 2F corridor so the beam is settled on 2F far from the stairs.
+    let mut t = 2_600;
+    for _ in 0..35 {
+        engine.on_step(
+            &mask,
+            PdrStep {
+                timestamp_ms: t,
+                step_length_m: 0.7,
+                heading_deg: 90.0,
+                heading_accuracy_deg: 10.0,
+                heading_true: true,
+                yaw_rel_deg: None,
+                pose_changed: false,
+                mag_field_ut: Some(45.0),
+            },
+        );
+        t += 500;
+    }
+    // Smoothly move barometer to 1.7 m (1.9 m below 2F — more than half of the 3.6 m storey gap) and settle.
+    for k in 1..=10 {
+        let z_step = target_too_low_z * (k as f32 / 10.0);
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: pressure_at_height(p_1f, z_step) });
+        t += 200;
+    }
+    for _ in 0..65 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_too_low });
+        t += 200;
+    }
+    assert_eq!(engine.estimate().unwrap().level_id, l1.0, "barometer 1.9 m below 2F (> half of 3.6 m storey) must not commit 2F");
+
+    // Once barometer smoothly reaches 2F (3.6 m), the floor change commits.
+    for k in 1..=10 {
+        let z_step = target_too_low_z + (3.6 - target_too_low_z) * (k as f32 / 10.0);
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: pressure_at_height(p_1f, z_step) });
+        t += 200;
+    }
+    for _ in 0..65 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_2f });
+        t += 200;
+    }
+    assert_eq!(engine.estimate().unwrap().level_id, l2.0, "barometer at 2F must commit 2F");
+}
+
+#[test]
+fn short_escalator_one_step_stays_downstairs_and_walk_suggests_floor() {
+    use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, LEVEL_1F, LEVEL_2F, NOW_MS};
+    use knz_position::types::PdrStep;
+    use serde_json::json;
+
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 5.0, 0.0, LEVEL_1F, "escalator");
+    // Escalator drawn only 0.3 m long horizontally while rising 5.0 m to 2F.
+    g.node(3, 5.3, 0.0, LEVEL_2F, "escalator");
+    g.node(4, 15.3, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0 }));
+    let esc_edge_id = g.edge(2, 3, json!({ "connector": "escalator", "one_way": true, "width_m": 1.2 })) as u32;
+    g.edge(3, 4, json!({ "width_m": 3.0 }));
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-short-escalator",
+            "name": { "ja": "模擬エスカレーター", "en": "Synthetic Short Escalator" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [
+                { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/0.glb" },
+                { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "name": { "ja": "2F", "en": "2F" }, "z_m": LEVEL_2F.1, "glb_path": "3d/1.glb" }
+            ],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic short escalator fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0)), ("3d/1.glb".into(), fake_glb(64, 1))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let group_2f = sim::group_of(&pkg, sim::node(&pkg, 3));
+    let esc_edge = pkg.graph().edge_index(esc_edge_id).unwrap();
+
+    // Start at the foot of the escalator with no barometer.
+    engine.pin_node(&mask, sim::node(&pkg, 2), 1_000);
+
+    // One step past its foot must put no position guess upstairs.
+    engine.on_step(
+        &mask,
+        PdrStep {
+            timestamp_ms: 1_500,
+            step_length_m: 0.7,
+            heading_deg: 90.0,
+            heading_accuracy_deg: 10.0,
+            heading_true: true,
+            yaw_rel_deg: None,
+            pose_changed: false,
+            mag_field_ut: Some(45.0),
+        },
+    );
+    let graph = pkg.graph();
+    let any_upstairs = engine.hmm().hypotheses().iter().any(|h| {
+        let e = graph.edge(h.edge);
+        let on_2f_edge = sim::group_of(&pkg, e.from) == group_2f && sim::group_of(&pkg, e.to) == group_2f;
+        let at_top_of_esc = h.edge == esc_edge && h.t >= 0.99;
+        on_2f_edge || at_top_of_esc
+    });
+    assert!(!any_upstairs, "one step past the foot of a 0.3 m escalator must put no guess upstairs: {:?}", engine.hmm().hypotheses());
+
+    // Continuing to walk up the escalator without a barometer still ends in a 2F suggestion.
+    let mut t = 2_000;
+    for _ in 0..20 {
+        engine.on_step(
+            &mask,
+            PdrStep {
+                timestamp_ms: t,
+                step_length_m: 0.7,
+                heading_deg: 90.0,
+                heading_accuracy_deg: 10.0,
+                heading_true: true,
+                yaw_rel_deg: None,
+                pose_changed: false,
+                mag_field_ut: Some(45.0),
+            },
+        );
+        t += 500;
+    }
+    assert_eq!(
+        engine.estimate().unwrap().suggested_level_id.as_deref(),
+        Some(LEVEL_2F.0),
+        "walking up a short escalator without a barometer must still suggest 2F"
+    );
+}

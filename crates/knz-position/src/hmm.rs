@@ -9,8 +9,9 @@
 //!   Each landing point is scored by how well the straight-line displacement
 //!   matches the PDR vector `L·(sin θ, cos θ)`; the variance combines step
 //!   length error, heading accuracy and a floor for corridor width. Steps
-//!   never enter a riding connector (elevator, escalator) and never leave
-//!   the graph, so there is no transition through a wall.
+//!   may enter an open escalator in its running direction, never an elevator
+//!   or other non-escalator riding connector, and never leave the graph, so
+//!   there is no transition through a wall.
 //! - **Altitude** (barometer). States are scored by
 //!   `-(z_baro - z)² / 2σ²`. A state inside a ride follows the barometer
 //!   along its connector. When the barometer says the traveller is a

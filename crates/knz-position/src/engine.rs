@@ -643,6 +643,11 @@ impl PositionEngine {
         }
     }
 
+    #[inline]
+    fn group_z_m(&self, group: GroupIdx) -> f32 {
+        self.pkg.level_package_z_m(self.pkg.levels().groups()[group as usize].canonical_level)
+    }
+
     /// Layer 4 hard platform lock: true when the leading HMM hypothesis sits on
     /// a flat `NodeKind::Platform` edge on `self.locked` with no open vertical
     /// connector within portal reach (`CONNECTOR_CORROBORATE_RADIUS_M`).
@@ -1034,6 +1039,7 @@ impl PositionEngine {
                     self.heading = Some(facing);
                     self.hmm.set_heading(Some(facing));
                     estimate.heading_deg = Some(facing);
+                    self.last = Some(estimate.clone());
                 }
                 estimate
             }
@@ -1256,11 +1262,10 @@ impl PositionEngine {
         // (e.g. walking up an escalator or riding an elevator while quarantined),
         // topology has already corroborated the landing.
         if let Some(locked) = self.locked {
-            let groups = self.pkg.levels().groups();
-            if (z_target - groups[locked as usize].z_m as f32).abs() >= 1.5 {
+            if (z_target - self.group_z_m(locked)).abs() >= 1.5 {
                 let cands = [s.group, s.best_settled.map_or(locked, |b| b.0), s.alt_settled.filter(|a| a.1 >= 0.05).map_or(locked, |a| a.0)];
                 for g in cands {
-                    if g != locked && (groups[g as usize].z_m as f32 - z_target).abs() <= self.landing_tol(locked, g, 0.9) {
+                    if g != locked && (self.group_z_m(g) - z_target).abs() <= self.landing_tol(locked, g, 0.9) {
                         return true;
                     }
                 }
@@ -1878,7 +1883,7 @@ impl PositionEngine {
         let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
         let baro_agrees = match baro_z {
             Some(z) => {
-                let locked_z = self.pkg.levels().groups()[locked as usize].z_m as f32;
+                let locked_z = self.group_z_m(locked);
                 let gap = (locked_z - cand_z).abs().max(1.0);
                 let base = (0.35 * gap).clamp(1.2, 2.5);
                 let tolerance =
@@ -1973,7 +1978,7 @@ impl PositionEngine {
         self.last_commit_ms = Some(now_ms);
         self.switch_candidate = None;
         self.divergence = None;
-        let z = self.pkg.levels().groups()[group as usize].z_m as f32;
+        let z = self.group_z_m(group);
         self.vertical.on_floor_committed(now_ms, group, z);
     }
 
@@ -2013,8 +2018,8 @@ impl PositionEngine {
                 let walked_recently = self.last_step_ms.is_some_and(|t| timestamp_ms.saturating_sub(t) <= 15_000);
                 let est_radius = 2.2_f32.min(0.48 * self.topo.min_storey_gap_m);
                 let mut target_estimated = false;
-                for l in self.pkg.levels().all() {
-                    if l.elevation_is_estimated() && (l.z_m as f32 - z_baro).abs() <= est_radius {
+                for (idx, l) in self.pkg.levels().all().iter().enumerate() {
+                    if l.elevation_is_estimated() && (self.pkg.level_package_z_m(idx as LevelIdx) - z_baro).abs() <= est_radius {
                         target_estimated = true;
                         break;
                     }
@@ -2139,7 +2144,7 @@ impl PositionEngine {
             // Calibrate barometer reference provisionally on Tier 2 radio cold start:
             // promoted once corroborated by an anchor, confirmed barometric transition,
             // or >= 3 agreeing radio fixes on the locked floor.
-            let z = self.summary(obs_group).map_or_else(|| self.pkg.levels().get(level).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
+            let z = self.summary(obs_group).map_or_else(|| self.pkg.level_package_z_m(level), |s| s.settled_z.unwrap_or(s.xyz[2]));
             self.calibrate_baro(obs.timestamp_ms, z, None, false);
             self.baro_ref_provisional = true;
             self.baro_drift_suppressed = true;
@@ -2301,7 +2306,7 @@ impl PositionEngine {
                                 self.commit_floor(new_group, obs.timestamp_ms);
                                 let z = self
                                     .summary(Some(new_group))
-                                    .map_or_else(|| self.pkg.levels().get(seed_level.unwrap()).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
+                                    .map_or_else(|| self.pkg.level_package_z_m(seed_level.unwrap()), |s| s.settled_z.unwrap_or(s.xyz[2]));
                                 self.calibrate_baro(obs.timestamp_ms, z, None, false);
                             }
                             if self.baro_ref_provisional {

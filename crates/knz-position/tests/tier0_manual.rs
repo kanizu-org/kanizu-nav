@@ -340,3 +340,22 @@ fn quick_picks_falls_back_per_kind_and_deduplicates_by_storey() {
     assert_eq!(gates2[0].poi_id, None);
     assert_eq!(gates2[0].level_id, lvl_1f.0);
 }
+
+#[test]
+fn scan_anchor_facing_updates_cached_estimate() {
+    let (_, mask, mut engine) = setup();
+    engine.set_anchor_registry(AnchorRegistry::new(vec![AnchorSpec {
+        anchor_id: "QR-FACING".into(),
+        node_id: Some(corridor_a(0, 4)),
+        facing_deg: Some(90.0),
+        ..AnchorSpec::default()
+    }]));
+
+    let (_, returned) = engine.scan_anchor_with_level(&mask, "QR-FACING", 10, None, None).unwrap();
+    assert_eq!(returned.heading_deg, Some(90.0));
+    assert_eq!(engine.estimate().and_then(|e| e.heading_deg), Some(90.0));
+
+    let (_, returned_uri) = engine.scan_anchor_with_level(&mask, "knznav://anchor?anchor=QR-FACING&h=215", 20, None, None).unwrap();
+    assert_eq!(returned_uri.heading_deg, Some(215.0));
+    assert_eq!(engine.estimate().and_then(|e| e.heading_deg), Some(215.0));
+}
