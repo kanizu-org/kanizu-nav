@@ -1039,6 +1039,7 @@ impl PositionEngine {
                     self.heading = Some(facing);
                     self.hmm.set_heading(Some(facing));
                     estimate.heading_deg = Some(facing);
+                    self.last = Some(estimate.clone());
                 }
                 estimate
             }
