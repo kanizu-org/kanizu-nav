@@ -1214,6 +1214,62 @@ fn directional_haptics_emit_turn_left_turn_right_off_route_wrong_floor_and_arriv
 }
 
 #[test]
+fn the_strip_puts_each_connector_on_the_floor_it_leaves() {
+    use ConnectorKind::{Elevator, Escalator, Stairs};
+    const ANNEX: (&str, f64) = ("level-1f-annex", 1.0);
+
+    // One corridor, 10 m between nodes; a connector joins each node to the next where one is named.
+    let check = |stops: &[((&str, f64), Option<&str>)], want: &[(&str, Option<ConnectorKind>)]| {
+        let mut g = GraphAuthor::new();
+        for (i, &(level, _)) in stops.iter().enumerate() {
+            g.node(i as u64 + 1, i as f64 * 10.0, 0.0, level, "walk");
+        }
+        for (i, &(_, connector)) in stops[..stops.len() - 1].iter().enumerate() {
+            let edge = connector.map_or(json!({}), |kind| json!({ "connector": kind, "asset_id": format!("c-{i}") }));
+            g.edge(i as u64 + 1, i as u64 + 2, edge);
+        }
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.graph = g.graph("1.1");
+        fixture.pois = json!({ "pois": [] });
+        fixture.manifest.as_object_mut().unwrap().remove("portals");
+        let pkg = open(&fixture);
+        let trip = Trip::start(&pkg, guide(&pkg, 1, stops.len() as u32, Profile::Fastest), TripOptions::default(), 0);
+        let strip = &trip.state().hud.strip;
+        assert_eq!(strip.iter().map(|s| (&*s.short_name, s.connector)).collect::<Vec<_>>(), want);
+        assert!((strip.iter().map(|s| s.share).sum::<f32>() - 1.0).abs() < 1e-5, "{strip:?}");
+    };
+
+    // The route ends where the lift lets out: that floor is there, with nothing to walk on it.
+    check(&[(LEVEL_1F, None), (LEVEL_1F, Some("elevator")), (LEVEL_2F, None)], &[("1F", Some(Elevator)), ("2F", None)]);
+
+    // Stairs between two levels of 1F don't leave it. The lift after them does.
+    check(
+        &[(LEVEL_1F, None), (LEVEL_1F, Some("stairs")), (ANNEX, None), (ANNEX, Some("elevator")), (LEVEL_2F, None), (LEVEL_2F, None)],
+        &[("1F", Some(Elevator)), ("2F", None)],
+    );
+
+    // Two escalators in a row are one transition, and pass 1F.
+    check(
+        &[(LEVEL_B1, Some("escalator")), (LEVEL_1F, Some("escalator")), (LEVEL_2F, None), (LEVEL_2F, Some("elevator")), (LEVEL_1F, None), (LEVEL_1F, None)],
+        &[("B1F", Some(Escalator)), ("1F", None), ("2F", Some(Elevator)), ("1F", None)],
+    );
+
+    // Back on its first floor, the route leaves it again another way.
+    check(
+        &[
+            (LEVEL_1F, None),
+            (LEVEL_1F, Some("stairs")),
+            (LEVEL_B1, None),
+            (LEVEL_B1, Some("elevator")),
+            (LEVEL_1F, None),
+            (LEVEL_1F, Some("escalator")),
+            (LEVEL_2F, None),
+        ],
+        &[("1F", Some(Stairs)), ("B1F", Some(Elevator)), ("1F", Some(Escalator)), ("2F", None)],
+    );
+}
+
+#[test]
 fn a_blocked_trip_follows_no_route_until_one_replaces_it() {
     let pkg = demo();
     let guided = guide(&pkg, 100, 204, Profile::StepFree);

@@ -2835,49 +2835,33 @@ fn level_ref(levels: &Levels, level: LevelIdx) -> LevelRef {
     LevelRef { level_id: info.level_id.clone(), short_name: info.short_name.clone() }
 }
 
+/// One segment per floor visit, in route order, each with the connector the
+/// route leaves that visit by.
 fn build_strip(pkg: &LoadedPackage, route: &GuidedRoute) -> Vec<StripSegment> {
     let levels = pkg.levels();
     let total_m = route.cumulative_m.last().copied().unwrap_or(0.0).max(1.0);
     let mut out: Vec<StripSegment> = Vec::new();
-    let mut current_group = None;
-    let mut current_len = 0.0f64;
+    let mut segment_of_point = Vec::with_capacity(route.points.len());
     let mut current_level: Option<LevelIdx> = None;
 
-    for i in 1..route.points.len() {
-        let p = route.points[i - 1];
-        let seg_len = route.cumulative_m[i] - route.cumulative_m[i - 1];
-        let canon = levels.canonical(p.level);
-        let group = levels.get(canon).group;
-        if current_group != Some(group) {
-            if let Some(prev_lvl) = current_level {
-                let info = levels.get(prev_lvl);
-                out.push(StripSegment {
-                    level_id: info.level_id.clone(),
-                    short_name: info.short_name.clone(),
-                    share: (current_len / total_m) as f32,
-                    connector: None,
-                });
-            }
-            current_group = Some(group);
-            current_level = Some(canon);
-            current_len = seg_len;
-        } else {
-            current_len += seg_len;
+    for (i, p) in route.points.iter().enumerate() {
+        if current_level.is_none_or(|level| !levels.same_floor(level, p.level)) {
+            current_level = Some(p.level);
+            let LevelRef { level_id, short_name } = level_ref(levels, p.level);
+            out.push(StripSegment { level_id, short_name, share: 0.0, connector: None });
         }
-    }
-    if let Some(last_lvl) = current_level.or_else(|| route.points.first().map(|p| levels.canonical(p.level))) {
-        let info = levels.get(last_lvl);
-        out.push(StripSegment {
-            level_id: info.level_id.clone(),
-            short_name: info.short_name.clone(),
-            share: (current_len / total_m).max(if out.is_empty() { 1.0 } else { 0.0 }) as f32,
-            connector: None,
-        });
-    }
-    for (idx, tr) in route.transitions.iter().enumerate() {
-        if let Some(seg) = out.get_mut(idx) {
-            seg.connector = Some(tr.kind);
+        let segment = out.len() - 1;
+        // The last point has no stretch after it, but the route still visits its floor.
+        if let Some(next_m) = route.cumulative_m.get(i + 1) {
+            out[segment].share += ((next_m - route.cumulative_m[i]) / total_m) as f32;
         }
+        segment_of_point.push(segment);
+    }
+    if let [only] = &mut out[..] {
+        only.share = 1.0;
+    }
+    for tr in &route.transitions {
+        out[segment_of_point[tr.point_range.0 as usize]].connector = Some(tr.kind);
     }
     out
 }
