@@ -59,6 +59,11 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 # `knz_size_gate` is passed by `size-gate.sh` alone; see `c_abi::map`.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(knz_size_gate)"] }
 
+# As in [workspace.lints.clippy]: a crate with its own [lints] can't inherit them.
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+manual_is_multiple_of = "allow"
+
 [dev-dependencies]
 knz-core = { path = "../knz-core", features = ["testkit"] }
 knz-scene = { path = "../knz-scene", features = ["testkit"] }
