@@ -9,14 +9,19 @@ import dev.kanizu.nav.i18n.Str
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
 
 /**
  * A trip whose route the core withdrew (ADR-05, `blocked`) meets the route warnings and the
  * live restart: the warnings follow the route the core holds now, and live mode taking over a
  * blocked demo trip closes it to its preview and says why.
  */
-class BlockedTripRestartTest {
+@RunWith(Parameterized::class)
+class BlockedTripRestartTest(throughDispatcher: Boolean) {
+    @get:Rule val sessions = SessionRule(throughDispatcher)
     private val session = FakeSession()
     private val map = FakeMap()
 
@@ -29,7 +34,7 @@ class BlockedTripRestartTest {
             override fun getLiveSensorsEnabled() = liveSensors
             override fun setLiveSensorsEnabled(enabled: Boolean) { liveSensors = enabled }
         }
-        return StationController(session, prefs = prefs).also {
+        return StationController(sessions.open(session), prefs = prefs).also {
             it.map = map
             it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.En)
         }
@@ -112,5 +117,11 @@ class BlockedTripRestartTest {
         assertNull(c.navigating)
         assertTrue(c.state.value.phase is Phase.Preview)
         assertEquals(Str.noRouteGeneric, c.state.value.toast?.text)
+    }
+
+    companion object {
+        @JvmStatic
+        @Parameterized.Parameters(name = "throughDispatcher={0}")
+        fun sessionPaths() = listOf(false, true)
     }
 }

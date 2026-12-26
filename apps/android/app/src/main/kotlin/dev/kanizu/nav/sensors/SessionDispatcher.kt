@@ -4,6 +4,7 @@ import dev.kanizu.nav.core.JsonCaller
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,11 +27,18 @@ class SessionDispatcher(private val session: JsonCaller) : JsonCaller, Closeable
         session.call(method, payload)
     }
 
-    fun callBlocking(method: String, payload: String): String =
-        executor.submit<String> {
+    /** Fails with the session's own error, as a direct call would, not the executor's wrapper around it. */
+    fun callBlocking(method: String, payload: String): String {
+        val answer = executor.submit<String> {
             check(!closed.get()) { "session is closed" }
             session.call(method, payload)
-        }.get()
+        }
+        return try {
+            answer.get()
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        }
+    }
 
     /**
      * Drains every in-flight and queued call on the serial executor before closing [target]

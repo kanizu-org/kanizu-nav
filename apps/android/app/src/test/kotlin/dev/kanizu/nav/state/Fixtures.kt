@@ -3,9 +3,11 @@ package dev.kanizu.nav.state
 import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzJson
+import dev.kanizu.nav.sensors.SessionDispatcher
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.rules.ExternalResource
 
 /**
  * A straight-then-turn route on 1F of an invented station: 30 m north, then
@@ -312,6 +314,19 @@ class FakeSession(
     fun count(method: String) = calls.count { it.first == method }
 
     fun last(method: String) = calls.lastOrNull { it.first == method }?.second
+}
+
+/**
+ * How a controller under test reaches its [FakeSession]: directly, or with [throughDispatcher] as in
+ * the app, through a [SessionDispatcher] (closed after the test).
+ */
+class SessionRule(private val throughDispatcher: Boolean) : ExternalResource() {
+    private val dispatchers = mutableListOf<SessionDispatcher>()
+
+    fun open(session: FakeSession): JsonCaller =
+        if (throughDispatcher) SessionDispatcher(session).also { dispatchers += it } else session
+
+    override fun after() = dispatchers.forEach { it.close() }
 }
 
 /** A sidecar path [FakeSession] refuses as not a zip. */

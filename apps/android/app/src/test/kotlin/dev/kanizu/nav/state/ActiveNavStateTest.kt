@@ -21,9 +21,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
 
-class ActiveNavStateTest {
+@RunWith(Parameterized::class)
+class ActiveNavStateTest(throughDispatcher: Boolean) {
+    @get:Rule val sessions = SessionRule(throughDispatcher)
 
     // ── NavState JSON decoding ──────────────────────────────────────────────
 
@@ -217,7 +222,7 @@ class ActiveNavStateTest {
 
     private fun newController(session: FakeSession = FakeSession(), map: FakeMap = FakeMap()): Triple<StationController, FakeSession, FakeMap> {
         var clock = 10_000L
-        val controller = StationController(session, requestRender = {}) { clock += 100; clock }.also {
+        val controller = StationController(sessions.open(session), requestRender = {}) { clock += 100; clock }.also {
             it.map = map
             it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.En)
         }
@@ -770,5 +775,11 @@ class ActiveNavStateTest {
         assertNotNull(resumed.plan.guidance)
         assertFalse(resumed.nav!!.phase.isBlocked)
         assertEquals(1, session.count("nav.guidance"))
+    }
+
+    companion object {
+        @JvmStatic
+        @Parameterized.Parameters(name = "throughDispatcher={0}")
+        fun sessionPaths() = listOf(false, true)
     }
 }

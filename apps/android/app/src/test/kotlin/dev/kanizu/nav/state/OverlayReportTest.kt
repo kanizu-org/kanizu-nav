@@ -10,7 +10,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
 
 /**
  * An offline overlay applied mid-trip can replan the route (a detour) or withdraw it (ADR-05:
@@ -18,7 +21,9 @@ import org.junit.Test
  * trip's one-shot `route_updated` or `step_free_blocked` cue: the next fix or tick clears it.
  * The controller follows that report, once, and only while it is about the route on show.
  */
-class OverlayReportTest {
+@RunWith(Parameterized::class)
+class OverlayReportTest(throughDispatcher: Boolean) {
+    @get:Rule val sessions = SessionRule(throughDispatcher)
     private val session = FakeSession()
     private val events = mutableListOf<String>()
     private val elevatorBGuidance = GUIDANCE_JSON.replace("Turn right, walk 40 m", "Take elevator B")
@@ -33,7 +38,7 @@ class OverlayReportTest {
             override fun getHapticsEnabled() = haptics
         }
         return StationController(
-            session,
+            sessions.open(session),
             prefs = prefs,
             onSpeak = { text, _ -> events += "speak:$text" },
             onCancelSpeech = { events += "cancel" },
@@ -232,5 +237,11 @@ class OverlayReportTest {
         assertEquals(emptyList<String>(), events)
         assertEquals(calls, session.calls.size)
         assertTrue(c.state.value.phase !is Phase.Navigating)
+    }
+
+    companion object {
+        @JvmStatic
+        @Parameterized.Parameters(name = "throughDispatcher={0}")
+        fun sessionPaths() = listOf(false, true)
     }
 }
