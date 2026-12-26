@@ -335,6 +335,38 @@ fn tracker_follows_progress_and_recommends_reroute_only_after_sustained_drift() 
     assert_eq!(guided.steps[p.step_index].maneuver, Maneuver::Continue);
 }
 
+#[test]
+fn a_route_to_where_the_traveller_stands_arrives() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let (f1, f2) = (levels.index_of("level-1f"), levels.index_of("level-2f"));
+    let guided = guide(&pkg, &request(&pkg, 102, 102, Profile::Fastest), &Labels::default());
+    let [x, y, _] = guided.points[0].xyz;
+    let mut tracker = RouteTracker::new(TrackerConfig::default());
+
+    for level in [f1, None] {
+        let p = tracker.update(&guided, levels, fix(x + 3.0, y, level));
+        assert_eq!((p.state, p.wrong_floor, p.reroute_recommended), (TrackState::Arrived, false, false));
+        assert_eq!((p.progress_m, p.remaining_m, p.remaining_s), (0.0, 0.0, 0.0));
+        assert!((p.distance_from_route_m - 3.0).abs() < 1e-3);
+        assert_eq!(p.matched_xyz, guided.points[0].xyz);
+    }
+
+    // 50 m away it drifts, then leaves the route.
+    for expected in [TrackState::Drifting, TrackState::Drifting, TrackState::OffRoute] {
+        let p = tracker.update(&guided, levels, fix(x + 50.0, y, f1));
+        assert_eq!((p.state, p.wrong_floor, p.reroute_recommended), (expected, false, expected == TrackState::OffRoute));
+        assert!((p.distance_from_route_m - 50.0).abs() < 1e-3);
+    }
+    // Unless the fix may be that far out itself.
+    let vague = Observation { accuracy_m: Some(40.0), ..fix(x + 50.0, y, f1) };
+    assert_eq!(tracker.update(&guided, levels, vague).state, TrackState::Arrived);
+
+    // Right place, wrong storey.
+    let p = tracker.update(&guided, levels, fix(x, y, f2));
+    assert_eq!((p.state, p.wrong_floor), (TrackState::Drifting, true));
+}
+
 /// A walk to an elevator, a 6 m ride straight up, and a walk on from the
 /// upper stop; beside it, stairs whose upper corridor doubles back over
 /// their foot.

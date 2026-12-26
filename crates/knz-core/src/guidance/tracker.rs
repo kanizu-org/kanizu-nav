@@ -196,7 +196,13 @@ impl RouteTracker {
         let last_idx = route.points.len().saturating_sub(1);
 
         let (best, best_any_floor) = if last_idx == 0 {
-            (None, f32::INFINITY)
+            // The route starts where it ends: with no segment to scan, the
+            // distance to its one point is the distance from the route.
+            route.points.first().map_or((None, f32::INFINITY), |p| {
+                let distance = (fix.x - p.xyz[0]).hypot(fix.y - p.xyz[1]);
+                let on_floor = fix.level.is_none_or(|observed| levels.same_floor(observed, p.level));
+                (on_floor.then_some(SegmentHit { distance, level_match: true, along: 0.0, matched: p.xyz, seg: 0 }), distance)
+            })
         } else if let Some(seg) = self.last_seg.filter(|&s| s >= 1 && s <= last_idx) {
             let anchor_m = route.cumulative_m[seg];
             let back_m = self.config.backtrack_m.max(20.0);
