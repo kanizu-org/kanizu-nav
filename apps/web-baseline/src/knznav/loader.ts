@@ -40,6 +40,7 @@ const CATEGORY_MAP: Record<string, CategoryId> = {
   // Ticketing, info & services
   ticketing: 'info',
   ticket: 'info',
+  mv: 'info',
   information: 'info',
   info: 'info',
   atm: 'info',
@@ -51,7 +52,6 @@ const CATEGORY_MAP: Record<string, CategoryId> = {
   gate: 'gate',
   // Elevators
   elevator: 'elevator',
-  mv: 'elevator',
   // Platforms & transit stops
   bus: 'platform',
   platform: 'platform',

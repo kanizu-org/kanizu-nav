@@ -542,6 +542,7 @@ console.log('\n11. .knznav real-package loader helpers (dedup, context_glb, circ
   if (mapPoiCategory('coinlocker').category !== 'locker') fail('coinlocker must map to locker');
   if (mapPoiCategory('faregate').category !== 'gate') fail('faregate must map to gate');
   if (mapPoiCategory('ticketing').category !== 'info') fail('ticketing must map to info');
+  if (mapPoiCategory('mv').category !== 'info') fail('mv must map to info');
   if (mapPoiCategory('atm').category !== 'info') fail('atm must map to info');
   if (mapPoiCategory('firstaid').category !== 'info') fail('firstaid must map to info');
   if (mapPoiCategory('bus').category !== 'platform') fail('bus must map to platform');

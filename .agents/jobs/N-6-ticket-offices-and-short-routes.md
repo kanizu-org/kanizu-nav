@@ -1,9 +1,9 @@
 ---
 id: N-6
 title: Ticket offices aren't shown as lifts, and a route to where you stand arrives
-status: open
+status: done
 waits_on:
-agent:
+agent: Claude (2026-12-26T07:35Z)
 ---
 
 # N-6: Ticket offices aren't shown as lifts, and a route to where you stand arrives
