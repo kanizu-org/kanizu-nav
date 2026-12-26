@@ -8,7 +8,7 @@ import {
   voiceLocale,
   type HapticKind,
 } from '../src/state/cueDispatcher.ts';
-import { getCueAnnouncement, initVoicePref, setRustNavState } from '../src/state/nav.ts';
+import { clearCueAnnouncement, getCueAnnouncement, initVoicePref, setRustNavState } from '../src/state/nav.ts';
 import type { RustNavCue, RustNavState } from '../src/wasm/types.ts';
 import { strict as assert } from 'node:assert';
 
@@ -234,6 +234,12 @@ for (const canSpeak of [true, false]) {
     setRustNavState(navWith(makeCue(210)));
     assert.deepEqual([getCueAnnouncement()?.text, getCueAnnouncement()?.priority], ['Cue 210', 'assertive']);
 
+    // Two cues in one update: neither pushes the other out.
+    setRustNavState({ ...navWith(makeCue(220)), cues: [makeCue(220), makeCue(221, { kind: 'prepare', voice_level: 'full' })] });
+    assert.deepEqual([getCueAnnouncement()?.text, getCueAnnouncement()?.priority], ['Cue 220 · Cue 221', 'assertive']);
+    clearCueAnnouncement();
+    setRustNavState(navWith(makeCue(222)));
+
     g.SpeechSynthesisUtterance = class {
       text: string;
       constructor(text: string) {
@@ -243,7 +249,7 @@ for (const canSpeak of [true, false]) {
     g.window = { speechSynthesis: { cancel() {}, speak: (u: { text: string }) => spoken.push(u.text) } };
     setRustNavState(navWith(makeCue(211)));
     assert.deepEqual(spoken, ['Cue 211']);
-    assert.equal(getCueAnnouncement()?.text, 'Cue 210', 'a spoken cue must not be announced as well');
+    assert.equal(getCueAnnouncement()?.text, 'Cue 222', 'a spoken cue must not be announced as well');
   } finally {
     delete g.window;
     delete g.SpeechSynthesisUtterance;

@@ -96,9 +96,13 @@ export function setRustNavState(next: RustNavState | null): void {
       }
       if (action.speak) {
         speakCue(action.text, action.lang);
-      } else if (action.announce) {
-        publishCueAnnouncement(action.text, action.lang, action.announce);
       }
+    }
+    // The hidden areas hold one announcement at a time, so the cues of one update go in together.
+    const announced = actions.filter((action) => action.announce != null);
+    if (announced.length > 0) {
+      const urgent = announced.some((action) => action.announce === 'assertive');
+      publishCueAnnouncement(announced.map((action) => action.text).join(' · '), announced[0].lang, urgent ? 'assertive' : 'polite');
     }
   }
 }
