@@ -100,6 +100,7 @@ import kotlinx.coroutines.delay
 fun StaNaviApp(vm: StationViewModel) {
     val controller by vm.controller.collectAsState()
     val catalog by vm.catalog.collectAsState()
+    val buildingLogos by vm.buildingLogos.collectAsState()
     val packages by vm.packages.collectAsState()
     val current by vm.current.collectAsState()
     val error by vm.error.collectAsState()
@@ -329,7 +330,15 @@ fun StaNaviApp(vm: StationViewModel) {
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-            MapOverlay(frame, catalog, lang, Modifier.fillMaxSize(), relocatedSeq = state.relocatedSeq, bitmapCache = vm.labelBitmapCache)
+            MapOverlay(
+                frame,
+                catalog,
+                lang,
+                Modifier.fillMaxSize(),
+                relocatedSeq = state.relocatedSeq,
+                bitmapCache = vm.labelBitmapCache,
+                buildingLogos = buildingLogos,
+            )
             MarkerLayer(
                 frame = frame,
                 markers = state.markers,

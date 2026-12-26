@@ -1368,11 +1368,36 @@ struct LabelInfo: Decodable, Equatable {
     var poiId: String?
     var category: String?
     var stanaviIcon: String?
+    var logo: String?
 
     /// A building's name around the station: centred on its point, with no POI dot.
     var isBuilding: Bool { kind == "building" }
 
-    enum CodingKeys: String, CodingKey { case labelId, kind, floor, levelId, tier, name, poiId, category, stanaviIcon }
+    enum CodingKeys: String, CodingKey { case labelId, kind, floor, levelId, tier, name, poiId, category, stanaviIcon, logo }
+
+    init(
+        labelId: Int,
+        kind: String = "poi",
+        floor: Int = 0,
+        levelId: String? = nil,
+        tier: Int = 2,
+        name: L10n? = nil,
+        poiId: String? = nil,
+        category: String? = nil,
+        stanaviIcon: String? = nil,
+        logo: String? = nil
+    ) {
+        self.labelId = labelId
+        self.kind = kind
+        self.floor = floor
+        self.levelId = levelId
+        self.tier = tier
+        self.name = name
+        self.poiId = poiId
+        self.category = category
+        self.stanaviIcon = stanaviIcon
+        self.logo = logo
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1385,17 +1410,62 @@ struct LabelInfo: Decodable, Equatable {
         poiId = try c.decodeIfPresent(String.self, forKey: .poiId)
         category = try c.decodeIfPresent(String.self, forKey: .category)
         stanaviIcon = try c.decodeIfPresent(String.self, forKey: .stanaviIcon)
+        logo = try c.decodeIfPresent(String.self, forKey: .logo)
     }
 }
 
 struct LabelCatalog: Decodable {
+    var packageGeneration: UInt64
     var labels: [LabelInfo]
 
-    enum CodingKeys: String, CodingKey { case labels }
+    enum CodingKeys: String, CodingKey { case packageGeneration, labels }
+
+    init(packageGeneration: UInt64 = 0, labels: [LabelInfo] = []) {
+        self.packageGeneration = packageGeneration
+        self.labels = labels
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        packageGeneration = try c.value(.packageGeneration, or: 0)
         labels = try c.value(.labels, or: [])
+    }
+}
+
+/// A building logo payload returned by `map.label_logo`.
+struct LabelLogo: Decodable, Equatable {
+    var path: String
+    var mime: String
+    var base64: String
+
+    enum CodingKeys: String, CodingKey { case path, mime, base64 }
+
+    init(path: String = "", mime: String = "", base64: String = "") {
+        self.path = path
+        self.mime = mime
+        self.base64 = base64
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.value(.path, or: "")
+        mime = try c.value(.mime, or: "")
+        base64 = try c.value(.base64, or: "")
+    }
+}
+
+struct LabelLogoReply: Decodable, Equatable {
+    var logo: LabelLogo?
+
+    enum CodingKeys: String, CodingKey { case logo }
+
+    init(logo: LabelLogo? = nil) {
+        self.logo = logo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        logo = try c.decodeIfPresent(LabelLogo.self, forKey: .logo)
     }
 }
 

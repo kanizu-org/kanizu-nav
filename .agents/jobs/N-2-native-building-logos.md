@@ -1,7 +1,7 @@
 ---
 id: N-2
 title: Show building logos on Android and iOS
-status: claimed
+status: done
 waits_on:
 agent: antigravity (2026-12-26T04:01Z)
 ---

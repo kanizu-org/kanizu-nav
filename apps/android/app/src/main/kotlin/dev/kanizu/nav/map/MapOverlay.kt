@@ -50,6 +50,7 @@ fun MapOverlay(
     modifier: Modifier = Modifier,
     relocatedSeq: Int = 0,
     bitmapCache: LabelBitmapCache = remember { LabelBitmapCache() },
+    buildingLogos: Map<String, Bitmap> = emptyMap(),
 ) {
     val densityObj = LocalDensity.current
     val context = LocalContext.current
@@ -108,12 +109,18 @@ fun MapOverlay(
             val text = info.name?.get(lang)?.takeIf { it.isNotBlank() }
             if (text == null && degrade != MapFrame.DEGRADE_ICON) continue
 
+            val logo = if (info.isBuilding && !label.floorTag && degrade != MapFrame.DEGRADE_ICON) {
+                info.logo?.let { buildingLogos[it] }
+            } else {
+                null
+            }
             val key = LabelBitmapCache.Key(
                 labelId = label.labelId,
                 degrade = degrade,
                 routeFloor = label.routeFloor,
                 selected = label.selected,
                 fontScale = scale,
+                hasLogo = logo != null,
             )
             val entry = bitmapCache[key] ?: run {
                 val bmp = rasterizeLabelBitmap(
@@ -124,6 +131,7 @@ fun MapOverlay(
                     degrade = degrade,
                     density = density,
                     fontScale = scale,
+                    logo = logo,
                 )
                 bitmapCache.putBitmap(key, bmp)
             }
@@ -170,6 +178,7 @@ private fun rasterizeLabelBitmap(
     degrade: Int,
     density: Float,
     fontScale: Float,
+    logo: Bitmap? = null,
 ): Bitmap {
     val tier = label.stickyTier
     if (!label.floorTag && degrade == MapFrame.DEGRADE_ICON) {
@@ -262,15 +271,31 @@ private fun rasterizeLabelBitmap(
     val haloStroke = 3f * density
     val haloPad = haloStroke
     val poiDot = degrade == MapFrame.DEGRADE_FULL && !info.isBuilding
-    val dotLead = if (poiDot) 11f * density else 0f
-    val w = ceil(dotLead + textW + haloPad * 2f).toInt().coerceAtLeast(1)
-    val h = ceil(textH + haloPad * 2f).toInt().coerceAtLeast(1)
+    val activeLogo = if (info.isBuilding) logo else null
+    val hasLogo = activeLogo != null
+    val sprite = computeLabelSpriteSize(
+        textWidthPx = textW,
+        textHeightPx = textH,
+        haloPadPx = haloPad,
+        density = density,
+        poiDot = poiDot,
+        hasLogo = hasLogo,
+    )
+    val w = sprite.widthPx
+    val h = sprite.heightPx
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
-    val baseline = haloPad - fm.ascent
-    val textX = haloPad + dotLead
+    val baseline = if (hasLogo) (h - textH) * 0.5f - fm.ascent else haloPad - fm.ascent
+    val textX = haloPad + sprite.leadPx
 
-    if (poiDot) {
+    if (activeLogo != null) {
+        val fit = fitLogoBox(activeLogo.width.toFloat(), activeLogo.height.toFloat(), sprite.logoBoxPx)
+        val logoLeft = haloPad + fit.x
+        val logoTop = (h - sprite.logoBoxPx) * 0.5f + fit.y
+        val dst = RectF(logoLeft, logoTop, logoLeft + fit.w, logoTop + fit.h)
+        val logoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(activeLogo, null, dst, logoPaint)
+    } else if (poiDot) {
         val dotCy = h / 2f
         val dotCx = haloPad + 4f * density
         val dotR = 3.5f * density
