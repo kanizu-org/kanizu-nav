@@ -1,7 +1,7 @@
 ---
 id: N-5
 title: The automatic checks test the ops console and all of the web app
-status: claimed
+status: done
 waits_on:
 agent: Claude (2026-12-26T07:35Z)
 ---
