@@ -1,9 +1,9 @@
 ---
 id: N-10
 title: The web app passes on every cue that it doesn't speak itself
-status: open
+status: claimed
 waits_on:
-agent:
+agent: Claude (2026-12-26T07:35Z)
 ---
 
 # N-10: The web app passes on every cue that it doesn't speak itself
