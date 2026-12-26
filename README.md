@@ -24,18 +24,20 @@ separate signing and release process.
    - [`graph.v1.schema.json`](schemas/graph.v1.schema.json)
    - [`circulation-spec.v1.schema.json`](schemas/circulation-spec.v1.schema.json)
    - [`instances.v1.schema.json`](schemas/instances.v1.schema.json)
-6. **Rust Workspace** ([crates/README.md](crates/README.md)) — 6 workspace crates separating pure-compute client crates from the server gateway:
+6. **Rust Workspace** ([crates/README.md](crates/README.md)) — 7 workspace crates separating the client crates from the server gateway:
    - `knz-core` — `.knznav` reader, CSR graph + overlay mask + A* router, bilingual POI search, guidance, and route tracking
+   - `knz-nav` — active navigation state machine: turn-by-turn progress, banners and cues, rerouting and arrival, on top of `knz-core`
    - `knz-scene` — pure-Rust GPU-agnostic scene graph, meshopt/GLB decoder, parametric circulation & prop instances, camera, CPU BVH picking, and label occlusion
    - `knz-render` — unified `wgpu` 2D/3D maquette renderer (Metal / Vulkan / GLES3 / WebGL2 downlevel)
    - `knz-position` — tiered indoor positioning engine (Tier 0 manual/QR anchors, Tier 1 train-piston-hardened barometer + topology-locked HMM, Tier 2 radio fusion)
    - `knz-ffi` — single combined client FFI library (C ABI, UniFFI, wasm-bindgen)
    - `nav-gateway` ([crates/nav-gateway/README.md](crates/nav-gateway/README.md)) — `axum` strangler gateway, 2D Helmert alignment + floor/`rflag`-locked snap fallback, signed CDN artifact publisher, and hash-chained audit log
 7. **Web Applications (`apps/`)** — 3 TypeScript web applications:
-   - [`apps/web`](apps/web/README.md) — evolved mobile-first bilingual `Sta.Navi` (ステナビ) prototype (`React` + `@base-ui/react` + Three.js 2D/3D maquette, `.knznav` loader, live step-free outage rerouting, and Store Pages)
+   - [`apps/web`](apps/web/README.md) — evolved mobile-first bilingual `Sta.Navi` (ステナビ) prototype (`React` + `@base-ui/react` over the shared Rust core and renderer, `knz-ffi` compiled to WebAssembly: `.knznav` packages, live step-free outage rerouting, and Store Pages)
    - [`apps/web-baseline`](apps/web-baseline/README.md) — design-faithful baseline interactive prototype (`React` + Three.js 2D/3D maquette and `.knznav` loader)
    - [`apps/ops-console`](apps/ops-console/README.md) — Next.js Ops Console for `nav-gateway` rollouts, Helmert alignment review, emergency facility overrides, and audit log inspection
 8. **Android shell (`apps/android`)** — [Block 6 gate B6.0](apps/android/README.md): Kotlin + Jetpack Compose over `knz-ffi` (C ABI, feature `render`) through a thin JNI shim; the Native/Android leg of the Block 6 shell comparison.
+9. **iOS shell (`apps/ios`)** — [Block 6 gate B6.1](apps/ios/README.md): SwiftUI over the same `knz-ffi` C ABI (feature `render`); the Native/iOS leg of the comparison.
 
 ## Design Principles
 
@@ -48,4 +50,4 @@ separate signing and release process.
 
 Local `.knznav` bundles exported from `kanizu` for development and testing belong in `local-data/`, which is gitignored along with all `*.knznav` files.
 Never commit real client or station names, proprietary CAD/BIM/station assets, staging or private API URLs, or credentials to this repository.
-All synthetic test stations and sample `.knznav` fixtures are generated directly in code (e.g., `knz-core`'s `testkit` / `knz_fixture` in Rust and the synthetic `Sakuramachi Central` fixtures in `apps/web` and `apps/web-baseline`).
+All synthetic test stations and sample `.knznav` fixtures are generated directly in code (e.g., `knz-core`'s `testkit` / `knz_fixture` in Rust which `apps/web` opens too, and the `Sakuramachi Central` fixture in `apps/web-baseline`).
