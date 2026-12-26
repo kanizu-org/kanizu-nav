@@ -2,7 +2,7 @@ import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
 import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import type { RustNavState, ViewMode } from '../wasm/types.ts';
-import { CueDispatcher, cancelSpeech, speakCue, vibrateCue, type AnnouncePriority, type VoicePreference } from './cueDispatcher.ts';
+import { CueDispatcher, canSpeakCues, cancelSpeech, speakCue, vibrateCue, type AnnouncePriority, type VoicePreference } from './cueDispatcher.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
 
@@ -89,16 +89,20 @@ export function setRustNavState(next: RustNavState | null): void {
 
   if (next && next.cues.length > 0 && voicePrefGetter) {
     const pref = voicePrefGetter();
-    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, pref);
+    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, pref, false, canSpeakCues());
     for (const action of actions) {
       if (action.haptic) {
         vibrateCue(action.haptic);
       }
       if (action.speak) {
         speakCue(action.text, action.lang);
-      } else if (action.announce) {
-        publishCueAnnouncement(action.text, action.lang, action.announce);
       }
+    }
+    // The hidden areas hold one announcement at a time, so the cues of one update go in together.
+    const announced = actions.filter((action) => action.announce != null);
+    if (announced.length > 0) {
+      const urgent = announced.some((action) => action.announce === 'assertive');
+      publishCueAnnouncement(announced.map((action) => action.text).join(' · '), announced[0].lang, urgent ? 'assertive' : 'polite');
     }
   }
 }
