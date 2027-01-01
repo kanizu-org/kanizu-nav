@@ -204,6 +204,11 @@ fn walk_costs_leave_route_and_costs_from_unchanged() {
 
 /// A one-building package over `graph`, with one floor per `(level_id, z_m)`.
 fn package(graph: &GraphAuthor, floors: &[(&str, f64)]) -> Arc<LoadedPackage> {
+    package_in(graph, floors, "station-local-tp")
+}
+
+/// [`package`] in the given coordinate `frame`.
+fn package_in(graph: &GraphAuthor, floors: &[(&str, f64)], frame: &str) -> Arc<LoadedPackage> {
     let floor_list: Vec<Value> = floors
         .iter()
         .enumerate()
@@ -216,6 +221,7 @@ fn package(graph: &GraphAuthor, floors: &[(&str, f64)]) -> Arc<LoadedPackage> {
             "name": { "ja": "同点駅", "en": "Tie Station" },
             "generated_at": rfc3339(NOW_MS),
             "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": frame,
             "floors": floor_list,
             "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
             "credits": [],
@@ -402,6 +408,79 @@ fn short_edges_near_a_far_target_box_keep_every_search_exact() {
                 if row != route {
                     wrong.push(format!("start {start:.4} {profile:?} {} targets: {row:?} vs route {route:?}", targets.len()));
                 }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong answers, e.g. {:?}", wrong.len(), &wrong[..wrong.len().min(3)]);
+}
+
+#[test]
+fn earth_curvature_on_one_floor_keeps_every_search_exact() {
+    // In `ecef-enu` a floor follows the Earth: two nodes 0.5 m apart a few
+    // metres from the anchor differ in height by less than 1e-6 m. Twin
+    // nodes U (moving walkway onward, 0.76 m) and W (walk onward, 0.5 m)
+    // stand at the same point and reach V in exactly 0.4 s each; W is the
+    // shorter tie, U pops first. If the heuristic's vertical term can drop
+    // more across such an arc than the rates allow for, V closes before W
+    // relaxes it and keeps U's longer path. A staircase elsewhere gives the
+    // package a real vertical rate.
+    let floors = [("level-1f", 0.0), ("level-2f", 5.0)];
+    let mut wrong = Vec::new();
+    for trial in 0..60u32 {
+        let start = 1.5 + f64::from(trial) * 0.117;
+        let mut g = GraphAuthor::new();
+        g.node(1, start, 0.0, floors[0], "walk");
+        g.node(2, start + 0.5, 0.0, floors[0], "walk"); // U
+        g.node(3, start + 0.5, 0.0, floors[0], "walk"); // W
+        g.node(4, start + 1.0, 0.0, floors[0], "walk"); // V
+        let mut chain = vec![4u64];
+        let mut x = start + 1.0;
+        while x + 0.5 < 12.0 {
+            x += 0.5;
+            chain.push(chain.len() as u64 + 4);
+            g.node(*chain.last().unwrap(), x, 0.0, floors[0], "walk");
+        }
+        let (target, decoy) = (1_000u64, 1_001u64);
+        g.node(target, 12.0, 0.0, floors[0], "walk");
+        g.node(decoy, 12.5, 0.0, floors[0], "walk");
+        g.node(900, -3.0, 0.0, floors[0], "landing");
+        g.node(901, -3.0, 0.0, floors[1], "landing");
+        g.edge(1, 2, json!({}));
+        g.edge(1, 3, json!({}));
+        let walkway = g.edge(2, 4, json!({ "connector": "moving_walkway", "cost_m": 0.76 }));
+        g.edge(3, 4, json!({}));
+        for pair in chain.windows(2) {
+            g.edge(pair[0], pair[1], json!({}));
+        }
+        g.edge(*chain.last().unwrap(), target, json!({}));
+        g.edge(target, decoy, json!({}));
+        g.edge(900, 901, json!({ "connector": "stairs", "step_free": false, "cost_m": 10.0 }));
+        let pkg = package_in(&g, &floors, "ecef-enu");
+        let graph = pkg.graph();
+        let walkway = graph.edge_index(walkway as u32).unwrap();
+        let (from, to, wide) = (node(&pkg, 1), node(&pkg, target as u32), node(&pkg, decoy as u32));
+        assert_ne!(graph.node_xyz(from)[2], graph.node_xyz(to)[2], "the floor is curved");
+        // Curvature arcs count toward the rates, but the staircase still sets
+        // the vertical one (10 m over 5 m of rise): it must not collapse.
+        let (_, len_z) = graph.heuristic_rates_len();
+        assert!(len_z > 1.99, "vertical length rate {len_z} collapsed");
+        let mut session = NavSession::new(pkg.clone());
+        for profile in [Profile::StepFree, Profile::Fastest, Profile::Assisted] {
+            let req = RouteRequest::new(from, to, profile);
+            let outcome = session.route(&req, NOW_MS).unwrap();
+            if outcome.route().is_some_and(|r| r.hops.iter().any(|h| h.edge == walkway)) {
+                wrong.push(format!("start {start:.3} {profile:?}: route() keeps the longer tie on the walkway"));
+            }
+            let route = outcome.route().map(|r| RouteSummary { distance_m: r.distance_m, duration_s: r.duration_s });
+            for targets in [&[to][..], &[to, wide]] {
+                let row = session.walk_costs(CostQuery::ToEach { from, targets }, &req, NOW_MS).unwrap().rows[0].cost;
+                if row != route {
+                    wrong.push(format!("start {start:.3} {profile:?} {} targets: {row:?} vs route {route:?}", targets.len()));
+                }
+            }
+            let row = session.walk_costs(CostQuery::FromEach { origins: &[from], to }, &req, NOW_MS).unwrap().rows[0].cost;
+            if row != route {
+                wrong.push(format!("start {start:.3} {profile:?} from_each: {row:?} vs route {route:?}"));
             }
         }
     }
