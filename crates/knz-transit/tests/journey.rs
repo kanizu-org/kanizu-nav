@@ -9,13 +9,14 @@ use common::*;
 use knz_core::routing::graph::ConnectorKind;
 use knz_core::routing::CostQuery;
 use knz_core::testkit::rfc3339;
-use knz_core::{NavSession, Profile, RouteOutcome, RouteRequest};
+use knz_core::{Fence, NavSession, Profile, RouteOutcome, RouteRequest};
 use knz_transit::car::{CarLabel, Side};
+use knz_transit::doc::Name;
 use knz_transit::ids::{RailDirection, RailwayId, ServiceDate, StationRef, UnixMs};
 use knz_transit::journey::*;
-use knz_transit::live::LiveDoc;
-use knz_transit::provider::demo;
-use knz_transit::{EngineClock, ScriptedProvider, ServiceKey, TransitDataProvider};
+use knz_transit::live::{LiveDoc, Notice, NoticeKind};
+use knz_transit::provider::{demo, demo_network_doc};
+use knz_transit::{DataMode, EngineClock, Network, ScriptedProvider, ServiceKey, TransitDataProvider};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -60,17 +61,35 @@ struct Host {
     log: Vec<Command>,
     /// Calls that answer with an error, each as often as it is listed.
     failing: Vec<&'static str>,
+    /// No route may use stairs or an escalator.
     step_free: bool,
     overlays: i64,
+    /// Doors at B without a way out, on top of the overlay's outages.
+    closed_at_b: Vec<u32>,
+    /// Arrives between the first `route.plan` without guidance and its reply.
+    interrupt: Option<Event>,
 }
 
 impl Host {
     fn open(journey: Journey, now: UnixMs) -> Self {
-        let step_free = journey.plan().profile == Profile::StepFree;
+        let step_free = matches!(journey.plan().profile, Profile::StepFree | Profile::Assisted);
         let (a, b) = (NavSession::new(package(A)), NavSession::new(package(B)));
-        let mut host = Self { journey, a, b, provider: ScriptedProvider::new(), now, log: Vec::new(), failing: Vec::new(), step_free, overlays: 0 };
-        for side in [Side::A, Side::B] {
-            host.overlay(side, &[]);
+        let mut host = Self {
+            journey,
+            a,
+            b,
+            provider: ScriptedProvider::new(),
+            now,
+            log: Vec::new(),
+            failing: Vec::new(),
+            step_free,
+            overlays: 0,
+            closed_at_b: Vec::new(),
+            interrupt: None,
+        };
+        // Both sessions are open and up to date before the journey hears of them.
+        for event in [Side::A, Side::B].map(|side| host.apply_overlay(side, &[])) {
+            host.on(event);
         }
         host.tick(now);
         host
@@ -87,6 +106,9 @@ impl Host {
         while let Some(command) = queue.pop_front() {
             let reply = self.run(&command);
             self.log.push(command.clone());
+            if let Some(event) = self.interrupt.take_if(|_| command.payload["guidance"] == false) {
+                queue.extend(self.journey.on(event, EngineClock::exact(self.now)));
+            }
             queue.extend(self.journey.on(Event::Reply { id: command.id, revision: command.revision, reply }, EngineClock::exact(self.now)));
             assert!(self.log.len() < first + 200, "the loop ends");
         }
@@ -98,6 +120,7 @@ impl Host {
             self.failing.remove(at);
             return Err(ReplyError { code: "internal".into(), message: "test".into() });
         }
+        let closed = |location: &Value| command.target == Target::SessionB && self.closed_at_b.iter().any(|n| location["node_id"] == *n);
         let session = match command.target {
             Target::SessionA => &mut self.a,
             Target::SessionB => &mut self.b,
@@ -120,12 +143,13 @@ impl Host {
                 let table = session.walk_costs(query, &RouteRequest::new(0, 0, profile()), p["now_unix_ms"].as_i64().unwrap()).unwrap();
                 let rows = table.rows.iter().zip(list.as_array().unwrap());
                 let rows: Vec<_> = rows
-                    .map(|(row, l)| json!({ "node_id": l["node_id"], "cost": row.cost.map(|c| json!({ "duration_s": c.duration_s, "distance_m": c.distance_m })) }))
+                    .map(|(row, l)| json!({ "node_id": l["node_id"], "cost": row.cost.filter(|_| !closed(l)).map(|c| json!({ "duration_s": c.duration_s, "distance_m": c.distance_m })) }))
                     .collect();
                 json!({ "fence": table.fence, "stale_overlay": table.stale_overlay, "rows": rows })
             }
+            "route.plan" if closed(&p["from"]) => json!({ "outcome": "no_route" }),
             "route.plan" => {
-                assert!(!self.step_free || p["profile"] == "step_free", "the profile never weakens");
+                assert!(!self.step_free || p["profile"] == "step_free", "sessions may use steps under any other profile");
                 let outcome = session.route(&RouteRequest::new(node(&p["from"]), node(&p["to"]), profile()), p["now_unix_ms"].as_i64().unwrap()).unwrap();
                 match outcome {
                     RouteOutcome::Route(route) => {
@@ -146,16 +170,28 @@ impl Host {
         })
     }
 
+    /// An overlay that stays fresh for the whole test, as if it was polled all along.
     fn overlay(&mut self, side: Side, outages: &[&str]) -> Vec<Command> {
+        let event = self.apply_overlay(side, outages);
+        self.on(event)
+    }
+
+    fn apply_overlay(&mut self, side: Side, outages: &[&str]) -> Event {
+        let (session, id) = if side == Side::A { (&mut self.a, A) } else { (&mut self.b, B) };
         // A session takes an overlay only if it is newer than the last, by the second.
         self.overlays += 1;
-        let generated = START + self.overlays * S;
-        let (session, id) = if side == Side::A { (&mut self.a, A) } else { (&mut self.b, B) };
+        let generated = START + 3_600 * S + self.overlays * S;
         let list: Vec<Value> = outages.iter().map(|asset| json!({"asset_id": asset, "status": "out_of_service"})).collect();
-        let overlay = json!({"station_id": id, "generated_at": rfc3339(generated), "valid_until": rfc3339(generated + 600_000), "outages": list});
+        let overlay = json!({"station_id": id, "generated_at": rfc3339(generated), "valid_until": rfc3339(generated + 3_600_000), "outages": list});
         assert!(session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap().applied);
-        let fence = session.fence();
-        self.on(Event::Overlay { side, fence, lift_out: !outages.is_empty(), stale: false })
+        let (fence, status) = (session.fence(), session.overlay_status(self.now));
+        Event::Overlay {
+            side,
+            fence,
+            lift_out: !outages.is_empty(),
+            generated_at_unix_ms: status.generated_at_unix_ms,
+            valid_until_unix_ms: status.valid_until_unix_ms,
+        }
     }
 
     /// Moves the clock to `now`, with the provider's data of that moment.
@@ -370,7 +406,7 @@ fn the_boarded_car_may_be_another_or_unknown() {
 fn not_on_after_all_works_until_b_is_mounted() {
     let mut host = Host::riding(Boarded::AsAdvised);
     let out = host.on(Event::NotOnAfterAll);
-    assert_eq!(calls(&out)[..4], ["a position.calibration", "a position.pin", "map mount", "map fly_to"]);
+    assert_eq!(calls(&out), ["a position.calibration", "a position.pin", "host prompt boarding", "map mount", "map fly_to"]);
     assert_eq!(out[0].payload, json!({ "stride_milli": 1080 }));
     assert_eq!(out[1].payload["at"], json!({ "node_id": CAR_2 }));
     assert!(host.phase().service() == Some(&service("L2")) && !matches!(host.phase(), Phase::Riding { .. }));
@@ -559,10 +595,10 @@ fn replies_to_an_old_revision_are_dropped() {
 
 #[test]
 fn an_error_replans_once_and_then_needs_help() {
-    for (method, build) in [("route.plan", Host::new as fn(Profile) -> Host), ("nav.start", Host::new), ("route.costs", Host::new)] {
+    for method in ["route.plan", "nav.start", "route.costs"] {
         // Ten outlast any number of calls in one plan: errors under one revision count once.
         for failures in [1, 10] {
-            let mut host = build(Profile::StepFree);
+            let mut host = Host::new(Profile::StepFree);
             host.failing = vec![method; failures];
             if method == "route.costs" {
                 host.overlay(Side::B, &["ev-b"]);
@@ -605,6 +641,296 @@ fn b_without_an_indoor_map_still_gets_the_ride() {
     assert_eq!(calls(&out), ["host notify no_indoor_map"]);
     assert_eq!(host.phase(), &Phase::Done);
     assert!(host.log.iter().all(|c| c.target != Target::SessionB && c.method != "mount"));
+}
+
+// ---- independent review of b293a990 ----
+
+fn notices(commands: &[Command], kind: &str) -> Vec<Value> {
+    commands.iter().filter(|c| c.method == "notify" && c.payload["kind"] == kind).map(|c| c.payload.clone()).collect()
+}
+
+/// `Host::run` also checks that no route has steps.
+#[test]
+fn assisted_never_gets_stairs_or_escalators() {
+    let mut host = Host::walking(Profile::Assisted, "L2");
+    for command in host.log.iter().filter(|c| c.method.starts_with("route.")) {
+        assert_eq!((&command.payload["profile"], &command.payload["min_width_m"]), (&json!("step_free"), &json!(0.75)));
+    }
+    // The margins stay those of Assisted: 75 s and walks x 1.5 leave no time for L1.
+    let offers = host.journey.offers(EngineClock::exact(host.now)).unwrap();
+    assert_eq!(offers.too_tight[0].key, service("L1"));
+    assert_eq!(offers.offers[0].catch.cutoff, T + 345 * S);
+    let out = host.overlay(Side::B, &["ev-a", "ev-b"]);
+    assert_eq!(host.help(), Some(HelpReason::NoStepFreeExit));
+    assert!(calls(&out).iter().all(|c| !c.contains("route.plan")));
+
+    let mut host = Host::walking(Profile::Assisted, "L2");
+    host.overlay(Side::A, &["ev-a", "ev-b"]);
+    assert_eq!(host.help(), Some(HelpReason::NoStepFreeEntry));
+}
+
+#[test]
+fn a_door_closed_at_b_while_boarding_changes_the_car_in_time() {
+    let mut host = Host::walking(Profile::Fastest, "L2");
+    host.tick(T + 100 * S);
+    host.walk(Side::A, WalkState::Arrived, CAR_2, 0);
+    host.tick(T + 360 * S);
+    assert_eq!(host.phase(), &Phase::ConfirmBoarding { offer: service("L2") });
+    host.closed_at_b = vec![CAR_2];
+    let out = host.overlay(Side::B, &["ev-b"]);
+    let changed = notices(&out, "car_changed");
+    assert_eq!(changed.len(), 1, "{:?}", calls(&out));
+    assert_ne!(changed[0]["car"], json!(CarLabel::Number(2)));
+    assert_eq!(host.phase(), &Phase::ConfirmBoarding { offer: service("L2") });
+    let prompt = host.journey.open_prompt().unwrap();
+    assert_eq!((&prompt["kind"], &prompt["car"]), (&json!("boarding"), &changed[0]["car"]));
+    host.on(Event::ImOn(Boarded::AsAdvised));
+    let Phase::Riding { car: Some(car), .. } = host.phase() else { panic!("{:?}", host.phase()) };
+    assert_eq!(json!(car.label), changed[0]["car"]);
+}
+
+#[test]
+fn a_door_closed_at_b_too_late_to_change_suggests_the_next_train() {
+    // Step-free, no other door can be reached in the 75 s margin any more.
+    let mut host = Host::boarding();
+    host.closed_at_b = vec![CAR_2];
+    let out = host.overlay(Side::B, &["ev-b"]);
+    let prompt = find(&out, "prompt");
+    assert_eq!((&prompt["kind"], &prompt["service"]), (&json!("next_service"), &json!(service("L3"))));
+    assert!(en(prompt).starts_with("The way out from this door is closed at Demo B."), "{}", en(prompt));
+    assert!(calls(&host.tick(T + 365 * S)).is_empty(), "the old question does not come back");
+    host.on(Event::Choose(service("L3")));
+    assert_eq!(host.phase().service(), Some(&service("L3")));
+    assert!(!matches!(host.phase(), Phase::ConfirmBoarding { .. }));
+}
+
+#[test]
+fn another_door_never_stands_in_for_the_boarded_one() {
+    // Cut off while riding, or at the last prompt, with every other door open.
+    for mut host in [Host::riding(Boarded::AsAdvised), Host::alighting(Boarded::AsAdvised)] {
+        host.closed_at_b = vec![CAR_2];
+        let out = host.overlay(Side::B, &["ev-b"]);
+        assert_eq!(host.help(), Some(HelpReason::NoStepFreeExit));
+        assert!(en(find(&out, "notify")).ends_with("Stay on the train and contact staff"));
+    }
+    // Car 5 has no access point at B.
+    let uncovered = face(B, |doc| doc["faces"][0]["access"].as_array_mut().unwrap().retain(|a| a["node_id"] != NODES_BY_K[1]));
+    let b = StationData { face: Some(uncovered), platform: None, no_indoor_map: false };
+    let mut host = Host::open(Journey::new(plan(Profile::StepFree), Place::NodeId(ENTRANCE), data(A), b), START);
+    host.on(Event::Choose(service("L2")));
+    host.tick(T + 100 * S);
+    host.walk(Side::A, WalkState::Arrived, CAR_2, 0);
+    host.tick(T + 400 * S);
+    let out = host.on(Event::ImOn(Boarded::Number(5)));
+    assert_eq!(host.help(), Some(HelpReason::NoStepFreeExit), "{:?}", calls(&out));
+}
+
+#[test]
+fn old_lift_data_is_reported_in_every_phase() {
+    type Build = (&'static str, fn() -> Host);
+    let builds: [Build; 7] = [
+        ("planning", || Host::new(Profile::StepFree)),
+        ("walk_to_train", || Host::walking(Profile::StepFree, "L2")),
+        ("on_platform", Host::on_platform),
+        ("confirm_boarding", Host::boarding),
+        ("riding", || Host::riding(Boarded::AsAdvised)),
+        ("confirm_alighting", || Host::alighting(Boarded::AsAdvised)),
+        ("walk_to_goal", Host::to_goal),
+    ];
+    for (phase, build) in builds {
+        let mut host = build();
+        assert!(notices(&host.log, "lift_status").is_empty(), "{phase}: fresh so far");
+        // The data ages 10 minutes at the present moment, to the millisecond.
+        let generated = host.now - 600 * S;
+        let age = |host: &mut Host, by: i64| {
+            let fence = host.b.fence();
+            let times = (Some(generated - by), Some(host.now + 3_600 * S));
+            host.on(Event::Overlay { side: Side::B, fence, lift_out: false, generated_at_unix_ms: times.0, valid_until_unix_ms: times.1 })
+        };
+        assert!(notices(&age(&mut host, 0), "lift_status").is_empty(), "{phase}");
+        host.now += 1;
+        let elapsed = host.on(Event::Tick);
+        let said = notices(&elapsed, "lift_status");
+        assert_eq!(said.len(), 1, "{phase}: time alone is enough");
+        assert_eq!((&said[0]["confirmed"], &said[0]["unconfirmed"]), (&json!(false), &json!(["b"])));
+        assert_eq!(en(&said[0]), "Demo B: lift status not confirmed");
+        assert_eq!(host.journey.unconfirmed_lifts(host.now), [Side::B]);
+        assert_eq!(serde_json::to_value(host.phase()).unwrap()["kind"], phase);
+        host.now += 1;
+        assert!(notices(&host.on(Event::Tick), "lift_status").is_empty(), "{phase}: once");
+        // A poll that changed nothing but the time is enough to trust it again.
+        let polled = host.overlay(Side::B, &[]);
+        assert_eq!(notices(&polled, "lift_status")[0]["confirmed"], true, "{phase}");
+        // An undated overlay never counts.
+        let fence = host.b.fence();
+        let undated = host.on(Event::Overlay { side: Side::B, fence, lift_out: false, generated_at_unix_ms: None, valid_until_unix_ms: None });
+        assert_eq!(notices(&undated, "lift_status").len(), 1, "{phase}");
+    }
+}
+
+#[test]
+fn lift_data_counts_for_the_stations_ahead_only() {
+    let mut host = Host::boarding();
+    let fence = host.a.fence();
+    let old = host.on(Event::Overlay { side: Side::A, fence, lift_out: false, generated_at_unix_ms: None, valid_until_unix_ms: None });
+    assert_eq!(notices(&old, "lift_status")[0]["unconfirmed"], json!(["a"]));
+    let out = host.on(Event::ImOn(Boarded::AsAdvised));
+    assert_eq!(notices(&out, "lift_status")[0]["confirmed"], true, "A is behind the traveller");
+}
+
+#[test]
+fn a_stale_costs_reply_is_reported() {
+    let mut journey = Journey::new(plan(Profile::StepFree), Place::NodeId(ENTRANCE), data(A), data(B));
+    let now = EngineClock::exact(START);
+    let asked = journey.on(Event::Tick, now);
+    let rows: Vec<_> = NODES_BY_K.iter().map(|n| json!({ "node_id": n, "cost": { "duration_s": 100.0, "distance_m": 100.0 } })).collect();
+    let reply = json!({ "fence": FENCE, "stale_overlay": true, "rows": rows });
+    let out = journey.on(Event::Reply { id: asked[1].id, revision: asked[1].revision, reply: Ok(reply) }, now);
+    assert_eq!(notices(&out, "lift_status")[0]["unconfirmed"], json!(["b"]));
+    // Fresh in a reply, and then nothing more: 10 minutes at the longest.
+    let mut journey = Journey::new(plan(Profile::StepFree), Place::NodeId(ENTRANCE), data(A), data(B));
+    let asked = journey.on(Event::Tick, now);
+    let reply = json!({ "fence": FENCE, "stale_overlay": false, "rows": rows });
+    assert!(journey.on(Event::Reply { id: asked[1].id, revision: asked[1].revision, reply: Ok(reply) }, now).is_empty());
+    assert!(journey.on(Event::Tick, EngineClock::exact(START + 600 * S)).is_empty());
+    assert_eq!(notices(&journey.on(Event::Tick, EngineClock::exact(START + 600 * S + 1)), "lift_status").len(), 1);
+    // Fastest does not depend on lifts.
+    let mut host = Host::walking(Profile::Fastest, "L2");
+    let fence = host.b.fence();
+    assert!(host.on(Event::Overlay { side: Side::B, fence, lift_out: false, generated_at_unix_ms: None, valid_until_unix_ms: None }).is_empty());
+}
+
+fn with_notice(host: &Host, train: Option<&str>) -> Arc<LiveDoc> {
+    let mut live = (*host.provider.live(&host.journey.plan().railway.clone()).unwrap()).clone();
+    live.notices.push(Notice {
+        kind: NoticeKind::Suspended,
+        train_number: train.map(|t| service(t).train_number),
+        text: Name { ja: "運転見合わせ".into(), en: None },
+    });
+    Arc::new(live)
+}
+
+#[test]
+fn a_service_that_was_ended_is_never_guided_to() {
+    for train in [None, Some("L2")] {
+        // The list on the screen is older than the notice.
+        let mut host = Host::new(Profile::StepFree);
+        let live = with_notice(&host, train);
+        host.transit(Some(live));
+        let out = host.on(Event::Choose(service("L2")));
+        assert_eq!(host.phase(), &Phase::Planning, "{train:?}");
+        assert!(calls(&out).iter().all(|c| !c.contains("route.plan")), "{train:?}: {:?}", calls(&out));
+        if train.is_none() {
+            assert_eq!(en(host.journey.open_prompt().unwrap()), "Service on this line is suspended");
+        }
+
+        // The notice comes while the route is being confirmed.
+        let mut host = Host::new(Profile::StepFree);
+        let network = host.provider.network(&host.journey.plan().railway.clone(), ServiceDate::new(2030, 1, 1).unwrap()).unwrap();
+        host.interrupt = Some(Event::Transit { networks: vec![network], live: Some(with_notice(&host, train)) });
+        let out = host.on(Event::Choose(service("L2")));
+        assert_eq!(host.phase(), &Phase::Planning, "{train:?}");
+        assert!(calls(&out).iter().all(|c| c != "a route.plan+" && c != "a nav.start"), "{train:?}: {:?}", calls(&out));
+    }
+    let mut host = Host::walking(Profile::StepFree, "L2");
+    let live = with_notice(&host, None);
+    let out = host.transit(Some(live));
+    assert_eq!(en(find(&out, "prompt")), "Service on this line is suspended");
+}
+
+#[test]
+fn a_service_of_another_day_is_not_followed() {
+    let mut tomorrow = demo_network_doc();
+    tomorrow.service_date = ServiceDate::new(2030, 1, 2).unwrap();
+    // Current already, as after midnight, but the earlier day still runs.
+    let tomorrow = Arc::new(Network::new(tomorrow, DataMode::Demo).unwrap());
+    let mut host = Host::new(Profile::StepFree);
+    let today = host.provider.network(&host.journey.plan().railway.clone(), ServiceDate::new(2030, 1, 1).unwrap()).unwrap();
+    host.on(Event::Transit { networks: vec![today, tomorrow.clone()], live: None });
+    let key = ServiceKey { service_date: tomorrow.service_date(), ..service("L2") };
+    let out = host.on(Event::Choose(key));
+    assert_eq!(host.phase(), &Phase::Planning);
+    assert!(calls(&out).iter().all(|c| !c.contains("route.plan")));
+}
+
+#[test]
+fn guidance_repeats_the_confirmed_request() {
+    let same = |out: &[Command], target: Target| {
+        let plans: Vec<_> = out.iter().filter(|c| c.method == "route.plan" && c.target == target).collect();
+        let [preview, guided] = plans[..] else { panic!("{:?}", calls(out)) };
+        let mut expected = preview.payload.clone();
+        expected["guidance"] = json!(true);
+        assert_eq!(guided.payload, expected);
+        guided.payload["from"].clone()
+    };
+    // The traveller walks on while the new door is being confirmed.
+    let mut host = Host::walking(Profile::StepFree, "L2");
+    // Not to the new door itself: that would need no guidance.
+    host.interrupt = Some(Event::Walk { side: Side::A, node_id: Some(NODES_BY_K[3]), remaining_ms: 90 * S, state: WalkState::Walking });
+    let out = host.overlay(Side::B, &["ev-b"]);
+    assert_eq!(same(&out, Target::SessionA), json!({ "node_id": ENTRANCE }));
+
+    let mut host = Host::alighting(Boarded::AsAdvised);
+    host.interrupt = Some(Event::Walk { side: Side::B, node_id: Some(CAR_6), remaining_ms: 90 * S, state: WalkState::Walking });
+    let out = host.on(Event::ImOff);
+    assert_eq!(same(&out, Target::SessionB), json!({ "node_id": CAR_2 }));
+}
+
+#[test]
+fn an_overlay_during_the_confirmation_at_b_confirms_again() {
+    let mut host = Host::alighting(Boarded::AsAdvised);
+    let fence = Fence { overlay_revision: host.b.fence().overlay_revision + 1, ..host.b.fence() };
+    let fresh = Some(START + 3_600 * S);
+    host.interrupt = Some(Event::Overlay { side: Side::B, fence, lift_out: false, generated_at_unix_ms: fresh, valid_until_unix_ms: fresh });
+    let out = host.on(Event::ImOff);
+    assert_eq!(calls(&out), ["b position.calibration", "b position.pin", "b route.plan", "b route.plan", "b route.plan+", "b nav.start"]);
+}
+
+#[test]
+fn a_failed_mount_is_tried_again_and_then_reported() {
+    let mount = |c: &String| c == "map mount";
+    for failures in [1, 2] {
+        let mut host = Host::riding(Boarded::AsAdvised);
+        host.failing = vec!["mount"; failures];
+        let out = host.tick(T + 570 * S);
+        assert_eq!(calls(&out).iter().filter(|c| mount(c)).count(), 2, "{failures}");
+        assert_eq!(notices(&out, "approaching").len(), 1, "one alert");
+        let said = notices(&out, "map_failed");
+        assert_eq!(said.len(), failures - 1);
+        assert!(said.iter().all(|n| en(n) == "The indoor map of Demo B cannot be shown. Guidance goes on without it"));
+        assert!(host.tick(T + 600 * S).is_empty(), "no third try");
+        // Lifts still count, and guidance at B still works.
+        host.tick(T + 660 * S);
+        assert!(calls(&host.on(Event::ImOff)).contains(&"b nav.start".into()));
+    }
+    let mut host = Host::riding(Boarded::AsAdvised);
+    host.failing = vec!["mount"; 2];
+    host.tick(T + 570 * S);
+    host.overlay(Side::B, &["ev-a", "ev-b"]);
+    assert_eq!(host.help(), Some(HelpReason::NoStepFreeExit));
+}
+
+/// The host slept through the alert: mount and arrival come in one call, and the phase moves on before the mount is answered.
+#[test]
+fn a_mount_answered_too_late_is_not_lost() {
+    for failures in [0, 1, 2] {
+        let mut host = Host::riding(Boarded::AsAdvised);
+        host.failing = vec!["mount"; failures];
+        let out = host.tick(T + 700 * S);
+        assert_eq!(host.phase(), &Phase::ConfirmAlighting { service: service("L2") });
+        assert_eq!(calls(&out).iter().filter(|c| *c == "map mount").count(), failures.min(1) + 1, "{failures}");
+        assert_eq!(notices(&out, "map_failed").len(), failures / 2);
+    }
+    // Here the reply itself belongs to an older revision.
+    let mut host = Host::riding(Boarded::AsAdvised);
+    host.now = T + 570 * S;
+    let now = EngineClock::exact(host.now);
+    let alert = host.journey.on(Event::Tick, now);
+    let mount = alert.iter().find(|c| c.method == "mount").unwrap().clone();
+    let arrival = host.journey.on(Event::Tick, EngineClock::exact(T + 660 * S));
+    assert!(calls(&arrival).contains(&"map mount".into()), "sent again: {:?}", calls(&arrival));
+    let late = Err(ReplyError { code: "internal".into(), message: String::new() });
+    assert!(host.journey.on(Event::Reply { id: mount.id, revision: mount.revision, reply: late }, now).is_empty());
 }
 
 // ---- restore ----
@@ -659,8 +985,8 @@ fn restoring_a_ride_never_skips_ahead() {
         assert_eq!(matches!(on.phase(), Phase::ConfirmAlighting { .. }), soon > T + 660 * S);
 
         let out = host.on(Event::Located(Whereabouts::At { side: Side::B, place: Place::NodeId(CAR_6) }));
-        assert_eq!(calls(&out), ["map mount", "map fly_to", "b position.calibration", "b position.pin", "b route.plan", "b route.plan+", "b nav.start"]);
-        assert_eq!(out[2].payload, json!({ "stride_milli": 1080 }));
+        assert_eq!(calls(&out), ["b position.calibration", "b position.pin", "b route.plan", "map mount", "map fly_to", "b route.plan+", "b nav.start"]);
+        assert_eq!(out[0].payload, json!({ "stride_milli": 1080 }));
         assert_eq!(host.phase(), &Phase::WalkToGoal);
     }
 }
@@ -673,7 +999,7 @@ fn random_events_keep_the_promises() {
     let (mut rides, mut late, mut ends) = (0, 0, std::collections::BTreeSet::new());
     for seed in 1..=400u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let profile = if rng.chance(75) { Profile::StepFree } else { Profile::Fastest };
+        let profile = [Profile::StepFree, Profile::StepFree, Profile::Assisted, Profile::Fastest][rng.below(4) as usize];
         let mut host = Host::new(profile);
         for _ in 0..60 {
             let before = host.phase().clone();
@@ -695,6 +1021,9 @@ fn random_events_keep_the_promises() {
                 }
                 8 => {
                     let outages: &[&str] = [&[][..], &["ev-a"], &["ev-b"], &["ev-a", "ev-b"]][[0, 1, 2, 0, 1, 2, 3][rng.below(7) as usize]];
+                    if side == Side::B {
+                        host.closed_at_b = NODES_BY_K.into_iter().filter(|_| rng.chance(15)).collect();
+                    }
                     host.overlay(side, outages);
                 }
                 9 | 10 => {

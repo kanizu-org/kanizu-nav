@@ -10,7 +10,8 @@
 
 use std::sync::Arc;
 
-use knz_core::routing::{CostTable, RouteSummary, WalkCost};
+use knz_core::routing::overlay::STALE_AFTER_MS;
+use knz_core::routing::{CostTable, RouteSummary, WalkCost, DEFAULT_ASSISTED_WIDTH_M};
 use knz_core::{Fence, Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,7 +23,7 @@ use crate::doc::Name;
 use crate::ids::{FormationId, RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
 use crate::live::{LiveDoc, Sighting};
 use crate::network::Network;
-use crate::offers::{offer, offers, Candidate, Offer, OfferQuery, Offers, PlatformWalk, Run, StationSide};
+use crate::offers::{offer_for, offers, Candidate, Offer, OfferQuery, Offers, PlatformWalk, Run, StationSide};
 
 mod text;
 use text::Seen;
@@ -226,13 +227,15 @@ pub enum Event {
         networks: Vec<Arc<Network>>,
         live: Option<Arc<LiveDoc>>,
     },
-    /// A session's fence, after the host applied an overlay to it.
-    /// `stale`: the overlay is too old to say that a lift works.
+    /// A session's fence and the two times of its `overlay.status`, after
+    /// every poll of the overlay, also one that changed nothing. Once it is
+    /// too old, nothing says any more that a lift works.
     Overlay {
         side: Side,
         fence: Fence,
         lift_out: bool,
-        stale: bool,
+        generated_at_unix_ms: Option<UnixMs>,
+        valid_until_unix_ms: Option<UnixMs>,
     },
     /// Progress of a session's trip: see [`Event::walk`].
     Walk {
@@ -328,7 +331,10 @@ struct Station {
     data: StationData,
     fence: Option<Fence>,
     lift_out: bool,
-    stale: bool,
+    /// The session or the host has said something about the lifts.
+    lifts_heard: bool,
+    /// The lift data counts until here. `None`: it does not count.
+    lifts_until: Option<UnixMs>,
     priced: Option<Priced>,
     /// The request on its way: where from, and when.
     asked: Option<Option<Place>>,
@@ -346,6 +352,27 @@ impl Station {
             Some(face) if !face.face().access.is_empty() => face.face().access.iter().map(|a| a.node_id).collect(),
             _ => self.data.platform.into_iter().collect(),
         }
+    }
+
+    fn lifts_confirmed(&self, now: UnixMs) -> bool {
+        self.lifts_until.is_some_and(|until| now <= until)
+    }
+
+    /// A session reply that says whether the overlay behind it was stale.
+    /// Before the first [`Event::Overlay`] says how old it is, fresh data
+    /// counts for the longest it can.
+    fn hear_lifts(&mut self, stale: &Value, now: UnixMs) {
+        if stale == true {
+            self.lifts_until = None;
+        } else if !self.lifts_heard {
+            self.lifts_until = Some(now + STALE_AFTER_MS);
+        }
+        self.lifts_heard = true;
+    }
+
+    /// False once `node` is priced and has no way.
+    fn open(&self, node: u32) -> bool {
+        self.priced.as_ref().is_none_or(|p| p.rows.iter().any(|&(n, ms)| n == node && ms.is_some()))
     }
 
     /// At B: the access node for the door of `car`, and the walk from there.
@@ -385,10 +412,23 @@ impl Lead {
 }
 
 /// A plan whose routes are being confirmed without guidance (§5.4, §8.2).
+/// The guided plan repeats its request, wherever the traveller is by then.
 #[derive(Debug, Clone)]
 struct Confirming {
-    lead: Lead,
+    from: Place,
+    /// The door at A, or `None` for the walk to the goal at B.
+    lead: Option<Lead>,
     replies_due: u8,
+}
+
+/// The station the map should show.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    side: Side,
+    node: Option<u32>,
+    mounted: bool,
+    /// One failed mount was tried again. The next one goes on without the map.
+    failed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -403,13 +443,14 @@ struct Prompt {
 enum Pending {
     Costs(Side),
     /// `route.plan` without guidance.
-    Confirm,
+    Confirm(Side),
     /// `route.plan` with guidance, then `nav.start`.
     Guide,
     Start,
     Pin,
     Stride,
-    /// The map, a prompt or a clean-up call: its failure does not stop the journey.
+    Mount,
+    /// The rest of the map, a prompt or a clean-up call: its failure does not stop the journey.
     Aside,
 }
 
@@ -452,8 +493,10 @@ pub struct Journey {
     stride_milli: Option<i64>,
     stride_seeded: bool,
     alerted: bool,
-    /// The station mounted in the map.
-    mounted: Option<Side>,
+    /// `None` on the way, and after the map of a station failed.
+    shown: Option<Shown>,
+    /// The stations last reported as having unconfirmed lifts.
+    unconfirmed: Vec<Side>,
     prompt: Option<Prompt>,
 }
 
@@ -487,7 +530,8 @@ impl Journey {
             stride_milli: None,
             stride_seeded: false,
             alerted: false,
-            mounted: Some(Side::A),
+            shown: Some(Shown { side: Side::A, node: None, mounted: true, failed: false }),
+            unconfirmed: Vec::new(),
             prompt: None,
         }
     }
@@ -525,7 +569,7 @@ impl Journey {
             locked_out: saved.locked_out,
             car: saved.car,
             stride_milli: saved.stride_milli,
-            mounted: None,
+            shown: None,
             ..Self::new(saved.plan, Place::NodeId(0), a, b)
         })
     }
@@ -563,10 +607,20 @@ impl Journey {
         self.query(now, |q| offers(q).ok())?
     }
 
+    /// Stations on the rest of the way whose lift data is too old to trust
+    /// (§5.6). Empty for a profile that does not depend on lifts.
+    pub fn unconfirmed_lifts(&self, now: UnixMs) -> Vec<Side> {
+        if !step_free(self.plan.profile) || self.phase.ended() {
+            return Vec::new();
+        }
+        let ahead = [(Side::A, &self.a, self.phase.before_riding()), (Side::B, &self.b, !self.b.data.no_indoor_map)];
+        ahead.into_iter().filter(|(_, station, ahead)| *ahead && station.lifts_heard && !station.lifts_confirmed(now)).map(|(side, ..)| side).collect()
+    }
+
     /// Takes one event and returns the commands it causes, to run in order.
     pub fn on(&mut self, event: Event, now: Time) -> Vec<Command> {
         if !self.phase.ended() {
-            self.apply(event, now.now);
+            self.apply(event, now);
             // One event can carry the journey through several phases, each at most once.
             loop {
                 let phase = self.phase.clone();
@@ -575,6 +629,8 @@ impl Journey {
                     break;
                 }
             }
+            self.report_lifts(now.now);
+            self.mount_shown();
             self.ask_for_costs(now.now);
         }
         self.repeat_prompt(now.now);
@@ -583,29 +639,33 @@ impl Journey {
 
     // ---- events ----
 
-    fn apply(&mut self, event: Event, now: UnixMs) {
+    fn apply(&mut self, event: Event, clock: Time) {
+        let now = clock.now;
         match event {
             Event::Tick => {}
             Event::Transit { networks, live } => (self.networks, self.live) = (Some(networks), live),
-            Event::Overlay { side, fence, lift_out, stale } => {
+            Event::Overlay { side, fence, lift_out, generated_at_unix_ms, valid_until_unix_ms } => {
                 let station = self.station_mut(side);
                 if station.fence.is_some_and(|known| fence < known) {
                     return;
                 }
-                (station.lift_out, station.stale) = (lift_out, stale);
+                (station.lift_out, station.lifts_heard) = (lift_out, true);
+                // As `OverlayStatus`: both times are needed.
+                station.lifts_until = generated_at_unix_ms.zip(valid_until_unix_ms).map(|(generated, until)| until.min(generated + STALE_AFTER_MS));
                 if station.fence.replace(fence) != Some(fence) {
                     self.refused.clear();
                     if self.confirming.is_some() {
                         // Its routes were found before this change.
                         self.supersede();
+                        self.replan |= matches!(self.phase, Phase::WalkToGoal);
                     }
                     self.unprice(side);
                 }
             }
             Event::Walk { side, node_id, remaining_ms, state } => self.walked(side, node_id, remaining_ms, state, now),
-            Event::Reply { id, revision, reply } => self.replied(id, revision, reply, now),
+            Event::Reply { id, revision, reply } => self.replied(id, revision, reply, clock),
             Event::Choose(offer) => {
-                if matches!(self.phase, Phase::Planning | Phase::WalkToTrain { .. } | Phase::OnPlatform { .. }) && !self.locked_out.contains(&offer) {
+                if self.phase.before_riding() && !self.locked_out.contains(&offer) {
                     self.confirming = None;
                     self.chosen = Some(offer);
                 }
@@ -682,7 +742,8 @@ impl Journey {
         }
     }
 
-    fn replied(&mut self, id: u64, revision: u64, reply: Result<Value, ReplyError>, now: UnixMs) {
+    fn replied(&mut self, id: u64, revision: u64, reply: Result<Value, ReplyError>, clock: Time) {
+        let now = clock.now;
         if revision != self.revision {
             return;
         }
@@ -691,6 +752,7 @@ impl Journey {
         let reply = match reply {
             Ok(reply) => reply,
             Err(_) if matches!(pending, Pending::Aside | Pending::Stride) => return,
+            Err(_) if pending == Pending::Mount => return self.mount_failed(),
             Err(_) => {
                 self.fault(now);
                 if let (Pending::Pin, false, Some(place)) = (pending, self.phase.ended(), self.place.clone()) {
@@ -699,23 +761,31 @@ impl Journey {
                 return;
             }
         };
+        if let Pending::Confirm(side) = pending {
+            self.station_mut(side).hear_lifts(&reply["stale_overlay_warning"], now);
+        }
         // `nav.start` names an outcome only when it had to plan again.
         let refused = reply["outcome"].as_str().is_some_and(|outcome| outcome != "route");
         match pending {
             Pending::Costs(side) => {
-                if !self.take_costs(side, &reply) {
+                if !self.take_costs(side, &reply, now) {
                     self.fault(now);
                 }
             }
-            Pending::Confirm | Pending::Guide | Pending::Start if refused => self.route_refused(pending, now),
-            Pending::Confirm => {
-                if let Some(confirming) = &mut self.confirming {
-                    confirming.replies_due -= 1;
-                    if confirming.replies_due == 0 {
-                        self.follow_new_lead(now);
+            Pending::Confirm(_) | Pending::Guide | Pending::Start if refused => self.route_refused(pending, now),
+            Pending::Confirm(_) => {
+                let Some(confirming) = &mut self.confirming else { return };
+                confirming.replies_due -= 1;
+                if let Some(Confirming { from, lead, .. }) = self.confirming.take_if(|c| c.replies_due == 0) {
+                    match lead {
+                        Some(lead) => self.follow_new_lead(&from, lead, clock),
+                        None => self.guide(Side::B, &from, &self.plan.goal.clone(), now),
                     }
-                } else if let (Phase::WalkToGoal, Some(from)) = (&self.phase, self.place.clone()) {
-                    self.guide(Side::B, &from, &self.plan.goal.clone(), now);
+                }
+            }
+            Pending::Mount => {
+                if let Some(shown) = &mut self.shown {
+                    shown.mounted = true;
                 }
             }
             Pending::Start => self.faulted = false,
@@ -725,7 +795,7 @@ impl Journey {
     }
 
     /// False when the reply is not the table that was asked for.
-    fn take_costs(&mut self, side: Side, reply: &Value) -> bool {
+    fn take_costs(&mut self, side: Side, reply: &Value, now: UnixMs) -> bool {
         let station = self.station_mut(side);
         let Some(from) = station.asked.take() else { return false };
         let Ok(fence) = Fence::deserialize(&reply["fence"]) else { return false };
@@ -748,7 +818,7 @@ impl Journey {
         });
         let rows = nodes.into_iter().zip(costs).map(|(node, cost)| (node, cost.map(|c| (c.duration_s * 1000.0).round() as i64))).collect();
         let moved = station.fence.replace(fence).is_some_and(|known| known != fence);
-        station.stale = reply["stale_overlay"] == true;
+        station.hear_lifts(&reply["stale_overlay"], now);
         station.priced = Some(Priced { fence, rows, doors, from });
         if moved {
             self.refused.clear();
@@ -761,8 +831,8 @@ impl Journey {
         if matches!(self.phase, Phase::WalkToGoal) {
             return self.help(self.no_exit(), Side::B, now);
         }
-        match self.confirming.take().and_then(|c| c.lead.pick) {
-            Some(pick) if pending == Pending::Confirm => {
+        match self.confirming.take().and_then(|c| c.lead?.pick) {
+            Some(pick) if matches!(pending, Pending::Confirm(_)) => {
                 // Drop that car and choose again (§5.4).
                 self.refused.push((pick.formation_id, pick.k));
                 self.supersede();
@@ -821,6 +891,7 @@ impl Journey {
     fn board(&mut self, service: ServiceKey, boarded: Boarded, now: UnixMs) {
         let car = self.boarded_car(&service, boarded, now);
         self.car.clone_from(&car);
+        self.alerted = false;
         self.enter(Phase::Riding { service, car });
         // The stride is read first: the reset clears it (§8.4).
         self.send(Target::SessionA, "position.calibration", json!({}), Pending::Stride);
@@ -828,7 +899,7 @@ impl Journey {
             self.send(Target::SessionA, "nav.end", json!({ "now_ms": now }), Pending::Aside);
         }
         self.send(Target::SessionA, "position.reset", json!({}), Pending::Aside);
-        self.mounted = None;
+        self.shown = None;
         self.send(Target::Map, "unmount", json!({ "station": Side::A }), Pending::Aside);
         self.follow_train();
     }
@@ -836,7 +907,8 @@ impl Journey {
     /// Possible until B is mounted, while A's session still exists.
     fn not_on_after_all(&mut self, now: UnixMs) {
         let Phase::Riding { service, .. } = self.phase.clone() else { return };
-        if self.alerted || self.lost {
+        // Once B's mount is on its way, A's session may be gone.
+        if self.shown.is_some() || self.lost {
             return;
         }
         self.car = None;
@@ -947,6 +1019,15 @@ impl Journey {
                 _ => self.keep_to(&offer, now),
             },
             Phase::ConfirmBoarding { offer } => {
+                if self.chosen.is_some() || self.replan || !self.lead_open() {
+                    self.keep_to(&offer, now);
+                    if self.replan || !self.lead_open() {
+                        return;
+                    }
+                }
+                if self.confirming.is_some() {
+                    return;
+                }
                 let seen = self.seen(&offer, Side::A, now.now);
                 let car = self.lead.as_ref().and_then(Lead::label);
                 self.ask(json!({ "kind": "boarding", "service": offer, "car": car, "state": seen.code(), "text": text::boarding(car, seen) }), now.now);
@@ -958,7 +1039,8 @@ impl Journey {
             }
             Phase::WalkToGoal => {
                 if let (true, Some(from)) = (std::mem::take(&mut self.replan), self.place.clone()) {
-                    self.plan_route(Target::SessionB, &from, &self.plan.goal.clone(), false, now.now);
+                    self.plan_route(Side::B, &from, &self.plan.goal.clone(), false, now.now);
+                    self.confirming = Some(Confirming { from, lead: None, replies_due: 1 });
                 }
             }
             Phase::Done | Phase::NeedsHelp { .. } => {}
@@ -974,8 +1056,9 @@ impl Journey {
         }
         if let Some(priced) = &self.b.priced {
             // After boarding the car is fixed: only its own door counts (§5.6).
-            let out = match self.car.as_ref().and_then(|car| self.b.door(car)) {
-                Some((_, walk)) => walk,
+            // A door no access point covers has no known way out, and another door's does not stand in for it.
+            let out = match &self.car {
+                Some(car) => self.b.door(car).and_then(|(_, walk)| walk),
                 None => priced.shortest().map(|(_, ms)| ms),
             };
             if out.is_none() {
@@ -987,6 +1070,12 @@ impl Journey {
         }
         let no_entry = before && self.a.priced.as_ref().is_some_and(|p| p.shortest().is_none());
         no_entry.then_some((if step_free { HelpReason::NoStepFreeEntry } else { HelpReason::NoRoute }, Side::A))
+    }
+
+    /// False once the door guidance leads to, or its way out at B, is cut off.
+    fn lead_open(&self) -> bool {
+        let Some(lead) = &self.lead else { return true };
+        (self.at_door || self.a.open(lead.node)) && lead.pick.as_ref().is_none_or(|pick| self.b.open(pick.alight_node))
     }
 
     fn no_exit(&self) -> HelpReason {
@@ -1020,9 +1109,9 @@ impl Journey {
                 "status": list.status,
                 "services": list.offers.iter().map(entry).collect::<Vec<_>>(),
                 "too_tight": list.too_tight.iter().map(entry).collect::<Vec<_>>(),
-                "lift_status_confirmed": !(step_free(self.plan.profile) && (self.a.stale || self.b.stale)),
+                "lift_status_confirmed": self.unconfirmed_lifts(now.now).is_empty(),
                 "check_station_clock": list.check_station_clock,
-                "text": text::choose(!list.offers.is_empty()),
+                "text": text::choose(!list.offers.is_empty(), list.status),
             }),
             now.now,
         );
@@ -1052,7 +1141,7 @@ impl Journey {
                 }
             }
             // Ready at the door. The margin was for getting here, and the train has not left.
-            Some(Candidate::Offer(_)) if self.at_door && !self.replan => {}
+            Some(Candidate::Offer(_)) if self.at_door && !self.replan && self.lead_open() => {}
             Some(_) => self.suggest_next(followed, now),
         }
     }
@@ -1066,7 +1155,9 @@ impl Journey {
         let Some(list) = self.offers(now) else { return };
         let next = list.offers.iter().find(|o| &o.key != followed);
         let car = next.and_then(|o| o.car.advice.guidance_pick()).map(|p| p.label);
-        let text = if next.is_some() { text::next_service(car) } else { text::no_later_train() };
+        let closed = self.lead.as_ref().and_then(|l| l.pick.as_ref()).is_some_and(|pick| !self.b.open(pick.alight_node));
+        let closed_at = closed.then(|| self.name(Side::B));
+        let text = if next.is_some() { text::next_service(car, closed_at.as_ref()) } else { text::nothing_to_offer(list.status) };
         self.ask(json!({ "kind": "next_service", "service": next.map(|o| &o.key), "car": car, "instead_of": followed, "text": text }), now.now);
     }
 
@@ -1075,18 +1166,22 @@ impl Journey {
     fn confirm(&mut self, offer: &Offer, now: UnixMs) {
         let (Some(lead), Some(from)) = (self.lead_to(offer), self.place.clone()) else { return };
         self.supersede();
-        self.plan_route(Target::SessionA, &from, &Place::NodeId(lead.node), false, now);
+        self.plan_route(Side::A, &from, &Place::NodeId(lead.node), false, now);
         let mut replies_due = 1;
         if let Some(pick) = lead.pick.as_ref().filter(|_| !self.b.data.no_indoor_map) {
-            self.plan_route(Target::SessionB, &Place::NodeId(pick.alight_node), &self.plan.goal.clone(), false, now);
+            self.plan_route(Side::B, &Place::NodeId(pick.alight_node), &self.plan.goal.clone(), false, now);
             replies_due += 1;
         }
-        self.confirming = Some(Confirming { lead, replies_due });
+        self.confirming = Some(Confirming { from, lead: Some(lead), replies_due });
     }
 
-    /// Both routes exist: guide to the new door.
-    fn follow_new_lead(&mut self, now: UnixMs) {
-        let (Some(Confirming { lead, .. }), Some(from)) = (self.confirming.take(), self.place.clone()) else { return };
+    /// Both routes exist: guide to the new door, from where they were confirmed.
+    fn follow_new_lead(&mut self, from: &Place, lead: Lead, clock: Time) {
+        let now = clock.now;
+        // The train may have been ended, or got out of reach, since it was asked for.
+        if !matches!(self.candidate(&lead.offer, clock), Some(Candidate::Offer(offer)) if offer.catch.catchable) {
+            return;
+        }
         let followed = self.phase.service().cloned();
         let old = self.lead.replace(lead.clone());
         if let Some(old) = old.as_ref().filter(|old| old.label() != lead.label()) {
@@ -1103,13 +1198,13 @@ impl Journey {
             self.enter(Phase::WalkToTrain { offer: lead.offer });
         }
         let to = Place::NodeId(lead.node);
-        self.at_door = from == to;
+        self.at_door = from == &to || self.place.as_ref() == Some(&to);
         if self.at_door {
             self.remaining_ms = Some(0);
         } else if !under_way {
             self.remaining_ms = None;
             self.trip_at_a = true;
-            self.guide(Side::A, &from, &to, now);
+            self.guide(Side::A, from, &to, now);
         }
     }
 
@@ -1156,7 +1251,7 @@ impl Journey {
         if self.lost || self.phase.ended() {
             return;
         }
-        let call = |ends: (&str, Value)| json!({ ends.0: ends.1, "profile": self.plan.profile, "now_unix_ms": now });
+        let call = |ends: (&str, Value)| self.as_planned(json!({ ends.0: ends.1, "now_unix_ms": now }));
         let nodes = |station: &Station| station.nodes().into_iter().map(|n| json!({ "node_id": n })).collect::<Value>();
         let due = |asked_at: Option<UnixMs>| asked_at.is_none_or(|at| now - at >= COSTS_REFRESH_MS);
         let mut asks = Vec::new();
@@ -1265,7 +1360,7 @@ impl Journey {
 
     /// One service, judged now. `None` while something is not priced.
     fn candidate(&self, key: &ServiceKey, now: Time) -> Option<Candidate> {
-        self.query(now, |q| self.find(key).map_or(Some(Candidate::Skip), |(network, service)| offer(q, network, service).ok()))?
+        self.query(now, |q| offer_for(q, key).ok())?
     }
 
     fn lead_to(&self, offer: &Offer) -> Option<Lead> {
@@ -1343,15 +1438,29 @@ impl Journey {
         self.send(session, "position.pin", json!({ "at": at.location(), "timestamp_ms": now }), Pending::Pin);
     }
 
-    fn plan_route(&mut self, session: Target, from: &Place, to: &Place, guidance: bool, now: UnixMs) {
-        let payload = json!({ "from": from.location(), "to": to.location(), "profile": self.plan.profile, "now_unix_ms": now, "guidance": guidance });
-        self.send(session, "route.plan", payload, if guidance { Pending::Guide } else { Pending::Confirm });
+    /// Adds the profile sessions price and guide with. Their own `assisted`
+    /// takes escalators, and stairs as a last resort. A journey never does, so
+    /// it asks for step-free ways with the width `assisted` needs. Margins and
+    /// walking times stay those of the plan's profile.
+    fn as_planned(&self, mut payload: Value) -> Value {
+        let assisted = self.plan.profile == Profile::Assisted;
+        payload["profile"] = json!(if assisted { Profile::StepFree } else { self.plan.profile });
+        if assisted {
+            payload["min_width_m"] = json!(DEFAULT_ASSISTED_WIDTH_M);
+        }
+        payload
+    }
+
+    fn plan_route(&mut self, side: Side, from: &Place, to: &Place, guidance: bool, now: UnixMs) {
+        let payload = self.as_planned(json!({ "from": from.location(), "to": to.location(), "now_unix_ms": now, "guidance": guidance }));
+        let session = if side == Side::A { Target::SessionA } else { Target::SessionB };
+        self.send(session, "route.plan", payload, if guidance { Pending::Guide } else { Pending::Confirm(side) });
     }
 
     /// Only after the same route was confirmed without guidance.
     fn guide(&mut self, side: Side, from: &Place, to: &Place, now: UnixMs) {
         let session = if side == Side::A { Target::SessionA } else { Target::SessionB };
-        self.plan_route(session, from, to, true, now);
+        self.plan_route(side, from, to, true, now);
         self.send(session, "nav.start", json!({ "mode": "live", "now_ms": now }), Pending::Start);
     }
 
@@ -1361,17 +1470,53 @@ impl Journey {
         }
     }
 
-    /// Mounts a station, unless it is mounted, and moves the camera to it. Mounting B ends A's session.
+    /// Moves the camera to a station, and mounts it unless it is mounted or has no map.
     fn show(&mut self, side: Side, node: Option<u32>) {
-        if self.mounted == Some(side) {
+        if side == Side::B && self.b.data.no_indoor_map {
+            self.fly_to(side, node);
+        } else if self.shown.is_none_or(|shown| shown.side != side) {
+            self.shown = Some(Shown { side, node, mounted: false, failed: false });
+        }
+    }
+
+    /// Mounts the station to show until a mount succeeds. One whose reply was
+    /// lost to a newer revision is sent again: mounting twice does nothing.
+    /// Mounting B ends A's session.
+    fn mount_shown(&mut self) {
+        let Some(Shown { side, node, mounted: false, .. }) = self.shown else { return };
+        if self.phase.ended() || self.pending.iter().any(|&(_, pending)| pending == Pending::Mount) {
             return;
         }
-        if side == Side::A || !self.b.data.no_indoor_map {
-            self.mounted = Some(side);
-            let drop_session = (side == Side::B).then_some(Side::A);
-            self.send(Target::Map, "mount", json!({ "station": side, "drop_session": drop_session }), Pending::Aside);
+        let drop_session = (side == Side::B).then_some(Side::A);
+        self.send(Target::Map, "mount", json!({ "station": side, "drop_session": drop_session }), Pending::Mount);
+        self.fly_to(side, node);
+    }
+
+    /// Tries once more, then says so and goes on: sessions guide without a map.
+    fn mount_failed(&mut self) {
+        let Some(shown) = &mut self.shown else { return };
+        if !std::mem::replace(&mut shown.failed, true) {
+            return;
         }
+        let side = shown.side;
+        self.shown = None;
+        let station = self.name(side);
+        self.notify(json!({ "kind": "map_failed", "station": station, "text": text::map_failed(&station) }));
+    }
+
+    fn fly_to(&mut self, side: Side, node: Option<u32>) {
         self.send(Target::Map, "fly_to", json!({ "station": side, "node_id": node }), Pending::Aside);
+    }
+
+    /// Says when the lift data of a station ahead gets too old, and when it is good again.
+    fn report_lifts(&mut self, now: UnixMs) {
+        let unconfirmed = self.unconfirmed_lifts(now);
+        if self.phase.ended() || unconfirmed == self.unconfirmed {
+            return;
+        }
+        let names: Vec<_> = unconfirmed.iter().map(|&side| self.name(side)).collect();
+        self.notify(json!({ "kind": "lift_status", "confirmed": names.is_empty(), "unconfirmed": unconfirmed, "text": text::lift_status(&names) }));
+        self.unconfirmed = unconfirmed;
     }
 
     fn notify(&mut self, payload: Value) {

@@ -6,6 +6,7 @@
 use super::HelpReason;
 use crate::car::{CarLabel, PickReason};
 use crate::doc::Name;
+use crate::offers::OfferStatus;
 
 fn name(ja: String, en: String) -> Name {
     Name { ja, en: Some(en) }
@@ -35,20 +36,30 @@ pub(super) fn car_change_reason(reason: Option<PickReason>, outage_at: &Name, b:
     }
 }
 
-pub(super) fn choose(any: bool) -> Name {
+pub(super) fn choose(any: bool, status: OfferStatus) -> Name {
     if any {
         name("乗る列車を選んでください".into(), "Choose a train".into())
     } else {
-        no_later_train()
+        nothing_to_offer(status)
     }
 }
 
-pub(super) fn no_later_train() -> Name {
+pub(super) fn nothing_to_offer(status: OfferStatus) -> Name {
+    if status == OfferStatus::Suspended {
+        return name("この路線は運転を見合わせています".into(), "Service on this line is suspended".into());
+    }
     name("この時刻表に、間に合う後の列車はありません".into(), "There is no later train you can catch in this timetable".into())
 }
 
-pub(super) fn next_service(label: Option<CarLabel>) -> Name {
+/// `closed_at`: the station where the way from the present car's door is closed.
+pub(super) fn next_service(label: Option<CarLabel>, closed_at: Option<&Name>) -> Name {
     let car = car(label);
+    if let Some(b) = closed_at {
+        return name(
+            format!("今の乗車位置からは{}で外に出られません。次の列車の{}にしますか？", b.ja, car.ja),
+            format!("The way out from this door is closed at {}. Take the next train, {}?", en(b), en(&car)),
+        );
+    }
     name(
         format!("この列車には間に合いません。次の列車の{}にしますか？", car.ja),
         format!("You will not reach this train in time. Take the next one, {}?", en(&car)),
@@ -112,6 +123,25 @@ pub(super) fn nearest_sign(b: &Name) -> Name {
 
 pub(super) fn no_indoor_map(b: &Name) -> Name {
     name(format!("{}の構内図はありません。駅の案内に従ってください", b.ja), format!("There is no indoor map of {}. Follow the signs in the station", en(b)))
+}
+
+pub(super) fn map_failed(station: &Name) -> Name {
+    name(
+        format!("{}の構内図を表示できません。案内は続きます", station.ja),
+        format!("The indoor map of {} cannot be shown. Guidance goes on without it", en(station)),
+    )
+}
+
+/// `unconfirmed`: the stations whose lifts may have stopped since the last report.
+pub(super) fn lift_status(unconfirmed: &[Name]) -> Name {
+    if unconfirmed.is_empty() {
+        return name("エレベーターの運行状況を確認しました".into(), "Lift status is up to date".into());
+    }
+    let list = |names: Vec<&str>, and: &str| names.join(and);
+    name(
+        format!("{}のエレベーターの運行状況は未確認です", list(unconfirmed.iter().map(|n| n.ja.as_str()).collect(), "と")),
+        format!("{}: lift status not confirmed", list(unconfirmed.iter().map(en).collect(), " and ")),
+    )
 }
 
 pub(super) fn help(reason: HelpReason, station: &Name, riding: bool) -> Name {

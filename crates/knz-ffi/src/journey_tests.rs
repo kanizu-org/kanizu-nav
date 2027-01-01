@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use knz_core::package::Verify;
 use knz_core::testkit::{rfc3339, sha256_tag};
-use knz_core::{Fence, LoadedPackage, OpenOptions, Profile};
+use knz_core::{LoadedPackage, OpenOptions, Profile};
 use knz_scene::testkit::synthetic_world;
 use knz_transit::calibration::{validate, CalibrationDoc, OpenPackage};
 use knz_transit::car::Side;
@@ -66,6 +66,9 @@ struct Demo {
     provider: ScriptedProvider,
     now: i64,
     paused: bool,
+    /// Overlays are fetched every minute.
+    polling: bool,
+    out_of_service: [Vec<&'static str>; 2],
     step_free: bool,
     phase: Option<Value>,
     /// What the traveller is shown: phases, services, cars, reasons and prompts.
@@ -90,14 +93,18 @@ impl Demo {
             provider: ScriptedProvider::new(),
             now: demo::CLOCK_START_UNIX_MS,
             paused: false,
+            polling: true,
+            out_of_service: [Vec::new(), Vec::new()],
             step_free: profile == Profile::StepFree,
             phase: None,
             script: Vec::new(),
         };
         // Stands in for the stride A's radio fixes would have taught.
         call(demo.sessions[0].as_mut().unwrap(), "position.calibration", json!({ "stride_milli": 1080 }));
-        demo.outages(Side::A, &[]);
-        demo.outages(Side::B, &[]);
+        // Both sessions are up to date before the journey hears of them.
+        for event in [Side::A, Side::B].map(|side| demo.poll(side)) {
+            demo.on(event);
+        }
         demo.transit();
         demo
     }
@@ -181,13 +188,28 @@ impl Demo {
         Ok(reply)
     }
 
-    fn outages(&mut self, side: Side, assets: &[&str]) {
+    fn outages(&mut self, side: Side, assets: &[&'static str]) {
+        self.out_of_service[if side == Side::A { 0 } else { 1 }] = assets.to_vec();
+        let event = self.poll(side);
+        self.on(event);
+    }
+
+    /// Fetches the overlay of one station, and tells what its session makes of it.
+    fn poll(&mut self, side: Side) -> Event {
         let (index, id) = if side == Side::A { (0, A) } else { (1, B) };
+        let assets = &self.out_of_service[index];
         let list: Vec<Value> = assets.iter().map(|a| json!({ "asset_id": a, "status": "out_of_service" })).collect();
         let overlay = json!({ "station_id": id, "generated_at": rfc3339(self.now), "valid_until": rfc3339(self.now + 3_600_000), "outages": list });
-        let reply = call(self.sessions[index].as_mut().unwrap(), "overlay.apply", overlay);
-        let fence: Fence = serde_json::from_value(reply["fence"].clone()).unwrap();
-        self.on(Event::Overlay { side, fence, lift_out: !assets.is_empty(), stale: false });
+        let session = self.sessions[index].as_mut().unwrap();
+        let fence = serde_json::from_value(call(session, "overlay.apply", overlay)["fence"].clone()).unwrap();
+        let status = call(session, "overlay.status", json!({ "now_unix_ms": self.now }));
+        Event::Overlay {
+            side,
+            fence,
+            lift_out: !assets.is_empty(),
+            generated_at_unix_ms: status["generated_at_unix_ms"].as_i64(),
+            valid_until_unix_ms: status["valid_until_unix_ms"].as_i64(),
+        }
     }
 
     fn transit(&mut self) {
@@ -201,6 +223,14 @@ impl Demo {
     fn run_to(&mut self, until: i64) {
         while self.now < T + until * 1000 {
             self.now += 1000;
+            if self.polling && (self.now - T) % 60_000 == 0 {
+                for (i, side) in [Side::A, Side::B].into_iter().enumerate() {
+                    if self.sessions[i].is_some() {
+                        let event = self.poll(side);
+                        self.on(event);
+                    }
+                }
+            }
             for (i, side) in [Side::A, Side::B].into_iter().enumerate() {
                 let walks = if side == Side::A { self.journey.phase().service().is_some() } else { matches!(self.journey.phase(), Phase::WalkToGoal) };
                 let (Some(walker), Some(session), true) = (&mut self.walkers[i], &mut self.sessions[i], walks) else { continue };
@@ -383,4 +413,39 @@ fn malformed_calibration_changes_nothing() {
     }
     assert!(s.call("position.calibration", b"{").is_err());
     assert_eq!(call(&mut s, "position.calibration", json!({}))["stride_milli"], 1080);
+}
+
+/// Without a new overlay the lifts are no longer vouched for after 10 minutes, and guidance goes on.
+#[test]
+fn old_lift_data_is_reported_by_real_sessions() {
+    let mut demo = Demo::start(Profile::StepFree);
+    demo.polling = false;
+    demo.choose("L2");
+    demo.run_to(395);
+    demo.on(Event::ImOn(Boarded::AsAdvised));
+    let said = |demo: &Demo| demo.script.iter().filter(|line| line.contains("lift_status")).cloned().collect::<Vec<_>>();
+    demo.run_to(540);
+    assert!(said(&demo).is_empty(), "{:?}", said(&demo));
+    demo.run_to(600);
+    assert_eq!(said(&demo), ["T+541 notify lift_status: Demo B: lift status not confirmed"]);
+}
+
+/// Assisted in a session may use stairs. In a journey it gets the lifts, or staff.
+#[test]
+fn assisted_journeys_stay_step_free_in_real_sessions() {
+    let mut demo = Demo::start(Profile::Assisted);
+    demo.step_free = true;
+    demo.choose("L2");
+    assert!(demo.script.last().unwrap().contains("via ev-b in 137298 ms"), "{:?}", demo.script);
+    demo.run_to(0);
+    // Past the lift: the door is still within reach.
+    demo.outages(Side::A, &["ev-a", "ev-b"]);
+    assert_eq!(demo.script.len(), 4, "{:?}", demo.script);
+
+    let mut demo = Demo::start(Profile::Assisted);
+    demo.step_free = true;
+    demo.choose("L2");
+    demo.run_to(-40);
+    demo.outages(Side::A, &["ev-a", "ev-b"]);
+    assert_eq!(demo.journey.phase(), &Phase::NeedsHelp { reason: HelpReason::NoStepFreeEntry }, "{:?}", demo.script);
 }

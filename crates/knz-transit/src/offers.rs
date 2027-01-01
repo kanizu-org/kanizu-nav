@@ -126,15 +126,13 @@ pub fn offers(q: &OfferQuery<'_>) -> Result<Offers, CostError> {
         step_free_blocked: None,
         check_station_clock: q.clock.check_station_clock,
     };
-    let current = active_day(q.networks, q.railway, now);
-    if current.is_empty() {
-        out.status = OfferStatus::Unavailable;
-        return Ok(out);
-    }
-    if q.live.is_some_and(LiveDoc::suspended) {
-        out.status = OfferStatus::Suspended;
-        return Ok(out);
-    }
+    let current = match running(q) {
+        Ok(current) => current,
+        Err(status) => {
+            out.status = status;
+            return Ok(out);
+        }
+    };
     for network in current {
         for service in network.services() {
             match offer(q, network, service)? {
@@ -153,6 +151,25 @@ pub fn offers(q: &OfferQuery<'_>) -> Result<Offers, CostError> {
         out.step_free_blocked = None;
     }
     Ok(out)
+}
+
+/// The networks that offer anything now, or why none does.
+fn running<'n>(q: &OfferQuery<'n>) -> Result<Vec<&'n Network>, OfferStatus> {
+    let current = active_day(q.networks, q.railway, q.clock.now);
+    if current.is_empty() {
+        return Err(OfferStatus::Unavailable);
+    }
+    if q.live.is_some_and(LiveDoc::suspended) {
+        return Err(OfferStatus::Suspended);
+    }
+    Ok(current)
+}
+
+/// The one service `key` names, under the same rules as the list of [`offers`].
+pub(crate) fn offer_for(q: &OfferQuery<'_>, key: &ServiceKey) -> Result<Candidate, CostError> {
+    let current = running(q).unwrap_or_default();
+    let found = current.into_iter().find_map(|n| Some((n, n.services().iter().find(|s| &s.direction == q.direction && &n.key(s) == key)?)));
+    found.map_or(Ok(Candidate::Skip), |(network, service)| offer(q, network, service))
 }
 
 pub(crate) enum Candidate {
@@ -234,7 +251,7 @@ impl<'d> Run<'d> {
     }
 }
 
-pub(crate) fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Candidate, CostError> {
+fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Candidate, CostError> {
     let now = q.clock.now;
     let Some(run) = Run::new(q.networks, q.live, network, service, [q.a.station, q.b.station], now) else { return Ok(Candidate::Skip) };
     let key = network.key(service);
