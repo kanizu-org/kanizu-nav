@@ -6,6 +6,7 @@ use std::{
 
 use knz_core::{
     routing::graph::NodeKind,
+    routing::{graph::NodeIdx, CostQuery, CostTable, FarePolicy},
     testkit::{rfc3339, sha256_tag, NOW_MS},
     LoadedPackage, NavSession, OpenOptions, Profile, RouteOutcome, RouteRequest,
 };
@@ -139,11 +140,23 @@ fn index_matches_package() {
     }
 }
 
+// Measured StepFree milliseconds from the entrance to cars 6 to 1, the same both ways.
+const ALL_LIFTS_MS: [i32; 6] = [200994, 184994, 168994, 153298, 137298, 153298];
+const WEST_OUT_MS: [i32; 6] = [211797, 227797, 243797, 252961, 268961, 284961];
+/// Platform access nodes of cars 6 to 1 (k = 0 to 5).
+const CAR_NODES: [u32; 6] = [412, 431, 432, 433, 434, 411];
+
+/// An overlay generated `age_ms` before `NOW_MS`, valid for ten minutes.
+fn overlay(id: &str, outages: &[&str], age_ms: i64) -> Vec<u8> {
+    let outages: Vec<_> = outages.iter().map(|asset| json!({"asset_id":asset,"status":"out_of_service"})).collect();
+    let generated = NOW_MS - age_ms;
+    serde_json::to_vec(&json!({"station_id":id,"generated_at":rfc3339(generated),"valid_until":rfc3339(generated+600_000),"outages":outages})).unwrap()
+}
+
 #[test]
 fn car_walks() {
     // Measured milliseconds (cars 6 to 1). The east escalator is one-way.
-    let all = [200994, 184994, 168994, 153298, 137298, 153298];
-    let west_out = [211797, 227797, 243797, 252961, 268961, 284961];
+    let (all, west_out) = (ALL_LIFTS_MS, WEST_OUT_MS);
     let fast_in = [182585, 166585, 150585, 134888, 118888, 134888];
     let fast_out = [201963, 185963, 150585, 134888, 118888, 134888];
     for id in ["synthetic-transit-a", "synthetic-transit-b"] {
@@ -152,7 +165,7 @@ fn car_walks() {
         let formation = &face["formations"][0];
         assert_eq!(formation["numbers_front_to_back"], json!([6, 5, 4, 3, 2, 1]));
         // Front to back: k=0 (car 6) is at s=125m, not s=25m.
-        let cars = [412, 431, 432, 433, 434, 411];
+        let cars = CAR_NODES;
         for (k, node) in cars.iter().enumerate() {
             let s = formation["nose_s_mm"].as_i64().unwrap()
                 - formation["travel_sign"].as_i64().unwrap() * (2 * k as i64 + 1) * formation["car_pitch_mm"].as_i64().unwrap() / 2;
@@ -167,9 +180,7 @@ fn car_walks() {
             (Profile::Fastest, 0, Some((4, fast_in, fast_out))),
         ] {
             let mut session = NavSession::new(pkg.clone());
-            let outages: Vec<_> = ["ev-b", "ev-a"].into_iter().take(blocked).map(|asset| json!({"asset_id":asset,"status":"out_of_service"})).collect();
-            let overlay = json!({"station_id":id,"generated_at":rfc3339(NOW_MS),"valid_until":rfc3339(NOW_MS+600_000),"outages":outages});
-            assert!(session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap().applied);
+            assert!(session.apply_overlay_json(&overlay(id, &["ev-b", "ev-a"][..blocked], 0)).unwrap().applied);
             for boarding in [true, false] {
                 let seconds = cars.map(|id| {
                     let node = g.node_index(id).unwrap();
@@ -192,6 +203,103 @@ fn car_walks() {
                 }
             }
         }
+    }
+}
+
+/// Each row equals `route()` for its pair, or is `None` exactly where `route()` finds none.
+fn assert_rows_equal_route(session: &mut NavSession, table: &CostTable, pairs: &[(NodeIdx, NodeIdx)], base: &RouteRequest, label: &str) {
+    assert_eq!(table.fence, session.fence(), "{label}");
+    assert_eq!(table.rows.len(), pairs.len(), "{label}");
+    for (row, &(from, to)) in table.rows.iter().zip(pairs) {
+        let outcome = session.route(&RouteRequest { from, to, ..*base }, NOW_MS).unwrap();
+        assert_eq!(table.stale_overlay, outcome.stale_overlay_warning(), "{label}");
+        let expected = outcome.route().map(|r| (r.duration_s, r.distance_m));
+        let got = row.cost.map(|c| (c.duration_s, c.distance_m));
+        let same = match (got, expected) {
+            (Some((s, m)), Some((rs, rm))) => (s - rs).abs() <= 1e-9 * rs.max(1.0) && (m - rm).abs() <= 1e-9 * rm.max(1.0),
+            (a, b) => a == b,
+        };
+        assert!(same, "{label} {from}->{to}: walk_costs {got:?}, route {expected:?}");
+    }
+}
+
+#[test]
+fn walk_costs_equal_route() {
+    for id in ["synthetic-transit-a", "synthetic-transit-b"] {
+        let pkg = package(id);
+        let g = pkg.graph();
+        let all: Vec<NodeIdx> = (0..g.node_count() as NodeIdx).collect();
+        for outages in [&[][..], &["ev-b"], &["ev-a"], &["ev-b", "ev-a"]] {
+            let mut session = NavSession::new(pkg.clone());
+            session.apply_overlay_json(&overlay(id, outages, 0)).unwrap();
+            for profile in [Profile::Shortest, Profile::Fastest, Profile::StepFree, Profile::Assisted] {
+                for fare_policy in [FarePolicy::AvoidUnrelatedZones, FarePolicy::Ignore] {
+                    let base = RouteRequest { fare_policy, ..RouteRequest::new(0, 0, profile) };
+                    let label = format!("{id} {outages:?} {profile:?} {fare_policy:?}");
+                    // From every node to every node of each zone: both gates,
+                    // both lifts and the one-way escalator, in both directions.
+                    for &from in &all {
+                        for zone in 0..g.zones().len() {
+                            let targets: Vec<NodeIdx> = all.iter().copied().filter(|&t| g.node_zone(t) as usize == zone).collect();
+                            let table = session.walk_costs(CostQuery::ToEach { from, targets: &targets }, &base, NOW_MS).unwrap();
+                            let pairs: Vec<_> = targets.iter().map(|&t| (from, t)).collect();
+                            assert_rows_equal_route(&mut session, &table, &pairs, &base, &label);
+                        }
+                    }
+                    for &to in &all {
+                        let table = session.walk_costs(CostQuery::FromEach { origins: &all, to }, &base, NOW_MS).unwrap();
+                        let pairs: Vec<_> = all.iter().map(|&o| (o, to)).collect();
+                        assert_rows_equal_route(&mut session, &table, &pairs, &base, &label);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn walk_costs_refuse_mixed_zones() {
+    let pkg = package("synthetic-transit-a");
+    let g = pkg.graph();
+    let mut session = NavSession::new(pkg.clone());
+    let (entrance, platform) = (g.node_index(100).unwrap(), g.node_index(CAR_NODES[0]).unwrap());
+    assert_ne!(g.node_zone(entrance), g.node_zone(platform));
+    let err = session.walk_costs(CostQuery::ToEach { from: entrance, targets: &[platform, entrance] }, &RouteRequest::new(0, 0, Profile::StepFree), NOW_MS);
+    assert_eq!(err, Err(knz_core::routing::RouteError::MixedFareZones { first: platform, other: entrance }));
+}
+
+#[test]
+fn walk_costs_follow_overlay() {
+    // StepFree car choice at B: car 2, car 6 once ev-b is out, nothing once both lifts are out.
+    for id in ["synthetic-transit-a", "synthetic-transit-b"] {
+        let pkg = package(id);
+        let g = pkg.graph();
+        let entrance = g.node_index(100).unwrap();
+        let cars = CAR_NODES.map(|n| g.node_index(n).unwrap());
+        let step_free = RouteRequest::new(0, 0, Profile::StepFree);
+        let mut session = NavSession::new(pkg.clone());
+        let mut fence = None;
+        for (age_ms, outages, expected, best_car) in
+            [(2_000, &[][..], Some(ALL_LIFTS_MS), Some(2)), (1_000, &["ev-b"], Some(WEST_OUT_MS), Some(6)), (0, &["ev-b", "ev-a"], None, None)]
+        {
+            assert!(session.apply_overlay_json(&overlay(id, outages, age_ms)).unwrap().applied);
+            let boarding = session.walk_costs(CostQuery::ToEach { from: entrance, targets: &cars }, &step_free, NOW_MS).unwrap();
+            let alighting = session.walk_costs(CostQuery::FromEach { origins: &cars, to: entrance }, &step_free, NOW_MS).unwrap();
+            for table in [&boarding, &alighting] {
+                assert!(fence.is_none_or(|f| table.fence > f), "{id} {outages:?}");
+                assert_eq!(table.fence, session.fence());
+                assert!(!table.stale_overlay);
+                assert_eq!(table.rows.iter().map(|r| r.node).collect::<Vec<_>>(), cars);
+                let ms: Option<Vec<i32>> = table.rows.iter().map(|r| r.cost.map(|c| (c.duration_s * 1000.).round() as i32)).collect();
+                assert_eq!(ms, expected.map(Vec::from), "{id} {outages:?}");
+                let best = ms.and_then(|ms| (0..6).min_by_key(|&k| ms[k])).map(|k| 6 - k);
+                assert_eq!(best, best_car, "{id} {outages:?}");
+            }
+            fence = Some(session.fence());
+        }
+        let late = session.walk_costs(CostQuery::ToEach { from: entrance, targets: &cars }, &step_free, NOW_MS + 3_600_000).unwrap();
+        assert!(late.stale_overlay);
+        assert_eq!(Some(late.fence), fence);
     }
 }
 

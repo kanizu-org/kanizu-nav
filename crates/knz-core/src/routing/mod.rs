@@ -268,12 +268,16 @@ impl RouteOutcome {
 pub enum RouteError {
     /// A node index outside this package's graph.
     UnknownNode(NodeIdx),
+    /// [`CostQuery::ToEach`] targets lie in different fare zones, so one
+    /// flood cannot price them all the way [`plan`] would.
+    MixedFareZones { first: NodeIdx, other: NodeIdx },
 }
 
 impl std::fmt::Display for RouteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownNode(node) => write!(f, "node index {node} is not in this package's graph"),
+            Self::MixedFareZones { first, other } => write!(f, "targets {first} and {other} lie in different fare zones"),
         }
     }
 }
@@ -357,27 +361,79 @@ fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteReque
     }
 }
 
+/// The hops of a path from [`RouteScratch::path_arcs`], in travel order.
+/// Whatever the search minimised, the reported time pays one wait per ride.
+fn path_hops<'a>(graph: &'a Graph, mask: &'a GraphOverlayMask, path: &'a [(NodeIdx, u32)]) -> impl Iterator<Item = RouteHop> + 'a {
+    let mut riding = false;
+    path.iter().map(move |&(from, arc_index)| {
+        let arc = graph.forward.arcs[arc_index as usize];
+        let duration_s = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
+        riding = arc.flags & arc_flag::RIDE != 0;
+        RouteHop { edge: arc.edge, reversed: arc.flags & arc_flag::REVERSED != 0, from, to: arc.node, duration_s }
+    })
+}
+
+/// Metres and seconds of `hop` added to `summary`, in the order [`collect_route`] adds them.
+fn add_hop(graph: &Graph, summary: &mut RouteSummary, hop: &RouteHop) {
+    summary.distance_m += f64::from(graph.edge(hop.edge).cost_m);
+    summary.duration_s += f64::from(hop.duration_s);
+}
+
 fn collect_route(graph: &Graph, mask: &GraphOverlayMask, scratch: &RouteScratch, req: &RouteRequest) -> (Vec<RouteHop>, RouteSummary, f64, bool, bool) {
     let mut hops = Vec::new();
-    let (mut distance_m, mut duration_s, mut outdoor_m) = (0.0f64, 0.0f64, 0.0f64);
+    let mut summary = RouteSummary { distance_m: 0.0, duration_s: 0.0 };
+    let mut outdoor_m = 0.0f64;
     let (mut step_free, mut width_unverified) = (true, false);
-    // Whatever the search minimised, the reported time pays one wait per ride.
-    let mut riding = false;
-    for (from, arc_index) in scratch.path_arcs(req.to) {
-        let arc = graph.forward.arcs[arc_index as usize];
-        let edge = graph.edge(arc.edge);
-        let hop_s = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
-        riding = arc.flags & arc_flag::RIDE != 0;
-        hops.push(RouteHop { edge: arc.edge, reversed: arc.flags & arc_flag::REVERSED != 0, from, to: arc.node, duration_s: hop_s });
-        distance_m += f64::from(edge.cost_m);
-        duration_s += f64::from(hop_s);
+    for hop in path_hops(graph, mask, &scratch.path_arcs(req.to)) {
+        let edge = graph.edge(hop.edge);
+        add_hop(graph, &mut summary, &hop);
+        hops.push(hop);
         if edge.outdoor {
             outdoor_m += f64::from(edge.cost_m);
         }
         step_free &= edge.step_free;
         width_unverified |= edge.width_m.is_none();
     }
-    (hops, RouteSummary { distance_m, duration_s }, outdoor_m, step_free, width_unverified && req.min_width() > 0.0)
+    (hops, summary, outdoor_m, step_free, width_unverified && req.min_width() > 0.0)
+}
+
+/// Sets the fare-zone rules [`plan`] uses for `req` and runs its search,
+/// leaving the result in `scratch`. Returns whether `req.to` was reached,
+/// the spec searched, and whether the trip was kept inside its own zone.
+fn route_search(
+    graph: &Graph,
+    mask: &GraphOverlayMask,
+    scratch: &mut RouteScratch,
+    req: &RouteRequest,
+    detour: Option<&DetourZones>,
+) -> (bool, SearchSpec, bool) {
+    let mut spec = spec_for(graph, mask, req);
+    // A same-zone trip never leaves through one gate and re-enters through
+    // another. Only islands of the legacy "paid" zone, disconnected inside
+    // it, are joined through the concourse — or a mid-trip detour whose
+    // active route was already permitted to cross another zone or fare gate.
+    let mut strict = same_zone(graph, req, req.fare_policy).is_some();
+    if strict {
+        let zone = graph.node_zone(req.from);
+        let detour_opens = detour.is_some_and(|d| d.allow_gates || d.zones.iter().any(|&z| z != zone));
+        if detour_opens {
+            strict = false;
+            spec.forbid_gates = false;
+        } else {
+            spec.forbid_gates = true;
+            set_allowed_zones(graph, scratch, req, req.fare_policy, true, None);
+            if zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
+                let unblocked = SearchSpec { block_bits: 0, h_xy: 0.0, h_z: 0.0, ..spec };
+                if !search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, &[req.to]) {
+                    strict = false;
+                    spec.forbid_gates = false;
+                }
+            }
+        }
+    }
+    set_allowed_zones(graph, scratch, req, req.fare_policy, strict, detour);
+    let found = search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, &[req.to]);
+    (found, spec, strict)
 }
 
 /// Plans a route for `req` against `pkg` and the live `mask`.
@@ -422,33 +478,8 @@ fn plan_with_detour(
     }
     let fence = Fence { package_generation: pkg.generation(), overlay_revision: mask.revision() };
     let overlay = mask.status(now_unix_ms);
-    let mut spec = spec_for(graph, mask, req);
-
-    // A same-zone trip never leaves through one gate and re-enters through
-    // another. Only islands of the legacy "paid" zone, disconnected inside
-    // it, are joined through the concourse — or a mid-trip detour whose
-    // active route was already permitted to cross another zone or fare gate.
-    let mut strict = same_zone(graph, req, req.fare_policy).is_some();
-    if strict {
-        let zone = graph.node_zone(req.from);
-        let detour_opens = detour.is_some_and(|d| d.allow_gates || d.zones.iter().any(|&z| z != zone));
-        if detour_opens {
-            strict = false;
-            spec.forbid_gates = false;
-        } else {
-            spec.forbid_gates = true;
-            set_allowed_zones(graph, scratch, req, req.fare_policy, true, None);
-            if zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
-                let unblocked = SearchSpec { block_bits: 0, h_xy: 0.0, h_z: 0.0, ..spec };
-                if !search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, Some(req.to)) {
-                    strict = false;
-                    spec.forbid_gates = false;
-                }
-            }
-        }
-    }
-    set_allowed_zones(graph, scratch, req, req.fare_policy, strict, detour);
-    if search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, Some(req.to)) {
+    let (found, spec, strict) = route_search(graph, mask, scratch, req, detour);
+    if found {
         let (hops, summary, outdoor_m, step_free, width_unverified) = collect_route(graph, mask, scratch, req);
         return Ok(RouteOutcome::Route(Route {
             fence,
@@ -473,11 +504,11 @@ fn plan_with_detour(
 
     // Same constraints, nothing out of service.
     let unblocked = SearchSpec { block_bits: 0, h_xy: 0.0, h_z: 0.0, ..spec };
-    search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, None);
+    search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, &[]);
     if scratch.is_settled(req.to) {
         let (reference_hops, unblocked_reference, ..) = collect_route(graph, mask, scratch, req);
         let from_origin: Vec<bool> = (0..graph.node_count() as NodeIdx).map(|n| scratch.is_settled(n)).collect();
-        search(&graph.reverse, &graph.node_xyz, mask, &unblocked, scratch, req.to, None);
+        search(&graph.reverse, &graph.node_xyz, mask, &unblocked, scratch, req.to, &[]);
         let blocking = blocking_assets(graph, mask, &unblocked, scratch, &from_origin);
 
         let preferred: Vec<AssetIdx> = reference_hops.iter().map(|h| graph.edge(h.edge).asset).collect();
@@ -517,7 +548,7 @@ fn plan_with_detour(
 
         // Reported, never returned: does a route with steps exist right now?
         let with_steps = SearchSpec { require_step_free: false, min_width_m: 0.0, ..spec };
-        let non_step_free_alternative_available = search(&graph.forward, &graph.node_xyz, mask, &with_steps, scratch, req.from, Some(req.to));
+        let non_step_free_alternative_available = search(&graph.forward, &graph.node_xyz, mask, &with_steps, scratch, req.from, &[req.to]);
         return Ok(RouteOutcome::StepFreeBlockedByOutage(StepFreeBlocked {
             fence,
             overlay,
@@ -535,7 +566,7 @@ fn plan_with_detour(
     // Outages are not the cause. Find out which constraint is.
     let reachable = |spec: SearchSpec, policy: FarePolicy, scratch: &mut RouteScratch| {
         set_allowed_zones(graph, scratch, req, policy, strict, detour);
-        search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, Some(req.to))
+        search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, &[req.to])
     };
     let with_steps = SearchSpec { require_step_free: false, min_width_m: 0.0, block_bits: 0, ..spec };
     let reason = if req.profile == Profile::StepFree && reachable(with_steps, req.fare_policy, scratch) {
@@ -624,12 +655,137 @@ pub fn costs_from(pkg: &LoadedPackage, mask: &GraphOverlayMask, scratch: &mut Ro
     let spec = SearchSpec { h_xy: 0.0, h_z: 0.0, ..spec_for(graph, mask, req) };
     let flood = RouteRequest { to: req.from, ..*req };
     set_allowed_zones(graph, scratch, &flood, req.fare_policy, false, None);
-    search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, None);
+    search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, &[]);
     let mut costs = vec![f32::INFINITY; graph.node_count()];
     for node in scratch.settled() {
         costs[node as usize] = scratch.real(node).map_or(f32::INFINITY, |r| if spec.time_weighted { r.seconds } else { r.metres });
     }
     Ok(costs)
+}
+
+/// The walks [`walk_costs`] prices.
+#[derive(Debug, Clone, Copy)]
+pub enum CostQuery<'a> {
+    /// One origin, many targets in one fare zone: a single forward flood.
+    ToEach { from: NodeIdx, targets: &'a [NodeIdx] },
+    /// Many origins, one goal: one forward search per origin.
+    FromEach { origins: &'a [NodeIdx], to: NodeIdx },
+}
+
+/// One row of a [`CostTable`]: a target of `ToEach` or an origin of
+/// `FromEach`, with the real seconds and metres [`plan`] reports for that
+/// pair, or `None` where `plan` returns no route.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WalkCost {
+    pub node: NodeIdx,
+    pub cost: Option<RouteSummary>,
+}
+
+/// Rows in query order, with the fence and overlay freshness they were priced under.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CostTable {
+    pub fence: Fence,
+    pub rows: Vec<WalkCost>,
+    pub stale_overlay: bool,
+}
+
+/// Prices `query` under `req`'s profile, width, indoor preference and fare
+/// policy; `req.from` and `req.to` are ignored. Every row equals what
+/// [`plan`] returns for its pair. The search runs forward only: its state is
+/// `(node, riding)` and one-way connectors and gates are directed, so a
+/// reversed flood would price lifts and escalators wrongly.
+pub fn walk_costs(
+    pkg: &LoadedPackage,
+    mask: &GraphOverlayMask,
+    scratch: &mut RouteScratch,
+    query: CostQuery,
+    req: &RouteRequest,
+    now_unix_ms: UnixMillis,
+) -> Result<CostTable, RouteError> {
+    let graph = pkg.graph();
+    let (one, many) = match query {
+        CostQuery::ToEach { from, targets } => (from, targets),
+        CostQuery::FromEach { origins, to } => (to, origins),
+    };
+    if let Some(&node) = std::iter::once(&one).chain(many).find(|&&n| n as usize >= graph.node_count()) {
+        return Err(RouteError::UnknownNode(node));
+    }
+    let rows = match query {
+        CostQuery::ToEach { from, targets } => to_each(graph, mask, scratch, &RouteRequest { from, ..*req }, targets)?,
+        CostQuery::FromEach { origins, to } => {
+            let mut path = Vec::new();
+            origins
+                .iter()
+                .map(|&from| {
+                    route_search(graph, mask, scratch, &RouteRequest { from, to, ..*req }, None);
+                    WalkCost { node: from, cost: path_summary(graph, mask, scratch, to, &mut path) }
+                })
+                .collect()
+        }
+    };
+    let fence = Fence { package_generation: pkg.generation(), overlay_revision: mask.revision() };
+    Ok(CostTable { fence, rows, stale_overlay: mask.status(now_unix_ms).stale })
+}
+
+/// What [`collect_route`] would report for the last search's path to `to`,
+/// or `None` when the search did not settle it. `path` is scratch space.
+fn path_summary(graph: &Graph, mask: &GraphOverlayMask, scratch: &RouteScratch, to: NodeIdx, path: &mut Vec<(NodeIdx, u32)>) -> Option<RouteSummary> {
+    if !scratch.is_settled(to) {
+        return None;
+    }
+    scratch.path_arcs_into(to, path);
+    let mut summary = RouteSummary { distance_m: 0.0, duration_s: 0.0 };
+    for hop in path_hops(graph, mask, path) {
+        add_hop(graph, &mut summary, &hop);
+    }
+    Some(summary)
+}
+
+/// [`plan`]'s search to every target at once: one goal-directed search per
+/// set of fare-zone rules `plan` would choose, stopping once every target is
+/// settled. The targets share a zone, so those rules differ only where a trip
+/// inside the legacy paid zone cannot reach its target within its own island
+/// and `plan` lets it cross the concourse.
+fn to_each(graph: &Graph, mask: &GraphOverlayMask, scratch: &mut RouteScratch, req: &RouteRequest, targets: &[NodeIdx]) -> Result<Vec<WalkCost>, RouteError> {
+    let mut rows: Vec<WalkCost> = targets.iter().map(|&node| WalkCost { node, cost: None }).collect();
+    let Some(&first) = targets.first() else {
+        return Ok(rows);
+    };
+    if let Some(&other) = targets.iter().find(|&&t| graph.node_zone(t) != graph.node_zone(first)) {
+        return Err(RouteError::MixedFareZones { first, other });
+    }
+    let goals = |strict: &[bool], pass: bool| {
+        let mut goals: Vec<NodeIdx> = targets.iter().zip(strict).filter(|&(_, &s)| s == pass).map(|(&t, _)| t).collect();
+        goals.sort_unstable();
+        goals.dedup();
+        goals
+    };
+    let zone_req = RouteRequest { to: first, ..*req };
+    let spec = spec_for(graph, mask, req);
+    let mut path = Vec::new();
+    // Per target: priced as a same-zone trip that crosses no gate.
+    let mut strict = vec![same_zone(graph, &zone_req, req.fare_policy).is_some(); targets.len()];
+    let zone = graph.node_zone(req.from);
+    if strict[0] && zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
+        set_allowed_zones(graph, scratch, &zone_req, req.fare_policy, true, None);
+        let island = SearchSpec { block_bits: 0, h_xy: 0.0, h_z: 0.0, forbid_gates: true, ..spec };
+        search(&graph.forward, &graph.node_xyz, mask, &island, scratch, req.from, &goals(&strict, true));
+        for (strict, &target) in strict.iter_mut().zip(targets) {
+            *strict = scratch.is_settled(target);
+        }
+    }
+    for pass in [true, false] {
+        let goals = goals(&strict, pass);
+        if goals.is_empty() {
+            continue;
+        }
+        set_allowed_zones(graph, scratch, &zone_req, req.fare_policy, pass, None);
+        search(&graph.forward, &graph.node_xyz, mask, &SearchSpec { forbid_gates: pass, ..spec }, scratch, req.from, &goals);
+        for (row, _) in rows.iter_mut().zip(&strict).filter(|&(_, &s)| s == pass) {
+            row.cost = path_summary(graph, mask, scratch, row.node, &mut path);
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -685,7 +841,7 @@ mod tests {
             spec.h_z = 0.0;
         }
         set_allowed_zones(graph, &mut scratch, req, req.fare_policy, false, None);
-        if !search(&graph.forward, &graph.node_xyz, mask, &spec, &mut scratch, req.from, Some(req.to)) {
+        if !search(&graph.forward, &graph.node_xyz, mask, &spec, &mut scratch, req.from, &[req.to]) {
             return None;
         }
         let g = scratch.cost(req.to)?;

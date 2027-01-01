@@ -29,6 +29,9 @@ const RIDING: State = 1;
 #[derive(Debug, Clone, Copy)]
 struct Open {
     key: f64,
+    /// Objective and real seconds of the state's path when it was pushed.
+    g: f64,
+    seconds: f32,
     state: State,
 }
 
@@ -47,10 +50,17 @@ impl PartialOrd for Open {
 }
 
 impl Ord for Open {
-    /// Reversed so `BinaryHeap` pops the smallest key; equal keys pop the
-    /// smallest state, which makes every search fully deterministic.
+    /// Reversed so `BinaryHeap` pops the smallest key. Equal keys pop the
+    /// cheaper path first, then the one with fewer real seconds, then the
+    /// smallest state: a state never pops before a predecessor that ties it,
+    /// and every search is fully deterministic.
     fn cmp(&self, other: &Self) -> Ordering {
-        other.key.total_cmp(&self.key).then_with(|| other.state.cmp(&self.state))
+        other
+            .key
+            .total_cmp(&self.key)
+            .then_with(|| other.g.total_cmp(&self.g))
+            .then_with(|| other.seconds.total_cmp(&self.seconds))
+            .then_with(|| other.state.cmp(&self.state))
     }
 }
 
@@ -143,13 +153,14 @@ impl RouteScratch {
         self.settled.clear();
     }
 
-    /// The cheaper settled state of `node`; on foot wins a tie.
+    /// The cheaper settled state of `node`, then the one with fewer real
+    /// seconds; on foot wins a full tie.
     fn best_state(&self, node: NodeIdx) -> Option<State> {
         let closed = self.epoch + 1;
         [node << 1, node << 1 | RIDING]
             .into_iter()
             .filter(|&state| self.stamp[state as usize] == closed)
-            .min_by(|&a, &b| self.g[a as usize].total_cmp(&self.g[b as usize]))
+            .min_by(|&a, &b| self.g[a as usize].total_cmp(&self.g[b as usize]).then(self.real_s[a as usize].total_cmp(&self.real_s[b as usize])))
     }
 
     /// True when the last search settled `node` (its cost is final).
@@ -189,8 +200,15 @@ impl RouteScratch {
     /// `(tail, arc)` with `arc` an index into the CSR that was searched.
     pub(crate) fn path_arcs(&self, node: NodeIdx) -> Vec<(NodeIdx, u32)> {
         let mut out = Vec::new();
+        self.path_arcs_into(node, &mut out);
+        out
+    }
+
+    /// [`path_arcs`](Self::path_arcs) into a buffer the caller reuses.
+    pub(crate) fn path_arcs_into(&self, node: NodeIdx, out: &mut Vec<(NodeIdx, u32)>) {
+        out.clear();
         let Some(mut at) = self.best_state(node) else {
-            return out;
+            return;
         };
         while self.parent[at as usize] != NO_STATE {
             let parent = self.parent[at as usize];
@@ -198,7 +216,6 @@ impl RouteScratch {
             at = parent;
         }
         out.reverse();
-        out
     }
 }
 
@@ -463,7 +480,7 @@ pub(crate) fn flood_tiers(
     scratch.tier[origin] = 0;
     scratch.entry_zone[origin] = rules.origin_zone;
     scratch.gate[origin] = NO_GATE;
-    scratch.heap.push(Open { key: 0.0, state: origin as State });
+    scratch.heap.push(Open { key: 0.0, g: 0.0, seconds: 0.0, state: origin as State });
 
     let ride_bit = if spec.time_weighted { arc_flag::RIDE } else { 0 };
     while let Some(Open { state, .. }) = scratch.heap.pop() {
@@ -505,14 +522,18 @@ pub(crate) fn flood_tiers(
                 scratch.entry_zone[next] = next_zone;
                 scratch.gate[next] = gate;
                 scratch.carry_real(at, next, arc, seconds);
-                scratch.heap.push(Open { key: g_next + f64::from(next_tier) * TIER_KEY, state: next as State });
+                scratch.heap.push(Open { key: g_next + f64::from(next_tier) * TIER_KEY, g: g_next, seconds: scratch.real_s[next], state: next as State });
             }
         }
     }
 }
 
-/// Runs the search from `start`. Returns whether `goal` was settled; with no
-/// goal, floods everything reachable and returns `false`.
+/// Runs the search from `start` until every node of `goals` (sorted, no
+/// duplicates) is settled, and returns whether they all were. With no goal,
+/// floods everything reachable and returns `false`. The heuristic measures
+/// to the goals' bounding box, which is one point for one goal. Distance to
+/// a box grows at most as fast as the distance walked, so the heuristic stays
+/// consistent and each goal settles with its exact cost.
 pub(crate) fn search(
     csr: &Csr,
     node_xyz: &[[f32; 3]],
@@ -520,24 +541,32 @@ pub(crate) fn search(
     spec: &SearchSpec,
     scratch: &mut RouteScratch,
     start: NodeIdx,
-    goal: Option<NodeIdx>,
+    goals: &[NodeIdx],
 ) -> bool {
+    debug_assert!(goals.windows(2).all(|w| w[0] < w[1]));
     scratch.begin(node_xyz.len());
     let (open, closed) = (scratch.epoch, scratch.epoch + 1);
     let zone_allowed = std::mem::take(&mut scratch.zone_allowed);
 
-    let goal_xyz = goal.map(|g| node_xyz[g as usize]);
-    let use_h = spec.h_xy > 0.0 || spec.h_z > 0.0;
-    let heuristic = |node: NodeIdx| -> f64 {
-        match goal_xyz {
-            Some(target) if use_h => {
-                let p = node_xyz[node as usize];
-                let (dx, dy, dz) = (f64::from(p[0] - target[0]), f64::from(p[1] - target[1]), f64::from(p[2] - target[2]).abs());
-                (dx * dx + dy * dy).sqrt() * spec.h_xy + dz * spec.h_z
-            }
-            _ => 0.0,
+    let use_h = !goals.is_empty() && (spec.h_xy > 0.0 || spec.h_z > 0.0);
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for &goal in goals {
+        let xyz = node_xyz[goal as usize];
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(xyz[axis]);
+            hi[axis] = hi[axis].max(xyz[axis]);
         }
+    }
+    let heuristic = |node: NodeIdx| -> f64 {
+        if !use_h {
+            return 0.0;
+        }
+        let p = node_xyz[node as usize];
+        let gap = |axis: usize| f64::from(p[axis] - p[axis].clamp(lo[axis], hi[axis]));
+        let (dx, dy, dz) = (gap(0), gap(1), gap(2).abs());
+        (dx * dx + dy * dy).sqrt() * spec.h_xy + dz * spec.h_z
     };
+    let mut unsettled = goals.len();
 
     // Every trip starts on foot.
     let origin: State = start << 1;
@@ -548,7 +577,7 @@ pub(crate) fn search(
     scratch.real_m[origin as usize] = 0.0;
     scratch.outdoor_m[origin as usize] = 0.0;
     scratch.node_tier.clear();
-    scratch.heap.push(Open { key: heuristic(start), state: origin });
+    scratch.heap.push(Open { key: heuristic(start), g: 0.0, seconds: 0.0, state: origin });
 
     // Metres do not depend on how an arc was reached: one state per node.
     let ride_bit = if spec.time_weighted { arc_flag::RIDE } else { 0 };
@@ -560,9 +589,13 @@ pub(crate) fn search(
         scratch.stamp[state as usize] = closed;
         scratch.settled.push(state);
         let (node, riding) = (state >> 1, state & RIDING != 0);
-        if goal == Some(node) {
-            found = true;
-            break;
+        // A goal counts once, when its first state settles.
+        if scratch.stamp[(state ^ RIDING) as usize] != closed && goals.binary_search(&node).is_ok() {
+            unsettled -= 1;
+            if unsettled == 0 {
+                found = true;
+                break;
+            }
         }
         let g_here = scratch.g[state as usize];
         let first_arc = csr.offsets[node as usize];
@@ -573,13 +606,19 @@ pub(crate) fn search(
             }
             let (weight, seconds) = arc_weight(spec, mask, arc, riding);
             let g_next = g_here + f64::from(weight);
-            if scratch.stamp[next] != open || g_next < scratch.g[next] {
+            // Among paths that tie on the objective, the one with fewer real
+            // seconds wins, so a flood and a goal-directed search settle on
+            // the same path whatever order they explore in.
+            let better = scratch.stamp[next] != open
+                || g_next < scratch.g[next]
+                || (g_next == scratch.g[next] && scratch.real_s[state as usize] + seconds < scratch.real_s[next]);
+            if better {
                 scratch.stamp[next] = open;
                 scratch.g[next] = g_next;
                 scratch.parent[next] = state;
                 scratch.parent_arc[next] = first_arc + i as u32;
                 scratch.carry_real(state as usize, next, arc, seconds);
-                scratch.heap.push(Open { key: g_next + heuristic(arc.node), state: next as State });
+                scratch.heap.push(Open { key: g_next + heuristic(arc.node), g: g_next, seconds: scratch.real_s[next], state: next as State });
             }
         }
     }

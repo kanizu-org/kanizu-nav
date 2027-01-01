@@ -24,7 +24,7 @@ use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::walk::{PoiWalk, WalkOrigin, WalkTier};
 use knz_core::routing::MAX_STAFF_POIS;
-use knz_core::routing::{FarePolicy, Fence, Profile, Route, RouteError, RouteOutcome, RouteRequest};
+use knz_core::routing::{CostQuery, FarePolicy, Fence, Profile, Route, RouteError, RouteOutcome, RouteRequest};
 use knz_core::search::category::{stanavi_icon_of_poi, PoiCategory, QuickChip};
 use knz_core::search::{EmptyRecovery, Near, PaidFilter, SearchHit, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
@@ -88,7 +88,11 @@ impl From<OverlayError> for ApiError {
 
 impl From<RouteError> for ApiError {
     fn from(error: RouteError) -> Self {
-        Self::new("unknown_node", error.to_string())
+        let code = match error {
+            RouteError::UnknownNode(_) => "unknown_node",
+            RouteError::MixedFareZones { .. } => "mixed_fare_zones",
+        };
+        Self::new(code, error.to_string())
     }
 }
 
@@ -114,7 +118,7 @@ impl From<DetourError> for ApiError {
             DetourError::StepOutOfRange(_) => "step_out_of_range",
             DetourError::UnknownAsset(_) => "unknown_asset",
             DetourError::StaleRoute { .. } => "stale_route",
-            DetourError::Route(_) => "unknown_node",
+            DetourError::Route(error) => return error.into(),
         };
         Self::new(code, error.to_string())
     }
@@ -671,6 +675,46 @@ impl ReverseRouteCall {
     }
 }
 
+/// `route.costs`: many walks priced at once; see [`NavSession::walk_costs`].
+#[derive(Debug)]
+enum CostEnds {
+    /// One origin, many targets in one fare zone.
+    ToEach { from: Location, targets: Vec<Location> },
+    /// Many origins, one goal.
+    FromEach { origins: Vec<Location>, to: Location },
+}
+
+#[derive(Debug)]
+struct CostsCall {
+    ends: CostEnds,
+    profile: Profile,
+    prefer_indoor: bool,
+    min_width_m: Option<f32>,
+    fare_policy: FarePolicy,
+    now_unix_ms: i64,
+}
+
+impl CostsCall {
+    #[inline(never)]
+    fn parse(payload: &[u8]) -> Result<Self, ApiError> {
+        let obj = jp::parse_obj(payload, &["to_each", "from_each", "profile", "prefer_indoor", "min_width_m", "fare_policy", "now_unix_ms"])?;
+        let locations = |m: &jp::Obj, k: &str| jp::req_obj_arr(m, k, Location::ALLOWED)?.into_iter().map(Location::from_obj).collect::<Result<Vec<_>, _>>();
+        let ends = match (jp::opt_obj(&obj, "to_each", &["from", "targets"])?, jp::opt_obj(&obj, "from_each", &["origins", "to"])?) {
+            (Some(m), None) => CostEnds::ToEach { from: Location::from_obj(jp::req_obj(m, "from", Location::ALLOWED)?)?, targets: locations(m, "targets")? },
+            (None, Some(m)) => CostEnds::FromEach { origins: locations(m, "origins")?, to: Location::from_obj(jp::req_obj(m, "to", Location::ALLOWED)?)? },
+            _ => return Err(ApiError::new("invalid_request", "give exactly one of to_each and from_each")),
+        };
+        Ok(Self {
+            ends,
+            profile: parse_profile(jp::req_str(&obj, "profile")?)?,
+            prefer_indoor: jp::default_bool(&obj, "prefer_indoor", false)?,
+            min_width_m: jp::opt_f32(&obj, "min_width_m")?,
+            fare_policy: jp::opt_str(&obj, "fare_policy")?.map(parse_fare_policy).transpose()?.unwrap_or_default(),
+            now_unix_ms: jp::req_i64(&obj, "now_unix_ms")?,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct WalkingRank {
     from: Location,
@@ -1172,6 +1216,33 @@ impl Session {
         let request = self.request(&call)?;
         let outcome = self.nav.route(&request, call.now_unix_ms)?;
         Ok(self.finish(outcome, call))
+    }
+
+    /// `route.costs`: real seconds and metres for many pairs, each equal to
+    /// what `route.plan` returns for it. Leaves the active route alone.
+    fn costs(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let call = CostsCall::parse(payload)?;
+        let pkg = self.pkg();
+        let nodes = |locations: &[Location]| locations.iter().map(|l| l.node(&pkg)).collect::<Result<Vec<NodeIdx>, _>>();
+        let request = RouteRequest {
+            prefer_indoor: call.prefer_indoor,
+            min_width_m: call.min_width_m,
+            fare_policy: call.fare_policy,
+            ..RouteRequest::new(0, 0, call.profile)
+        };
+        let table = match &call.ends {
+            CostEnds::ToEach { from, targets } => {
+                let (from, targets) = (from.node(&pkg)?, nodes(targets)?);
+                self.nav.walk_costs(CostQuery::ToEach { from, targets: &targets }, &request, call.now_unix_ms)?
+            }
+            CostEnds::FromEach { origins, to } => {
+                let (origins, to) = (nodes(origins)?, to.node(&pkg)?);
+                self.nav.walk_costs(CostQuery::FromEach { origins: &origins, to }, &request, call.now_unix_ms)?
+            }
+        };
+        let graph = pkg.graph();
+        let rows: Vec<Value> = table.rows.iter().map(|row| json!({ "node_id": graph.node_id(row.node), "cost": row.cost })).collect();
+        Ok(json!({ "fence": to_value(&table.fence), "stale_overlay": table.stale_overlay, "rows": rows }))
     }
 
     /// Profile-safe reverse route (`REV-SAFE`): swaps origin and destination and runs
@@ -2014,6 +2085,7 @@ impl Session {
     /// | `route.reverse` | `{from?, to?, profile?, now_unix_ms?, …}` | profile-safe A* reverse route (as `route.plan`) |
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
     /// | `route.clear` | — | `{fence}`; ends the active guidance and takes its route off every map |
+    /// | `route.costs` | `{to_each: {from, targets} \| from_each: {origins, to}, profile, now_unix_ms, …}` | `{fence, stale_overlay, rows: [{node_id, cost}]}`, each cost as `route.plan` |
     /// | `search.query` | search request | `{fence, hits, recovery?}` |
     /// | `search.complete` | `{text, lang?, locale?, rank_by_walking?, …}` | `{fence, completions, places}` |
     /// | `search.nearest` | `{categories, rank_by_walking?, …}` | `{fence, position_known, groups}` |
@@ -2074,6 +2146,7 @@ impl Session {
             "route.plan" => self.route(payload)?,
             "route.reverse" => self.reverse_route(payload)?,
             "route.reroute_avoiding" => self.reroute(payload)?,
+            "route.costs" => self.costs(payload)?,
             "route.warnings" => {
                 let now_unix_ms = parse_now_unix_ms(payload)?;
                 let route = self.route.as_ref().ok_or_else(|| ApiError::new("no_active_route", "no route is active"))?;
@@ -2159,6 +2232,10 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 #[path = "route_sync_tests.rs"]
 mod route_sync_tests;
+
+#[cfg(test)]
+#[path = "route_costs_tests.rs"]
+mod route_costs_tests;
 
 #[cfg(test)]
 mod nav_tests {
