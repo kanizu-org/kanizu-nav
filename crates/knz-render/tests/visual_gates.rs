@@ -722,6 +722,27 @@ fn world_reference_frames() {
             world.decorate(&mut snapshot, &drawn);
             let mut render = |frame: &knz_scene::FrameSnapshot| render_to_rgba(&gpu, &mut renderer, frame, &target).unwrap().0;
             let pixels = render(&snapshot);
+            if view == "corridor" {
+                let (blue, _) = cluster(&pixels, [0, 121, 194]);
+                // Isolate tile occlusion from station shells. With the same
+                // geometry and no buildings, x-ray opacity must do nothing.
+                let mut probe = snapshot.clone();
+                probe.world.meshes.retain(|m| m.pass == WorldPass::Building);
+                let mut xray_diff = |frame: &mut knz_scene::FrameSnapshot| {
+                    frame.route.as_mut().unwrap().xray_alpha = 0.;
+                    let off = render(frame);
+                    frame.route.as_mut().unwrap().xray_alpha = 1.;
+                    let on = render(frame);
+                    off.chunks_exact(4).zip(on.chunks_exact(4)).filter(|(a, b)| a != b).count()
+                };
+                let covered = xray_diff(&mut probe);
+                probe.world.meshes.clear();
+                let clear = xray_diff(&mut probe);
+                println!("{theme_name} corridor: {covered} x-ray pixels, {clear} without tiles, {blue} saturated Demo Line pixels");
+                assert_eq!(clear, 0);
+                assert!(covered > 0, "buildings must reveal the tinted hidden line");
+                assert!(blue > 100, "visible Demo Line must keep its saturated blue");
+            }
             if view == "station" {
                 // The shader excludes entire buildings by their centroid, not individual vertices.
                 assert!((1..=9).contains(&snapshot.world.meshes.len()));

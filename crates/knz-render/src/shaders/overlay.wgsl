@@ -121,6 +121,13 @@ fn is_pin(across: f32) -> bool {
     return a > 1.5 && a <= 3.5;
 }
 
+// A negative chevron speed marks a solid world line. Its constant along
+// value selects the line's colour in both passes, independent of route time.
+fn world_line(along: f32, alpha: f32) -> vec4<f32> {
+    let color = select(globals.route_color.rgb, globals.route_done.rgb, along > 0.5);
+    return vec4<f32>(display(color), alpha);
+}
+
 // Pass 2: the ribbon where it is in view (opaque, depth-writing).
 // Bands across `abs(across)`:
 //   0.00 .. 0.58  core (with chevrons flowing towards the destination)
@@ -130,6 +137,9 @@ fn is_pin(across: f32) -> bool {
 // A pin is a disc of its end's colour inside a casing rim, with a casing dot at its centre.
 @fragment
 fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
+    if (globals.params.x < 0.0) {
+        return world_line(in.along, 1.0);
+    }
     let across = ribbon_across(in.across);
     let edge = abs(across);
     let aa = clamp(fwidth(in.across) * 1.25, 0.0001, 0.25);
@@ -201,6 +211,9 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
 // A flight inside its opaque shaft glows through it as one continuous line.
 @fragment
 fn fs_route_xray(in: RouteVaryings) -> @location(0) vec4<f32> {
+    if (globals.params.x < 0.0) {
+        return world_line(in.along, globals.route_color.w);
+    }
     let tether = is_tether(in.across);
     let across = ribbon_across(in.across);
     let edge = select(abs(across), abs(abs(in.across) - TETHER_CENTER) * 2.0, tether);

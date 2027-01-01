@@ -241,9 +241,10 @@ impl World {
     }
 
     // Share the ribbon's two colour lanes and its screen-space expansion.
-    // A constant longitudinal coordinate prevents animated route chevrons.
+    // Negative chevron speed selects solid ink in both overlay.wgsl passes;
+    // along_m is then a colour lane, not a distance or a dash phase.
     fn lines(&self) -> Option<RouteFrame> {
-        let mut mesh = RibbonMesh { width_m: 2., ..Default::default() };
+        let mut mesh = RibbonMesh { width_m: 2., chevron_speed_mps: -1., ..Default::default() };
         let mut colors = [[0.; 3]; 2];
         for (i, line) in self.index.lines.iter().enumerate().filter(|(i, _)| self.visible[*i]) {
             colors[i % 2] = color(line.color_rgb).linear();
@@ -259,7 +260,7 @@ impl World {
                         mesh.vertices.push(RibbonVertex {
                             position: position.to_array(),
                             offset: (offset * sign).to_array(),
-                            along_m: if i % 2 == 0 { 0. } else { -1. },
+                            along_m: (i % 2) as f32,
                             across: sign,
                         });
                     }
