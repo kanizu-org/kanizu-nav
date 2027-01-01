@@ -737,8 +737,30 @@ impl Scene {
     /// framed on the whole station. `width` × `height` are logical points at
     /// one pixel per point; [`set_viewport`](Self::set_viewport) says otherwise.
     pub fn new(assets: Arc<SceneAssets>, width: u32, height: u32) -> Self {
+        Self::with_camera(assets, Camera::new(width, height), Viewport::new(width, height))
+    }
+
+    /// A camera and a background, without a station or placeholder storey.
+    pub fn empty(width: u32, height: u32) -> Self {
+        Self::new(Arc::default(), width, height)
+    }
+
+    /// Frame fresh station assets with the map's existing camera and display settings.
+    pub fn mount_station(&mut self, assets: Arc<SceneAssets>) {
+        let mut scene = Self::with_camera(assets, self.camera.clone(), self.viewport);
+        scene.theme = self.theme;
+        scene.reduced_motion = self.reduced_motion;
+        scene.thermal_tier = self.thermal_tier;
+        *self = scene;
+    }
+
+    /// Discard all station-local state, including cached route and PiP geometry.
+    pub fn unmount_station(&mut self) {
+        self.mount_station(Arc::default());
+    }
+
+    fn with_camera(assets: Arc<SceneAssets>, mut camera: Camera, viewport: Viewport) -> Self {
         let active = assets.floors.iter().position(|f| f.ordinal == 0).unwrap_or(0);
-        let mut camera = Camera::new(width, height);
         camera.set_scene_bounds(&assets.bounds);
         let fades = vec![Fade { cur: 0.0, goal: 0.0 }; assets.floors.len()];
         let floor_3d_ready: Vec<bool> = assets.floors.iter().map(|f| !f.meshes.is_empty()).collect();
@@ -747,7 +769,7 @@ impl Scene {
             assets,
             theme: Theme::default(),
             camera,
-            viewport: Viewport::new(width, height),
+            viewport,
             active,
             cutaway: CutawayMode::SingleFloor,
             explode_requested: DEFAULT_EXPLODE,
@@ -784,10 +806,12 @@ impl Scene {
             landing_route_total_m: 0.0,
             landing_ghost: LandingGhostState::default(),
         };
-        scene.apply_visibility_goals();
-        scene.camera.set_focus_elevation(scene.active_y());
-        scene.frame_station();
-        scene.settle();
+        if !scene.assets.floors.is_empty() {
+            scene.apply_visibility_goals();
+            scene.camera.set_focus_elevation(scene.active_y());
+            scene.frame_station();
+            scene.settle();
+        }
         scene
     }
 

@@ -310,6 +310,16 @@ struct PipTarget {
     quad_bind: wgpu::BindGroup,
 }
 
+impl Drop for PipTarget {
+    fn drop(&mut self) {
+        self._color.destroy();
+        self.samples.depth_view.texture().destroy();
+        if let Some(msaa) = &self.samples.msaa_view {
+            msaa.texture().destroy();
+        }
+    }
+}
+
 impl PipTarget {
     #[inline(never)]
     fn new(
@@ -381,6 +391,22 @@ struct PlanBuffers {
     underlay_indices: u32,
     underlay_segments: u32,
     bytes: u64,
+}
+
+// Dropping a WebGPU handle alone leaves the allocation alive until JS collects it.
+impl Drop for PlanBuffers {
+    fn drop(&mut self) {
+        self.vertices.destroy();
+        self.indices.destroy();
+        self.segments.destroy();
+    }
+}
+
+impl Drop for RouteBuffers {
+    fn drop(&mut self) {
+        self.vertices.destroy();
+        self.indices.destroy();
+    }
 }
 
 impl PlanBuffers {
@@ -1371,6 +1397,26 @@ impl Renderer {
             vertex_bytes: batch.vertex_bytes,
             index_bytes: batch.index_bytes,
         }
+    }
+
+    /// Release station pages before another upload. Device-wide pipelines, uniform
+    /// buffers and the surface's attachments stay live, ready to draw an empty frame.
+    pub fn unmount_station(&mut self) {
+        self.release_offscreen();
+        self.route_main = None;
+        self.halo = false;
+        self.plans.clear();
+        self.plan_shell = None;
+        for page in self.vertex_pages.drain(..).chain(self.index_pages.drain(..)).flatten() {
+            page.destroy();
+        }
+        for instances in self.prop_instances.drain(..).chain(self.outdoor_prop_instances.drain(..)) {
+            instances.destroy();
+        }
+        self.meshes.clear();
+        self.prop_meshes.clear();
+        self.outdoor_prop_meshes.clear();
+        self.upload = UploadStats::default();
     }
 
     /// Releases offscreen PiP render targets and shrinks oversized transient

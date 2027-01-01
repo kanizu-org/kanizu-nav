@@ -93,6 +93,9 @@ declare module '*knz-web.js' {
 
   export interface KnzMap {
     free(): void;
+    mount(pkg: KnzPackage, session: KnzSession): number;
+    unmount(): boolean;
+    worldState(): string;
     describe(): string;
     attach(canvas: HTMLCanvasElement, backend: string): Promise<string>;
     detach(): void;
@@ -139,6 +142,7 @@ declare module '*knz-web.js' {
     KnzMap: {
       new (pkg: KnzPackage, labelCapacity?: number | null): KnzMap;
       withSession(pkg: KnzPackage, session: KnzSession, labelCapacity?: number | null): KnzMap;
+      world(indexJson?: string, labelCapacity?: number | null): KnzMap;
       compiledBackends(): string[];
     };
     knzMemory(): WebAssembly.Memory;

@@ -51,6 +51,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use wasm_bindgen_futures::js_sys::{Date, Function, Promise};
 
+use knz_core::world::WorldIndex;
 use knz_render::{Gpu, GpuOptions, RenderError};
 use knz_scene::Viewport;
 
@@ -399,7 +400,7 @@ impl KnzMap {
     /// A map of `package` alone, with no session: no route, no position.
     #[wasm_bindgen(constructor)]
     pub fn new(package: &KnzPackage, label_capacity: Option<usize>) -> Result<KnzMap, JsError> {
-        Self::build(package, None, label_capacity).map_err(js_error)
+        Self::build(Map::new(&package.inner, None).map_err(js_error)?, label_capacity).map_err(js_error)
     }
 
     /// A map of `package` that draws `session`'s route and position and
@@ -407,15 +408,41 @@ impl KnzMap {
     /// it reads what the session published after each call.
     #[wasm_bindgen(js_name = withSession)]
     pub fn with_session(package: &KnzPackage, session: &KnzSession, label_capacity: Option<usize>) -> Result<KnzMap, JsError> {
-        Self::build(package, Some(session), label_capacity).map_err(js_error)
+        Self::build(Map::new(&package.inner, Some(session.inner.bridge())).map_err(js_error)?, label_capacity).map_err(js_error)
     }
 
-    fn build(package: &KnzPackage, session: Option<&KnzSession>, label_capacity: Option<usize>) -> Result<KnzMap, ApiError> {
+    /// Start without a station. Direct package links need no world index.
+    pub fn world(index_json: Option<String>, label_capacity: Option<usize>) -> Result<KnzMap, JsError> {
+        let map = match index_json {
+            Some(json) => {
+                let index = WorldIndex::from_json_bytes(json.as_bytes()).map_err(|e| js_error(ApiError::new("invalid_argument", e.to_string())))?;
+                Map::world(index.into())
+            }
+            None => Map::empty(None),
+        };
+        Self::build(map, label_capacity).map_err(js_error)
+    }
+
+    /// Mirrors the session by reference; neither object is consumed.
+    pub fn mount(&self, package: &KnzPackage, session: &KnzSession) -> Result<f64, JsError> {
+        let token = self.map.borrow_mut().mount(&package.inner, Some(session.inner.bridge())).map_err(js_error)?;
+        Ok(token.generation as f64)
+    }
+
+    pub fn unmount(&self) -> bool {
+        self.map.borrow_mut().unmount()
+    }
+
+    #[wasm_bindgen(js_name = worldState)]
+    pub fn world_state(&self) -> String {
+        self.map.borrow().world_state().to_string()
+    }
+
+    fn build(map: Map, label_capacity: Option<usize>) -> Result<KnzMap, ApiError> {
         let capacity = label_capacity.unwrap_or(DEFAULT_LABEL_CAPACITY);
         if capacity > MAX_LABEL_CAPACITY {
             return Err(ApiError::new("invalid_argument", format!("label_capacity is {capacity}; the limit is {MAX_LABEL_CAPACITY}")));
         }
-        let map = Map::new(&package.inner, session.map(|session| session.inner.bridge()))?;
         let empty = KnzLabelAnchor { struct_size: 0, tier: 0, flags: 0, label_id: 0, x_pt: 0.0, y_pt: 0.0, depth: 0.0 };
         Ok(Self {
             map: Rc::new(RefCell::new(map)),
