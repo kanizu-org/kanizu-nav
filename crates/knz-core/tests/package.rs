@@ -10,7 +10,7 @@ use knz_core::geo::Frame;
 use knz_core::package::zip::{ArchiveIndex, Method, ZipLimits};
 use knz_core::package::{AlignmentPolicy, ArchiveSource, ContentHashCheck, GlbRange, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::spatial::LevelScope;
-use knz_core::testkit::{demo_station, fake_glb, Compression, DemoOptions, Fixture, RawEntry, ZipWriter};
+use knz_core::testkit::{demo_station, fake_glb, sha256_tag, Compression, DemoOptions, Fixture, RawEntry, ZipWriter};
 use knz_core::PackageError;
 use serde_json::json;
 
@@ -509,6 +509,29 @@ impl ArchiveSource for Handle {
     fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         self.0.reads.lock().unwrap().push((offset, len));
         Ok(self.0.bytes[offset as usize..offset as usize + len].to_vec())
+    }
+}
+
+/// An archive of several pieces, of one exact piece, and with bytes no entry covers.
+#[test]
+fn the_archive_hash_is_that_of_every_byte() {
+    const PIECE: usize = 256 << 10;
+    let small = demo_station(&DemoOptions::v1_1()).build();
+    for comment in [0, 1, PIECE.saturating_sub(small.len()), 40_000] {
+        let comment = comment.min(usize::from(u16::MAX));
+        let mut bytes = small.clone();
+        let at = bytes.len() - 2;
+        bytes[at..].copy_from_slice(&(comment as u16).to_le_bytes());
+        bytes.resize(bytes.len() + comment, b'x');
+        let expected = sha256_tag(&bytes).trim_start_matches("sha256:").to_owned();
+        assert_eq!(LoadedPackage::from_slice(&bytes, &OpenOptions::default()).unwrap().archive_sha256().unwrap(), expected);
+        let remote = Remote::new(bytes.clone());
+        let pkg = LoadedPackage::from_source(Handle(remote.clone()), &OpenOptions::default()).unwrap();
+        remote.reads();
+        assert_eq!(pkg.archive_sha256().unwrap(), expected);
+        let reads = remote.reads();
+        assert_eq!(reads.iter().map(|&(_, len)| len).sum::<usize>(), bytes.len());
+        assert!(reads.iter().all(|&(_, len)| len <= PIECE), "never the whole archive at once");
     }
 }
 

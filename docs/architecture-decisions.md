@@ -67,6 +67,19 @@ The browser map first shipped as one `wasm-bindgen` module with both of wgpu's b
 
 The WebGL2 module is the larger one: it carries wgpu-core, naga's shader translation and the GLES backend, where the WebGPU module hands that work to the browser. Each limit can be overridden for one run (`KNZ_WASM_CORE_LIMIT_BYTES`, `KNZ_WASM_WEBGPU_LIMIT_BYTES`, `KNZ_WASM_WEBGL2_LIMIT_BYTES`).
 
+#### Amendment — trains in the same library, under their own budgets (Stage 0)
+Trains (`knz-ffi` feature `transit`) are an opt-in feature of the same crate: one native library and one web module with them in it, not a second module beside the first. A build without the feature keeps every budget above, unchanged. A build with it has its own:
+
+| Build with `transit` | Budget |
+|---|---|
+| native core, with or without `uniffi` | `<= 2 550 000` bytes |
+| native core + `render`, with or without `uniffi` | `< 6 550 000` bytes |
+| web core (`wasm`) | `<= 520 000` bytes, brotli |
+| web map, WebGPU (`web-gpu`) | `<= 770 000` bytes, brotli |
+| web map, WebGL2 (`web-gl`) | `<= 1 220 000` bytes, brotli |
+
+`size-gate.sh transit` and `wasm-size-gate.sh transit` check them.
+
 ### Consequences
 - Host apps can adopt only `KanizuNavCore` or `KanizuNavCore` + `KanizuNavMap` without pulling in opinionated UI components.
 - All routing rules, barrier-free invariants, and coordinate transforms execute identically across iOS, Android, and Web.

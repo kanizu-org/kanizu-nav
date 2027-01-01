@@ -33,6 +33,10 @@ use crate::api::{parse_verify, ApiError, Package, Session};
 #[cfg(feature = "wasm-map")]
 pub mod map;
 
+/// `KnzTransit`: trains, car choice and a two-station journey.
+#[cfg(feature = "transit")]
+pub mod transit;
+
 /// `[byteOffset, byteLen, aligned64]` of a mesh within the `.knznav`
 /// archive, as a `Float64Array`. `aligned64` is 1 when `byteOffset` is a
 /// multiple of 64, which typed-array views of any element size need.

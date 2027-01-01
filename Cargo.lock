@@ -1245,6 +1245,7 @@ dependencies = [
  "knz-position",
  "knz-render",
  "knz-scene",
+ "knz-transit",
  "serde",
  "serde_json",
  "uniffi",
@@ -1296,6 +1297,17 @@ dependencies = [
  "knz-core",
  "knz-scene",
  "miniz_oxide",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "knz-transit"
+version = "0.1.0"
+dependencies = [
+ "jsonschema",
+ "knz-core",
+ "knz-scene",
  "serde",
  "serde_json",
 ]

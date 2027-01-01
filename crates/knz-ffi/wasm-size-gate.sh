@@ -9,7 +9,15 @@
 #   webgpu   web-gpu    <=   650 000             KNZ_WASM_WEBGPU_LIMIT_BYTES
 #   webgl2   web-gl     <= 1 100 000             KNZ_WASM_WEBGL2_LIMIT_BYTES
 #
-#   crates/knz-ffi/wasm-size-gate.sh                # all three
+# The same with trains (`KnzTransit`), one module still, have budgets of their
+# own; `transit` names all three:
+#
+#   core-transit     wasm,transit      <=   520 000   KNZ_WASM_CORE_TRANSIT_LIMIT_BYTES
+#   webgpu-transit   web-gpu,transit   <=   770 000   KNZ_WASM_WEBGPU_TRANSIT_LIMIT_BYTES
+#   webgl2-transit   web-gl,transit    <= 1 220 000   KNZ_WASM_WEBGL2_TRANSIT_LIMIT_BYTES
+#
+#   crates/knz-ffi/wasm-size-gate.sh                # the first three
+#   crates/knz-ffi/wasm-size-gate.sh transit        # the three with trains
 #   crates/knz-ffi/wasm-size-gate.sh webgpu webgl2  # only these
 #
 # Needs wasm-pack, the wasm32-unknown-unknown target and node (for brotli).
@@ -34,20 +42,27 @@ gate() { # <module> <features> <limit>
     raw=$(wc -c <"$wasm" | tr -d ' ')
     br=$(node -e 'const z = require("node:zlib"); const b = require("node:fs").readFileSync(process.argv[1]); process.stdout.write(String(z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } }).length));' "$wasm")
     verdict=$([ "$br" -le "$limit" ] && echo PASS || echo FAIL)
-    printf '%-6s %-8s raw %9d bytes   brotli %9d bytes  <= %9d  %s\n' "$module" "$features" "$raw" "$br" "$limit" "$verdict"
+    printf '%-14s %-15s raw %9d bytes   brotli %9d bytes  <= %9d  %s\n' "$module" "$features" "$raw" "$br" "$limit" "$verdict"
     [ "$verdict" = PASS ] || failed=1
 }
 
 core_limit=${KNZ_WASM_CORE_LIMIT_BYTES:-400000}
 webgpu_limit=${KNZ_WASM_WEBGPU_LIMIT_BYTES:-650000}
 webgl2_limit=${KNZ_WASM_WEBGL2_LIMIT_BYTES:-1100000}
+core_transit_limit=${KNZ_WASM_CORE_TRANSIT_LIMIT_BYTES:-520000}
+webgpu_transit_limit=${KNZ_WASM_WEBGPU_TRANSIT_LIMIT_BYTES:-770000}
+webgl2_transit_limit=${KNZ_WASM_WEBGL2_TRANSIT_LIMIT_BYTES:-1220000}
 [ $# -gt 0 ] || set -- core webgpu webgl2
+[ "$*" != transit ] || set -- core-transit webgpu-transit webgl2-transit
 for module in "$@"; do
     case $module in
         core) gate core wasm "$core_limit" ;;
         webgpu) gate webgpu web-gpu "$webgpu_limit" ;;
         webgl2) gate webgl2 web-gl "$webgl2_limit" ;;
-        *) echo "unknown module '$module' (core, webgpu, webgl2)" >&2; exit 2 ;;
+        core-transit) gate core-transit wasm,transit "$core_transit_limit" ;;
+        webgpu-transit) gate webgpu-transit web-gpu,transit "$webgpu_transit_limit" ;;
+        webgl2-transit) gate webgl2-transit web-gl,transit "$webgl2_transit_limit" ;;
+        *) echo "unknown module '$module' (core, webgpu, webgl2, each also with -transit)" >&2; exit 2 ;;
     esac
 done
 exit "$failed"

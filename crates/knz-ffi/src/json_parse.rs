@@ -90,7 +90,6 @@ impl JVal {
         }
     }
 
-    #[cfg(feature = "map")]
     fn as_array(&self) -> Option<&[JVal]> {
         match self {
             Self::Arr(a) => Some(a.as_slice()),
@@ -371,9 +370,14 @@ pub(crate) fn opt_f32(obj: &Obj, k: &str) -> Result<Option<f32>, ApiError> {
 }
 
 #[inline(never)]
-#[cfg(feature = "map")]
 pub(crate) fn req_arr<'a>(obj: &'a Obj, k: &str) -> Result<&'a [JVal], ApiError> {
     obj.get(k).and_then(JVal::as_array).ok_or_else(|| invalid(k))
+}
+
+/// `obj[k]`: an array of objects, each with only `allowed` fields.
+#[inline(never)]
+pub(crate) fn req_obj_arr<'a>(obj: &'a Obj, k: &str, allowed: &[&str]) -> Result<Vec<&'a Obj>, ApiError> {
+    req_arr(obj, k)?.iter().map(|v| check_obj(v, allowed, k)).collect()
 }
 
 #[inline(never)]

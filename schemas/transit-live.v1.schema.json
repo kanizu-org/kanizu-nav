@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmalmq/kanizu-nav/schemas/transit-live.v1.schema.json",
+  "title": "Sta.Navi Transit Live (v1)",
+  "description": "Live positions of one railway's trains. Station indexes refer to the railway's network document. Integers only: readers also reject 1.0 and 1e2, which JSON Schema counts as integers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "railway", "live_seq", "generated_at_unix_ms", "upstream", "notices", "trains"],
+  "properties": {
+    "schema": { "const": "transit-live.v1" },
+    "railway": { "$ref": "#/$defs/id" },
+    "live_seq": { "type": "integer", "minimum": 0 },
+    "generated_at_unix_ms": { "type": "integer" },
+    "upstream": { "enum": ["ok", "degraded", "down"] },
+    "notices": { "type": "array", "items": { "$ref": "#/$defs/notice" } },
+    "trains": { "type": "array", "items": { "$ref": "#/$defs/train" } }
+  },
+  "$defs": {
+    "text": { "type": "string", "minLength": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "station_index": { "type": "integer", "minimum": 0, "maximum": 65535 },
+    "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ja"],
+      "properties": {
+        "ja": { "$ref": "#/$defs/text" },
+        "en": { "$ref": "#/$defs/text" }
+      }
+    },
+    "notice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "train_number", "text"],
+      "properties": {
+        "kind": { "enum": ["suspended", "cancelled", "info"] },
+        "train_number": { "description": "null: the whole line.", "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/id" }] },
+        "text": { "$ref": "#/$defs/name" }
+      }
+    },
+    "train": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["train_number", "direction", "from", "to", "delay_s", "cars", "observed_at_unix_ms", "valid_until_unix_ms"],
+      "properties": {
+        "train_number": { "$ref": "#/$defs/id" },
+        "direction": { "$ref": "#/$defs/id" },
+        "from": { "$ref": "#/$defs/station_index" },
+        "to": { "description": "null: at or near `from`.", "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/station_index" }] },
+        "delay_s": { "description": "null: unknown, not zero.", "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 }] },
+        "cars": { "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 1, "maximum": 255 }] },
+        "observed_at_unix_ms": { "type": "integer" },
+        "valid_until_unix_ms": { "type": "integer" }
+      }
+    }
+  }
+}

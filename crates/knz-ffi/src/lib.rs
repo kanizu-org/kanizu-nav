@@ -6,6 +6,7 @@
 //! | [`uniffi_api`] | `uniffi` | Swift (staticlib in an XCFramework) and Kotlin (cdylib) |
 //! | [`wasm`] | `wasm` | the web client, via `wasm-pack` |
 //! | `c_abi::map` | `render` | the native map view: `knz_map_*` over a `CAMetalLayer` or an `ANativeWindow` |
+//! | [`transit`] | `transit` | trains, in Rust; `KnzTransit` in the browser. No C ABI or UniFFI surface yet |
 //! | `wasm::map` | `wasm-map` (+ `web-gpu` / `web-gl`) | the map on a canvas: `KnzMap`, `KnzPackageBuilder` |
 //!
 //! The first three are thin shells over [`api`], which speaks JSON for
@@ -29,6 +30,26 @@ mod json_parse;
 #[cfg(feature = "map")]
 pub mod map;
 mod position;
+#[cfg(feature = "transit")]
+pub mod transit;
+
+/// Keeps [`transit`] linked while `size-gate.sh` weighs the native library.
+/// No C ABI or UniFFI function reaches it yet, so the linker would drop it
+/// as dead code, and the gate would pass by weighing a library without it.
+/// Remove this with the first native binding. Never built otherwise.
+#[cfg(all(feature = "transit", knz_size_gate))]
+mod transit_probe {
+    use std::hint::black_box;
+
+    #[no_mangle]
+    pub extern "C" fn knz_size_gate_transit() -> usize {
+        let mut session = crate::transit::TransitSession::new();
+        if let Ok(package) = crate::api::Package::from_vec(black_box(Vec::new()), knz_core::package::Verify::Full) {
+            let _ = session.open_package(&package, black_box(""));
+        }
+        session.call(black_box(""), black_box(b"")).map_or(0, |out| out.len())
+    }
+}
 
 #[cfg(feature = "c-abi")]
 pub mod c_abi;

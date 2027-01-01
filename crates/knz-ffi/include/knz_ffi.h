@@ -164,6 +164,13 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                                                                    no_active_route without one
  *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
  *                                                                    leaves every map of the session
+ *   "route.costs"              {to_each: {from, targets: [location]} | from_each: {origins: [location], to},
+ *                               profile, now_unix_ms, prefer_indoor?, min_width_m?, fare_policy?}
+ *                              → {fence, stale_overlay, rows: [{node_id, cost: {duration_s, distance_m} | null}]}
+ *                              One row per target (to_each) or origin (from_each), in request order. Each cost
+ *                              equals what "route.plan" returns for that pair; null where it returns no route.
+ *                              to_each targets must share one fare zone (mixed_fare_zones otherwise).
+ *                              Leaves the active guidance and trip alone.
  *   "search.query"             {text?, lang?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, paid?, near?, rank_by_walking?, limit?}
  *                              → {fence, hits: [...], recovery?}
@@ -241,7 +248,10 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.rtt.access_points" [{id, lon, lat, level_id}]                          → {access_points}
  *   "position.rtt.scan"          {timestamp_ms, ranges: [{id, range_m, range_std_m}]} → {estimate}
  *   "position.estimate"          —                                 → {estimate, stats}  the latest, and counters
- *   "position.reset"             —                                 → {}  forgets the position, keeps the registries
+ *   "position.calibration"       {} | {stride_milli}               → {stride_milli, samples}  the learned stride scale x 1000
+ *                                and the radio fixes behind it. With stride_milli, seeds it first: clamped to 600..1500,
+ *                                samples back to 0. Read it before "position.reset", which sets it back to 1000.
+ *   "position.reset"             —                                 → {}  forgets the position and stride, keeps the registries
  *   "position.set_floor"         {level_id, timestamp_ms, pressure_hpa?} → {estimate}  locks floor at current xy
  *   "position.confirm_floor"     {level_id, via_edge_id?, timestamp_ms, pressure_hpa?} → {estimate}  1-tap arrival floor confirmation
  *   "position.confirm_zone"      {zone?: "inside"|"outside", paid?: bool, zone_id?, timestamp_ms} → {estimate}  1-tap fare-zone confirmation

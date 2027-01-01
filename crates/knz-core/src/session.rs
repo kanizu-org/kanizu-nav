@@ -29,7 +29,7 @@ use crate::package::LoadedPackage;
 use crate::routing::graph::{Graph, NodeIdx, ZoneIdx};
 use crate::routing::overlay::{GraphOverlayMask, Overlay, OverlayError, OverlayReport, OverlayStatus};
 use crate::routing::walk::{self, PoiCostCache, PoiWalk, WalkKey, WalkOrigin};
-use crate::routing::{self, DetourZones, Fence, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch};
+use crate::routing::{self, CostQuery, CostTable, DetourZones, Fence, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch};
 use crate::search::category::{summarize_categories, CategoriesSummary};
 use crate::search::{SearchHit, SearchQuery};
 use crate::time::UnixMillis;
@@ -197,6 +197,12 @@ impl NavSession {
     /// Travel cost from `request.from` to every node; see [`routing::costs_from`].
     pub fn costs_from(&mut self, request: &RouteRequest) -> Result<Vec<f32>, RouteError> {
         routing::costs_from(&self.pkg, &self.mask, &mut self.scratch, request)
+    }
+
+    /// Real walking seconds and metres for many pairs at once, each equal to
+    /// what [`route`](Self::route) returns for it; see [`routing::walk_costs`].
+    pub fn walk_costs(&mut self, query: CostQuery, request: &RouteRequest, now_unix_ms: UnixMillis) -> Result<CostTable, RouteError> {
+        routing::walk_costs(&self.pkg, &self.mask, &mut self.scratch, query, request, now_unix_ms)
     }
 
     /// Walk from `origin` to every POI under `request`'s profile, indexed
