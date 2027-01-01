@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use crate::reply_json as json;
 use knz_core::content::{Sidecar, SidecarArchive};
 use knz_core::guidance::tracker::{Observation, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Labels};
@@ -32,7 +33,7 @@ use knz_core::PackageError;
 use knz_nav::{NavError, NavMode, RerouteDecision, RerouteReason, Trip, TripCommand, TripOptions, TripPhase, VoiceMode};
 use knz_position::{EngineConfig, PositionEngine, PositionEstimate};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::bridge::{BridgeEstimate, MapBridge, MapBridgeState};
 use crate::json_parse as jp;
@@ -332,7 +333,7 @@ impl Package {
             // Connectors a server overlay has no id to report outages by.
             "anonymous_connectors": graph.anonymous_connectors(),
             "fare_zones": graph.zones().iter().skip(1).collect::<Vec<_>>(),
-            "counts": { "nodes": graph.node_count(), "edges": graph.edge_count(), "pois": pkg.pois().len() },
+            "counts": json!({ "nodes": graph.node_count(), "edges": graph.edge_count(), "pois": pkg.pois().len() }),
             "alignment": pkg.alignment(),
             "verification": pkg.verification(),
             "warnings": pkg.warnings(),
@@ -1000,6 +1001,7 @@ pub(crate) fn parse<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ApiE
     serde_json::from_slice(payload).map_err(ApiError::bad_request)
 }
 
+#[inline(never)]
 pub(crate) fn to_value<T: Serialize>(value: &T) -> Value {
     // Core result types hold only strings, numbers and plain enums, so this cannot fail.
     serde_json::to_value(value).unwrap_or(Value::Null)
@@ -1544,7 +1546,7 @@ impl Session {
                 "same_zone_count": same_zone,
                 "via_gate_count": via_gate,
                 "step_free_blocked_by_outage": false,
-                "staff_assistance_pois": [],
+                "staff_assistance_pois": Value::Array(Vec::new()),
             });
             if let (Some(walks), Some(rank), true) = (&walks, rank, profile == Profile::StepFree && !hits.is_empty() && reachable == 0) {
                 if unblocked.is_none() {

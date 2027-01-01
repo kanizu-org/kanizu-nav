@@ -31,6 +31,33 @@ fn at(w: &mut World, c: &mut Camera, i: usize, span: f32, dt: f32) {
 }
 
 #[test]
+fn train_dots_accumulate_subpixel_motion_and_follow_the_displayed_point() {
+    let (mut w, mut c) = setup();
+    let p = w.index.stations[0].center_e7;
+    let train = |delta| vec![crate::rail::TrainDot { point: PointE7(p.0 + delta, p.1), line: 0, yaw: 0., cars: 6, express: false, highlight: true }];
+    assert!(w.set_train_dots(train(0), 10.));
+    assert!(!w.set_train_dots(train(300), 10.));
+    assert!(w.set_train_dots(train(600), 10.));
+    w.follow_train(&c, false);
+    for _ in 0..150 {
+        w.tick(&mut c, 0.033);
+        c.tick(0.033);
+    }
+    assert_eq!(w.level, Level::Corridor);
+    assert!((c.rig().span - 1200.).abs() < 0.1);
+    assert!(c.is_following());
+    assert!(w.set_train_dots(train(5000), 1.));
+    for _ in 0..100 {
+        w.tick(&mut c, 0.033);
+        c.tick(0.033);
+    }
+    let [x, n, _] = w.origin.project(train(5000)[0].point, 0.);
+    assert!((c.rig().x - x).hypot(c.rig().n - n) < 0.5 * c.snapshot(1.).metres_per_point());
+    w.cancel();
+    assert!(!w.following_train);
+}
+
+#[test]
 fn fast_pan_opens_nothing() {
     let (mut w, mut c) = setup_stations(10);
     for i in 0..10 {

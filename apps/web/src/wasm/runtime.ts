@@ -86,6 +86,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
 }
 import { WALK_SPEED_MPS, type L10n, type Lang, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
+import { clock } from '../lib/clock.ts';
 import { WorldMap, type WorldAssets, type WorldHost } from './world.ts';
 import type { ContentSummary } from '../data/placeContent.ts';
 import type { CutawayMode } from '../state/floorRail.ts';
@@ -675,6 +676,7 @@ export class KnzWebRuntime {
         this.gpuDesc = map.gpuDescription() ?? null;
         this.setMapError(null);
         if (canvas && this.container) this.mountCanvasInternal(canvas);
+        world.startTransit(module.glue);
         if (!deferPresent) this.presentWorld();
         return;
       } catch (error) {
@@ -700,6 +702,7 @@ export class KnzWebRuntime {
     await loadModule(this.getModules(), 'webgl2');
     if (this.map !== losingMap) return;
     const world = this.world;
+    const ride = world?.transit?.save();
     const blob = this.currentBlob;
     const view = this.getView();
     this.dispose();
@@ -712,6 +715,7 @@ export class KnzWebRuntime {
     if (world && this.world) {
       this.world.restore(world, opened?.station ?? null);
       this.presentWorld();
+      if (ride) await this.world.transit?.restore(ride);
     }
     this.recoveryCount++;
   }
@@ -1002,7 +1006,7 @@ export class KnzWebRuntime {
         try {
           this.session.call(
             'position.pin',
-            JSON.stringify({ at: { node_id: station.hereNodeId }, timestamp_ms: Date.now() }),
+            JSON.stringify({ at: { node_id: station.hereNodeId }, timestamp_ms: clock.now() }),
           );
         } catch {
           /* station may have no walkable node */
@@ -1114,6 +1118,7 @@ export class KnzWebRuntime {
     (window as unknown as Record<string, unknown>).__knzWeb = {
       backend: this.backend,
       stickyBackend: this.stickyBackend ?? null,
+      ...(this.world?.transit && { demo: this.world.transit, world: this.world }),
       gpu: this.gpuDesc,
       tried: this.tried,
       timings: this.timings,
@@ -1210,7 +1215,8 @@ export class KnzWebRuntime {
       this.lastLoadProgressKey = '';
       this.loadNoProgressTicks = 0;
     }
-    if (out.pacing === PACING.IDLE && !stillLoading) {
+    // Corridor motion has no station scene to request the next sample.
+    if (out.pacing === PACING.IDLE && !stillLoading && !this.world?.transit?.animating) {
       this.running = false;
       return;
     }
@@ -1229,6 +1235,7 @@ export class KnzWebRuntime {
 
   private renderOnce(dt: number): FrameOut | null {
     if (!this.map || !this.reader) return null;
+    this.world?.transit?.frame(this.reducedMotion);
     const shown = this.map.renderFrame(dt);
     const out = this.reader.frameOut();
     this.world?.sync();
@@ -1532,7 +1539,7 @@ export class KnzWebRuntime {
       to: opts.to,
       profile: rustProfile,
       prefer_indoor: preferIndoor,
-      now_unix_ms: Date.now(),
+      now_unix_ms: clock.now(),
       guidance: opts.guidance,
       labels: {
         origin: opts.originLabel,
@@ -1697,14 +1704,14 @@ export class KnzWebRuntime {
   public pinPosition(at: LocationInput): RustPositionResponse | null {
     return this.sessionCall<RustPositionResponse>('position.pin', {
       at,
-      timestamp_ms: Date.now(),
+      timestamp_ms: clock.now(),
     });
   }
 
   public scrubPosition(target: { progress_m?: number; step_index?: number }): RustPositionResponse | null {
     return this.sessionCall<RustPositionResponse>('position.scrub', {
       ...target,
-      timestamp_ms: Date.now(),
+      timestamp_ms: clock.now(),
     });
   }
 
@@ -1712,7 +1719,7 @@ export class KnzWebRuntime {
     this.sessionCall('position.reset');
   }
 
-  public setFloorPosition(levelId: string, nowMs = Date.now()): RustPositionResponse | null {
+  public setFloorPosition(levelId: string, nowMs = clock.now()): RustPositionResponse | null {
     return this.sessionCall<RustPositionResponse>('position.set_floor', {
       level_id: levelId,
       timestamp_ms: Math.round(nowMs),
@@ -1743,7 +1750,7 @@ export class KnzWebRuntime {
       ...(rustProfile ? { profile: rustProfile } : {}),
       ...(preferIndoor !== undefined ? { prefer_indoor: preferIndoor } : {}),
       ...(opts.demoSpeed != null ? { demo_speed: opts.demoSpeed } : {}),
-      now_ms: Math.round(opts.nowMs ?? Date.now()),
+      now_ms: Math.round(opts.nowMs ?? clock.now()),
     });
   }
 
@@ -1751,42 +1758,42 @@ export class KnzWebRuntime {
     return this.sessionCall<RustNavResponse>('nav.state');
   }
 
-  public navTick(nowMs = Date.now()): RustNavResponse | null {
+  public navTick(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.tick', { now_ms: Math.round(nowMs) });
   }
 
-  public navPause(nowMs = Date.now()): RustNavResponse | null {
+  public navPause(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.pause', { now_ms: Math.round(nowMs) });
   }
 
-  public navResume(nowMs = Date.now()): RustNavResponse | null {
+  public navResume(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.resume', { now_ms: Math.round(nowMs) });
   }
 
-  public navEnd(nowMs = Date.now()): RustNavResponse | null {
+  public navEnd(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.end', { now_ms: Math.round(nowMs) });
   }
 
-  public navUndoEnd(nowMs = Date.now()): RustNavResponse | null {
+  public navUndoEnd(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.undo_end', { now_ms: Math.round(nowMs) });
   }
 
-  public navStepNext(nowMs = Date.now()): RustNavResponse | null {
+  public navStepNext(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.step_through.next', { now_ms: Math.round(nowMs) });
   }
 
-  public navStepPrev(nowMs = Date.now()): RustNavResponse | null {
+  public navStepPrev(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.step_through.prev', { now_ms: Math.round(nowMs) });
   }
 
-  public navConfirmFloor(levelId: string, nowMs = Date.now()): RustNavResponse | null {
+  public navConfirmFloor(levelId: string, nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.confirm_floor', {
       level_id: levelId,
       now_ms: Math.round(nowMs),
     });
   }
 
-  public navConfirmArrival(nowMs = Date.now()): RustNavResponse | null {
+  public navConfirmArrival(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.confirm_arrival', { now_ms: Math.round(nowMs) });
   }
 
@@ -1795,21 +1802,21 @@ export class KnzWebRuntime {
     return res?.picks ?? [];
   }
 
-  public applyQuickPick(item: QuickPickItem, nowMs = Date.now()): RustPositionResponse | null {
+  public applyQuickPick(item: QuickPickItem, nowMs = clock.now()): RustPositionResponse | null {
     const payload: Record<string, unknown> = { timestamp_ms: Math.round(nowMs) };
     if (item.poi_id) payload.poi_id = item.poi_id;
     else payload.node_id = item.node_id;
     return this.sessionCall<RustPositionResponse>('position.quick_pick', payload);
   }
 
-  public confirmFloorPosition(levelId: string, nowMs = Date.now()): RustPositionResponse | null {
+  public confirmFloorPosition(levelId: string, nowMs = clock.now()): RustPositionResponse | null {
     return this.sessionCall<RustPositionResponse>('position.confirm_floor', {
       level_id: levelId,
       timestamp_ms: Math.round(nowMs),
     });
   }
 
-  public confirmZonePosition(paid: boolean, nowMs = Date.now()): RustPositionResponse | null {
+  public confirmZonePosition(paid: boolean, nowMs = clock.now()): RustPositionResponse | null {
     return this.sessionCall<RustPositionResponse>('position.confirm_zone', {
       paid,
       timestamp_ms: Math.round(nowMs),
@@ -1818,7 +1825,7 @@ export class KnzWebRuntime {
 
   public scanAnchor(
     input: string | { payload?: string; code?: string; currentLevelId?: string | null },
-    nowMs = Date.now(),
+    nowMs = clock.now(),
   ): RustPositionResponse | null {
     const body: Record<string, unknown> = { timestamp_ms: Math.round(nowMs) };
     if (typeof input === 'string') {
@@ -1836,11 +1843,11 @@ export class KnzWebRuntime {
     return res?.floors ?? [];
   }
 
-  public navAcceptReroute(nowMs = Date.now()): RustNavResponse | null {
+  public navAcceptReroute(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.reroute.accept', { now_ms: Math.round(nowMs) });
   }
 
-  public navDeclineReroute(nowMs = Date.now()): RustNavResponse | null {
+  public navDeclineReroute(nowMs = clock.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.reroute.decline', { now_ms: Math.round(nowMs) });
   }
 
@@ -1862,7 +1869,7 @@ export class KnzWebRuntime {
       ...(rustProfile ? { profile: rustProfile } : {}),
       ...(preferIndoor !== undefined ? { prefer_indoor: preferIndoor } : {}),
       ...(opts.demoSpeed != null ? { demo_speed: opts.demoSpeed } : {}),
-      now_ms: Math.round(opts.nowMs ?? Date.now()),
+      now_ms: Math.round(opts.nowMs ?? clock.now()),
     });
   }
 

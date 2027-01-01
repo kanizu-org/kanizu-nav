@@ -24,6 +24,24 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// Share allocation, insertion and error handling across the many fields of
+// map/session replies. Expanding serde_json's object builder at every field
+// costs both browser modules and the linked native renderer.
+#[inline(never)]
+fn member(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: serde_json::Value) {
+    map.insert(key.to_owned(), value);
+}
+macro_rules! reply_json {
+    ({$($key:literal : $value:expr),+ $(,)?}) => {{
+        let mut map = serde_json::Map::new();
+        $($crate::member(&mut map, $key, $crate::api::to_value(&$value));)+
+        serde_json::Value::Object(map)
+    }};
+    ({}) => { serde_json::Value::Object(serde_json::Map::new()) };
+    ($value:expr) => { $crate::api::to_value(&$value) };
+}
+use reply_json;
+
 pub mod api;
 pub mod bridge;
 mod json_parse;

@@ -459,6 +459,13 @@ impl KnzMap {
         self.map.borrow_mut().evict_world_tile(x, y)
     }
 
+    /// Apply the plain-data reply of transit.frame without polling the map state.
+    #[cfg(feature = "transit")]
+    #[wasm_bindgen(js_name = setRailFrame)]
+    pub fn set_rail_frame(&self, frame: &str) -> Result<bool, JsError> {
+        self.map.borrow_mut().set_rail_frame(frame.as_bytes()).map_err(js_error)
+    }
+
     /// Other world methods use `call("world.…", payload_json)` just like map methods.
     #[wasm_bindgen(js_name = worldState)]
     pub fn world_state(&self) -> String {

@@ -1,5 +1,6 @@
 import type { KnzMap, KnzWasmGlue } from '../../../../crates/knz-ffi/web/knz-web.js';
 import type { L10n, Station } from '../domain/types.ts';
+import { Transit } from './transit.ts';
 import type { KnzWebRuntime } from './runtime.ts';
 
 export type WorldHit = { name: L10n; distance_m: number } & (
@@ -33,12 +34,15 @@ export interface WorldState {
   level: number;
   tile_count: number;
   flying: boolean;
+  following_train?: boolean;
+  mount_generation?: number;
 }
 export interface WorldAssets {
   index: string;
   base: Uint8Array;
   tiles: { x: number; y: number; read(): Uint8Array }[];
   load(id: string): Promise<Blob>;
+  calibration?(id: string): string;
 }
 export interface WorldHost {
   state(state: WorldState, flat: boolean): void;
@@ -53,8 +57,8 @@ export function isStationLink(params: URLSearchParams) {
 
 /** Only the tiny synthetic world is embedded. No discovery, tile or package
  * request at boot; decode the binary assets only as the Rust scene needs them. */
-export function bundledWorld(): WorldAssets {
-  const files = import.meta.glob<string>('../../public/wasm/world/{world-*.json,*.knznav,tiles/15/*/*.glb}', {
+export function bundledWorld(demo = false): WorldAssets {
+  const files = import.meta.glob<string>('../../public/wasm/world/{world-*.json,*.transit-calibration.v1.json,*.knznav,tiles/15/*/*.glb}', {
     eager: true, query: '?url&inline', import: 'default',
   });
   const decode = (path: string) => {
@@ -71,6 +75,7 @@ export function bundledWorld(): WorldAssets {
       return { x, y, read: () => decode(path) };
     }),
     async load(id) { return new Blob([decode(`${root}${id}.knznav`)]); },
+    calibration: demo ? (id) => new TextDecoder().decode(decode(`${root}${id}.transit-calibration.v1.json`)) : undefined,
   };
 }
 
@@ -82,7 +87,7 @@ export class WorldMap {
   readonly host: WorldHost;
   private readonly runtime: KnzWebRuntime;
   private readonly lineIds: string[];
-  private readonly stations: Map<string, { name: L10n; station_codes: string[] }>;
+  private readonly stations: Map<string, { name: L10n; station_codes: string[]; center_e7: [number,number] }>;
   private pending: { hit: WorldHit; inside?: string } | null = null;
   private work: AbortController | null = null;
   private fetched: { id: string; blob: Blob } | null = null;
@@ -92,6 +97,26 @@ export class WorldMap {
   private previous = '';
   state: WorldState;
   flat = false;
+  transit?: Transit;
+
+  startTransit(glue: KnzWasmGlue) {
+    if (this.assets.calibration && glue.KnzTransit?.newDemo) {
+      this.transit = new Transit(glue, glue.KnzTransit.newDemo(), this, () => this.runtime.wake());
+    }
+  }
+
+  /** Hand the two session leases to the command host, never retaining a third. */
+  enterJourney() {
+    this.pending = null;
+    this.work?.abort();
+    this.work = null;
+    this.map.unmount();
+    this.runtime.releaseStation();
+    this.station = null;
+    this.host.station(null);
+    this.previous = '';
+    this.sync();
+  }
 
   constructor(glue: KnzWasmGlue, assets: WorldAssets, host: WorldHost, runtime: KnzWebRuntime) {
     this.assets = assets;
@@ -132,6 +157,7 @@ export class WorldMap {
   }
 
   select(hit: WorldHit, inside?: string) {
+    if (this.transit?.active) return;
     this.localGoal = null;
     if (hit.kind === 'line') {
       this.call('fly_to', { line_id: hit.line_id });
@@ -187,6 +213,7 @@ export class WorldMap {
   }
 
   dispose() {
+    this.transit?.dispose();
     this.work?.abort();
     this.map.onGpuLost(null);
     this.map.free();
@@ -215,6 +242,7 @@ export class WorldMap {
     if (!this.flat && next.level !== 0 && !next.tile_count) {
       for (const tile of this.assets.tiles) this.map.worldTile(tile.x, tile.y, tile.read());
     }
+    if (this.transit?.active) return;
     const request = next.request;
     if (request && !this.work && (request.phase === 'fetching' || request.can_mount)) {
       this.work = new AbortController();

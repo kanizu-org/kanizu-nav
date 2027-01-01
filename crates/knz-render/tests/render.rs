@@ -354,6 +354,34 @@ fn a_storey_covers_the_shell_outlines_under_it() {
 }
 
 #[test]
+fn live_train_replaces_only_its_track_and_sleeps_at_the_platform() {
+    use knz_scene::rail::{RailCar, RailFrame, Track};
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, -6.);
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    let (before, static_stats, _) = bench.shoot(&mut scene);
+    let level = bench.assets.floors[scene.active_floor()].level;
+    let car = RailCar { express: false, pos: [0., -7., 26.6], yaw: 0., length_scale: 0.97, level, highlight: true };
+    let frame = |animating| RailFrame { revision: 1, cars: vec![car], animating };
+    scene.set_rail_frame(Some(frame(false)));
+    scene.set_occupied_tracks(vec![Track { level, path: vec![[-110., 24.2], [110., 24.2]] }]);
+    let (live, stats, snapshot) = bench.shoot(&mut scene);
+    assert!(!scene.has_non_camera_animation());
+    assert_eq!(stats.instances + 5, static_stats.instances);
+    assert_eq!(snapshot.rail.instances.len(), 1);
+    assert!(differing(&before, &live, 5) > 50);
+    scene.set_occupied_tracks(vec![Track { level, path: vec![[-110., 24.], [110., 24.]] }]);
+    assert_eq!(bench.shoot(&mut scene).1.instances, static_stats.instances + 1);
+    scene.set_rail_frame(Some(frame(true)));
+    assert!(scene.has_non_camera_animation());
+    scene.set_active_floor(bench.assets.floor_at(0.).unwrap());
+    let (upstairs, _, snapshot) = bench.shoot(&mut scene);
+    assert!(snapshot.rail.instances.is_empty());
+    scene.set_rail_frame(None);
+    assert_eq!(differing(&upstairs, &bench.shoot(&mut scene).0, 0), 0);
+}
+
+#[test]
 fn uploaded_props_draw_on_their_own() {
     // The props alone, against the same frame with nothing in it: their
     // meshes must have reached the GPU (a mesh left zero draws nothing).

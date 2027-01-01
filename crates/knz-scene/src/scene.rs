@@ -457,6 +457,7 @@ pub struct FrameSnapshot {
     /// `[0.0, 0.0]` disables outer haze.
     pub haze_outer_half: [f32; 2],
     pub props: Vec<PropDraw>,
+    pub rail: crate::rail::RailDraw,
     /// Stylized outdoor streetscape props (`context/props.json`); only populated when `context_ground` is visible in 3D.
     pub outdoor_props: Vec<OutdoorPropDraw>,
     pub route: Option<RouteFrame>,
@@ -503,6 +504,7 @@ impl Default for FrameSnapshot {
             haze_box: [0.0; 4],
             haze_outer_half: [0.0; 2],
             props: Vec::new(),
+            rail: Default::default(),
             outdoor_props: Vec::new(),
             route: None,
             highlight: None,
@@ -683,6 +685,8 @@ pub struct Scene {
     reduced_motion: bool,
     thermal_tier: ThermalTier,
     markers: Vec<Marker>,
+    rail: Option<crate::rail::RailFrame>,
+    tracks: Vec<crate::rail::Track>,
     result_set: ResultSet,
     /// The last halo set, kept while it fades out.
     halo: Option<PositionHalo>,
@@ -794,6 +798,8 @@ impl Scene {
             reduced_motion: false,
             thermal_tier: ThermalTier::Nominal,
             markers: Vec::new(),
+            rail: None,
+            tracks: Vec::new(),
             result_set: ResultSet::default(),
             halo: None,
             halo_alpha: Fade { cur: 0.0, goal: 0.0 },
@@ -1199,10 +1205,26 @@ impl Scene {
         self.thermal_tier
     }
 
+    pub fn set_rail_frame(&mut self, f: Option<crate::rail::RailFrame>) -> bool {
+        if self.rail.as_ref().zip(f.as_ref()).is_some_and(|(a, b)| a.cars == b.cars && a.animating == b.animating) || (self.rail.is_none() && f.is_none()) {
+            return false;
+        }
+        if f.is_none() {
+            self.tracks.clear();
+        }
+        self.rail = f;
+        true
+    }
+
+    pub fn set_occupied_tracks(&mut self, tracks: Vec<crate::rail::Track>) {
+        self.tracks = tracks;
+    }
+
     /// True while floor fades, recession, explode spread, halo alpha, landing ghost,
     /// or progressive 3D load ease are still animating (independent of camera follow glide).
     pub fn has_non_camera_animation(&self) -> bool {
-        self.explode.cur != self.explode.goal
+        self.rail.as_ref().is_some_and(|r| r.animating)
+            || self.explode.cur != self.explode.goal
             || self.halo_alpha.cur != self.halo_alpha.goal
             || self.landing_ghost.strength != self.landing_ghost.target_strength
             || self.fades.iter().any(|f| f.cur != f.goal)
@@ -1723,7 +1745,7 @@ impl Scene {
                 moving = true;
             }
         }
-        moving
+        moving || self.rail.as_ref().is_some_and(|r| r.animating)
     }
 
     /// Where and how the background streetscape draws: the street-level
@@ -2426,6 +2448,10 @@ impl Scene {
 
         // Props: one draw per batch for each run of solid storeys at one recession, bottom-up.
         out.props.clear();
+        out.rail.runs.clear();
+        out.rail.instances.clear();
+        out.rail.corridor = false;
+        out.rail.tint = self.theme.route.linear();
         if !plan_only_view && mesh_alpha >= OPAQUE {
             let frames = &out.floors;
             let shown = |i: usize| frames[i].opacity > 0.5;
@@ -2443,12 +2469,31 @@ impl Scene {
                 }
                 let hi = assets.floors[end - 1].y;
                 for (batch, b) in assets.props.batches.iter().enumerate() {
-                    let instances = b.range_between(lo, hi);
+                    let mut instances = b.range_between(lo, hi);
+                    if crate::rail::ENABLED && !self.tracks.is_empty() && matches!(b.catalog, CatalogId::TrainCarCommuter | CatalogId::TrainCarExpress) {
+                        // Split static draws, never rewrite the mapped-at-creation buffer.
+                        for j in instances.clone() {
+                            let prop = &b.instances[j as usize];
+                            if self.tracks.iter().any(|t| assets.floor_of_level(t.level).is_some_and(|f| assets.floors[f].y == prop.floor_y) && t.near(prop)) {
+                                if instances.start < j {
+                                    out.props.push(PropDraw { catalog: b.catalog, batch, instances: instances.start..j, recede });
+                                }
+                                instances.start = j + 1;
+                            }
+                        }
+                    }
                     if !instances.is_empty() {
                         out.props.push(PropDraw { catalog: b.catalog, batch, instances, recede });
                     }
                 }
                 i = end;
+            }
+            if let Some(rail) = self.rail.as_ref().filter(|_| crate::rail::ENABLED) {
+                for &car in &rail.cars {
+                    if let Some(f) = assets.floor_of_level(car.level).filter(|&f| shown(f)) {
+                        out.rail.push(car, assets.floors[f].y, frames[f].recede);
+                    }
+                }
             }
         }
 

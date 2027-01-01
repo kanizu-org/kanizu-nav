@@ -102,6 +102,8 @@ struct Dot<'a> {
     train_number: &'a TrainNumber,
     direction: &'a RailDirection,
     express: bool,
+    cars: Option<u8>,
+    yaw: f64,
     status: LiveStatus,
     observed_at_unix_ms: Option<i64>,
     lon_e7: i32,
@@ -114,6 +116,14 @@ struct Dot<'a> {
 struct Station<'a> {
     animating: bool,
     cars: Vec<Car<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tracks: Vec<Track<'a>>,
+}
+
+#[derive(Serialize)]
+struct Track<'a> {
+    level_id: &'a str,
+    track_mm: &'a [[i32; 3]],
 }
 
 #[derive(Serialize)]
@@ -138,6 +148,12 @@ fn express(service: &Service) -> bool {
     !matches!(service.train_type.ja.as_str(), "各停" | "各駅停車" | "普通")
 }
 
+fn yaw(from: &NetworkStation, to: &NetworkStation) -> f64 {
+    let north = f64::from(to.lat_e7) - f64::from(from.lat_e7);
+    let east = (f64::from(to.lon_e7) - f64::from(from.lon_e7)) * (f64::from(from.lat_e7) * 1e-7).to_radians().cos();
+    round(north.atan2(east), 1e5)
+}
+
 fn between(from: &NetworkStation, to: &NetworkStation, share: f64) -> (i32, i32) {
     let mix = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * share).round() as i32;
     (mix(from.lon_e7, to.lon_e7), mix(from.lat_e7, to.lat_e7))
@@ -154,7 +170,7 @@ impl Frames {
         self.refresh(scene, now);
 
         let mut world = World { animating: false, trains: Vec::with_capacity(self.rows.len()) };
-        let mut station = scene.station.map(|_| Station { animating: false, cars: Vec::new() });
+        let mut station = scene.station.map(|_| Station { animating: false, cars: Vec::new(), tracks: Vec::new() });
         for row in &mut self.rows {
             let Some(network) = scene.networks.get(row.network) else { continue };
             let stations = &network.doc().stations;
@@ -175,6 +191,8 @@ impl Frames {
                     train_number: &row.key.train_number,
                     direction: &train.direction,
                     express: false,
+                    cars: train.cars,
+                    yaw: to.map_or(0., |to| yaw(from, to)),
                     status,
                     observed_at_unix_ms,
                     lon_e7,
@@ -206,6 +224,8 @@ impl Frames {
                 train_number: &row.key.train_number,
                 direction: &service.direction,
                 express: express(service),
+                cars: sighted.and_then(|t| t.cars).or(service.cars),
+                yaw: yaw(from, to),
                 status,
                 observed_at_unix_ms,
                 lon_e7,
@@ -225,7 +245,11 @@ impl Frames {
                 let known = sighted.and_then(|train| train.cars).or(service.cars);
                 let Some(formation) = formation(face, marked.map(|(id, _)| id.as_str()), known) else { continue };
                 place_cars(face, formation, offset, &mut self.cars);
-                station.animating |= moving && !self.cars.is_empty();
+                if self.cars.is_empty() {
+                    continue;
+                }
+                station.tracks.push(Track { level_id: &face.level_id, track_mm: &face.track_mm });
+                station.animating |= moving;
                 let length_scale = round((f64::from(formation.car_pitch_mm) / 1000.0 - 0.6) / 20.0, 1e4);
                 station.cars.extend(self.cars.iter().map(|car| Car {
                     express: express(service),

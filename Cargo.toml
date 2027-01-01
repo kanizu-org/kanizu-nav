@@ -26,7 +26,7 @@ debug = 0
 # <= 2.0 MB for the core, < 6.0 MB with the renderer (`crates/knz-ffi/size-gate.sh`).
 # Size-optimise everything except the routing/search hot paths.
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 debug = false

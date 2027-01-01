@@ -1,3 +1,4 @@
+import { clock as appClock } from '../lib/clock.ts';
 import { formatStr, STR } from '../i18n/strings.ts';
 import type { Hours, L10n, Lang, LockerInfo, LockerRow, Poi } from './types.ts';
 import { WALK_SPEED_MPS } from './types.ts';
@@ -39,7 +40,7 @@ export interface OpenState {
   label: L10n;
 }
 
-export function openState(hours: Hours | undefined, now = new Date()): OpenState | null {
+export function openState(hours: Hours | undefined, now = new Date(appClock.now())): OpenState | null {
   if (!hours) return null;
   if (hours.allDay) return { open: true, allDay: true, label: STR.firstToLast };
   let t = now.getHours() * 60 + now.getMinutes();

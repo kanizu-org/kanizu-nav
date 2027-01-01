@@ -28,7 +28,9 @@ import { DEV_TOOLS } from './state/devTools.ts';
 import { storeSections } from './data/placeContent.ts';
 import { useT } from './i18n/index.ts';
 import { STR } from './i18n/strings.ts';
-import { useWorld } from './state/world.ts';
+import { useStationPair, useWorld } from './state/world.ts';
+import { useJourney } from './state/journey.ts';
+import { JourneyPlanSheet, DoorPin } from './components/sheets/JourneyPlanSheet.tsx';
 import { emptyStation } from './wasm/stationAdapter.ts';
 import { bundledWorld, isStationLink, type StationHit, type WorldHost } from './wasm/world.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
@@ -137,7 +139,8 @@ const worldHost: WorldHost = {
 
 // Render the bundled directory on the first paint, before even requesting the
 // renderer. Once WASM starts, Rust supplies the view-relative ordering instead.
-const startAssets = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search)) ? bundledWorld() : null;
+const transitDemo = (import.meta.env?.DEV || import.meta.env?.MODE === 'demo') && typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === 'transit';
+const startAssets = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search)) ? bundledWorld(transitDemo) : null;
 function StationDirectory() {
   const { t } = useT();
   const flat = useWorld(s => s.flat);
@@ -177,7 +180,16 @@ export function App() {
   const mode = useApp((s) => s.mode);
   const pickingEndpoint = useApp(s => s.pick !== null);
   const walking = mode === 'route' || mode === 'nav' || pickingEndpoint;
-  const overview = useWorld(s => !!startAssets && !s.snapshot?.station_id);
+  const simulated = useJourney(s => s.simulated);
+  const { from, to } = useStationPair();
+  const journey = simulated && !!from && !!to;
+  useEffect(() => {
+    if (simulated && from && to && !knzRuntime.world?.transit?.active) {
+      void knzRuntime.world?.transit?.plan(from, to, 'step_free');
+      setDetent('half');
+    }
+  }, [simulated, from, to]);
+  const overview = useWorld(s => !!startAssets && !s.snapshot?.station_id) || journey;
   const starting = useWorld(s => !!startAssets && !s.snapshot);
   const detent = useApp((s) => s.detent);
   const mapPick = useApp((s) => s.mapPick);
@@ -397,8 +409,9 @@ export function App() {
     if (useApp.getState().sidebarCollapsed) useApp.getState().setSidebarCollapsed(false);
   }, [mode, selectedPoiId, mapPick]);
 
-  const browseMode = mode === 'home' || mode === 'search';
-  const sheet = starting && browseMode ? { header: null, body: <StationDirectory /> } : SHEETS[mode];
+  const browseMode = !journey && (mode === 'home' || mode === 'search');
+  const sheet = journey ? { header: null, body: <JourneyPlanSheet /> }
+    : starting && browseMode ? { header: null, body: <StationDirectory /> } : SHEETS[mode];
 
 
   return (
@@ -406,7 +419,9 @@ export function App() {
       <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
         <StationCanvas />
         <WorldLabels />
-        <MarkersLayer />
+        {simulated && <span data-testid="simulated" className="pointer-events-none absolute top-16 right-3 z-20 rounded-full bg-amber-200 text-black font-semibold px-3 py-1 text-xs">{t('worldDemo')}</span>}
+        <MarkersLayer bitmapLabels={!transitDemo} journey={journey} />
+        {journey && <DoorPin />}
         {wide && <CutawayPipOverlay wide sidebarCollapsed={collapsed} />}
         {wide ? (
           <>

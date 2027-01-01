@@ -128,8 +128,12 @@ impl WorldSearch {
             };
             hits.push((rank, WorldHit { target: entry.target, distance_m }));
         }
-        hits.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.distance_m.total_cmp(&y.distance_m)));
-        hits.into_iter().map(|(_, hit)| hit).collect()
+        // Keep catalog order for equal distances without linking a second stable sort into the map.
+        let mut order: Vec<_> = (0..hits.len()).collect();
+        crate::sort::shell_sort_by(&mut order, |&i, &j| {
+            hits[i].0.cmp(&hits[j].0).then_with(|| hits[i].1.distance_m.total_cmp(&hits[j].1.distance_m)).then(i.cmp(&j))
+        });
+        order.into_iter().map(|i| hits[i].1).collect()
     }
 }
 

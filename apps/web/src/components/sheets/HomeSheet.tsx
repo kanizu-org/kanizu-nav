@@ -45,7 +45,7 @@ export function HomeHeader() {
   return (
     <>
       <div className="px-4 pb-2 flex flex-wrap items-center gap-2" data-sheet-ignore>
-        <Pill tone="warn">{t('worldDemo')}</Pill>
+        {!world.transit && <Pill tone="warn">{t('worldDemo')}</Pill>}
         <span role="status" className="sn-row__title">{station ? t(station.name) : t('worldMap')}</span>
         {flat && <p className="sn-sub m-0">{t('worldFlat')}</p>}
         {retry ? (

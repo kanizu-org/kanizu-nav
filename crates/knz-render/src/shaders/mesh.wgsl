@@ -393,7 +393,12 @@ fn vs_prop(in: VertexIn, inst: InstanceIn) -> Varyings {
     let n = in.normal.xyz / inst.size.xyz;
     let normal = vec3<f32>(c * n.x + s * n.z, n.y, -s * n.x + c * n.z);
     // A prop stands on its slab: none of it is in the slab band.
-    return finish(world, normal, in, 1.0);
+    var out = finish(world, normal, in, 1.0);
+    // The instance supplies the rotation; column 3 carries the chosen car tint.
+    if (draw.params.z == -32.0) {
+        out.color = vec4<f32>(mix(out.color.rgb, draw.normal[3].rgb, 0.72), out.color.a);
+    }
+    return out;
 }
 
 // What reaches the target. An sRGB target encodes linear light in hardware;

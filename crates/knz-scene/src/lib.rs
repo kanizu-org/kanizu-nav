@@ -62,6 +62,7 @@ pub mod pick;
 pub mod pip;
 pub mod plan;
 pub mod props;
+pub mod rail;
 pub mod recede;
 pub mod route;
 pub mod scene;

@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 default = []
+# Browser builds without a rail-frame source omit the live drawing path.
+web-rail = []
 # Synthetic GLB writer and multi-floor station fixtures (tests, examples, knz-render).
 testkit = ["knz-core/testkit"]
 

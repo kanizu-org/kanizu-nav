@@ -51,7 +51,7 @@ function slabSubtitle(f: Floor, lang: Lang): string {
  * `KnzPositionAnchor` each frame. Only currently visible markers are mounted in the DOM, and
  * every frame writes transforms directly without React re-renders while the visible set is steady.
  */
-export function MarkersLayer() {
+export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapLabels?: boolean; journey?: boolean }) {
   const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const mode = useApp((s) => s.mode);
@@ -66,7 +66,8 @@ export function MarkersLayer() {
   const relocatedSeq = useApp((s) => s.relocatedSeq);
   const previewFloors = useApp((s) => s.previewFloors);
   const previewLeg = useApp((s) => s.previewLeg);
-  const hasPosition = useHasPosition();
+  // The journey command host owns its sessions, not the ordinary station store.
+  const hasPosition = useHasPosition() || journey;
   const { selectPoi, openSavedSpot, setActiveLevel, peekFloor, setPreviewLeg } = useApp.getState();
   const results = useCategoryResults();
   const savedSpots = useSavedSpots();
@@ -658,7 +659,7 @@ export function MarkersLayer() {
 
   return (
     <div ref={hostRef} className="sn-markers">
-      <canvas ref={labelCanvasRef} className="sn-markers__canvas" aria-hidden="true" />
+      {bitmapLabels && <canvas ref={labelCanvasRef} className="sn-markers__canvas" aria-hidden="true" />}
       {floorsDesc.map((f) => {
         const isActive = f.levelId === activeLevel;
         const subtitle = slabSubtitle(f, lang);

@@ -186,6 +186,16 @@ impl World {
             polygon(&mut plan, &dot(center, r * mpp), 3);
             polygon(&mut plan, &dot(center, (r - 1.6) * mpp), 4);
         }
+        if crate::rail::ENABLED {
+            for train in &self.trains {
+                if !self.visible[train.line] {
+                    continue;
+                }
+                let center = self.xz(train.point);
+                polygon(&mut plan, &dot(center, 5. * mpp), 4);
+                polygon(&mut plan, &dot(center, 3.8 * mpp), 5 + train.line % (INK_SLOTS - 5));
+            }
+        }
         plan
     }
 
@@ -336,6 +346,26 @@ impl World {
             } else if self.mounted.is_none() {
                 draw.meshes.clone_from(&geo.meshes);
                 frame.route = geo.lines.clone();
+                if crate::rail::ENABLED {
+                    frame.rail.corridor = true;
+                    // Batch by mesh and tint, independent of the provider's ordering.
+                    for express in [false, true] {
+                        for highlight in [false, true] {
+                            for t in self.trains.iter().filter(|t| self.visible[t.line] && t.express == express && t.highlight == highlight) {
+                                let [x, n, y] = self.origin.project(t.point, -7.);
+                                let (s, c) = t.yaw.sin_cos();
+                                for k in 0..t.cars {
+                                    let d = (f32::from(t.cars) - 1. - 2. * f32::from(k)) * 10.;
+                                    frame.rail.push(
+                                        crate::rail::RailCar { express, pos: [x + c * d, y, -n - s * d], yaw: t.yaw, length_scale: 0.97, level: 0, highlight },
+                                        0.,
+                                        0.,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 for mut mesh in geo.meshes.iter().filter(|m| m.pass != WorldPass::Ground).cloned() {
                     mesh.pass = WorldPass::Ground;
@@ -373,6 +403,10 @@ impl World {
         }
         // Account for both depth and colour, and leave space for both line passes.
         let (mut calls, mut triangles) = (2, frame.route.as_ref().map_or(0, |r| r.mesh.triangle_count() * 2));
+        if frame.rail.corridor {
+            calls += frame.rail.runs.len();
+            triangles += 256 * frame.rail.instances.len(); // conservative bound for the catalog cars
+        }
         draw.meshes.retain(|m| {
             let passes = if matches!(m.pass, WorldPass::Building | WorldPass::Shell) { 2 } else { 1 };
             let cost = passes * m.chunk.triangle_count();

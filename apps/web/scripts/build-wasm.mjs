@@ -52,6 +52,7 @@ const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), '.cargo');
 const cargoBin = path.join(cargoHome, 'bin');
 const env = {
   ...process.env,
+  KNZ_WEB_TRANSIT: args.has('--demo') ? 'demo' : 'on',
   PATH: fs.existsSync(cargoBin) ? `${cargoBin}${path.delimiter}${process.env.PATH ?? ''}` : process.env.PATH,
 };
 
@@ -84,6 +85,7 @@ function listInputs() {
 
 function computeStamp() {
   const hash = crypto.createHash('sha256');
+  hash.update(`KNZ_WEB_TRANSIT=${env.KNZ_WEB_TRANSIT}\0`);
   hash.update(`KNZ_WASM_CORE_OPT_LEVEL=${process.env.KNZ_WASM_CORE_OPT_LEVEL ?? ''}\0`);
   for (const rel of [...new Set(listInputs())].sort()) {
     const abs = path.join(REPO_ROOT, rel);
@@ -94,7 +96,7 @@ function computeStamp() {
   }
   const commit = git(['rev-parse', '--short=12', 'HEAD'])?.trim() ?? 'unknown';
   const dirty = (git(['status', '--porcelain', '--', ...INPUT_PATHS]) ?? '').trim() !== '';
-  return { fingerprint: hash.digest('hex').slice(0, 16), commit, dirty };
+  return { fingerprint: hash.digest('hex').slice(0, 16), commit, dirty, transit: env.KNZ_WEB_TRANSIT };
 }
 
 const describe = (s) => `${s.fingerprint} (commit ${s.commit}${s.dirty ? ', dirty worktree' : ''})`;

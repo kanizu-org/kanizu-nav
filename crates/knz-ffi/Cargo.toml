@@ -41,7 +41,7 @@ web-gl = ["wasm-map", "wgpu/webgl"]
 # car choice, one two-station journey and the picture of the trains. Off by
 # default; adds to any other feature. `route.costs` and `position.calibration`
 # belong to every session and do not need it.
-transit = ["dep:knz-transit"]
+transit = ["dep:knz-transit", "knz-scene?/web-rail"]
 # Also links the demo's trains and lets `TransitSession::new_demo` take
 # synthetic documents. Never in a released build.
 demo-transit = ["transit"]

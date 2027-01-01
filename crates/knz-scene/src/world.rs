@@ -71,6 +71,8 @@ pub struct World {
     visible: Vec<bool>,
     geometry: Option<Geometry>,
     tiles: Tiles,
+    trains: Vec<crate::rail::TrainDot>,
+    pub following_train: bool,
 }
 
 fn anchor(p: PointE7) -> Anchor {
@@ -115,6 +117,8 @@ impl World {
             base: None,
             geometry: None,
             tiles: Tiles::default(),
+            trains: Vec::new(),
+            following_train: false,
         };
         world.fit_initial_view(camera);
         world
@@ -155,6 +159,34 @@ impl World {
 
     pub fn visible_lines(&self) -> impl Iterator<Item = &knz_core::world::WorldLine> {
         self.index.lines.iter().zip(&self.visible).filter_map(|(line, &visible)| visible.then_some(line))
+    }
+
+    /// Compare to the last drawn positions, not to the preceding sample.
+    pub fn set_train_dots(&mut self, trains: Vec<crate::rail::TrainDot>, metres_per_pixel: f32) -> bool {
+        if self.level == Level::World {
+            if self.trains.len() == trains.len()
+                && self.trains.iter().zip(&trains).all(|(a, b)| {
+                    let [x, y, _] = self.origin.project(a.point, 0.);
+                    let [u, v, _] = self.origin.project(b.point, 0.);
+                    a.line == b.line && a.highlight == b.highlight && (x - u).hypot(y - v) < 0.5 * metres_per_pixel
+                })
+            {
+                return false;
+            }
+            self.geometry = None;
+        } else if self.trains == trains {
+            return false;
+        }
+        self.trains = trains;
+        self.mounted.is_none()
+    }
+
+    pub fn follow_train(&mut self, camera: &Camera, reduced: bool) {
+        self.target = None;
+        self.following_train = true;
+        let focus_enu = self.trains.iter().find(|t| t.highlight).map_or(camera.rig().world_view().focus_enu, |t| self.origin.project_f64(anchor(t.point)));
+        let end = WorldView { focus_enu, span_m: 1200., tilt_rad: 0.55, ..camera.rig().world_view() };
+        self.launch(camera, end, true, reduced);
     }
 
     pub fn set_base(&mut self, base: WorldBase) {
@@ -355,6 +387,7 @@ impl World {
             bearing_rad: 0.,
             tilt_rad: 0.,
         };
+        self.following_train = false;
         self.set_visible_lines(&[self.index.lines[line].line_id.clone()]);
         self.target = None;
         self.dwell = 0.;
@@ -368,6 +401,7 @@ impl World {
     }
 
     pub fn fly_to_pose(&mut self, camera: &mut Camera, i: usize, span: f32, [bearing, tilt]: [Option<f32>; 2], reduced: bool) {
+        self.following_train = false;
         let start = camera.rig().world_view();
         let focus_enu = self.origin.project_f64(anchor(self.index.stations[i].center_e7));
         let end = WorldView {
@@ -408,6 +442,7 @@ impl World {
     }
 
     pub fn cancel(&mut self) {
+        self.following_train = false;
         self.flight = None;
         self.target = None;
         self.opacity = 1.;
@@ -470,6 +505,12 @@ impl World {
         if self.mounted.is_none() {
             let p = self.center(camera);
             self.rebase(camera, WorldFrame::grid(p.lon, p.lat));
+        }
+        if self.following_train && !self.flying() {
+            if let Some(t) = self.trains.iter().find(|t| t.highlight) {
+                let [x, n, _] = self.origin.project(t.point, 0.);
+                camera.follow(Some(x), Some(n), None);
+            }
         }
         let rig = camera.rig();
         let near = if rig.span < 600. || (self.level == Level::Station && rig.span <= 900.) { self.nearest(rig.x, rig.n, 200., true) } else { None };

@@ -348,7 +348,6 @@ pub(crate) fn opt_usize(obj: &Obj, k: &str) -> Result<Option<usize>, ApiError> {
 }
 
 #[inline(never)]
-#[cfg(feature = "map")]
 pub(crate) fn req_f32(obj: &Obj, k: &str) -> Result<f32, ApiError> {
     obj.get(k).and_then(JVal::as_f32).ok_or_else(|| invalid(k))
 }

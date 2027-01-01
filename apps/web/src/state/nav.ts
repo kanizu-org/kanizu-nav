@@ -1,3 +1,4 @@
+import { clock } from '../lib/clock.ts';
 import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
 import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
@@ -71,7 +72,7 @@ export function resetCueDispatcher(): void {
 
 /** Monotonic millisecond timestamp for `nav.*` and `position.*` calls. */
 export function nextNavNowMs(): number {
-  const now = Date.now();
+  const now = clock.now();
   monotonicNavClockMs = Math.max(now, monotonicNavClockMs + 1);
   return monotonicNavClockMs;
 }

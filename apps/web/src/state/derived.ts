@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { clock } from '../lib/clock.ts';
 import { isDevBuild } from '../data/aboutContent.ts';
 import { BADGE_SEARCH_LIMIT, badgeIndex, type ContentBadge } from '../data/placeContent.ts';
 import { lockerFree, openState } from '../domain/format.ts';
@@ -367,7 +368,7 @@ export function applyFilters(
   pois: Poi[],
   f: Filters,
   activeLevel: string,
-  now = new Date(),
+  now = new Date(clock.now()),
   badges: ReadonlyMap<string, readonly ContentBadge[]> = new Map(),
 ): Poi[] {
   return pois.filter((p) => {

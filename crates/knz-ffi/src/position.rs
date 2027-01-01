@@ -8,8 +8,9 @@ use knz_core::guidance::GuidedRoute;
 use knz_core::session::NavSession;
 use knz_position::radio::{BeaconSpec, BleScan, RttAccessPoint, RttScan};
 use knz_position::{AnchorRegistry, BaroSample, PdrStep, PositionEngine, PositionError, PositionEstimate, RadioObservation, ScrubTarget, Tier};
-use serde::Deserialize;
-use serde_json::{json, Value};
+mod batch;
+use crate::reply_json as json;
+use serde_json::Value;
 
 use crate::api::{parse, progress_json, to_value, ApiError, Location};
 use crate::json_parse::{invalid, opt_bool, opt_f64, opt_str, opt_u64, parse_obj, parse_obj_or_empty, req_i64, req_obj};
@@ -42,16 +43,11 @@ fn parse_floor_call(payload: &[u8], allow_via_edge: bool) -> Result<(String, Opt
 }
 
 /// One batch of sensor input, applied in timestamp order.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 struct SensorsCall {
-    #[serde(default)]
     baro: Vec<BaroSample>,
-    #[serde(default)]
     steps: Vec<PdrStep>,
-    #[serde(default)]
     radio: Vec<RadioObservation>,
-    #[serde(default)]
     elevator_impulse: bool,
 }
 
@@ -205,7 +201,7 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, timestamp_ms)?), prev_seq)
         }
         "position.sensors" => {
-            let call: SensorsCall = parse(payload)?;
+            let call = batch::sensors(payload)?;
             enum Input<'a> {
                 Baro(BaroSample),
                 Step(PdrStep),
@@ -260,16 +256,16 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             }
         }
         "position.ble.beacons" => {
-            let beacons: Vec<BeaconSpec> = parse(payload)?;
+            let beacons = batch::beacons(payload)?;
             json!({ "beacons": engine.set_ble_beacons(&beacons) })
         }
-        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &parse::<BleScan>(payload)?), prev_seq),
+        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &batch::ble(payload)?), prev_seq),
         "position.rtt.access_points" => {
-            let aps: Vec<RttAccessPoint> = parse(payload)?;
+            let aps = batch::access_points(payload)?;
             engine.set_rtt_access_points(&aps);
             json!({ "access_points": aps.len() })
         }
-        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?), prev_seq),
+        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &batch::rtt(payload)?), prev_seq),
         "position.estimate" => json!({ "estimate": engine.estimate().map(to_value), "stats": to_value(&engine.stats()) }),
         "position.calibration" => {
             let obj = parse_obj_or_empty(payload, &["stride_milli"])?;

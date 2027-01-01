@@ -91,7 +91,14 @@ declare module '*knz-web.js' {
     contentImage(poiId: string): Uint8Array;
   }
 
+  export interface KnzTransit {
+    openPackage(pkg: KnzPackage, sha256: string): void;
+    call(method: string, payloadJson: string): string;
+    free(): void;
+  }
+
   export interface KnzMap {
+    setRailFrame(frame: string): boolean;
     free(): void;
     mount(pkg: KnzPackage, session: KnzSession): number;
     unmount(): boolean;
@@ -142,6 +149,7 @@ declare module '*knz-web.js' {
     KnzPackage: new (bytes: Uint8Array, verify: string) => KnzPackage;
     KnzPackageBuilder: new (len: number) => KnzPackageBuilder;
     KnzSession: new (pkg: KnzPackage) => KnzSession;
+    KnzTransit?: { new(): KnzTransit; newDemo?(): KnzTransit };
     KnzMap: {
       new (pkg: KnzPackage, labelCapacity?: number | null): KnzMap;
       withSession(pkg: KnzPackage, session: KnzSession, labelCapacity?: number | null): KnzMap;

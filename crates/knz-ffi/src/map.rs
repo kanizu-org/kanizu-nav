@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::reply_json as json;
 use knz_core::guidance::GuidedRoute;
 use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
@@ -47,7 +48,7 @@ use knz_scene::{
     build_storey_plan, ColorScheme, ConnectorViewKind, CutawayMode, FrameSnapshot, PickOptions, PipConfig, PlanPick2d, PlanStore, PositionAnchor, Scene,
     SceneAssets, SceneOptions, Theme, ThermalTier, UserPosition, ViewMode, Viewport, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::api::{ApiError, Package};
 use crate::json_parse as jp;
@@ -57,6 +58,8 @@ mod gate;
 mod nav;
 #[cfg(not(target_arch = "wasm32"))]
 mod pipeline_cache;
+#[cfg(any(not(target_arch = "wasm32"), feature = "transit"))]
+mod rail;
 pub mod records;
 #[cfg(test)]
 mod tests;
@@ -919,6 +922,7 @@ impl Map {
             state["span_m"] = json!(camera.rig().span);
             state["center"] = json!([center.lon, center.lat]);
             state["flying"] = json!(w.flying());
+            state["following_train"] = json!(w.following_train);
             state["target"] = json!(w.target.map(id));
             state["wanted_station_id"] = json!(w.wanted().map(id));
             state["request"] = request.unwrap_or(Value::Null);
@@ -2672,7 +2676,7 @@ impl Map {
 
     /// The legs of the active route, as `map.route_floors` reports them.
     fn route_floors(&self, package: &LoadedPackage) -> Value {
-        let Some(route) = self.scene.route() else { return json!({ "floors": [] }) };
+        let Some(route) = self.scene.route() else { return json!({ "floors": Value::Array(Vec::new()) }) };
         let assets = self.scene.assets();
         let levels = package.levels();
         let anchor = |t: &knz_scene::route::LegTransition| {
@@ -2951,7 +2955,7 @@ impl Map {
             "gpu_epoch": self.gpu_epoch,
             "thermal_tier": self.scene.thermal_tier() as u8,
             "view": self.view_json(),
-            "load": {
+            "load": json!({
                 "stage": self.load_stage as u8,
                 "active_floor_3d": self.scene.is_floor_3d_ready(self.scene.active_floor()),
                 "ready_floors": self.scene.ready_3d_floors_count(),
@@ -2959,7 +2963,7 @@ impl Map {
                 "floors_3d_mask": self.scene.ready_3d_floors_mask(),
                 "floors_plan_mask": floors_plan_mask,
                 "load_i": self.scene.active_load_i(),
-            }
+            })
         })
     }
 
@@ -3284,10 +3288,10 @@ impl Map {
             Some(LabelKind::Building(index)) => &package.building_labels()[index as usize],
             _ => return Err(invalid("label is not a building label")),
         };
-        let Some(path) = building.logo.as_deref() else { return Ok(json!({ "logo": null })) };
+        let Some(path) = building.logo.as_deref() else { return Ok(json!({ "logo": Value::Null })) };
         let bytes = package.label_logo(path).map_err(ApiError::from)?;
         let mime = if path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("svg")) { "image/svg+xml" } else { "image/png" };
-        Ok(json!({ "logo": { "path": path, "mime": mime, "base64": crate::api::base64(&bytes) } }))
+        Ok(serde_json::json!({ "logo": { "path": path, "mime": mime, "base64": crate::api::base64(&bytes) } }))
     }
 
     #[inline(never)]
@@ -3378,6 +3382,15 @@ impl Map {
     /// [`Self::mount_requested`] when `can_mount` becomes true. `world.retry {}`
     /// starts a new request for a failed package still in view.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "transit"))]
+        if method == "map.set_rail_frame" {
+            return Ok(self.set_rail_frame(payload)?.to_string());
+        }
+        #[cfg(any(not(target_arch = "wasm32"), feature = "transit"))]
+        if method == "world.follow_train" {
+            self.follow_train()?;
+            return Ok(self.world_state().to_string());
+        }
         if let Some(command) = method.strip_prefix("world.") {
             let result = self.world_call(command, payload)?;
             self.dirty |= !matches!(command, "state" | "search" | "labels");
@@ -3492,7 +3505,7 @@ impl Map {
                             .map(|l| json!({"line_id":l.line_id,"code":l.code,"color_rgb":l.color_rgb}))
                             .collect::<Vec<_>>();
                         json!({"station_id":s.station_id,"x_pt":a.x,"y_pt":a.y,
-                            "name":{"ja":s.name.ja,"en":s.name.en},"badges":badges,"station_codes":s.station_codes})
+                            "name":json!({"ja":s.name.ja,"en":s.name.en}),"badges":badges,"station_codes":s.station_codes})
                     })
                     .collect::<Vec<_>>();
                 return Ok(json!({"labels":labels}));

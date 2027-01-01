@@ -16,6 +16,7 @@ use knz_scene::{Props3dDecoded, SceneAssets};
 
 use crate::gpu::{Gpu, RenderError};
 use knz_scene::world::WorldPass;
+mod rail;
 mod world;
 
 pub const MESH_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/mesh.wgsl"));
@@ -642,6 +643,7 @@ const UNDERLAY_DROP_M: f32 = 0.05;
 
 pub struct Renderer {
     world: world::WorldBuffers,
+    rail: rail::RailBuffers,
     options: RendererOptions,
     format: wgpu::TextureFormat,
     pipelines: Pipelines,
@@ -1195,6 +1197,7 @@ impl Renderer {
             plans: Vec::new(),
             plan_shell: None,
             world: world::WorldBuffers::default(),
+            rail: Default::default(),
             route_main: None,
             route_pip: None,
             halo: false,
@@ -1924,7 +1927,11 @@ impl Renderer {
             lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + outdoor_prop_draws + dark_lamp_pools + self.plan_draws.len();
         let pip_slots = pip_lists.iter().map(|l| l.len()).sum::<usize>();
         let world_base = main_slots + pip_slots;
-        let slot_count = world_base + frame.world.meshes.len();
+        if knz_scene::rail::ENABLED {
+            self.rail.sync(gpu, &frame.rail);
+        }
+        let rail_base = world_base + frame.world.meshes.len();
+        let slot_count = rail_base + frame.rail.runs.len();
         self.scratch.clear();
         self.scratch.resize(slot_count.max(1) * DRAW_SLOT as usize, 0);
         let mut slot = 0usize;
@@ -1998,6 +2005,9 @@ impl Renderer {
             write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), highlight, item.slab_y]);
         }
         world::WorldBuffers::uniforms(&frame.world, |model, normal, params| write(&mut self.scratch, model, normal, params));
+        if knz_scene::rail::ENABLED {
+            self.rail.uniforms(&frame.rail, |model, normal, params| write(&mut self.scratch, model, normal, params));
+        }
         debug_assert_eq!(slot, slot_count);
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
@@ -2041,8 +2051,10 @@ impl Renderer {
             }
         }
 
+        let station_cars = knz_scene::rail::ENABLED && !frame.rail.corridor && !frame.rail.runs.is_empty();
         let draw_props = |pass: &mut wgpu::RenderPass<'_>| -> (u32, u64, u32) {
-            let (mut draws, mut triangles, mut instances) = (0u32, 0u64, 0u32);
+            let (mut draws, mut triangles, mut instances) =
+                if station_cars { self.rail.draw(pass, &self.draws_bind, &frame.rail, rail_base) } else { (0, 0, 0) };
             for (i, draw) in frame.props.iter().take(prop_draws).enumerate() {
                 let (mesh, _) = &self.prop_meshes[draw.catalog as usize];
                 let Some(buffer) = self.prop_instances.get(draw.batch) else { continue };
@@ -2171,6 +2183,12 @@ impl Renderer {
                 stats.triangles += triangles;
             };
 
+            if knz_scene::rail::ENABLED && frame.rail.corridor {
+                pass.set_pipeline(&self.pipelines.props);
+                let (draws, triangles, instances) = self.rail.draw(&mut pass, &self.draws_bind, &frame.rail, rail_base);
+                count((draws, triangles));
+                stats.instances += instances;
+            }
             if !frame.world.meshes.is_empty() {
                 pass.set_pipeline(&self.pipelines.opaque);
                 count(self.draw_world(&mut pass, &frame.world, world_base, WorldPass::Underground));
@@ -2324,7 +2342,7 @@ impl Renderer {
                     pass.set_pipeline(&self.pipelines.ghost_color);
                     count(self.draw_items(&mut pass, lists[7], landing_active_base));
                 }
-                if prop_draws > 0 {
+                if prop_draws > 0 || station_cars {
                     pass.set_pipeline(&self.pipelines.props);
                     let (draws, triangles, instances) = draw_props(&mut pass);
                     count((draws, triangles));
@@ -2351,9 +2369,9 @@ impl Renderer {
                     count(self.draw_items(&mut pass, lists[2], ghost_base));
                 }
             } else {
-                if prop_draws > 0 || has_opaque_outdoor {
+                if prop_draws > 0 || station_cars || has_opaque_outdoor {
                     pass.set_pipeline(&self.pipelines.props);
-                    if prop_draws > 0 {
+                    if prop_draws > 0 || station_cars {
                         let (draws, triangles, instances) = draw_props(&mut pass);
                         count((draws, triangles));
                         stats.instances += instances;

@@ -154,6 +154,7 @@ function makeFakeModules(behavior: FakeMapBehavior) {
       return lifecycle.push('mount');
     },
     mountRequested() { throw new Error('unexpected request'); },
+    setRailFrame() { return false; },
     worldBase() {},
     worldTile() {},
     unmount() { lifecycle.push('unmount'); return true; },
