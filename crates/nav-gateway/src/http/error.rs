@@ -56,8 +56,10 @@ impl From<GatewayError> for ApiError {
     fn from(error: GatewayError) -> Self {
         let status = match &error {
             GatewayError::UnknownStation(_) | GatewayError::UnknownOverride(_) => StatusCode::NOT_FOUND,
-            GatewayError::Invalid(_) | GatewayError::Package(_) | GatewayError::AlignmentGate(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            GatewayError::NoPackage(_) | GatewayError::NoAlignment(_) => StatusCode::CONFLICT,
+            GatewayError::Invalid(_) | GatewayError::Package(_) | GatewayError::AlignmentGate(_) | GatewayError::WorldIndex(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            GatewayError::NoPackage(_) | GatewayError::NoAlignment(_) | GatewayError::NotPublished(_) => StatusCode::CONFLICT,
             GatewayError::NoUpstreamData(_) => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::Repo(_) | GatewayError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };

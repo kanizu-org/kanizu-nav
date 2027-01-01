@@ -21,6 +21,11 @@ pub enum ArtifactKey {
     Directory(String),
     Overlay(String),
     Package(String),
+    WorldIndex,
+    /// `world-base.v1`: coast, rivers and wards for the far view.
+    WorldBase(String),
+    /// One GLB tile of city buildings.
+    WorldTile(String),
 }
 
 impl ArtifactKey {
@@ -37,6 +42,23 @@ impl ArtifactKey {
         is_sha256_hex(sha256).then(|| Self::Package(sha256.to_owned()))
     }
 
+    pub fn world_base(sha256: &str) -> Option<Self> {
+        is_sha256_hex(sha256).then(|| Self::WorldBase(sha256.to_owned()))
+    }
+
+    pub fn world_tile(sha256: &str) -> Option<Self> {
+        is_sha256_hex(sha256).then(|| Self::WorldTile(sha256.to_owned()))
+    }
+
+    /// The SHA-256 a content-addressed artifact is named by. Its bytes can
+    /// never change.
+    fn content_sha256(&self) -> Option<&str> {
+        match self {
+            Self::Package(sha256) | Self::WorldBase(sha256) | Self::WorldTile(sha256) => Some(sha256),
+            Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex => None,
+        }
+    }
+
     /// Object path, relative to the CDN root.
     pub fn path(&self) -> String {
         match self {
@@ -44,32 +66,40 @@ impl ArtifactKey {
             Self::Directory(station) => format!("stations/{station}/directory.json"),
             Self::Overlay(station) => format!("stations/{station}/overlay.json"),
             Self::Package(sha256) => format!("packages/{sha256}.knznav"),
+            Self::WorldIndex => "world/index.json".to_owned(),
+            Self::WorldBase(sha256) => format!("world/base/{sha256}"),
+            Self::WorldTile(sha256) => format!("world/tiles/{sha256}"),
         }
     }
 
     pub fn content_type(&self) -> &'static str {
         match self {
             Self::Package(_) => "application/vnd.kanizu.knznav+zip",
+            Self::WorldTile(_) => "model/gltf-binary",
             _ => "application/json; charset=utf-8",
         }
     }
 
     /// The caching contract of ADR-04.
     ///
-    /// - A package is content-addressed: its bytes can never change, so it
-    ///   is cached for a year and marked `immutable`.
+    /// - A package, a world base map or a building tile is content-addressed:
+    ///   its bytes can never change, so it is cached for a year and marked
+    ///   `immutable`.
     /// - The catalog and directory are short-lived, but an edge may keep
     ///   serving the last copy for a day if the origin is down
     ///   (`stale-if-error`): an old store list beats none.
     /// - The overlay carries elevator outages. It is cached for seconds and
     ///   never served stale on error: the client must notice a dead origin,
     ///   raise its stale badge and stop trusting step-free routes.
+    /// - The world index is short-lived and always revalidated, so a
+    ///   withdrawn station leaves the map within minutes.
     pub fn cache_control(&self) -> &'static str {
         match self {
-            Self::Package(_) => "public, max-age=31536000, immutable",
+            Self::Package(_) | Self::WorldBase(_) | Self::WorldTile(_) => "public, max-age=31536000, immutable",
             Self::Catalog => "public, max-age=60, stale-while-revalidate=300, stale-if-error=86400",
             Self::Directory(_) => "public, max-age=300, stale-while-revalidate=600, stale-if-error=86400",
             Self::Overlay(_) => "public, max-age=15, must-revalidate",
+            Self::WorldIndex => "public, max-age=300, must-revalidate",
         }
     }
 }
@@ -83,24 +113,24 @@ pub struct Artifact {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("package bytes do not hash to their key")]
+    #[error("artifact bytes do not hash to their key")]
     HashMismatch,
     #[error("snapshot store I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
 
 fn etag_of(key: &ArtifactKey, bytes: &[u8]) -> String {
-    match key {
+    match key.content_sha256() {
         // Already the hash of the bytes; a package can be megabytes.
-        ArtifactKey::Package(sha256) => format!("\"{sha256}\""),
-        _ => format!("\"{}\"", sha256_hex(bytes)),
+        Some(sha256) => format!("\"{sha256}\""),
+        None => format!("\"{}\"", sha256_hex(bytes)),
     }
 }
 
-/// Refuses a package whose bytes are not what its name says they are.
+/// Refuses an artifact whose bytes are not what its name says they are.
 fn check(key: &ArtifactKey, bytes: &[u8]) -> Result<(), StoreError> {
-    match key {
-        ArtifactKey::Package(sha256) if sha256_hex(bytes) != *sha256 => Err(StoreError::HashMismatch),
+    match key.content_sha256() {
+        Some(sha256) if sha256_hex(bytes) != sha256 => Err(StoreError::HashMismatch),
         _ => Ok(()),
     }
 }
@@ -164,8 +194,8 @@ impl SnapshotStore for LocalFsStore {
         check(key, &bytes)?;
         let etag = etag_of(key, &bytes);
         let path = self.root.join(key.path());
-        // Same name means same bytes: an existing package is already complete.
-        if matches!(key, ArtifactKey::Package(_)) && tokio::fs::try_exists(&path).await? {
+        // Same name means same bytes: an existing object is already complete.
+        if key.content_sha256().is_some() && tokio::fs::try_exists(&path).await? {
             return Ok(etag);
         }
         let parent = path.parent().expect("artifact paths have a parent");
@@ -205,11 +235,15 @@ mod tests {
         assert_eq!(ArtifactKey::overlay("aoba-north").unwrap().path(), "stations/aoba-north/overlay.json");
         let sha = "a".repeat(64);
         assert_eq!(ArtifactKey::package(&sha).unwrap().path(), format!("packages/{sha}.knznav"));
+        assert_eq!(ArtifactKey::WorldIndex.path(), "world/index.json");
+        assert_eq!(ArtifactKey::world_base(&sha).unwrap().path(), format!("world/base/{sha}"));
+        assert_eq!(ArtifactKey::world_tile(&sha).unwrap().path(), format!("world/tiles/{sha}"));
         for bad in ["../secrets", "a/b", "", "A"] {
             assert!(ArtifactKey::directory(bad).is_none() && ArtifactKey::overlay(bad).is_none(), "{bad}");
         }
         for bad in ["abc", &"g".repeat(64), &"A".repeat(64), &format!("{}/..", "a".repeat(61))] {
             assert!(ArtifactKey::package(bad).is_none(), "{bad}");
+            assert!(ArtifactKey::world_base(bad).is_none() && ArtifactKey::world_tile(bad).is_none(), "{bad}");
         }
     }
 
@@ -235,10 +269,15 @@ mod tests {
         assert_eq!((read.bytes.as_ref(), read.etag), (&b"{\"v\":2}"[..], second));
 
         let package = b"not really a zip";
-        let key = ArtifactKey::package(&sha256_hex(package)).unwrap();
+        for content_addressed in [ArtifactKey::package, ArtifactKey::world_base, ArtifactKey::world_tile] {
+            exercise_content_addressed(store, content_addressed(&sha256_hex(package)).unwrap(), package).await;
+        }
+    }
+
+    async fn exercise_content_addressed(store: &dyn SnapshotStore, key: ArtifactKey, package: &'static [u8]) {
         let etag = store.put(&key, Bytes::from_static(package)).await.unwrap();
         assert_eq!(etag, format!("\"{}\"", sha256_hex(package)));
-        assert_eq!(store.put(&key, Bytes::from_static(package)).await.unwrap(), etag, "republishing a package is a no-op");
+        assert_eq!(store.put(&key, Bytes::from_static(package)).await.unwrap(), etag, "republishing the same bytes is a no-op");
         assert_eq!(store.get(&key).await.unwrap().unwrap().bytes.as_ref(), package);
         assert!(matches!(store.put(&key, Bytes::from_static(b"tampered")).await, Err(StoreError::HashMismatch)));
         assert_eq!(store.get(&key).await.unwrap().unwrap().bytes.as_ref(), package, "a refused write changes nothing");

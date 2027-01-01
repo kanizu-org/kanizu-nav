@@ -9,6 +9,8 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::artifacts::world_index::WorldConfig;
+
 /// A value that must never be printed, logged or serialised.
 ///
 /// There is deliberately no `Display`, `Serialize` or `Clone`-to-`String`:
@@ -111,6 +113,8 @@ pub struct PipelineConfig {
     pub snap_max_distance_m: f64,
     pub default_override_ttl: Duration,
     pub max_override_ttl: Duration,
+    /// Railway lines and non-indoor stations of the world index.
+    pub world: WorldConfig,
 }
 
 impl Default for PipelineConfig {
@@ -121,6 +125,7 @@ impl Default for PipelineConfig {
             snap_max_distance_m: 25.0,
             default_override_ttl: Duration::from_secs(4 * 3_600),
             max_override_ttl: Duration::from_secs(7 * 86_400),
+            world: WorldConfig::default(),
         }
     }
 }
@@ -144,6 +149,8 @@ pub struct ServerConfig {
     /// Per-station upstreams, keyed by station id.
     pub station_upstreams: BTreeMap<String, V0200Config>,
     pub refresh_interval: Duration,
+    /// JSON file read into [`PipelineConfig::world`].
+    pub world_config: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -176,6 +183,7 @@ impl ServerConfig {
     /// | `NAV_GATEWAY_V0200_BASE_URL`, `NAV_GATEWAY_V0200_API_USER_ID` | Default upstream |
     /// | `…_BASE_URL__<STATION>`, `…_API_USER_ID__<STATION>` | Upstream of one station (`aoba-north` → `AOBA_NORTH`) |
     /// | `NAV_GATEWAY_STATIONS` | Station ids to read per-station upstream variables for |
+    /// | `NAV_GATEWAY_WORLD_CONFIG` | JSON file of [`WorldConfig`]: railway lines and non-indoor stations |
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let get = |key: &str| lookup(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let demo = get("NAV_GATEWAY_DEMO").is_some_and(|v| v != "0" && v != "false");
@@ -242,6 +250,7 @@ impl ServerConfig {
             default_upstream: upstream("")?,
             station_upstreams,
             refresh_interval: Duration::from_secs(60),
+            world_config: get("NAV_GATEWAY_WORLD_CONFIG").map(PathBuf::from),
         })
     }
 }
@@ -312,12 +321,14 @@ mod tests {
         let config = ServerConfig::from_lookup(env(&[
             ("NAV_GATEWAY_DEMO", "1"),
             ("NAV_GATEWAY_DB", "sqlite:/tmp/gw.db"),
+            ("NAV_GATEWAY_WORLD_CONFIG", "/etc/nav-gateway/world.json"),
             ("NAV_GATEWAY_STATIONS", "aoba-north, sakuramachi-central"),
             ("NAV_GATEWAY_V0200_BASE_URL__AOBA_NORTH", "https://api.example.invalid/aoba/"),
             ("NAV_GATEWAY_V0200_API_USER_ID__AOBA_NORTH", "RUNTIME-USER-0002"),
         ]))
         .unwrap();
         assert_eq!(config.repo, RepoConfig::Sqlite("/tmp/gw.db".into()));
+        assert_eq!(config.world_config, Some("/etc/nav-gateway/world.json".into()));
         assert_eq!(config.station_upstreams.keys().collect::<Vec<_>>(), ["aoba-north"]);
         assert!(config.default_upstream.is_none());
         // Half an upstream is a misconfiguration, not a silent no-op.

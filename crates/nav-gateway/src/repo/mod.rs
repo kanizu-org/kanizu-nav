@@ -70,8 +70,11 @@ pub trait Repository: Send + Sync {
     async fn upstream_snapshot(&self, station_id: &str) -> RepoResult<Option<UpstreamSnapshot>>;
 
     async fn record_publication(&self, publication: &Publication) -> RepoResult<()>;
-    /// The most recent publication.
+    /// The live publication: the most recent one, unless it was withdrawn.
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
+    /// Stamps the live publication withdrawn and returns it. `None` when the
+    /// station has none. An older publication does not come back to life.
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis) -> RepoResult<Option<Publication>>;
 
     /// Records the stamp of the overlay just published. Never moves a stored
     /// stamp backwards: each field keeps the larger of the stored and new value.
@@ -269,10 +272,20 @@ mod tests {
                 distance_m: Some(0.75),
             }],
             warnings: vec![],
+            withdrawn_at_ms: None,
         };
         repo.record_publication(&publication).await.unwrap();
         publication.published_at_ms = 60_000;
         publication.upstream_stale = true;
+        repo.record_publication(&publication).await.unwrap();
+        assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
+
+        let withdrawn = repo.withdraw_publication("aoba-north", 70_000).await.unwrap().unwrap();
+        assert_eq!(withdrawn, Publication { withdrawn_at_ms: Some(70_000), ..publication.clone() });
+        assert!(repo.publication("aoba-north").await.unwrap().is_none(), "the older publication stays superseded");
+        assert!(repo.withdraw_publication("aoba-north", 71_000).await.unwrap().is_none());
+        assert!(repo.withdraw_publication("no-such-station", 71_000).await.unwrap().is_none());
+        publication.published_at_ms = 80_000;
         repo.record_publication(&publication).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
 

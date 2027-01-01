@@ -37,11 +37,12 @@ pub struct Options {
     pub repo: Arc<dyn Repository>,
     /// Roll both demo stations out before returning.
     pub roll_out: bool,
+    pub config: PipelineConfig,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { upstream_timeout: Duration::from_millis(400), repo: Arc::new(MemoryRepository::new()), roll_out: true }
+        Self { upstream_timeout: Duration::from_millis(400), repo: Arc::new(MemoryRepository::new()), roll_out: true, config: PipelineConfig::default() }
     }
 }
 
@@ -99,7 +100,7 @@ impl Harness {
         let store = Arc::new(MemoryStore::new());
         let signer = CatalogSigner::ephemeral();
         let trusted = signer.trusted_keys();
-        let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), PipelineConfig::default()));
+        let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), options.config));
         let harness_stations: Vec<&DemoStation> = stations.iter().collect();
         for station in &harness_stations {
             gateway.set_upstream(station.id, Arc::new(provider(mock_address, station.id, SENTINEL_API_USER_ID, options.upstream_timeout)));

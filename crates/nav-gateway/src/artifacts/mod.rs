@@ -3,7 +3,9 @@
 
 pub mod catalog;
 pub mod directory;
+mod footprint;
 pub mod overlay;
+pub mod world_index;
 
 /// Rounds to `decimals` places. Published coordinates are trimmed to what
 /// they can honestly claim (millimetres, 1e-8°) and stay byte-stable.

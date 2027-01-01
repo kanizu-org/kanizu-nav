@@ -1,4 +1,4 @@
-//! ADR-04 / ADR-05: the public surface is five read-only routes. Routing is
+//! ADR-04 / ADR-05: the public surface is eight read-only routes. Routing is
 //! computed on the device, so there is nothing for a client to upload — and
 //! no endpoint that would accept a position if one tried.
 
@@ -6,27 +6,48 @@ mod common;
 
 use common::{Harness, TOKEN};
 use nav_gateway::http::public;
+use nav_gateway::sha256_hex;
+use nav_gateway::store::{ArtifactKey, SnapshotStore};
 use serde_json::json;
+
+/// Stands in for a base map and a tile; the gateway serves both as opaque bytes.
+const WORLD_FILE: &[u8] = b"synthetic world file";
 
 const MUTATING: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
 
 async fn public_paths(h: &Harness) -> Vec<String> {
     let catalog = h.get("/cdn/catalog.json").await.json();
     let package = catalog["catalog"]["stations"][0]["package"]["url"].as_str().unwrap().to_owned();
+    let sha256 = sha256_hex(WORLD_FILE);
+    for key in [ArtifactKey::world_base(&sha256), ArtifactKey::world_tile(&sha256)] {
+        h.store.put(&key.unwrap(), WORLD_FILE.into()).await.unwrap();
+    }
     vec![
         "/healthz".to_owned(),
         "/cdn/catalog.json".to_owned(),
         "/cdn/stations/sakuramachi-central/directory.json".to_owned(),
         "/cdn/stations/sakuramachi-central/overlay.json".to_owned(),
         format!("/cdn/{package}"),
+        "/cdn/world/index.json".to_owned(),
+        format!("/cdn/world/base/{sha256}"),
+        format!("/cdn/world/tiles/{sha256}"),
     ]
 }
 
 #[tokio::test]
-async fn the_public_surface_is_five_read_only_routes() {
+async fn the_public_surface_is_eight_read_only_routes() {
     assert_eq!(
         public::ROUTES,
-        ["/healthz", "/cdn/catalog.json", "/cdn/stations/{station_id}/directory.json", "/cdn/stations/{station_id}/overlay.json", "/cdn/packages/{file}"]
+        [
+            "/healthz",
+            "/cdn/catalog.json",
+            "/cdn/stations/{station_id}/directory.json",
+            "/cdn/stations/{station_id}/overlay.json",
+            "/cdn/packages/{file}",
+            "/cdn/world/index.json",
+            "/cdn/world/base/{sha256}",
+            "/cdn/world/tiles/{sha256}",
+        ]
     );
     let h = Harness::start().await;
     let position = json!({ "lat": 45.0001, "lon": 10.0002, "level_id": "level-1f", "accuracy_m": 4.0, "device_id": "d-1" });
@@ -67,6 +88,8 @@ async fn there_is_no_location_route_or_telemetry_endpoint() {
         "/cdn/stations/sakuramachi-central/location",
         "/cdn/stations/sakuramachi-central/positions.json",
         "/cdn/stations/sakuramachi-central/route",
+        "/cdn/world/search",
+        "/cdn/world/location",
         "/Route/getRouteByPoint",
         "/api/admin/location",
         "/api/admin/stations/sakuramachi-central/location",
@@ -86,7 +109,7 @@ async fn there_is_no_location_route_or_telemetry_endpoint() {
     assert!(!h.admin("GET", "/audit", None).await.text().contains("45.0001"));
 }
 
-const ADMIN_ROUTES: [(&str, &str); 15] = [
+const ADMIN_ROUTES: [(&str, &str); 16] = [
     ("GET", "/session"),
     ("GET", "/catalog"),
     ("GET", "/audit"),
@@ -101,6 +124,7 @@ const ADMIN_ROUTES: [(&str, &str); 15] = [
     ("POST", "/stations/sakuramachi-central/overrides"),
     ("DELETE", "/stations/sakuramachi-central/overrides/ovr-000000000000"),
     ("POST", "/stations/sakuramachi-central/publish"),
+    ("POST", "/stations/sakuramachi-central/withdraw"),
     ("PUT", "/demo/upstream"),
 ];
 
@@ -171,6 +195,8 @@ async fn artifact_paths_cannot_name_anything_but_an_artifact() {
         format!("/cdn/packages/{sha}.zip"),
         format!("/cdn/packages/{}.knznav", sha.replace('0', "G")),
         "/cdn/catalog.json.bak".to_owned(),
+        "/cdn/world".to_owned(),
+        "/cdn/world/index.json.bak".to_owned(),
         "/cdn/".to_owned(),
     ] {
         let reply = h.get(&path).await;

@@ -1,4 +1,4 @@
-//! The public surface: a health probe and the four CDN artifacts.
+//! The public surface: a health probe and the CDN artifacts.
 //!
 //! Every route is a `GET` of a static object. There is no route that accepts
 //! a body, a query or a position: a client computes its routes on the device
@@ -15,8 +15,16 @@ use super::{ApiError, AppState};
 use crate::store::ArtifactKey;
 
 /// `(method, path)` of everything reachable without a token.
-pub const ROUTES: [&str; 5] =
-    ["/healthz", "/cdn/catalog.json", "/cdn/stations/{station_id}/directory.json", "/cdn/stations/{station_id}/overlay.json", "/cdn/packages/{file}"];
+pub const ROUTES: [&str; 8] = [
+    "/healthz",
+    "/cdn/catalog.json",
+    "/cdn/stations/{station_id}/directory.json",
+    "/cdn/stations/{station_id}/overlay.json",
+    "/cdn/packages/{file}",
+    "/cdn/world/index.json",
+    "/cdn/world/base/{sha256}",
+    "/cdn/world/tiles/{sha256}",
+];
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -25,6 +33,9 @@ pub fn router() -> Router<AppState> {
         .route(ROUTES[2], get(directory))
         .route(ROUTES[3], get(overlay))
         .route(ROUTES[4], get(package))
+        .route(ROUTES[5], get(world_index))
+        .route(ROUTES[6], get(world_base))
+        .route(ROUTES[7], get(world_tile))
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
@@ -77,4 +88,16 @@ async fn overlay(State(state): State<AppState>, Path(station_id): Path<String>, 
 
 async fn package(State(state): State<AppState>, Path(file): Path<String>, headers: HeaderMap) -> Response {
     serve(&state, file.strip_suffix(".knznav").and_then(ArtifactKey::package), &headers).await
+}
+
+async fn world_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve(&state, Some(ArtifactKey::WorldIndex), &headers).await
+}
+
+async fn world_base(State(state): State<AppState>, Path(sha256): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, ArtifactKey::world_base(&sha256), &headers).await
+}
+
+async fn world_tile(State(state): State<AppState>, Path(sha256): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, ArtifactKey::world_tile(&sha256), &headers).await
 }

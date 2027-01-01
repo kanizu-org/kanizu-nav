@@ -112,7 +112,17 @@ impl Repository for MemoryRepository {
     }
 
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
-        Ok(self.with(|s| s.publications.get(station_id).and_then(|all| all.iter().max_by_key(|p| p.published_at_ms).cloned())))
+        Ok(self.with(|s| {
+            s.publications.get(station_id).and_then(|all| all.iter().max_by_key(|p| p.published_at_ms)).filter(|p| p.withdrawn_at_ms.is_none()).cloned()
+        }))
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis) -> RepoResult<Option<Publication>> {
+        Ok(self.with(|s| {
+            let live = s.publications.get_mut(station_id)?.iter_mut().max_by_key(|p| p.published_at_ms).filter(|p| p.withdrawn_at_ms.is_none())?;
+            live.withdrawn_at_ms = Some(at_ms);
+            Some(live.clone())
+        }))
     }
 
     async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()> {

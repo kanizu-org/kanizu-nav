@@ -5,7 +5,7 @@
 //!                                                 ├─▶ directory.json ─┐
 //!   package ──▶ Helmert alignment (RMS gate) ─────┘                   ├─▶ SnapshotStore ──▶ CDN
 //!   emergency overrides ──────────────────────────▶ overlay.json ─────┤
-//!   publications ──▶ catalog.json ──▶ Ed25519 ───────────────────────┘
+//!   publications ──▶ catalog.json, world/index.json ──▶ Ed25519 ──────┘
 //! ```
 //!
 //! Two properties hold everywhere in this module:
@@ -27,7 +27,8 @@ use serde_json::{json, Value};
 
 use crate::alignment::{self, Aligner, AlignmentError, AlignmentReport};
 use crate::artifacts::overlay::Banners;
-use crate::artifacts::{catalog, directory, overlay};
+use crate::artifacts::world_index::WorldIndexError;
+use crate::artifacts::{catalog, directory, overlay, world_index};
 use crate::clock::{Clock, UnixMillis};
 use crate::config::PipelineConfig;
 use crate::model::{
@@ -61,6 +62,10 @@ pub enum GatewayError {
     /// ADR-04: an alignment at or over the RMS gate is never saved or published.
     #[error("alignment RMS is {:.3} m; publishing requires less than {} m", .0.rms_m, helmert::RMS_GATE_M)]
     AlignmentGate(Box<AlignmentReport>),
+    #[error("station `{0}` is not published")]
+    NotPublished(String),
+    #[error(transparent)]
+    WorldIndex(#[from] WorldIndexError),
     #[error("no upstream data to publish: {0}, and no earlier snapshot exists")]
     NoUpstreamData(UpstreamError),
     #[error(transparent)]
@@ -80,6 +85,8 @@ impl GatewayError {
             Self::NoPackage(_) => "no_package",
             Self::NoAlignment(_) => "no_alignment",
             Self::AlignmentGate(_) => "alignment_gate_failed",
+            Self::NotPublished(_) => "not_published",
+            Self::WorldIndex(_) => "world_index_refused",
             Self::NoUpstreamData(_) => "no_upstream_data",
             Self::Repo(_) | Self::Store(_) => "internal",
         }
@@ -146,6 +153,20 @@ pub struct CatalogStatus {
     pub station_count: usize,
     pub etag: Option<String>,
     pub key: PublicKeyInfo,
+}
+
+/// The two signed documents that say which stations exist. They are built
+/// together, so they always agree, and before anything is written.
+struct Release {
+    catalog: Vec<u8>,
+    world_index: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WithdrawReport {
+    /// The publication that is no longer live.
+    pub publication: Publication,
+    pub catalog: CatalogStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -658,16 +679,53 @@ impl Gateway {
         }
     }
 
-    async fn write_catalog(&self, now_ms: UnixMillis) -> Result<()> {
+    /// Every station with a live publication, except `station_id`.
+    async fn published_besides(&self, station_id: &str) -> Result<Vec<(Station, Publication)>> {
         let mut published = Vec::new();
-        for station in self.repo.stations().await? {
+        for station in self.repo.stations().await?.into_iter().filter(|station| station.id != station_id) {
             if let Some(publication) = self.repo.publication(&station.id).await? {
                 published.push((station, publication));
             }
         }
-        let catalog = serde_json::to_value(catalog::build(now_ms, &published)).expect("catalog serialises");
-        let envelope = self.signer.sign(&catalog).map_err(|e| GatewayError::Invalid(e.to_string()))?;
-        self.store.put(&ArtifactKey::Catalog, envelope.into()).await?;
+        Ok(published)
+    }
+
+    /// The timestamp of the next catalog. Clients refuse a catalog or a world
+    /// index older than the one they have, so it never goes back, even when
+    /// the clock does.
+    async fn release_time(&self) -> Result<UnixMillis> {
+        let now_ms = self.clock.now_ms();
+        let Some(stored) = self.store.get(&ArtifactKey::Catalog).await? else { return Ok(now_ms) };
+        let last_ms = verify_catalog(&stored.bytes, &self.signer.trusted_keys())
+            .ok()
+            .and_then(|catalog| catalog["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339));
+        Ok(last_ms.map_or(now_ms, |last_ms| now_ms.max(last_ms)))
+    }
+
+    async fn build_release(&self, published: &[(Station, Publication)]) -> Result<Release> {
+        let catalog = catalog::build(self.release_time().await?, published);
+        let mut indoor = Vec::new();
+        for (station, _) in published {
+            // One station's damaged package must not stop every other station
+            // from publishing. The station being published was checked already.
+            let entry = match self.package(station).await {
+                Ok(package) => world_index::indoor_station(station, &package, &self.config.world).map_err(GatewayError::from),
+                Err(error) => Err(error),
+            };
+            match entry {
+                Ok((entry, _)) => indoor.push(entry),
+                Err(error) => tracing::error!(station_id = %station.id, %error, "published station left out of the world index"),
+            }
+        }
+        let world_index = world_index::sign(&world_index::build(catalog.generated_at.clone(), indoor, &self.config.world), &self.signer)?;
+        let catalog = self.signer.sign(&serde_json::to_value(catalog).expect("catalog serialises")).map_err(|e| GatewayError::Invalid(e.to_string()))?;
+        Ok(Release { catalog, world_index })
+    }
+
+    /// The catalog first: it is the authority, and the index only adds to it.
+    async fn write_release(&self, release: Release) -> Result<()> {
+        self.store.put(&ArtifactKey::Catalog, release.catalog.into()).await?;
+        self.store.put(&ArtifactKey::WorldIndex, release.world_index.into()).await?;
         Ok(())
     }
 
@@ -681,6 +739,7 @@ impl Gateway {
         if !report.passes_gate {
             return Err(GatewayError::AlignmentGate(Box::new(report)));
         }
+        let (_, world_warnings) = world_index::indoor_station(&station, &package, &self.config.world)?;
 
         let now_ms = self.clock.now_ms();
         let (snapshot, upstream_stale) = self.ingest(station_id, now_ms).await?;
@@ -707,8 +766,12 @@ impl Gateway {
             upstream_as_of_ms: snapshot.fetched_at_ms,
             upstream_stale,
             snap_audit: built.snap_audit,
-            warnings: built.warnings,
+            warnings: built.warnings.into_iter().chain(world_warnings).collect(),
+            withdrawn_at_ms: None,
         };
+        let mut published = self.published_besides(station_id).await?;
+        published.push((station, publication.clone()));
+        let release = self.build_release(&published).await?;
 
         let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
         self.store.put(&directory_key, directory_bytes.into()).await?;
@@ -716,15 +779,37 @@ impl Gateway {
         // The catalog lists a station only once its publication is on record,
         // and is written last: it never points at artifacts that are not there.
         self.repo.record_publication(&publication).await?;
-        self.write_catalog(now_ms).await?;
+        self.write_release(release).await?;
         Ok(publication)
     }
 
-    /// Publishes a station: directory, overlay and the re-signed catalog.
+    /// Takes a station off the catalog and the world map. Its package,
+    /// directory and overlay stay where they are, for clients that have it
+    /// open; publishing it again brings it back.
+    pub async fn withdraw(&self, station_id: &str, actor: &str) -> Result<WithdrawReport> {
+        self.require_station(station_id).await?;
+        let publication = {
+            let _guard = self.publish_lock.lock().await;
+            let not_published = || GatewayError::NotPublished(station_id.to_owned());
+            self.repo.publication(station_id).await?.ok_or_else(not_published)?;
+            let release = self.build_release(&self.published_besides(station_id).await?).await?;
+            // Recorded last: if a write fails, the station still counts as
+            // published and the operator can simply withdraw it again.
+            self.write_release(release).await?;
+            self.repo.withdraw_publication(station_id, self.clock.now_ms()).await?.ok_or_else(not_published)?
+        };
+        self.audit(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": publication.package_sha256 })).await?;
+        tracing::info!(station_id, "withdrawn");
+        Ok(WithdrawReport { publication, catalog: self.catalog_status().await? })
+    }
+
+    /// Publishes a station: directory, overlay, and the re-signed catalog
+    /// and world index.
     ///
     /// Refused — with nothing written and the refusal audited — when the
     /// station has no package or alignment, when the alignment fails the RMS
-    /// gate, or when the upstream is down and no earlier snapshot exists.
+    /// gate, when its world map entry cannot be cut to size, or when the
+    /// upstream is down and no earlier snapshot exists.
     pub async fn publish(&self, station_id: &str, actor: &str) -> Result<PublishReport> {
         let outcome = {
             let _guard = self.publish_lock.lock().await;

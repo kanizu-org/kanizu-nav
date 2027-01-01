@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use nav_gateway::artifacts::world_index::WorldConfig;
 use nav_gateway::clock::SystemClock;
 use nav_gateway::config::{PipelineConfig, RepoConfig, Secret, ServerConfig};
 use nav_gateway::gateway::Gateway;
@@ -50,7 +51,14 @@ async fn run() -> Result<(), Failure> {
     };
     tracing::info!(key_id = %signer.public_key().key_id, "catalog signing key loaded");
 
-    let gateway = Arc::new(Gateway::new(repo, store, signer, Arc::new(SystemClock), PipelineConfig::default()));
+    let world = match &config.world_config {
+        Some(path) => std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| WorldConfig::parse(&bytes).map_err(|e| e.to_string()))
+            .map_err(|e| format!("NAV_GATEWAY_WORLD_CONFIG ({}): {e}", path.display()))?,
+        None => WorldConfig::default(),
+    };
+    let gateway = Arc::new(Gateway::new(repo, store, signer, Arc::new(SystemClock), PipelineConfig { world, ..PipelineConfig::default() }));
     if let Some(upstream) = config.default_upstream.take() {
         gateway.set_default_upstream(Arc::new(V0200Provider::new(upstream)));
     }

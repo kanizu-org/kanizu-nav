@@ -58,7 +58,7 @@ fn assert_clean(place: &str, haystack: &[u8], needles: &[String]) {
 
 /// Every route a caller can reach, exercised once.
 async fn drive(h: &Harness, station_ids: &[&str]) {
-    for path in ["/healthz", "/cdn/catalog.json", "/no-such-route", "/api/admin/stations"] {
+    for path in ["/healthz", "/cdn/catalog.json", "/cdn/world/index.json", "/no-such-route", "/api/admin/stations"] {
         h.get(path).await;
     }
     for path in ["/session", "/catalog", "/audit", "/audit?action=publish", "/stations", "/demo/upstream", "/no-such-route"] {

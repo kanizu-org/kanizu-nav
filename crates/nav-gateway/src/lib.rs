@@ -2,13 +2,14 @@
 //!
 //! Clients never talk to the legacy `v0200` station-guide API. This service
 //! ingests it server-side, aligns its coordinates into the canonical
-//! `.knznav` frame, and publishes four static artifacts a CDN can serve
-//! through any upstream outage:
+//! `.knznav` frame, and publishes static artifacts a CDN can serve through
+//! any upstream outage:
 //!
 //! | Artifact | Cache | Built by |
 //! |---|---|---|
 //! | `packages/<sha256>.knznav` | immutable | [`gateway::Gateway::ingest_package`] |
 //! | `catalog.json` (Ed25519-signed) | short TTL | [`artifacts::catalog`] + [`signing`] |
+//! | `world/index.json` (Ed25519-signed) | short TTL | [`artifacts::world_index`] + [`signing`] |
 //! | `stations/<id>/directory.json` | short TTL | [`artifacts::directory`] |
 //! | `stations/<id>/overlay.json` | very short TTL | [`artifacts::overlay`] |
 //!

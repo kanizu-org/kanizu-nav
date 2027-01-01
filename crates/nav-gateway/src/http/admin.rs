@@ -81,7 +81,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/stations/{station_id}/alignment/test", post(test_alignment))
         .route("/stations/{station_id}/overrides", get(overrides).post(create_override))
         .route("/stations/{station_id}/overrides/{override_id}", delete(clear_override))
-        .route("/stations/{station_id}/publish", post(publish));
+        .route("/stations/{station_id}/publish", post(publish))
+        .route("/stations/{station_id}/withdraw", post(withdraw));
     #[cfg(feature = "demo")]
     let router = router.route("/demo/upstream", get(demo_upstream).put(set_demo_upstream));
     router.fallback(|| async { ApiError::not_found("no such admin route") }).layer(middleware::from_fn_with_state(state, require_operator))
@@ -191,6 +192,10 @@ async fn clear_override(
 
 async fn publish(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
     Ok(Json(json!(state.gateway.publish(&station_id, &actor).await?)))
+}
+
+async fn withdraw(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
+    Ok(Json(json!(state.gateway.withdraw(&station_id, &actor).await?)))
 }
 
 #[cfg(feature = "demo")]

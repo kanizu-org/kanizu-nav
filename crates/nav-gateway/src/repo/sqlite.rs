@@ -76,6 +76,13 @@ impl SqliteRepository {
     }
 }
 
+fn live_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publication>> {
+    let newest: Option<Publication> = c
+        .query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
+        .optional()?;
+    Ok(newest.filter(|publication| publication.withdrawn_at_ms.is_none()))
+}
+
 fn station_of(row: &Row<'_>) -> rusqlite::Result<Station> {
     let package: Option<String> = row.get(5)?;
     Ok(Station {
@@ -334,9 +341,18 @@ impl Repository for SqliteRepository {
     }
 
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+        self.with(|c| live_publication(c, station_id))
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis) -> RepoResult<Option<Publication>> {
         self.with(|c| {
-            Ok(c.query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
-                .optional()?)
+            let Some(mut live) = live_publication(c, station_id)? else { return Ok(None) };
+            live.withdrawn_at_ms = Some(at_ms);
+            c.execute(
+                "UPDATE publications SET report = ?3 WHERE station_id = ?1 AND published_at = ?2",
+                params![station_id, live.published_at_ms, to_json(&live)?],
+            )?;
+            Ok(Some(live))
         })
     }
 

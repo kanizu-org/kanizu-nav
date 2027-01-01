@@ -10,6 +10,8 @@ it, and publishes static, cacheable artifacts that the apps read from a CDN:
 | Signed catalog | `/cdn/catalog.json` | `public, max-age=60, stale-while-revalidate=300, stale-if-error=86400` |
 | Directory | `/cdn/stations/{id}/directory.json` | `public, max-age=300, stale-while-revalidate=600, stale-if-error=86400` |
 | Overlay | `/cdn/stations/{id}/overlay.json` | `public, max-age=15, must-revalidate` |
+| Signed world index | `/cdn/world/index.json` | `public, max-age=300, must-revalidate` |
+| World base map, building tiles | `/cdn/world/base/<sha256>`, `/cdn/world/tiles/<sha256>` | `public, max-age=31536000, immutable` |
 
 Every artifact carries a strong `ETag` (its SHA-256) and answers
 `If-None-Match` with `304`. Together with `/healthz` those are the only public
@@ -45,6 +47,7 @@ signing key:
 | `NAV_GATEWAY_CORS_ORIGINS` | Origins allowed to call the admin API from a browser; default `localhost:3000`. The Ops Console calls from its server and does not need one |
 | `NAV_GATEWAY_V0200_BASE_URL`, `NAV_GATEWAY_V0200_API_USER_ID` | Default upstream |
 | `NAV_GATEWAY_STATIONS` and `…__<STATION>` variants | Per-station upstreams (`aoba-north` → `…__AOBA_NORTH`) |
+| `NAV_GATEWAY_WORLD_CONFIG` | JSON file with the world map's railway lines and non-indoor stations; see [The world index](#the-world-index) |
 
 ## How a station is published
 
@@ -60,7 +63,8 @@ signing key:
    saved, again when it is published, and by a `CHECK` in the schema.
 3. **Publish.** `POST /api/admin/stations/{id}/publish` fetches the upstream,
    normalises it, places every record, writes `directory.json` and
-   `overlay.json`, and re-signs `catalog.json`.
+   `overlay.json`, and re-signs `catalog.json` and `world/index.json`.
+   `POST /api/admin/stations/{id}/withdraw` takes the station off both again.
 
 Records whose wire coordinate is coarse (declared to 0.5 m or worse) are
 snapped to the nearest canonical unit or walking-graph node, within 25 m. The
@@ -70,6 +74,43 @@ position and is listed in the snap audit instead.
 
 > `rflag` in the upstream contract is the fare-zone flag (§3.6), not a floor.
 > The floor comes from the record's floor code. The snap honours both locks.
+
+## The world index
+
+`world/index.json` is the [`world-index.v1`](../../schemas/world-index.v1.schema.json)
+document behind the world map and its search. It is built from the same
+packages as the catalog, in the same step, and carries the catalog's
+`generated_at`. The envelope is the catalog's, `{ "world_index": …, "signature":
+… }`, signed in the domain `"stanavi.world.v1\n"`. `artifacts::world_index::verify`
+is the client-side check, and refuses an index older than the newest accepted.
+
+| Field | Source |
+| --- | --- |
+| `footprint_e7` | `imdf/venue.geojson`, simplified from 1 m up until it has at most 64 points; the catalog bounds without one |
+| `shell` | Lowest floor to ground, and ground to the top of the highest floor, in the package's height frame |
+| `exits` | Exit POIs, or the graph's entrance nodes when the package names no exit |
+| `facilities` | At most 80 POIs: lifts, toilets, information and ticket offices first |
+| `lines`, `aliases`, `line_ids`, `station_codes` | `NAV_GATEWAY_WORLD_CONFIG` |
+| `car_advice` | Always `false` until calibrations are published |
+
+An entry over 4,000 compressed bytes loses its least important facilities, then
+outline detail down to 16 points, and only then lifts, toilets, information and
+ticket offices; the publish report says so. Exits are never cut, and a station
+that still does not fit is refused. So is an index over 400,000 compressed bytes.
+
+`NAV_GATEWAY_WORLD_CONFIG` adds what the packages cannot know. It is read at
+startup and takes effect at the next publish or withdrawal:
+
+```json
+{ "lines": [{ "line_id": "demo", "railway": "odpt.Railway:Synthetic.Demo", "name": { "ja": "架空線" }, "code": "X",
+              "color_rgb": [0, 121, 194], "path_e7": [[[1500100000, 300000000], [1500255500, 300000000]]], "path_kind": "n02" }],
+  "stations": [{ "station_id": "demo-b", "aliases": ["かくうびー"], "line_ids": ["demo"], "station_codes": ["X03"], "terrain_elev_m": 3.5,
+                 "dot": { "name": { "ja": "架空B" }, "center_e7": [1500255500, 300000000] } }] }
+```
+
+`dot` shows the station, without an indoor map, for as long as it has no
+publication; its entry may take 300 bytes. `terrain_elev_m` is compared with the
+package's ground floor, and a difference over 2 m is a publish warning.
 
 ## What the gateway guarantees
 
@@ -88,9 +129,11 @@ position and is listed in the snap audit instead.
   objects, package `level_id`s, structured hours and spelled-out fare areas.
   The provider is one implementation of `UpstreamProvider`; a `vNext` upstream
   is another, with no change to the artifacts.
-- **The catalog is signed.** Ed25519 over a domain-separated canonical JSON of
-  the catalog. `signing::verify_catalog` is the client-side check; a changed
-  byte, a swapped package hash, an unknown key or a missing signature fails.
+- **The catalog and the world index are signed.** Ed25519 over a
+  domain-separated canonical JSON of the document, so a signature for one never
+  passes for the other. `signing::verify_catalog` is the client-side check; a
+  changed byte, a swapped package hash, an unknown key or a missing signature
+  fails.
 - **The overlay is `knz-core`'s own format.** `overlay.json` is the document
   `knz_core::routing::overlay` parses: outages by `asset_id`, escalator
   direction flips, crowd multipliers, train-operation banners, `generated_at`
@@ -124,6 +167,7 @@ position and is listed in the snap audit instead.
 | `GET`, `POST /stations/{id}/overrides` | Emergency overrides: outage, direction or congestion, with TTL and reason |
 | `DELETE /stations/{id}/overrides/{override_id}` | Clear one |
 | `POST /stations/{id}/publish` | Publish |
+| `POST /stations/{id}/withdraw` | Take the station off the catalog and the world map |
 | `GET /catalog`, `GET /audit` | Signature status; the filterable audit log |
 
 ## Storage
@@ -152,5 +196,6 @@ cargo test -p nav-gateway
 | `overlay_roundtrip` | Published `overlay.json` → `knz_core::NavSession` → `StepFreeBlockedByOutage` |
 | `failover` | 503, timeout and unreachable upstream: last-known-good keeps serving |
 | `secret_leak` | `apiUserId` and the upstream URL appear nowhere |
-| `public_surface` | Five `GET` routes, no upload endpoints, admin auth, CORS |
+| `public_surface` | Eight `GET` routes, no upload endpoints, admin auth, CORS |
+| `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

@@ -287,6 +287,9 @@ pub struct Publication {
     pub upstream_stale: bool,
     pub snap_audit: Vec<SnapAuditRow>,
     pub warnings: Vec<String>,
+    /// When an operator took the station off the catalog again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_at_ms: Option<UnixMillis>,
 }
 
 #[cfg(test)]

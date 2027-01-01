@@ -1,7 +1,9 @@
-//! Ed25519 signing of `catalog.json`.
+//! Ed25519 signing of `catalog.json` and the documents that extend it.
 //!
-//! The catalog tells a client which package to trust for a station, so it is
-//! the one artifact an attacker on the CDN path must not be able to forge.
+//! The catalog tells a client which package to trust for a station, so an
+//! attacker on the CDN path must not be able to forge it. The world index
+//! and the static transit documents are signed with the same key, each under
+//! its own [`SigningDomain`].
 //!
 //! # What is signed
 //!
@@ -18,6 +20,10 @@
 //! language reproduces the canonical bytes without a number-formatting
 //! library. A CDN may re-indent the file; the signature still verifies.
 //!
+//! Every other domain uses the same envelope with its own prefix and its own
+//! member name, so a signature made for one kind of document never verifies
+//! as another, whatever an attacker renames.
+//!
 //! # What a verifier trusts
 //!
 //! Only keys it already holds. `key_id` selects among them; a key carried
@@ -30,8 +36,38 @@ use zeroize::Zeroizing;
 
 use crate::{hex, sha256_hex, unhex};
 
-const DOMAIN: &[u8] = b"stanavi.catalog.v1\n";
 pub const ALGORITHM: &str = "ed25519";
+
+/// What a signature is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningDomain {
+    /// `catalog.json`.
+    Catalog,
+    /// `world-index.v1`.
+    World,
+    /// `transit-calibration.v1` and `transit-network.v1`.
+    Transit,
+}
+
+impl SigningDomain {
+    /// The bytes signed ahead of the canonical document.
+    pub const fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Catalog => b"stanavi.catalog.v1\n",
+            Self::World => b"stanavi.world.v1\n",
+            Self::Transit => b"stanavi.transit.v1\n",
+        }
+    }
+
+    /// The envelope member that holds the document.
+    pub const fn member(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::World => "world_index",
+            Self::Transit => "transit",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SigningError {
@@ -45,18 +81,23 @@ pub enum SigningError {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyError {
-    #[error("not a signed catalog envelope")]
+    #[error("not a signed envelope of the expected kind")]
     Malformed,
     #[error("unsupported signature algorithm")]
     UnsupportedAlgorithm,
     #[error("signed by an unknown key")]
     UnknownKey,
-    #[error("the signature does not match the catalog")]
+    #[error("the signature does not match the document")]
     BadSignature,
 }
 
 /// Canonical bytes of `value`: sorted keys, compact, integers only.
 pub fn canonical_json(value: &Value) -> Result<Vec<u8>, SigningError> {
+    canonical(value, SigningDomain::Catalog.member())
+}
+
+/// [`canonical_json`], naming the document `root` in an error's path.
+fn canonical(value: &Value, root: &str) -> Result<Vec<u8>, SigningError> {
     fn write(value: &Value, path: &str, out: &mut Vec<u8>) -> Result<(), SigningError> {
         match value {
             Value::Number(n) if !(n.is_i64() || n.is_u64()) => return Err(SigningError::FractionalNumber(path.to_owned())),
@@ -91,13 +132,13 @@ pub fn canonical_json(value: &Value) -> Result<Vec<u8>, SigningError> {
         Ok(())
     }
     let mut out = Vec::new();
-    write(value, "catalog", &mut out)?;
+    write(value, root, &mut out)?;
     Ok(out)
 }
 
-fn message(catalog: &Value) -> Result<Vec<u8>, SigningError> {
-    let mut message = DOMAIN.to_vec();
-    message.extend(canonical_json(catalog)?);
+fn message(domain: SigningDomain, document: &Value) -> Result<Vec<u8>, SigningError> {
+    let mut message = domain.prefix().to_vec();
+    message.extend(canonical(document, domain.member())?);
     Ok(message)
 }
 
@@ -157,11 +198,21 @@ impl CatalogSigner {
         TrustedKeys(vec![self.key.verifying_key()])
     }
 
+    fn envelope(&self, domain: SigningDomain, document: &Value) -> Result<Value, SigningError> {
+        let signature = self.key.sign(&message(domain, document)?);
+        let block = SignatureBlock { algorithm: ALGORITHM.to_owned(), key_id: key_id_of(&self.key.verifying_key()), value: hex(&signature.to_bytes()) };
+        Ok(serde_json::json!({ domain.member(): document, "signature": block }))
+    }
+
     /// Wraps `catalog` in a signed envelope and returns the bytes to publish.
     pub fn sign(&self, catalog: &Value) -> Result<Vec<u8>, SigningError> {
-        let signature = self.key.sign(&message(catalog)?);
-        let block = SignatureBlock { algorithm: ALGORITHM.to_owned(), key_id: key_id_of(&self.key.verifying_key()), value: hex(&signature.to_bytes()) };
-        Ok(serde_json::to_vec_pretty(&serde_json::json!({ "catalog": catalog, "signature": block })).expect("envelope serialises"))
+        Ok(serde_json::to_vec_pretty(&self.envelope(SigningDomain::Catalog, catalog)?).expect("envelope serialises"))
+    }
+
+    /// [`sign`](Self::sign) for a document of any domain, written compactly:
+    /// indentation would triple a file that is mostly coordinates.
+    pub fn sign_in(&self, domain: SigningDomain, document: &Value) -> Result<Vec<u8>, SigningError> {
+        Ok(serde_json::to_vec(&self.envelope(domain, document)?).expect("envelope serialises"))
     }
 }
 
@@ -185,21 +236,25 @@ impl TrustedKeys {
 /// `catalog` member. Anything short of a valid signature by a trusted key is
 /// an error; there is no "unsigned but otherwise fine" outcome.
 pub fn verify_catalog(envelope: &[u8], trusted: &TrustedKeys) -> Result<Value, VerifyError> {
-    let mut envelope: Value = serde_json::from_slice(envelope).map_err(|_| VerifyError::Malformed)?;
-    let block: SignatureBlock = serde_json::from_value(envelope["signature"].take()).map_err(|_| VerifyError::Malformed)?;
-    let catalog = match envelope["catalog"].take() {
-        Value::Null => return Err(VerifyError::Malformed),
-        catalog => catalog,
-    };
+    verify_in(SigningDomain::Catalog, envelope, trusted)
+}
+
+/// [`verify_catalog`] for a document of any domain. An envelope signed for
+/// another domain is refused.
+pub fn verify_in(domain: SigningDomain, envelope: &[u8], trusted: &TrustedKeys) -> Result<Value, VerifyError> {
+    let Ok(Value::Object(mut envelope)) = serde_json::from_slice(envelope) else { return Err(VerifyError::Malformed) };
+    let block = envelope.remove("signature").ok_or(VerifyError::Malformed)?;
+    let block: SignatureBlock = serde_json::from_value(block).map_err(|_| VerifyError::Malformed)?;
+    let document = envelope.remove(domain.member()).filter(|document| !document.is_null()).ok_or(VerifyError::Malformed)?;
     if block.algorithm != ALGORITHM {
         return Err(VerifyError::UnsupportedAlgorithm);
     }
     let key = trusted.0.iter().find(|key| key_id_of(key) == block.key_id).ok_or(VerifyError::UnknownKey)?;
     let signature: [u8; 64] = unhex(&block.value).and_then(|bytes| bytes.try_into().ok()).ok_or(VerifyError::Malformed)?;
-    // A catalog with a fractional number was never signed by this gateway.
-    let message = message(&catalog).map_err(|_| VerifyError::BadSignature)?;
+    // A document with a fractional number was never signed by this gateway.
+    let message = message(domain, &document).map_err(|_| VerifyError::BadSignature)?;
     key.verify(&message, &Signature::from_bytes(&signature)).map_err(|_| VerifyError::BadSignature)?;
-    Ok(catalog)
+    Ok(document)
 }
 
 #[cfg(test)]
@@ -301,6 +356,42 @@ mod tests {
         assert_eq!(verify_catalog(&serde_json::to_vec(&downgraded).unwrap(), &signer.trusted_keys()), Err(VerifyError::UnsupportedAlgorithm));
         assert_eq!(verify_catalog(b"not json", &signer.trusted_keys()), Err(VerifyError::Malformed));
         assert_eq!(verify_catalog(&signer.sign(&catalog()).unwrap(), &TrustedKeys::default()), Err(VerifyError::UnknownKey));
+    }
+
+    /// Hash of the envelope for this seed and catalog, computed outside this
+    /// crate from the format described above. Deployed clients depend on it.
+    #[test]
+    fn the_catalog_envelope_is_pinned() {
+        let envelope = CatalogSigner::from_seed_hex(SEED).unwrap().sign(&catalog()).unwrap();
+        assert_eq!(sha256_hex(&envelope), "b553ab612001e2260917643ad704608cc136add509c8765b54181100c43b9306");
+    }
+
+    #[test]
+    fn a_signature_is_good_in_its_own_domain_only() {
+        use SigningDomain::{Catalog, Transit, World};
+        let signer = CatalogSigner::from_seed_hex(SEED).unwrap();
+        let trusted = signer.trusted_keys();
+        for signed_for in [Catalog, World, Transit] {
+            let envelope = signer.sign_in(signed_for, &catalog()).unwrap();
+            assert_eq!(verify_in(signed_for, &envelope, &trusted).unwrap(), catalog());
+            for read_as in [Catalog, World, Transit].into_iter().filter(|domain| *domain != signed_for) {
+                assert_eq!(verify_in(read_as, &envelope, &trusted), Err(VerifyError::Malformed), "{signed_for:?} as {read_as:?}");
+                // Renaming the member gets past the shape check, not the signature.
+                let mut renamed: Value = serde_json::from_slice(&envelope).unwrap();
+                let document = renamed.as_object_mut().unwrap().remove(signed_for.member()).unwrap();
+                renamed[read_as.member()] = document;
+                assert_eq!(
+                    verify_in(read_as, &serde_json::to_vec(&renamed).unwrap(), &trusted),
+                    Err(VerifyError::BadSignature),
+                    "{signed_for:?} as {read_as:?}"
+                );
+            }
+            let fraction = json!({ "stations": [{ "top_mm": 0.5 }] });
+            assert_eq!(signer.sign_in(signed_for, &fraction), Err(SigningError::FractionalNumber(format!("{}.stations[0].top_mm", signed_for.member()))));
+        }
+        for not_an_object in [&b"[]"[..], b"1", b"null"] {
+            assert_eq!(verify_catalog(not_an_object, &trusted), Err(VerifyError::Malformed));
+        }
     }
 
     #[test]
