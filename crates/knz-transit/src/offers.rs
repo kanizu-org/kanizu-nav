@@ -9,8 +9,8 @@ use crate::calibration::ValidFace;
 use crate::car::{choose_car, step_free, ActiveWalk, CarAdvice, CarChoice, CarQuery, CarSide, CostError, FacilityCar, NoCarReason, SideCosts};
 use crate::catch::{catch, observed_bound, scheduled_departure_ms, walk_hi_ms, Catch, CatchInput, EngineClock};
 use crate::doc::Name;
-use crate::ids::{RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
-use crate::live::{match_train, LiveDoc, LiveStatus, LiveTrain, TrainMatch};
+use crate::ids::{FormationId, RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
+use crate::live::{match_train, LiveDoc, LiveStatus, LiveTrain, Sighting, TrainMatch};
 use crate::network::{active_day, Network, Service};
 
 /// At most this many catchable services are listed.
@@ -72,6 +72,8 @@ pub struct OfferQuery<'a> {
     /// During the walk: `hud.remaining_s` in place of the planned walk, for the door it leads to and no other.
     pub active_walk: Option<ActiveWalk>,
     pub facility: &'a [FacilityCar],
+    /// `(formation, k)` a full route refused at A or B (§5.4).
+    pub refused: &'a [(FormationId, u8)],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -153,55 +155,101 @@ pub fn offers(q: &OfferQuery<'_>) -> Result<Offers, CostError> {
     Ok(out)
 }
 
-enum Candidate {
+pub(crate) enum Candidate {
+    /// Catchable or not: see `catch`.
     Offer(Box<Offer>),
     Blocked(NoCarReason),
+    /// It does not run from A to B, has left A, was ended, or has no walk.
     Skip,
 }
 
 /// The one live train that matches exactly this service, if any.
-fn live_train<'l>(q: &OfferQuery<'_>, live: &'l LiveDoc, service: &Service) -> Option<&'l LiveTrain> {
+fn live_train<'l>(networks: &[Arc<Network>], live: &'l LiveDoc, service: &Service, now: UnixMs) -> Option<&'l LiveTrain> {
     let mut matching = live
         .trains
         .iter()
         .filter(|t| t.train_number == service.train_number && t.direction == service.direction)
-        .filter(|t| matches!(match_train(q.networks, &live.railway, t, q.clock.now), TrainMatch::One(found) if std::ptr::eq(found.service, service)));
+        .filter(|t| matches!(match_train(networks, &live.railway, t, now), TrainMatch::One(found) if std::ptr::eq(found.service, service)));
     let train = matching.next()?;
     matching.next().is_none().then_some(train)
 }
 
-fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Candidate, CostError> {
+/// One service's run from A to B, as the timetable and the live data that still counts describe it.
+pub(crate) struct Run<'d> {
+    network: &'d Network,
+    pub service: &'d Service,
+    pub a_pos: usize,
+    pub b_pos: usize,
+    departure_a_s: i32,
+    arrival_b_s: i32,
+    status: LiveStatus,
+    /// `None` once the sighting is too old to count.
+    train: Option<&'d LiveTrain>,
+}
+
+impl<'d> Run<'d> {
+    /// `None` when the service does not stop at `a` and then at `b`: an express that passes B has no stop there.
+    pub fn new(
+        networks: &[Arc<Network>],
+        live: Option<&'d LiveDoc>,
+        network: &'d Network,
+        service: &'d Service,
+        [a, b]: [&StationRef; 2],
+        now: UnixMs,
+    ) -> Option<Self> {
+        let a_pos = service.stop_pos(network.station_index(a)?)?;
+        let b_pos = service.stop_pos(network.station_index(b)?)?;
+        let departure_a_s = service.stops[a_pos].departure_s?;
+        let arrival_b_s = service.stops[b_pos].arrival_s.or(service.stops[b_pos].departure_s)?;
+        if a_pos >= b_pos {
+            return None;
+        }
+        let seen = live.and_then(|live| Some((live.upstream, live_train(networks, live, service, now)?)));
+        let status = seen.map_or(LiveStatus::TimetableFallback, |(upstream, t)| LiveStatus::of(t, upstream, true, now));
+        let train = seen.map(|(_, t)| t).filter(|_| status.is_live());
+        Some(Self { network, service, a_pos, b_pos, departure_a_s, arrival_b_s, status, train })
+    }
+
+    pub fn sighting(&self) -> Option<Sighting> {
+        self.train?.locate(self.service)
+    }
+
+    /// Train length, when a source states it. An expired sighting says nothing about it either.
+    pub fn cars(&self) -> Option<u8> {
+        self.train.and_then(|t| t.cars).or(self.service.cars)
+    }
+
+    /// Schedule + delay. The delay is applied once, here, and only to estimates: never to the cutoff.
+    fn estimate(&self, seconds: i32) -> UnixMs {
+        self.network.unix_ms(seconds) + i64::from(self.train.and_then(|t| t.delay_s).unwrap_or(0)) * 1000
+    }
+
+    /// When the train reaches A, or leaves it if the timetable has no arrival there.
+    pub fn estimated_arrival_a(&self) -> UnixMs {
+        self.estimate(self.service.stops[self.a_pos].arrival_s.unwrap_or(self.departure_a_s))
+    }
+
+    pub fn estimated_arrival_b(&self) -> UnixMs {
+        self.estimate(self.arrival_b_s)
+    }
+}
+
+pub(crate) fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Candidate, CostError> {
     let now = q.clock.now;
-    let positions = (|| {
-        let a = service.stop_pos(network.station_index(q.a.station)?)?;
-        let b = service.stop_pos(network.station_index(q.b.station)?)?;
-        let departure_s = service.stops[a].departure_s?;
-        let arrival_b_s = service.stops[b].arrival_s.or(service.stops[b].departure_s)?;
-        (a < b).then_some((a, b, departure_s, arrival_b_s))
-    })();
-    // An express that passes B has no stop there, and is never offered.
-    let Some((a_pos, b_pos, departure_s, arrival_b_s)) = positions else { return Ok(Candidate::Skip) };
+    let Some(run) = Run::new(q.networks, q.live, network, service, [q.a.station, q.b.station], now) else { return Ok(Candidate::Skip) };
     let key = network.key(service);
     if &service.direction != q.direction || q.locked_out.contains(&key) || q.live.is_some_and(|l| l.ends(&service.train_number)) {
         return Ok(Candidate::Skip);
     }
 
-    let train = q.live.and_then(|live| Some((live.upstream, live_train(q, live, service)?)));
-    let status = train.map_or(LiveStatus::TimetableFallback, |(upstream, t)| LiveStatus::of(t, upstream, true, now));
     let mut bound = None;
-    let mut delay_s = None;
-    if let (true, Some((_, t))) = (status.is_live(), train) {
-        if let Some(sighting) = t.locate(service) {
-            if sighting.has_left(a_pos) {
-                return Ok(Candidate::Skip);
-            }
-            bound = observed_bound(service, a_pos, t, sighting, now);
+    if let (Some(train), Some(sighting)) = (run.train, run.sighting()) {
+        if sighting.has_left(run.a_pos) {
+            return Ok(Candidate::Skip);
         }
-        delay_s = t.delay_s;
+        bound = observed_bound(service, run.a_pos, train, sighting, now);
     }
-    // The delay is applied once, here, and only to estimates: never to the cutoff.
-    let delay_ms = i64::from(delay_s.unwrap_or(0)) * 1000;
-    let scheduled = scheduled_departure_ms(network, departure_s);
+    let scheduled = scheduled_departure_ms(network, run.departure_a_s);
     let catch_with = |walk_ms: i64| {
         catch(&CatchInput {
             now,
@@ -215,18 +263,16 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
         })
     };
 
-    // An expired sighting says nothing about this train's length either.
-    let known_cars = train.filter(|_| status.is_live()).and_then(|(_, t)| t.cars).or(service.cars);
     let car = choose_car(
         &CarQuery {
             profile: q.profile,
             a: q.a.car_side(),
             b: q.b.car_side(),
             active_walk: q.active_walk,
-            reversals: service.reversals_between(a_pos, b_pos),
-            known_cars,
+            reversals: service.reversals_between(run.a_pos, run.b_pos),
+            known_cars: run.cars(),
             facility: q.facility,
-            refused: &[],
+            refused: q.refused,
         },
         |walk_a_ms| catch_with(walk_a_ms).catchable,
     )?;
@@ -256,15 +302,15 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
     };
     let mut caught = catch_with(walk_a);
     caught.catchable &= car.advice != CarAdvice::None(NoCarReason::NoCatchableCar);
-    let estimated_arrival_b = network.unix_ms(arrival_b_s) + delay_ms;
+    let estimated_arrival_b = run.estimated_arrival_b();
     Ok(Candidate::Offer(Box::new(Offer {
         key,
         train_type: service.train_type.clone(),
         destination: service.destination.clone(),
-        live: status,
-        delay_s,
+        live: run.status,
+        delay_s: run.train.and_then(|t| t.delay_s),
         scheduled_departure_a: scheduled,
-        estimated_departure_a: network.unix_ms(departure_s) + delay_ms,
+        estimated_departure_a: run.estimate(run.departure_a_s),
         estimated_arrival_b,
         finish: estimated_arrival_b + ALIGHTING_MS + walk_b,
         catch: caught,

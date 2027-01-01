@@ -7,7 +7,7 @@
 use knz_core::routing::graph::TimeModel;
 use knz_core::routing::CostTable;
 use knz_core::{Fence, Profile};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::calibration::{Face, Formation, Strength, ValidFace};
 use crate::ids::FormationId;
@@ -65,7 +65,7 @@ impl SideCosts {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CarLabel {
     /// The printed number (号車). Only for a real, agreed number.
@@ -198,7 +198,8 @@ pub enum CalibrationFault {
     FacilityDisagreement { formation_id: FormationId, node_id: u32, geometry: u8, facility: u8 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     A,
     B,
@@ -284,7 +285,7 @@ pub fn k_at_b(k_a: u8, cars: u8, reversals: u32) -> u8 {
 }
 
 /// The formation of `face` with the id and length of `f`. Never matched by printed number (§5.3).
-fn same_formation<'f>(face: &'f ValidFace, f: &Formation) -> Option<&'f Formation> {
+pub(crate) fn same_formation<'f>(face: &'f ValidFace, f: &Formation) -> Option<&'f Formation> {
     face.formation(&f.formation_id).filter(|other| other.cars == f.cars)
 }
 
@@ -294,17 +295,21 @@ struct Walk {
     offset_mm: i64,
 }
 
+/// Walking time along the platform strip, from an access point to a door.
+pub(crate) fn strip_ms(offset_mm: i64) -> i64 {
+    (offset_mm.abs() as f64 / f64::from(TimeModel::default().walk_mps)).round() as i64
+}
+
 /// `walk(k) = min over access points covering s(k) of cost(a) + |s(k) − a.s| / W`.
 fn walk(face: &Face, costs: &SideCosts, formation: &Formation, k: u8) -> Option<Walk> {
     let s = formation.car_s_mm(k)?;
-    let mps = f64::from(TimeModel::default().walk_mps);
     face.access
         .iter()
         .zip(costs.access_ms())
         .filter(|(a, _)| a.covers(s))
         .filter_map(|(a, cost)| {
             let offset_mm = s - i64::from(a.s_mm);
-            Some(Walk { ms: (*cost)? + (offset_mm.abs() as f64 / mps).round() as i64, node_id: a.node_id, offset_mm })
+            Some(Walk { ms: (*cost)? + strip_ms(offset_mm), node_id: a.node_id, offset_mm })
         })
         .min_by_key(|w| (w.ms, w.offset_mm.abs()))
 }

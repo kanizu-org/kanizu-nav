@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{parse, progress_json, to_value, ApiError, Location};
-use crate::json_parse::{invalid, opt_bool, opt_f64, opt_str, opt_u64, parse_obj, req_i64, req_obj};
+use crate::json_parse::{invalid, opt_bool, opt_f64, opt_str, opt_u64, parse_obj, parse_obj_or_empty, req_i64, req_obj};
 
 /// The session's active guidance: every fresh estimate advances its tracker.
 pub(crate) struct Guidance<'a> {
@@ -94,7 +94,8 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.ble.beacons` / `position.ble.scan` | `[beacon]` / `{timestamp_ms, readings}` | `{beacons}` / `{estimate}` |
 /// | `position.rtt.access_points` / `position.rtt.scan` | `[ap]` / `{timestamp_ms, ranges}` | `{access_points}` / `{estimate}` |
 /// | `position.estimate` | — | `{estimate, stats}` |
-/// | `position.reset` | — | `{}` |
+/// | `position.calibration` | `{}` / `{stride_milli}` | `{stride_milli, samples}`: the learned stride scale × 1000; with `stride_milli`, seeded first (clamped, `samples` back to 0) |
+/// | `position.reset` | — | `{}`; forgets the learned stride too |
 pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: Option<Guidance>, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
     let mask = nav.mask();
     let prev_seq = engine.estimate().map(|e| e.seq);
@@ -270,6 +271,13 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
         }
         "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?), prev_seq),
         "position.estimate" => json!({ "estimate": engine.estimate().map(to_value), "stats": to_value(&engine.stats()) }),
+        "position.calibration" => {
+            let obj = parse_obj_or_empty(payload, &["stride_milli"])?;
+            if obj.get("stride_milli").is_some() {
+                engine.seed_stride_scale((req_i64(&obj, "stride_milli")? as f64 / 1000.0) as f32);
+            }
+            json!({ "stride_milli": (f64::from(engine.stride_scale()) * 1000.0).round() as i64, "samples": engine.stride_samples() })
+        }
         "position.reset" => {
             engine.reset();
             json!({})

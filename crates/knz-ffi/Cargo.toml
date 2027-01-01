@@ -67,4 +67,6 @@ manual_is_multiple_of = "allow"
 [dev-dependencies]
 knz-core = { path = "../knz-core", features = ["testkit"] }
 knz-scene = { path = "../knz-scene", features = ["testkit"] }
+# Drives two real sessions through the demo journey (`journey_tests`).
+knz-transit = { path = "../knz-transit" }
 serde_json = "1"

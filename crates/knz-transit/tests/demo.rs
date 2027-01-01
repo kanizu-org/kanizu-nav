@@ -166,6 +166,7 @@ impl Plan {
             locked_out: &[],
             active_walk: None,
             facility: &[],
+            refused: &[],
         };
         offers(&q)
     }

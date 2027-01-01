@@ -148,6 +148,7 @@ fn offer_query<'a>(
         locked_out,
         active_walk: None,
         facility: &[],
+        refused: &[],
     }
 }
 

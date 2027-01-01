@@ -248,7 +248,10 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.rtt.access_points" [{id, lon, lat, level_id}]                          → {access_points}
  *   "position.rtt.scan"          {timestamp_ms, ranges: [{id, range_m, range_std_m}]} → {estimate}
  *   "position.estimate"          —                                 → {estimate, stats}  the latest, and counters
- *   "position.reset"             —                                 → {}  forgets the position, keeps the registries
+ *   "position.calibration"       {} | {stride_milli}               → {stride_milli, samples}  the learned stride scale x 1000
+ *                                and the radio fixes behind it. With stride_milli, seeds it first: clamped to 600..1500,
+ *                                samples back to 0. Read it before "position.reset", which sets it back to 1000.
+ *   "position.reset"             —                                 → {}  forgets the position and stride, keeps the registries
  *   "position.set_floor"         {level_id, timestamp_ms, pressure_hpa?} → {estimate}  locks floor at current xy
  *   "position.confirm_floor"     {level_id, via_edge_id?, timestamp_ms, pressure_hpa?} → {estimate}  1-tap arrival floor confirmation
  *   "position.confirm_zone"      {zone?: "inside"|"outside", paid?: bool, zone_id?, timestamp_ms} → {estimate}  1-tap fare-zone confirmation

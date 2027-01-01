@@ -15,6 +15,7 @@
 //! | [`catch`] | Catch math and clock correction (§6.1, §6.2) |
 //! | [`offers`] | Which services are offered, in which order (§6.4) |
 //! | [`provider`] | Pushed and scripted (demo) data providers (§4.5, §12) |
+//! | [`journey`] | Phases of one journey, and the commands hosts run for it (§8) |
 //! | [`motion`] | On-screen train motion and car placement (§9.6) |
 //!
 //! Invariants kept here: no evidence gives no car advice, never a default
@@ -29,6 +30,7 @@ pub mod catch;
 pub mod doc;
 mod geom;
 pub mod ids;
+pub mod journey;
 pub mod live;
 pub mod motion;
 pub mod network;
@@ -40,6 +42,7 @@ pub use car::{CarAdvice, CarLabel, CarPick, PickReason, SideCosts, Tier};
 pub use catch::{Catch, EngineClock};
 pub use doc::{DataMode, DocError};
 pub use ids::{ServiceKey, UnixMs};
+pub use journey::{Command, Event, Journey, JourneyPlan, JourneySnapshot, Phase};
 pub use live::{LiveDoc, LiveStatus};
 pub use network::Network;
 pub use offers::{offers, OfferQuery, Offers};

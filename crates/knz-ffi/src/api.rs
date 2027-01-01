@@ -2238,6 +2238,10 @@ mod route_sync_tests;
 mod route_costs_tests;
 
 #[cfg(test)]
+#[path = "journey_tests.rs"]
+mod journey_tests;
+
+#[cfg(test)]
 mod nav_tests {
     use knz_core::package::Verify;
     use knz_core::testkit::{demo_station, DemoOptions, NOW_MS};
