@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmalmq/kanizu-nav/schemas/world-index.v1.schema.json",
+  "title": "Sta.Navi World Index (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "catalog_generated_at", "lines", "stations"],
+  "properties": {
+    "schema": { "const": "world-index.v1" },
+    "catalog_generated_at": { "type": "string", "format": "date-time" },
+    "lines": { "type": "array", "items": { "$ref": "#/$defs/line" } },
+    "stations": { "type": "array", "items": { "$ref": "#/$defs/station" } }
+  },
+  "$defs": {
+    "text": { "type": "string", "minLength": 1 },
+    "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ja"],
+      "properties": {
+        "ja": { "$ref": "#/$defs/text" },
+        "en": { "$ref": "#/$defs/text" }
+      }
+    },
+    "point_e7": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [
+        { "type": "integer", "minimum": -1800000000, "maximum": 1800000000 },
+        { "type": "integer", "minimum": -900000000, "maximum": 900000000 }
+      ]
+    },
+    "line": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["line_id", "railway", "name", "code", "color_rgb", "path_e7", "path_kind"],
+      "properties": {
+        "line_id": { "$ref": "#/$defs/text" },
+        "railway": { "$ref": "#/$defs/text" },
+        "name": { "$ref": "#/$defs/name" },
+        "code": { "$ref": "#/$defs/text" },
+        "color_rgb": {
+          "type": "array", "minItems": 3, "maxItems": 3,
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+        },
+        "path_e7": {
+          "type": "array", "minItems": 1,
+          "items": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/point_e7" } }
+        },
+        "path_kind": { "enum": ["n02", "station_to_station"] }
+      }
+    },
+    "shell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ring", "bottom_mm", "top_mm"],
+      "properties": {
+        "ring": { "type": "integer", "minimum": 0, "maximum": 20 },
+        "bottom_mm": { "type": "integer" },
+        "top_mm": { "type": "integer" }
+      }
+    },
+    "exit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "name"],
+      "properties": {
+        "node_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "name": { "$ref": "#/$defs/name" }
+      }
+    },
+    "facility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["poi_id", "category", "level_id", "name"],
+      "properties": {
+        "poi_id": { "$ref": "#/$defs/text" },
+        "category": { "$ref": "#/$defs/text" },
+        "level_id": { "$ref": "#/$defs/text" },
+        "name": { "$ref": "#/$defs/name" }
+      }
+    },
+    "station": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["station_id", "name", "aliases", "center_e7", "line_ids", "station_codes", "footprint_e7", "shell", "exits", "facilities", "indoor", "car_advice"],
+      "properties": {
+        "station_id": { "$ref": "#/$defs/text" },
+        "name": { "$ref": "#/$defs/name" },
+        "aliases": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+        "center_e7": { "$ref": "#/$defs/point_e7" },
+        "line_ids": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/text" } },
+        "station_codes": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+        "footprint_e7": {
+          "description": "Open rings, at most 64 vertices summed across all rings (checked by the reader).",
+          "type": "array", "maxItems": 21,
+          "items": { "type": "array", "minItems": 3, "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/$defs/point_e7" } }
+        },
+        "shell": { "type": "array", "items": { "$ref": "#/$defs/shell" } },
+        "exits": { "type": "array", "items": { "$ref": "#/$defs/exit" } },
+        "facilities": { "type": "array", "maxItems": 80, "items": { "$ref": "#/$defs/facility" } },
+        "indoor": { "type": "boolean" },
+        "car_advice": { "type": "boolean" }
+      },
+      "if": { "properties": { "indoor": { "const": true } } },
+      "then": { "properties": { "footprint_e7": { "minItems": 1 } } },
+      "else": { "properties": { "car_advice": { "const": false }, "exits": { "maxItems": 0 }, "facilities": { "maxItems": 0 } } }
+    }
+  }
+}

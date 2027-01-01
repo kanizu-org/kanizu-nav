@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
  * Builds (or syncs) the split Rust wasm map modules (`pkg-webgpu`, `pkg-webgl2`)
- * and the synthetic 3D `.knznav` station fixture into `apps/web/public/wasm/`
+ * and synthetic station and world fixtures into `apps/web/public/wasm/`
  * (gitignored).
  *
  *   node scripts/build-wasm.mjs              # rebuild what is stale, then copy into public/wasm
  *   node scripts/build-wasm.mjs --if-missing # no-op when public/wasm matches the current sources
  *   node scripts/build-wasm.mjs --force      # always rebuild via crates/knz-ffi/web/build.sh
+ *   node scripts/build-wasm.mjs --world-only # emit the offline world without wasm-bindgen
  *
  * Freshness: every output carries a `.knz-build-stamp` holding a fingerprint
  * (sha256) of the bytes of every input file: crates/ (tracked and untracked,
@@ -33,6 +34,7 @@ const PKG_FILES = ['knz_ffi.js', 'knz_ffi_bg.wasm'];
 // Everything that can change the wasm or the synthetic fixture.
 const INPUT_PATHS = [
   'crates',
+  'schemas/world-index.v1.schema.json',
   'Cargo.toml',
   'Cargo.lock',
   'rust-toolchain',
@@ -131,7 +133,26 @@ function run(cmd, cmdArgs, cwd = REPO_ROOT) {
 
 // Computed before any build: if sources change mid-build, the next run sees a mismatch.
 const stamp = computeStamp();
-const PUBLIC_FILES = [...BACKENDS.flatMap((b) => PKG_FILES.map((f) => `pkg-${b}/${f}`)), 'synthetic.knznav'];
+const fixtureArgs = ['run', '--quiet', '--locked', '-p', 'knz-scene', '--features', 'testkit', '--example', 'knz_scene_fixture', '--'];
+
+// The generator owns the tile grid and filenames. Remember the complete list so
+// even a single missing or modified tile invalidates --if-missing.
+const worldDir = path.join(OUT_DIR, 'world');
+let worldFiles = Object.keys(readStamp(worldDir)?.files ?? {});
+if (force || !worldFiles.length || !isFresh(worldDir, worldFiles, stamp)) {
+  console.log('[build-wasm] Generating synthetic world…');
+  fs.rmSync(worldDir, { recursive: true, force: true });
+  run('cargo', [...fixtureArgs, '--world-out', worldDir]);
+  worldFiles = fs.readdirSync(worldDir, { recursive: true }).filter((f) => fs.statSync(path.join(worldDir, f)).isFile()).sort();
+  writeStamp(worldDir, stamp, worldFiles);
+}
+if (args.has('--world-only')) process.exit(0);
+
+const PUBLIC_FILES = [
+  ...BACKENDS.flatMap((b) => PKG_FILES.map((f) => `pkg-${b}/${f}`)),
+  'synthetic.knznav',
+  ...worldFiles.map((f) => `world/${f}`),
+];
 
 if (ifMissing && !force && isFresh(OUT_DIR, PUBLIC_FILES, stamp)) {
   console.log(`[build-wasm] public/wasm is up to date: wasm ${describe(stamp)}`);
@@ -181,7 +202,7 @@ try {
 } catch {}
 if (force || !syntheticFresh) {
   console.log('[build-wasm] Generating synthetic.knznav fixture…');
-  run('cargo', ['run', '--quiet', '-p', 'knz-scene', '--features', 'testkit', '--example', 'knz_scene_fixture', '--', syntheticOut]);
+  run('cargo', [...fixtureArgs, syntheticOut]);
   fs.writeFileSync(syntheticStamp, `${stamp.fingerprint}\n`);
 }
 
