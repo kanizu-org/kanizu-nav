@@ -37,6 +37,14 @@ wasm-map = ["wasm", "map", "dep:web-sys", "dep:wasm-bindgen-futures", "wgpu/frag
 # The sRGB probe of a WebGPU canvas (`wasm::map`) reads it back through a 2D canvas.
 web-gpu = ["wasm-map", "wgpu/webgpu", "web-sys/Window", "web-sys/Document", "web-sys/Element", "web-sys/CanvasRenderingContext2d", "web-sys/ImageData"]
 web-gl = ["wasm-map", "wgpu/webgl"]
+# Trains (`transit::TransitSession`, in the browser `KnzTransit`): train list,
+# car choice, one two-station journey and the picture of the trains. Off by
+# default; adds to any other feature. `route.costs` and `position.calibration`
+# belong to every session and do not need it.
+transit = ["dep:knz-transit", "knz-scene?/web-rail"]
+# Also links the demo's trains and lets `TransitSession::new_demo` take
+# synthetic documents. Never in a released build.
+demo-transit = ["transit"]
 
 [dependencies]
 knz-core = { path = "../knz-core" }
@@ -51,12 +59,13 @@ knz-render = { path = "../knz-render", optional = true }
 # Named only to create a surface from the host's raw handle; native backends are
 # knz-render's choice, browser backends `web-gpu` / `web-gl` above.
 wgpu = { version = "29", default-features = false, optional = true }
+knz-transit = { path = "../knz-transit", optional = true }
 # The canvas `KnzMap.attach` takes; `web-gpu` adds what its sRGB probe needs.
 web-sys = { version = "0.3", default-features = false, features = ["HtmlCanvasElement"], optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [lints.rust]
-# `knz_size_gate` is passed by `size-gate.sh` alone; see `c_abi::map`.
+# `knz_size_gate` is passed by `size-gate.sh` alone; see `c_abi::map` and `transit_probe`.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(knz_size_gate)"] }
 
 # As in [workspace.lints.clippy]: a crate with its own [lints] can't inherit them.
@@ -67,4 +76,6 @@ manual_is_multiple_of = "allow"
 [dev-dependencies]
 knz-core = { path = "../knz-core", features = ["testkit"] }
 knz-scene = { path = "../knz-scene", features = ["testkit"] }
+# Drives two real sessions through the demo journey (`journey_tests`).
+knz-transit = { path = "../knz-transit" }
 serde_json = "1"

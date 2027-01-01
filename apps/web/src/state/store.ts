@@ -2046,7 +2046,8 @@ export const useApp = create<AppState>((set, get) => ({
       menuOpen: false,
       opsOpen: false,
     });
-    if (typeof window !== 'undefined') {
+    // Bundled world stations are self-contained, even in a dev build.
+    if (typeof window !== 'undefined' && !knzRuntime.world) {
       void fetchStoreSidecar(hydratedStation.meta.id).then((profiles) => {
         if (get().sceneVersion !== nextSceneVersion || get().placeContentLoaded) return;
         if (profiles.length > 0) get().setStoreProfiles(profiles);

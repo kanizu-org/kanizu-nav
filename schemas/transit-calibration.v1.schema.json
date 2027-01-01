@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmalmq/kanizu-nav/schemas/transit-calibration.v1.schema.json",
+  "title": "Sta.Navi Transit Calibration (v1)",
+  "description": "Where trains stop on each platform face of one .knznav archive, bound to the SHA-256 of its exact bytes. Integers only: readers also reject 1.0 and 1e2, which JSON Schema counts as integers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "station_id", "package_sha256", "calibration_seq", "faces"],
+  "properties": {
+    "schema": { "const": "transit-calibration.v1" },
+    "station_id": { "$ref": "#/$defs/text" },
+    "package_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "calibration_seq": { "type": "integer", "minimum": 0 },
+    "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } }
+  },
+  "$defs": {
+    "text": { "type": "string", "minLength": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "i32": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+    "point_mm": {
+      "type": "array", "minItems": 3, "maxItems": 3,
+      "items": { "$ref": "#/$defs/i32" }
+    },
+    "polyline_mm": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/point_mm" } },
+    "evidence": { "enum": ["operator_diagram", "field_survey", "odpt_facility", "geometry_only", "synthetic", "unknown"] },
+    "formation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["formation_id", "cars", "car_pitch_mm", "nose_s_mm", "travel_sign", "numbers_front_to_back", "wheelchair_k", "stop_evidence", "numbering_evidence"],
+      "properties": {
+        "formation_id": { "$ref": "#/$defs/id" },
+        "cars": { "type": "integer", "minimum": 1, "maximum": 255 },
+        "car_pitch_mm": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "nose_s_mm": {
+          "description": "Stop position of the front of the train along the axis; null when unknown.",
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/i32" }]
+        },
+        "travel_sign": { "enum": [-1, 1] },
+        "numbers_front_to_back": {
+          "description": "Printed car numbers from the front (k = 0); null when unknown.",
+          "type": ["array", "null"], "minItems": 1, "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 255 }
+        },
+        "wheelchair_k": {
+          "description": "Positions from the front of cars with a wheelchair space; null when unknown, never guessed.",
+          "type": ["array", "null"], "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 0, "maximum": 254 }
+        },
+        "stop_evidence": { "$ref": "#/$defs/evidence" },
+        "numbering_evidence": { "$ref": "#/$defs/evidence" }
+      }
+    },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "s_mm", "clear_mm"],
+      "properties": {
+        "node_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "s_mm": { "$ref": "#/$defs/i32" },
+        "clear_mm": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/i32" } }
+      }
+    },
+    "face": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["face_id", "level_id", "platform_number", "railway", "station", "rail_directions", "axis_mm", "track_mm", "formations", "access"],
+      "properties": {
+        "face_id": { "$ref": "#/$defs/id" },
+        "level_id": { "$ref": "#/$defs/text" },
+        "platform_number": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/text" }] },
+        "railway": { "$ref": "#/$defs/id" },
+        "station": { "$ref": "#/$defs/id" },
+        "rail_directions": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
+        "axis_mm": { "$ref": "#/$defs/polyline_mm" },
+        "track_mm": { "$ref": "#/$defs/polyline_mm" },
+        "formations": { "type": "array", "items": { "$ref": "#/$defs/formation" } },
+        "access": { "type": "array", "items": { "$ref": "#/$defs/access" } }
+      }
+    }
+  }
+}

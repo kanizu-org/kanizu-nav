@@ -1,3 +1,4 @@
+import { clock } from '../lib/clock.ts';
 import type { L10n, Poi, Station } from '../domain/types.ts';
 import type { LocationInput, RustMarkerInput } from '../wasm/types.ts';
 
@@ -107,7 +108,7 @@ function defaultIdGenerator(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
-  return `spot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `spot_${clock.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function isValidSpot(value: unknown): value is MySpot {
@@ -176,7 +177,7 @@ export class MySpotStore {
     opts?: { now?: () => number; idGenerator?: () => string },
   ) {
     this.storage = storage;
-    this.now = opts?.now ?? (() => Date.now());
+    this.now = opts?.now ?? clock.now;
     this.idGenerator = opts?.idGenerator ?? defaultIdGenerator;
     this.spots = parseSpots(this.storage.getItem(MY_SPOTS_STORAGE_KEY));
   }

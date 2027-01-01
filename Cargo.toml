@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/knz-core", "crates/knz-nav", "crates/knz-ffi", "crates/knz-scene", "crates/knz-render", "crates/knz-position", "crates/nav-gateway"]
+members = ["crates/knz-core", "crates/knz-nav", "crates/knz-ffi", "crates/knz-scene", "crates/knz-render", "crates/knz-position", "crates/knz-transit", "crates/nav-gateway"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,7 +26,7 @@ debug = 0
 # <= 2.0 MB for the core, < 6.0 MB with the renderer (`crates/knz-ffi/size-gate.sh`).
 # Size-optimise everything except the routing/search hot paths.
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 debug = false
@@ -38,6 +38,11 @@ opt-level = 3
 # Active navigation state machine runs at 1–10 Hz (~20 us/fix vs 150 us budget):
 # optimise aggressively for size so the core Wasm bundle stays lean.
 [profile.release.package.knz-nav]
+opt-level = "z"
+
+# Car choice, catch math and train motion run a few times a second on small
+# inputs (SPEC §13: `transit.offers` <= 2 ms): optimise for size like knz-nav.
+[profile.release.package.knz-transit]
 opt-level = "z"
 
 # FFI glue, scene orchestration, and render-pass dispatch spend < 0.2 ms/frame

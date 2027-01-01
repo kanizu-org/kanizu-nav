@@ -3,6 +3,7 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { DEV_TOOLS } from '../../state/devTools.ts';
 import { useApp } from '../../state/store.ts';
+import { useJourney } from '../../state/journey.ts';
 import { DemoWalkPanel } from '../chrome/DemoWalkPanel.tsx';
 import { OpsPanel, StationSwitcher, useElevatorStatus } from '../chrome/OpsPanel.tsx';
 import { Endpoints, EvStatus, MapPickBanner, NavBanner, useStationLabel } from '../chrome/TopBar.tsx';
@@ -41,7 +42,8 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
   }, [contentKey]);
 
   const scrollingHeader = mode === 'home' || mode === 'detail';
-  const lead = mapPick ? <MapPickBanner /> : mode === 'nav' ? <NavBanner /> : mode === 'route' ? <Endpoints /> : mode === 'home' || mode === 'search' ? <SheetSearchBar /> : null;
+  const journey = useJourney(s => s.busy || !!s.state || s.error);
+  const lead = journey ? null : mapPick ? <MapPickBanner /> : mode === 'nav' ? <NavBanner /> : mode === 'route' ? <Endpoints /> : mode === 'home' || mode === 'search' ? <SheetSearchBar /> : null;
 
   return (
     <aside className="sn-sidebar" data-collapsed={collapsed} data-sn-obstacle aria-label={t('sheetLabel')}>

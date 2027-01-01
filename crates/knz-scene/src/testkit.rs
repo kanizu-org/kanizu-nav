@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use knz_core::testkit::{rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
+use knz_core::testkit::{rfc3339, Fixture, Geo, GraphAuthor, ANCHOR, NOW_MS};
 use serde_json::{json, Value};
 
 use crate::math::{vec3, Mat4, Vec3};
@@ -17,6 +17,9 @@ use crate::mesh::{MaterialClass, SoupVertex, TriSoup, NO_FEATURE};
 use crate::meshopt::encode;
 use crate::palette::Palette;
 use crate::props::CATALOG_VERSION;
+
+mod world;
+pub use world::{synthetic_world, TransitFixture};
 
 /// How vertex data is laid out in the written GLB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,22 +196,25 @@ impl GlbAuthor {
     }
 
     pub fn build(&self) -> Vec<u8> {
-        let mut buffers = Buffers { bin: Vec::new(), views: Vec::new(), accessors: Vec::new(), meshopt: self.meshopt, fallback_len: 0 };
-        let mut nodes = vec![json!({ "name": "root", "matrix": Mat4::Z_UP_TO_Y_UP.0, "children": [] })];
-        let mut meshes = Vec::new();
         // World (x, y, z) → the exporter's Z-up frame (east, north, up).
-        let z_up = |p: Vec3| vec3(p.x, -p.z, p.y);
+        self.build_in_frame(Mat4::Z_UP_TO_Y_UP, |p| vec3(p.x, -p.z, p.y))
+    }
+
+    fn build_in_frame(&self, root: Mat4, local: fn(Vec3) -> Vec3) -> Vec<u8> {
+        let mut buffers = Buffers { bin: Vec::new(), views: Vec::new(), accessors: Vec::new(), meshopt: self.meshopt, fallback_len: 0 };
+        let mut nodes = vec![json!({ "name": "root", "matrix": root.0, "children": [] })];
+        let mut meshes = Vec::new();
 
         for node in &self.nodes {
             let bounds = node.soup.bounds();
             if bounds.is_empty() {
                 continue;
             }
-            let center = z_up(bounds.center());
+            let center = local(bounds.center());
             let e = bounds.extent();
             let half = (e.x.max(e.y).max(e.z) * 0.5).max(1e-3);
             let quantize = |p: Vec3| {
-                let q = (z_up(p) - center) * (1.0 / half);
+                let q = (local(p) - center) * (1.0 / half);
                 [snorm16(q.x), snorm16(q.y), snorm16(q.z)]
             };
 
@@ -233,7 +239,7 @@ impl GlbAuthor {
                 match self.encoding {
                     GlbEncoding::Quantized | GlbEncoding::Interleaved => {
                         let record = |v: &SoupVertex| {
-                            let n = z_up(v.normal);
+                            let n = local(v.normal);
                             let mut bytes = [0u8; 20];
                             for (k, q) in quantize(v.position).into_iter().enumerate() {
                                 bytes[k * 2..k * 2 + 2].copy_from_slice(&q.to_le_bytes());
@@ -265,8 +271,8 @@ impl GlbAuthor {
                     }
                     GlbEncoding::Float => {
                         let floats = |values: Vec<f32>| values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
-                        let position = buffers.vertex_view(&floats(vertices.iter().flat_map(|v| z_up(v.position).to_array()).collect()), 12, None);
-                        let normal = buffers.vertex_view(&floats(vertices.iter().flat_map(|v| z_up(v.normal).to_array()).collect()), 12, None);
+                        let position = buffers.vertex_view(&floats(vertices.iter().flat_map(|v| local(v.position).to_array()).collect()), 12, None);
+                        let normal = buffers.vertex_view(&floats(vertices.iter().flat_map(|v| local(v.normal).to_array()).collect()), 12, None);
                         let color = buffers.vertex_view(
                             &floats(
                                 vertices
@@ -426,17 +432,19 @@ pub struct StationOptions {
     /// Ship building name labels: `context/labels.geojson`
     /// ([`context_labels_geojson`]) and its logo ([`LABEL_LOGO_PATH`]).
     pub labels: bool,
+    /// A Pacific demo station with a routable six-car platform.
+    pub transit: Option<TransitFixture>,
 }
 
 impl StationOptions {
     /// v1.2 with all three size layers: parametric circulation, instanced
     /// props, and meshopt-compressed 20-byte interleaved meshes.
     pub fn v1_2() -> Self {
-        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true, ground: false, labels: false }
+        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true, ground: false, labels: false, transit: None }
     }
 
     pub fn legacy() -> Self {
-        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false, ground: false, labels: false }
+        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false, ground: false, labels: false, transit: None }
     }
 
     fn author(&self) -> GlbAuthor {
@@ -643,9 +651,16 @@ const HOLE_ESC_D: Rect = [22.5, -0.8, 37.5, 0.8];
 const SHAFT_A: Rect = [50.0, 30.0, 54.0, 34.0];
 const SHAFT_B: Rect = [-38.0, 18.0, -34.0, 22.0];
 
+const B1_PAID: [(&str, Rect); 2] = [("unit-b1f-paid", [-42.0, -10.0, 60.0, -2.5]), ("unit-b1f-paid-east", [10.0, -2.5, 60.0, 36.0])];
+
 fn floor_b1(p: &Palette, options: &StationOptions) -> Vec<u8> {
     let mut plan = Plan::new(p, options, "b1f", LEVEL_B1.1 as f32);
     plan.zone([-42.0, -10.0, 60.0, 36.0], p.zone_free, Some("unit-b1f-concourse"));
+    if options.transit.is_some() {
+        for (id, rect) in B1_PAID {
+            plan.zone(rect, p.zone_paid, Some(id));
+        }
+    }
     plan.zone([-75.0, -24.0, 75.0, -10.0], p.zone_platform, Some("unit-b1f-platform"));
     plan.zone([-75.0, -23.5, 75.0, -23.0], p.tactile, None);
     plan.room([0.0, 25.0, 19.0, 35.8], p.zone_facilities, "unit-b1f-bakery", Side::South);
@@ -762,7 +777,12 @@ fn geo_line(geo: &knz_core::testkit::Geo, points: &[[f32; 2]]) -> Value {
 /// gates and machines as fixtures, fences, balustrades and tactile strips as
 /// details, and the doors as openings, under one venue.
 pub fn synthetic_imdf() -> Vec<(String, Vec<u8>)> {
-    let geo = knz_core::testkit::Geo::default();
+    station_imdf(Geo::default(), None)
+}
+
+const VENUE: Rect = [-82.0, -42.0, 82.0, 42.0];
+
+fn station_imdf(geo: Geo, transit: Option<TransitFixture>) -> Vec<(String, Vec<u8>)> {
     let feature = |kind: &str, id: &str, properties: Value, geometry: Value| json!({ "type": "Feature", "id": id, "feature_type": kind, "geometry": geometry, "properties": properties });
     let collection = |features: Vec<Value>| serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson");
     let (mut levels, mut units, mut fixtures, mut details, mut openings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -800,6 +820,11 @@ pub fn synthetic_imdf() -> Vec<(String, Vec<u8>)> {
 
     // B1F: concourse, platform, three tenants.
     unit(LEVEL_B1, "unit-b1f-concourse", "walkway", [-42.0, -10.0, 60.0, 36.0], &[], None);
+    if transit.is_some() {
+        for (id, rect) in B1_PAID {
+            unit(LEVEL_B1, id, "walkway_sta", rect, &[], None);
+        }
+    }
     unit(LEVEL_B1, "unit-b1f-platform", "platform", [-75.0, -24.0, 75.0, -10.0], &[], None);
     unit(LEVEL_B1, "unit-b1f-bakery", "foodservice", [0.0, 25.0, 19.0, 35.8], &[], Some(Side::South));
     unit(LEVEL_B1, "unit-b1f-noodles", "foodservice", [21.0, 25.0, 40.0, 35.8], &[], Some(Side::South));
@@ -870,8 +895,8 @@ pub fn synthetic_imdf() -> Vec<(String, Vec<u8>)> {
     let venue = feature(
         "venue",
         "venue-synthetic",
-        json!({ "category": "transitstation", "name": { "en": "Sample Interchange" } }),
-        geo_polygon(&geo, &corners([-82.0, -42.0, 82.0, 42.0]), &[]),
+        json!({ "category": "transitstation", "name": transit.map_or_else(|| json!({"en":"Sample Interchange"}), TransitFixture::name) }),
+        geo_polygon(&geo, &corners(VENUE), &[]),
     );
     vec![
         ("imdf/manifest.json".to_owned(), br#"{"version":"1.0.0","language":"en"}"#.to_vec()),
@@ -968,7 +993,10 @@ pub const CONTEXT_PLAN_DRAWN: usize = 16;
 /// oddities a reader must survive: an unknown kind, a kind that is not a
 /// string, a feature without geometry, and a line.
 pub fn context_plan_geojson() -> Vec<u8> {
-    let geo = knz_core::testkit::Geo::default();
+    context_plan_at(Geo::default())
+}
+
+fn context_plan_at(geo: Geo) -> Vec<u8> {
     let poly = |r: Rect| geo_polygon(&geo, &corners(r), &[]);
     let surface = |kind: Value, geometry: Value, ordinal: i32| json!({ "type": "Feature", "geometry": geometry, "properties": { "surface_kind": kind, "ordinal": ordinal, "elevation_m": f64::from(ordinal) * 6.0 } });
     let two_greens = json!({ "type": "MultiPolygon", "coordinates": [poly([-190.0, 70.0, -120.0, 140.0])["coordinates"], poly([-100.0, 90.0, -60.0, 140.0])["coordinates"]] });
@@ -1015,12 +1043,15 @@ pub const LABEL_LOGO_SVG: &[u8] =
 /// Japanese-only label 3 m from the tallest one, which a collision hides at
 /// any overview zoom.
 pub fn context_labels_geojson() -> Vec<u8> {
-    let geo = knz_core::testkit::Geo::default();
+    context_labels_at(Geo::default(), None)
+}
+
+fn context_labels_at(geo: Geo, transit: Option<TransitFixture>) -> Vec<u8> {
     let point = |east: f64, north: f64, props: Value| {
         let (lon, lat) = geo.lon_lat(east, north);
         json!({ "type": "Feature", "geometry": { "type": "Point", "coordinates": [lon, lat] }, "properties": props })
     };
-    let features = vec![
+    let mut features = vec![
         point(
             0.0,
             0.0,
@@ -1043,6 +1074,10 @@ pub fn context_labels_geojson() -> Vec<u8> {
         ),
         point(158.0, -115.0, json!({ "name_ja": "東別館", "kind": "building", "source": "plateau", "priority": 500.0, "area_m2": 50.0 })),
     ];
+    if let Some(station) = transit {
+        features[0]["properties"]["name_ja"] = station.name()["ja"].clone();
+        features[0]["properties"]["name_en"] = station.name()["en"].clone();
+    }
     serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson")
 }
 
@@ -1176,6 +1211,10 @@ fn circulation_glb(p: &Palette, options: &StationOptions) -> Vec<u8> {
 
 /// v1.2 `3d/instances.json` (`gltf_y_up_m`).
 pub fn prop_instances() -> Value {
+    station_props(false)
+}
+
+fn station_props(transit: bool) -> Value {
     let mut instances: Vec<Value> = Vec::new();
     let mut put = |catalog: &str, level: (&str, f64), ordinal: i32, east: f32, north: f32, yaw: f32| {
         instances.push(json!({ "catalog_id": catalog, "floor_ordinal": ordinal, "level_id": level.0, "position": [east, level.1, -north], "yaw_rad": yaw }));
@@ -1188,6 +1227,12 @@ pub fn prop_instances() -> Value {
         if i < 6 {
             put("ticket_gate_flapper_pair", LEVEL_1F, 0, 20.0, north + 0.95, 0.0);
         }
+    }
+    if transit {
+        for east in [-40.0, -38.0] {
+            put("ticket_gate_cabinet", LEVEL_B1, -1, east, -2.5, quarter);
+        }
+        put("ticket_gate_flapper_pair", LEVEL_B1, -1, -39.0, -2.5, quarter);
     }
     for i in 0..5 {
         put("ticket_machine", LEVEL_1F, 0, -27.0 + 1.4 * i as f32, -29.2, quarter);
@@ -1225,7 +1270,9 @@ pub fn prop_instances() -> Value {
             instances.push(json!({ "catalog_id": catalog, "floor_ordinal": ordinal, "level_id": level.0, "position": [east, level.1 - 1.0, -north], "yaw_rad": 0.0, "variant": "synthetic" }));
         }
     };
-    train("train_car_commuter", LEVEL_B1, -1, -26.6, -51.5, 6);
+    if !transit {
+        train("train_car_commuter", LEVEL_B1, -1, -26.6, -51.5, 6);
+    }
     train("train_car_express", LEVEL_3F, 2, 40.6, -30.0, 4);
     train("train_car_commuter", LEVEL_3F, 2, 23.4, -62.0, 3);
     // The bank and its kiosk belong to the locker room.
@@ -1243,6 +1290,10 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     let palette = Palette::STA_NAVI;
     let p = &palette;
     let mut g = GraphAuthor::new();
+    let transit = options.transit.is_some();
+    if let Some(station) = options.transit {
+        g.geo = station.geo();
+    }
     let wide = json!({ "width_m": 3.0, "indoor": true });
     for (id, east, north, level, kind) in [
         (100, -50.0, -38.0, LEVEL_1F, "entrance"),
@@ -1341,12 +1392,16 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         (404, 423),
         (402, 421),
         (403, 422),
-        (401, 410),
-        (410, 411),
-        (410, 412),
     ];
     for (a, b) in walks {
         g.edge(a, b, wide.clone());
+    }
+    if transit {
+        world::platform(&mut g, &wide);
+    } else {
+        for (a, b) in [(401, 410), (410, 411), (410, 412)] {
+            g.edge(a, b, wide.clone());
+        }
     }
     g.edge(104, 105, json!({ "fare_gate": true, "asset_id": "gate-main", "width_m": 0.9, "name": { "ja": "中央改札", "en": "the Main Gate" } }));
     let flight = |id: &str, escalator: bool, via: Value| {
@@ -1364,10 +1419,18 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     g.edge(421, 123, flight("esc-d", true, json!([[22.5, 0.0, -6.0], [37.5, 0.0, 0.0]])));
     let cab = |asset: &str| json!({ "connector": "elevator", "asset_id": asset, "unit_id": format!("unit-{asset}"), "width_m": 0.9 });
     for (a, b) in [(422, 124), (124, 224), (224, 322), (422, 224), (124, 322), (422, 322)] {
-        g.edge(a, b, cab("ev-a"));
+        // Separate the paid B1–1F lift from the public 2F–3F lift. Through
+        // rides to the gallery would let passengers bypass both fare gates.
+        if !transit || matches!((a, b), (422, 124) | (224, 322)) {
+            g.edge(a, b, cab("ev-a"));
+        }
     }
     for (a, b) in [(423, 125), (125, 225), (423, 225)] {
         g.edge(a, b, cab("ev-b"));
+    }
+
+    if transit {
+        world::fare_zone(&mut g);
     }
 
     let l10n = |ja: &str, en: &str| json!({ "ja": ja, "en": en });
@@ -1396,6 +1459,10 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         g.poi("poi-noodles", l10n("めんや", "Menya Noodles"), "room", LEVEL_B1, (30.5, 30.0), 402),
         g.poi("poi-restroom-b1", l10n("お手洗い", "Restrooms"), "restroom", LEVEL_B1, (-13.0, 31.0), 404),
     ];
+    if transit {
+        pois.push(g.poi("poi-ev-b", l10n("西エレベーター", "West Elevator"), "elevator", LEVEL_1F, (-32.0, 20.0), 125));
+        pois.push(g.poi("poi-gate-west", l10n("西改札", "West Gate"), "faregate", LEVEL_B1, (-39.0, -2.5), 420));
+    }
     // The ticket office is a tenant: its POI names the room it sits in. The
     // others are point POIs, with no polygon of their own.
     pois[1]["unit_id"] = json!(UNIT_TICKET_OFFICE);
@@ -1427,19 +1494,19 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     }
     if options.imdf {
         entries["imdf_manifest"] = json!("imdf/manifest.json");
-        texts.extend(synthetic_imdf());
+        texts.extend(station_imdf(g.geo, options.transit));
     }
     if options.ground {
         entries["context_ground_glb"] = json!("3d/context_ground.glb");
         entries["context_plan_geojson"] = json!("context/plan.geojson");
         entries["context_props"] = json!("context/props.json");
         blobs.push(("3d/context_ground.glb".to_owned(), context_ground_glb(options)));
-        texts.push(("context/plan.geojson".to_owned(), context_plan_geojson()));
+        texts.push(("context/plan.geojson".to_owned(), context_plan_at(g.geo)));
         texts.push(("context/props.json".to_owned(), context_props_json()));
     }
     if options.labels {
         entries["context_labels"] = json!(CONTEXT_LABELS_PATH);
-        texts.push((CONTEXT_LABELS_PATH.to_owned(), context_labels_geojson()));
+        texts.push((CONTEXT_LABELS_PATH.to_owned(), context_labels_at(g.geo, options.transit)));
         texts.push((LABEL_LOGO_PATH.to_owned(), LABEL_LOGO_SVG.to_vec()));
     }
     let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
@@ -1455,12 +1522,18 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         "floors": floors,
         "credits": ["Synthetic fixture generated by knz-scene testkit"],
     });
+    if let Some(station) = options.transit {
+        let (lon, lat) = g.geo.lon_lat(0.0, 0.0);
+        manifest["station_id"] = json!(station.id());
+        manifest["name"] = station.name();
+        manifest["anchor"] = json!({"lon":lon, "lat":lat, "elev_m":0.0});
+    }
     if options.v1_2 {
         entries["circulation_spec"] = json!("3d/circulation_spec.json");
         entries["prop_instances"] = json!("3d/instances.json");
         manifest["asset_catalog_version"] = json!(CATALOG_VERSION);
         texts.push(("3d/circulation_spec.json".to_owned(), serde_json::to_vec(&circulation_spec()).expect("spec json")));
-        texts.push(("3d/instances.json".to_owned(), serde_json::to_vec(&prop_instances()).expect("instances json")));
+        texts.push(("3d/instances.json".to_owned(), serde_json::to_vec(&station_props(transit)).expect("instances json")));
     } else {
         entries["circulation_glb"] = json!("3d/circulation.glb");
         blobs.push(("3d/circulation.glb".to_owned(), circulation_glb(p, options)));

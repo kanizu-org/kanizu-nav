@@ -3,7 +3,10 @@ import { useMemo } from 'react';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PictoTile, WayMark } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
+import { countLabel, formatStr, pickL10n, useT } from '../../i18n/index.ts';
+import { useWorld } from '../../state/world.ts';
+import type { WorldHit } from '../../wasm/world.ts';
+import { formatMetres } from '../../domain/format.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -16,11 +19,12 @@ export function SearchHeader() {
   const { t, lang } = useT();
   const pick = useApp((s) => s.pick);
   const query = useApp((s) => s.query);
-  const count = useSearchHits().length;
+  const { hits, indexed, world } = useSearchHits();
+  const count = hits.length + indexed.length;
   // One fixed-height line: the result count changes with every keystroke, the layout never does.
   return (
     <div className="px-4 pb-2 h-6 sn-sub flex items-center" aria-live="polite">
-      {query.trim() ? countLabel(count, lang) : pick === 'from' ? t('searchFrom') : pick === 'to' ? t('searchTo') : t('categories')}
+      {query.trim() ? countLabel(count, lang) : pick === 'from' ? t('searchFrom') : pick === 'to' ? t('searchTo') : world ? t('nearbyStations') : t('categories')}
     </div>
   );
 }
@@ -33,17 +37,69 @@ function useSearchHits() {
   const hereNodeId = useApp((s) => s.hereNodeId);
   const profile = useApp((s) => s.profile);
   const hasPosition = useHasPosition();
-  const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
-  return useMemo(() => {
-    const hits = knzRuntime.searchPois(query, lang, poiById, hasPosition ? hereNodeId : undefined, profile);
-    if (!hasPosition) {
-      return [...hits].sort((a, b) => pickL10n(a.poi.name, lang).localeCompare(pickL10n(b.poi.name, lang), lang));
-    }
-    return hits;
-  }, [sceneVersion, query, lang, poiById, hasPosition, hereNodeId, profile]);
+  const pick = useApp(s => s.pick);
+  const snapshot = useWorld(s => s.snapshot);
+  const world = !pick && snapshot ? knzRuntime.world : null;
+  const local = useMemo(() => {
+    const poiById = new Map(station.pois.map(p => [p.id, p]));
+    return knzRuntime.searchPois(query, lang, poiById, hasPosition ? hereNodeId : undefined, profile);
+  }, [sceneVersion, query, lang, station, hasPosition, hereNodeId, profile]);
+  const indexed = useMemo(() => world?.search(query.trim()) ?? [], [world, query, snapshot]);
+  // Preserve both engines' ordering; don't show the same place twice.
+  const hits = local.filter(({ poi }) => !indexed.some(h =>
+    h.kind !== 'line' && h.station_id === station.meta.id &&
+    ((h.kind === 'facility' && h.poi_id === poi.id) || (h.kind === 'exit' && h.node_id === poi.nodeId && poi.category === 'exit'))));
+  return { hits, indexed, world };
+}
+
+function choose(hit: WorldHit, inside?: string) {
+  useApp.getState().goHome();
+  knzRuntime.world?.select(hit, inside);
+}
+
+export function WorldResults({ hits }: { hits: WorldHit[] }) {
+  const { t } = useT();
+  const kinds = { station: 'station', line: 'line', exit: 'worldExit', facility: 'worldFacility' } as const;
+  return (
+    <ul role="list" aria-label={t('worldSearch')} className="m-0 p-0 list-none">
+      {hits.map(hit => {
+        const station = hit.kind === 'line' ? undefined : knzRuntime.world?.info(hit.station_id);
+        const context = hit.kind === 'line' ? hit.code : hit.kind === 'station' ? station?.station_codes.join(' · ')
+          : station && t(station.name);
+        const key = hit.kind === 'line' ? hit.line_id : `${hit.station_id}:${hit.kind}:${hit.kind === 'exit' ? hit.node_id : hit.kind === 'facility' ? hit.poi_id : ''}`;
+        return (
+          <li key={key}>
+            <button type="button" className="sn-row" onClick={() => choose(hit)}>
+              <MapPin size={20} aria-hidden="true" />
+              <span className="sn-row__main">
+                <span className="block sn-row__title">{t(hit.name)}</span>
+                <span className="sn-sub">{t(kinds[hit.kind])} · {context}</span>
+              </span>
+              <span className="sn-sub sn-sign">{formatMetres(hit.distance_m)}</span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 export function SearchBody() {
+  return (
+    <div id="sn-search-results" onKeyDown={e => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      const index = rows.indexOf(e.target as HTMLButtonElement);
+      const next = rows[index + (e.key === 'ArrowDown' ? 1 : -1)];
+      (next ?? document.getElementById('sn-search-input'))?.focus();
+    }}>
+      <SearchContents />
+    </div>
+  );
+}
+
+function SearchContents() {
   const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const query = useApp((s) => s.query);
@@ -60,7 +116,7 @@ export function SearchBody() {
   const { selectPoi, openSavedSpot, openCategory, setQuery, startMapPick } = useApp.getState();
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
-  const hits = useSearchHits();
+  const { hits, indexed, world } = useSearchHits();
   const q = query.trim();
 
   const available = useMemo(() => new Set(station.pois.map((p) => p.category)), [station]);
@@ -81,25 +137,38 @@ export function SearchBody() {
   const onSelect = (p: Poi) => selectPoi(p.id);
 
   if (q) {
-    if (!hits.length)
+    if (!hits.length && !indexed.length) {
+      const inside = world?.insideStation();
       return (
         <div className="px-6 pt-10 text-center">
           <SearchX size={36} strokeWidth={1.8} className="mx-auto" color="var(--sn-color-ink-4)" aria-hidden />
           <p className="sn-row__title mt-3 mb-1">{t('noResults')}</p>
           <p className="sn-sub m-0">{t('noResultsHint')}</p>
+          {inside && (
+            <Button variant="primary" className="mt-4" onClick={() => choose(inside, q)}>
+              {formatStr('searchInside', lang, { station: t(inside.name) })}
+            </Button>
+          )}
           <Button variant="soft" size="sm" className="mt-4" onClick={() => setQuery('')}>
             {t('clearSearch')}
           </Button>
         </div>
       );
+    }
     return (
-      <div role="list">
-        {hits.map((h) => (
-          <PoiRow key={h.poi.id} poi={h.poi} alias={savedNames[h.poi.id]} cost={costOf(h.poi)} range={h.range} onSelect={onSelect} />
-        ))}
-      </div>
+      <>
+        {indexed.length > 0 && <WorldResults hits={indexed} />}
+        {hits.length > 0 && (
+          <div role="list" aria-label={t(station.meta.name)}>
+            {hits.map((h) => (
+              <PoiRow key={h.poi.id} poi={h.poi} alias={savedNames[h.poi.id]} cost={costOf(h.poi)} range={h.range} onSelect={onSelect} />
+            ))}
+          </div>
+        )}
+      </>
     );
   }
+  if (world && !world.state.station_id) return <WorldResults hits={indexed} />;
 
   const mySpots = savedSpots.length > 0 && (
     <section className="mt-5">
@@ -131,6 +200,7 @@ export function SearchBody() {
 
   return (
     <>
+      {indexed.length > 0 && <WorldResults hits={indexed} />}
       {/* "here" is only offered as a starting point while there is a position to start from */}
       {pick === 'from' && hasPosition && (
         <button

@@ -28,6 +28,7 @@ crates/knz-ffi/symbol-parity.sh        # exported knz_* symbols == include/knz_f
 crates/knz-ffi/wasm-smoke.sh           # builds the WASM surfaces (core, both map modules) and drives them under Node
 crates/knz-ffi/browser-smoke.sh        # the map in headless Chromium (WebGPU, WebGL2) and Firefox (WebGL2)
 crates/knz-ffi/wasm-size-gate.sh       # brotli size of the web modules: core <= 400 kB, WebGPU map <= 650 kB, WebGL2 map <= 1.1 MB
+                                       # both gates: `transit` checks the builds with trains, which have their own budgets
 cargo check -p knz-ffi --features render --target aarch64-linux-android   # and aarch64-apple-ios
 wasm-pack build crates/knz-ffi --target web -- --no-default-features --features wasm
 crates/knz-ffi/web/build.sh            # the two map modules for the browser, into crates/knz-ffi/web/pkg-{webgpu,webgl2}

@@ -10,7 +10,7 @@ const F1: usize = 2;
 
 /// 1F: corridor A end to end, across, and back along corridor B, with a
 /// PDR that overestimates every step by 35 % and drifts its heading.
-fn run_walk(with_ble: bool) -> ReplayMetrics {
+fn run_walk(with_ble: bool) -> (ReplayMetrics, PositionEngine, GraphOverlayMask) {
     let pkg = sim::load(&sim::synthetic_station());
     let config = SimConfig { seed: 3, step_length_bias: 0.35, heading_bias_deg: 6.0, heading_noise_deg: 12.0, ..SimConfig::default() };
     let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_a(F1, 0)));
@@ -30,13 +30,13 @@ fn run_walk(with_ble: bool) -> ReplayMetrics {
     assert_eq!(engine.set_ble_beacons(&beacons), beacons.len());
     let m = replay(&mut engine, &mask, &scenario, 500, |w| w(), |_, _| {});
     eprintln!("ble={with_ble}: rmse {:.2} max {:.2} stride {:.2} stats {:?}", m.rmse_m, m.max_error_m, engine.stride_scale(), engine.stats());
-    m
+    (m, engine, mask)
 }
 
 #[test]
 fn ble_recovers_from_pdr_drift() {
-    let dead_reckoning = run_walk(false);
-    let fused = run_walk(true);
+    let (dead_reckoning, ..) = run_walk(false);
+    let (fused, ..) = run_walk(true);
     assert!(dead_reckoning.max_error_m > 15.0, "the drift scenario must actually drift: {}", dead_reckoning.max_error_m);
     assert!(fused.rmse_m < dead_reckoning.rmse_m / 3.0, "{} vs {}", fused.rmse_m, dead_reckoning.rmse_m);
     assert!(fused.rmse_m < 4.0, "{}", fused.rmse_m);
@@ -343,4 +343,29 @@ fn apple_indoor_mezzanine_filter_avoids_false_positives_and_preserves_ordinal_ga
         let obs = AppleIndoorProvider.decode(&pkg, &fix).unwrap();
         assert_eq!(obs.level_id.as_deref(), expected, "CLFloor.level={cl_floor} mapped to {:?}", obs.level_id);
     }
+}
+
+/// SPEC §8.4: the learned stride moves to the next station's engine, and nothing else does.
+#[test]
+fn a_learned_stride_seeds_another_engine() {
+    let (_, mut a, mask) = run_walk(true);
+    let (learned, samples) = (a.stride_scale(), a.stride_samples());
+    assert!(learned < 0.95 && samples > 0, "a PDR 35 % too long is corrected: {learned} after {samples}");
+    let here = a.estimate().unwrap().clone();
+    a.seed_stride_scale(1.08);
+    assert_eq!((a.stride_scale(), a.stride_samples()), (1.08, 0));
+    assert_eq!(a.estimate().unwrap(), &here, "a seed does not move the traveller");
+    a.reset();
+    assert_eq!((a.stride_scale(), a.stride_samples()), (1.0, 0));
+    assert!(a.estimate().is_none());
+
+    let mut b = PositionEngine::new(sim::load(&sim::synthetic_station()), EngineConfig::default());
+    for (seed, scale) in [(learned, learned), (9.9, 1.5), (0.1, 0.6), (f32::NAN, 0.6), (f32::INFINITY, 0.6)] {
+        b.seed_stride_scale(seed);
+        assert_eq!((b.stride_scale(), b.stride_samples()), (scale, 0), "{seed}");
+        assert!(b.estimate().is_none());
+    }
+    // No barometer reference comes along: a first sample has no height.
+    b.on_barometer(&mask, BaroSample { timestamp_ms: 1_000, pressure_hpa: 1_005.0 });
+    assert!(b.estimate().and_then(|e| e.baro).and_then(|baro| baro.altitude_m).is_none());
 }

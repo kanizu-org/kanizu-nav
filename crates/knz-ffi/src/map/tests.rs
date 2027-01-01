@@ -5,6 +5,8 @@
 //! Without any adapter the tests skip (and say so); set `KNZ_REQUIRE_GPU=1`
 //! to turn a missing adapter into a failure.
 
+mod world_layer;
+
 use std::sync::Arc;
 
 use knz_core::Verify;
@@ -85,6 +87,161 @@ fn finish_and_settle(map: &mut Map) {
     map.finish_build().expect("progressive build");
     map.scene.frame_station();
     map.scene.settle();
+}
+
+fn world() -> (Map, Package, Package) {
+    let mut files = knz_scene::testkit::synthetic_world();
+    let index = knz_core::world::WorldIndex::from_json_bytes(&files["world-index.v1.json"]).unwrap();
+    let mut open = |name: &str| Package::from_vec(files.remove(name).unwrap(), Verify::Full).unwrap();
+    (Map::world(Arc::new(index)), open("synthetic-transit-a.knznav"), open("synthetic-transit-b.knznav"))
+}
+
+#[test]
+fn world_without_station_draws_no_station_and_rejects_station_calls() {
+    let (mut map, a, _) = world();
+    assert!(!map.unmount());
+    for method in [
+        "pick",
+        "set_floor",
+        "set_mode",
+        "set_cutaway_mode",
+        "set_cutaway",
+        "set_explode",
+        "frame_station",
+        "frame_route",
+        "clear_selection",
+        "focus_poi",
+        "fly_to",
+        "labels_catalog",
+        "label_logo",
+        "set_markers",
+        "set_result_set",
+        "route_floors",
+        "show_route_floor",
+        "set_pip",
+    ] {
+        assert_eq!(map.call(&format!("map.{method}"), b"").unwrap_err().code, "no_station", "{method}");
+    }
+    map.call("map.set_theme", br#"{"scheme":"dark"}"#).unwrap();
+    let viewport = Viewport::new(W, H).with_padding_pt(1., 2., 3., 4.);
+    map.set_viewport(viewport).unwrap();
+    map.render_frame(0.016);
+    let mut sdk = Map::new(&a, None).unwrap();
+    sdk.call("map.set_theme", br#"{"scheme":"dark"}"#).unwrap();
+    sdk.set_viewport(viewport).unwrap();
+    let first = map.mount(&a, None).unwrap();
+    assert_eq!(map.describe(), sdk.describe());
+    assert_eq!(map.scene.camera().rig(), sdk.scene.camera().rig());
+    assert_eq!(map.call("map.labels_catalog", b"").unwrap(), sdk.call("map.labels_catalog", b"").unwrap());
+    map.call("map.set_explode", br#"{"factor":3}"#).unwrap();
+    assert!(map.unmount());
+    assert_eq!(map.scene.viewport(), viewport);
+    assert_eq!(map.describe()["view"]["theme"], "dark");
+    assert_ne!(first, map.mount(&a, None).unwrap());
+    assert_eq!(map.describe(), sdk.describe());
+}
+
+#[test]
+fn world_late_bridge_publications_do_not_cross_mounts() {
+    let (mut map, a, b) = world();
+    let (mut session_a, session_b) = (Session::new(&a), Session::new(&b));
+    let pin = |s: &mut Session, t: u32| {
+        s.call("position.pin", json!({"at":{"node_id":100}, "timestamp_ms":t}).to_string().as_bytes()).unwrap();
+    };
+    map.mount(&a, Some(session_a.bridge())).unwrap();
+    pin(&mut session_a, 1000);
+    assert!(map.render_frame(0.).position.is_some());
+    map.advance_estimate_clock_for_test(15.0);
+    assert!(map.unmount());
+    assert_eq!(map.current_estimate_age_s(), 0.0);
+    pin(&mut session_a, 2000);
+    assert!(map.render_frame(0.).position.is_none());
+    map.mount(&b, Some(session_b.bridge())).unwrap();
+    pin(&mut session_a, 3000);
+    let frame = map.render_frame(0.);
+    assert!(frame.position.is_none());
+    assert_eq!(frame.fence, session_b.fence());
+    // A new session for the same package has the same package fence, but a different bridge.
+    map.mount(&a, Some(Session::new(&a).bridge())).unwrap();
+    pin(&mut session_a, 4000);
+    assert!(map.render_frame(0.).position.is_none());
+    // Even a bridge explicitly handed to the wrong package cannot paint its position.
+    map.mount(&b, Some(session_a.bridge())).unwrap();
+    assert!(map.render_frame(0.).position.is_none());
+}
+
+#[test]
+fn world_reuses_one_renderer_without_retaining_pages_or_changing_pixels() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    check_world_visits(&device);
+    if let Ok(gles) = Gpu::headless(&GpuOptions::gles()) {
+        check_world_visits(&gles);
+    }
+}
+
+fn check_world_visits(device: &Gpu) {
+    let (mut map, a, b) = world();
+    let expected = [&a, &b].map(|p| {
+        let mut sdk = map_of(p);
+        sdk.gpu = Some(device.clone());
+        sdk.build_renderer(RGBA).unwrap();
+        finish_and_settle(&mut sdk);
+        shoot(&mut sdk, RGBA)
+    });
+    map.set_viewport(Viewport::new(W, H)).unwrap();
+    map.gpu = Some(device.clone());
+    map.build_renderer(RGBA).unwrap();
+    let target = Offscreen::new(device, W, H, RGBA, map.renderer.as_ref().unwrap().options().sample_count);
+    let live_resources = || {
+        let hub = device.instance.generate_report().unwrap().hub;
+        (hub.buffers.num_kept_from_user, hub.textures.num_kept_from_user)
+    };
+    let baseline = live_resources();
+    for i in 0..20 {
+        let p = [&a, &b][i % 2];
+        let token = map.mount(p, None).unwrap();
+        assert_eq!(map.world_state()["mount_generation"], token.generation);
+        assert_eq!(map.world_state()["station_id"], p.core().manifest().station_id);
+        assert!(map.renderer.as_ref().unwrap().has_plan(map.scene.active_floor()));
+        assert_eq!(map.scene.ready_3d_floors_count(), 0);
+        map.call("map.set_mode", br#"{"mode":"oblique_3d"}"#).unwrap();
+        let top = map.scene.assets().floors.len() - 1;
+        map.call("map.set_floor", format!(r#"{{"floor":{top}}}"#).as_bytes()).unwrap();
+        finish_and_settle(&mut map);
+        assert!(shoot(&mut map, RGBA) == expected[i % 2], "visit {i}");
+        assert!(map.unmount());
+        assert!(!map.unmount());
+        assert!(map.world_state()["station_id"].is_null());
+        assert!(map.scene.assets().meshes.is_empty() && map.scene.assets().floors.is_empty());
+        assert!(map.resident_3d_floors.is_empty());
+        assert_eq!(map.render_frame(0.).total_floors_count, 0);
+        assert_eq!(map.frame_labels().len(), 0);
+        let renderer = map.renderer.as_mut().unwrap();
+        assert_eq!(renderer.upload_stats(), Default::default());
+        assert!(!renderer.has_any_plan());
+        let (pixels, stats) = render_to_rgba(device, renderer, &map.scene.snapshot(), &target).unwrap();
+        assert_eq!(live_resources(), baseline, "live wgpu buffers and textures after visit {i}");
+        assert_eq!(stats.triangles, 0);
+        assert!(pixels.chunks_exact(4).all(|pixel| pixel == &pixels[..4]));
+    }
+    map.set_suspended(true);
+    map.mount(&a, None).unwrap();
+    assert!(map.worker.is_some());
+    map.mount(&b, None).unwrap();
+    map.set_suspended(false);
+    finish_and_settle(&mut map);
+    assert_eq!(map.geometry_decodes, 1, "no pipeline rebuild for a station change");
+
+    // Rebuild after a loss, then interrupt a cooperative web load before it finishes.
+    map.drop_gpu();
+    map.gpu = Some(device.clone());
+    map.build_renderer_with_stepper(RGBA).unwrap();
+    assert!(map.stepper.is_some());
+    assert!(map.unmount());
+    assert!(map.stepper.is_none());
+    assert_eq!(map.step_load(4.0, || 0.0), LoadStage::Complete);
+    assert!(!map.renderer.as_ref().unwrap().has_any_plan());
 }
 
 #[test]
@@ -221,14 +378,14 @@ fn a_mesh_build_that_fails_is_reported_once_and_drops_the_renderer() {
     let package = package(&StationOptions::v1_2());
     let mut map = map_of(&package);
     // Corrupt the package underneath by swapping to a package whose prop_instances JSON is invalid.
-    let prop_entry = map.package.manifest().entries.prop_instances.clone().expect("v1.2 has prop_instances");
+    let prop_entry = package.core().manifest().entries.prop_instances.clone().expect("v1.2 has prop_instances");
     let corrupt = synthetic_station(&StationOptions::v1_2()).build_with(|name, bytes| {
         if name == prop_entry {
             *bytes = b"{not valid json".to_vec();
         }
     });
     let bad = Package::from_vec(corrupt, Verify::Index).expect("archive valid, prop json bad");
-    map.package = bad.core().clone();
+    map.package = Some(bad.core().clone());
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("the pipelines");
     let error = map.finish_build().expect_err("corrupt prop instances fails Stage 2");

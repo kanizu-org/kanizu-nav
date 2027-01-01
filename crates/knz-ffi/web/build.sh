@@ -36,5 +36,11 @@ for backend in $backends; do
         webgpu) features=web-gpu ;;
         webgl2) features=web-gl ;;
     esac
+    case ${KNZ_WEB_TRANSIT:-off} in
+        off) ;;
+        on) features="$features,transit" ;;
+        demo) features="$features,transit,demo-transit" ;;
+        *) echo 'Expected KNZ_WEB_TRANSIT=off|on|demo' >&2; exit 2 ;;
+    esac
     wasm-pack build crates/knz-ffi --release --target web --out-dir "web/pkg-$backend" --no-pack "$@" -- --config "$core_opt" --no-default-features --features "$features"
 done

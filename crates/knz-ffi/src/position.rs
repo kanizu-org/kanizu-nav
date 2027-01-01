@@ -8,11 +8,12 @@ use knz_core::guidance::GuidedRoute;
 use knz_core::session::NavSession;
 use knz_position::radio::{BeaconSpec, BleScan, RttAccessPoint, RttScan};
 use knz_position::{AnchorRegistry, BaroSample, PdrStep, PositionEngine, PositionError, PositionEstimate, RadioObservation, ScrubTarget, Tier};
-use serde::Deserialize;
-use serde_json::{json, Value};
+mod batch;
+use crate::reply_json as json;
+use serde_json::Value;
 
 use crate::api::{parse, progress_json, to_value, ApiError, Location};
-use crate::json_parse::{invalid, opt_bool, opt_f64, opt_str, opt_u64, parse_obj, req_i64, req_obj};
+use crate::json_parse::{invalid, opt_bool, opt_f64, opt_str, opt_u64, parse_obj, parse_obj_or_empty, req_i64, req_obj};
 
 /// The session's active guidance: every fresh estimate advances its tracker.
 pub(crate) struct Guidance<'a> {
@@ -42,16 +43,11 @@ fn parse_floor_call(payload: &[u8], allow_via_edge: bool) -> Result<(String, Opt
 }
 
 /// One batch of sensor input, applied in timestamp order.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 struct SensorsCall {
-    #[serde(default)]
     baro: Vec<BaroSample>,
-    #[serde(default)]
     steps: Vec<PdrStep>,
-    #[serde(default)]
     radio: Vec<RadioObservation>,
-    #[serde(default)]
     elevator_impulse: bool,
 }
 
@@ -94,7 +90,8 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.ble.beacons` / `position.ble.scan` | `[beacon]` / `{timestamp_ms, readings}` | `{beacons}` / `{estimate}` |
 /// | `position.rtt.access_points` / `position.rtt.scan` | `[ap]` / `{timestamp_ms, ranges}` | `{access_points}` / `{estimate}` |
 /// | `position.estimate` | — | `{estimate, stats}` |
-/// | `position.reset` | — | `{}` |
+/// | `position.calibration` | `{}` / `{stride_milli}` | `{stride_milli, samples}`: the learned stride scale × 1000; with `stride_milli`, seeded first (clamped, `samples` back to 0) |
+/// | `position.reset` | — | `{}`; forgets the learned stride too |
 pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: Option<Guidance>, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
     let mask = nav.mask();
     let prev_seq = engine.estimate().map(|e| e.seq);
@@ -204,7 +201,7 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, timestamp_ms)?), prev_seq)
         }
         "position.sensors" => {
-            let call: SensorsCall = parse(payload)?;
+            let call = batch::sensors(payload)?;
             enum Input<'a> {
                 Baro(BaroSample),
                 Step(PdrStep),
@@ -259,17 +256,24 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             }
         }
         "position.ble.beacons" => {
-            let beacons: Vec<BeaconSpec> = parse(payload)?;
+            let beacons = batch::beacons(payload)?;
             json!({ "beacons": engine.set_ble_beacons(&beacons) })
         }
-        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &parse::<BleScan>(payload)?), prev_seq),
+        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &batch::ble(payload)?), prev_seq),
         "position.rtt.access_points" => {
-            let aps: Vec<RttAccessPoint> = parse(payload)?;
+            let aps = batch::access_points(payload)?;
             engine.set_rtt_access_points(&aps);
             json!({ "access_points": aps.len() })
         }
-        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?), prev_seq),
+        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &batch::rtt(payload)?), prev_seq),
         "position.estimate" => json!({ "estimate": engine.estimate().map(to_value), "stats": to_value(&engine.stats()) }),
+        "position.calibration" => {
+            let obj = parse_obj_or_empty(payload, &["stride_milli"])?;
+            if obj.get("stride_milli").is_some() {
+                engine.seed_stride_scale((req_i64(&obj, "stride_milli")? as f64 / 1000.0) as f32);
+            }
+            json!({ "stride_milli": (f64::from(engine.stride_scale()) * 1000.0).round() as i64, "samples": engine.stride_samples() })
+        }
         "position.reset" => {
             engine.reset();
             json!({})

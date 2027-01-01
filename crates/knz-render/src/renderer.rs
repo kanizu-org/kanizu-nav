@@ -15,6 +15,9 @@ use knz_scene::scene::{DrawItem, FrameSnapshot, RouteFrame, NO_HIGHLIGHT, NO_SLA
 use knz_scene::{Props3dDecoded, SceneAssets};
 
 use crate::gpu::{Gpu, RenderError};
+use knz_scene::world::WorldPass;
+mod rail;
+mod world;
 
 pub const MESH_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/mesh.wgsl"));
 pub const OVERLAY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/overlay.wgsl"));
@@ -310,6 +313,16 @@ struct PipTarget {
     quad_bind: wgpu::BindGroup,
 }
 
+impl Drop for PipTarget {
+    fn drop(&mut self) {
+        self._color.destroy();
+        self.samples.depth_view.texture().destroy();
+        if let Some(msaa) = &self.samples.msaa_view {
+            msaa.texture().destroy();
+        }
+    }
+}
+
 impl PipTarget {
     #[inline(never)]
     fn new(
@@ -381,6 +394,22 @@ struct PlanBuffers {
     underlay_indices: u32,
     underlay_segments: u32,
     bytes: u64,
+}
+
+// Dropping a WebGPU handle alone leaves the allocation alive until JS collects it.
+impl Drop for PlanBuffers {
+    fn drop(&mut self) {
+        self.vertices.destroy();
+        self.indices.destroy();
+        self.segments.destroy();
+    }
+}
+
+impl Drop for RouteBuffers {
+    fn drop(&mut self) {
+        self.vertices.destroy();
+        self.indices.destroy();
+    }
 }
 
 impl PlanBuffers {
@@ -613,6 +642,8 @@ struct PlanDrawSlot {
 const UNDERLAY_DROP_M: f32 = 0.05;
 
 pub struct Renderer {
+    world: world::WorldBuffers,
+    rail: rail::RailBuffers,
     options: RendererOptions,
     format: wgpu::TextureFormat,
     pipelines: Pipelines,
@@ -1165,6 +1196,8 @@ impl Renderer {
             outdoor_prop_instances: Vec::new(),
             plans: Vec::new(),
             plan_shell: None,
+            world: world::WorldBuffers::default(),
+            rail: Default::default(),
             route_main: None,
             route_pip: None,
             halo: false,
@@ -1371,6 +1404,26 @@ impl Renderer {
             vertex_bytes: batch.vertex_bytes,
             index_bytes: batch.index_bytes,
         }
+    }
+
+    /// Release station pages before another upload. Device-wide pipelines, uniform
+    /// buffers and the surface's attachments stay live, ready to draw an empty frame.
+    pub fn unmount_station(&mut self) {
+        self.release_offscreen();
+        self.route_main = None;
+        self.halo = false;
+        self.plans.clear();
+        self.plan_shell = None;
+        for page in self.vertex_pages.drain(..).chain(self.index_pages.drain(..)).flatten() {
+            page.destroy();
+        }
+        for instances in self.prop_instances.drain(..).chain(self.outdoor_prop_instances.drain(..)) {
+            instances.destroy();
+        }
+        self.meshes.clear();
+        self.prop_meshes.clear();
+        self.outdoor_prop_meshes.clear();
+        self.upload = UploadStats::default();
     }
 
     /// Releases offscreen PiP render targets and shrinks oversized transient
@@ -1829,10 +1882,11 @@ impl Renderer {
             .filter(|lg| plan_alpha >= 0.995 && lg.opacity > 0.005 && self.plans.get(lg.floor).and_then(Option::as_ref).is_some());
         let plan_2d_down = plan_lg.is_some_and(|lg| lg.going_down);
         let plan_2d_up = plan_lg.is_some_and(|lg| !lg.going_down);
+        self.world.sync(gpu, &frame.world);
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
             if plan.draw_shell {
-                if let Some(shell) = &self.plan_shell {
+                if let Some(shell) = self.world.plan().or(self.plan_shell.as_ref()) {
                     let (underlay_y, shell_y, shell_hl) =
                         if plan_2d_down { (plan.shell_y - 0.20, plan.shell_y - 0.15, -64.0) } else { (plan.shell_y - UNDERLAY_DROP_M, plan.shell_y, -8.0) };
                     if shell.underlay_indices > 0 || shell.underlay_segments > 0 {
@@ -1872,7 +1926,12 @@ impl Renderer {
         let main_slots =
             lists.iter().map(|l| l.len()).sum::<usize>() + fg_buildings_slots + prop_draws + outdoor_prop_draws + dark_lamp_pools + self.plan_draws.len();
         let pip_slots = pip_lists.iter().map(|l| l.len()).sum::<usize>();
-        let slot_count = main_slots + pip_slots;
+        let world_base = main_slots + pip_slots;
+        if knz_scene::rail::ENABLED {
+            self.rail.sync(gpu, &frame.rail);
+        }
+        let rail_base = world_base + frame.world.meshes.len();
+        let slot_count = rail_base + frame.rail.runs.len();
         self.scratch.clear();
         self.scratch.resize(slot_count.max(1) * DRAW_SLOT as usize, 0);
         let mut slot = 0usize;
@@ -1945,6 +2004,10 @@ impl Renderer {
             let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
             write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), highlight, item.slab_y]);
         }
+        world::WorldBuffers::uniforms(&frame.world, |model, normal, params| write(&mut self.scratch, model, normal, params));
+        if knz_scene::rail::ENABLED {
+            self.rail.uniforms(&frame.rail, |model, normal, params| write(&mut self.scratch, model, normal, params));
+        }
         debug_assert_eq!(slot, slot_count);
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
@@ -1988,8 +2051,10 @@ impl Renderer {
             }
         }
 
+        let station_cars = knz_scene::rail::ENABLED && !frame.rail.corridor && !frame.rail.runs.is_empty();
         let draw_props = |pass: &mut wgpu::RenderPass<'_>| -> (u32, u64, u32) {
-            let (mut draws, mut triangles, mut instances) = (0u32, 0u64, 0u32);
+            let (mut draws, mut triangles, mut instances) =
+                if station_cars { self.rail.draw(pass, &self.draws_bind, &frame.rail, rail_base) } else { (0, 0, 0) };
             for (i, draw) in frame.props.iter().take(prop_draws).enumerate() {
                 let (mesh, _) = &self.prop_meshes[draw.catalog as usize];
                 let Some(buffer) = self.prop_instances.get(draw.batch) else { continue };
@@ -2118,8 +2183,34 @@ impl Renderer {
                 stats.triangles += triangles;
             };
 
+            if knz_scene::rail::ENABLED && frame.rail.corridor {
+                pass.set_pipeline(&self.pipelines.props);
+                let (draws, triangles, instances) = self.rail.draw(&mut pass, &self.draws_bind, &frame.rail, rail_base);
+                count((draws, triangles));
+                stats.instances += instances;
+            }
+            if !frame.world.meshes.is_empty() {
+                pass.set_pipeline(&self.pipelines.opaque);
+                count(self.draw_world(&mut pass, &frame.world, world_base, WorldPass::Underground));
+                pass.set_pipeline(&self.pipelines.glass);
+                count(self.draw_world(&mut pass, &frame.world, world_base, WorldPass::Ground));
+            }
+            // Both landing directions share Slot A's single depth / equal-colour pair.
+            let slot_a = |pass: &mut wgpu::RenderPass<'_>| {
+                let mut total = (0, 0);
+                if buildings > 0 || !frame.world.meshes.is_empty() {
+                    for pipeline in [&self.pipelines.building_prepass, &self.pipelines.building_color] {
+                        pass.set_pipeline(pipeline);
+                        let station = self.draw_items(pass, lists[4], buildings_bg_base);
+                        let tiles = self.draw_world(pass, &frame.world, world_base, WorldPass::Building);
+                        total.0 += station.0 + tiles.0;
+                        total.1 += station.1 + tiles.1;
+                    }
+                }
+                total
+            };
             let plan_of = |slot: PlanDrawSlot| match slot.floor {
-                None => self.plan_shell.as_ref(),
+                None => self.world.plan().or(self.plan_shell.as_ref()),
                 Some(floor) => self.plans.get(floor).and_then(Option::as_ref),
             };
             let overview_lod = frame.camera.metres_per_point() > PLAN_DETAIL_LOD_MPP;
@@ -2233,12 +2324,7 @@ impl Renderer {
                         stats.instances += instances;
                     }
                 }
-                if buildings > 0 {
-                    pass.set_pipeline(&self.pipelines.building_prepass);
-                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
-                    pass.set_pipeline(&self.pipelines.building_color);
-                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
-                }
+                count(slot_a(&mut pass));
                 // 3D Going DOWN: lower destination landing ghost + dashed continuation ribbon FIRST,
                 // then active floor with soft X-Ray ActiveWindow blended cleanly over them, then props + active route on top.
                 if landing_ghost > 0 {
@@ -2256,7 +2342,7 @@ impl Renderer {
                     pass.set_pipeline(&self.pipelines.ghost_color);
                     count(self.draw_items(&mut pass, lists[7], landing_active_base));
                 }
-                if prop_draws > 0 {
+                if prop_draws > 0 || station_cars {
                     pass.set_pipeline(&self.pipelines.props);
                     let (draws, triangles, instances) = draw_props(&mut pass);
                     count((draws, triangles));
@@ -2283,9 +2369,9 @@ impl Renderer {
                     count(self.draw_items(&mut pass, lists[2], ghost_base));
                 }
             } else {
-                if prop_draws > 0 || has_opaque_outdoor {
+                if prop_draws > 0 || station_cars || has_opaque_outdoor {
                     pass.set_pipeline(&self.pipelines.props);
-                    if prop_draws > 0 {
+                    if prop_draws > 0 || station_cars {
                         let (draws, triangles, instances) = draw_props(&mut pass);
                         count((draws, triangles));
                         stats.instances += instances;
@@ -2317,12 +2403,7 @@ impl Renderer {
                 }
                 // Slot A: solid Apple Maps background & flank buildings BEFORE `halo`, `route`,
                 // `ghost`, and `glass` so background skyline shines behind ghosted floors and glass.
-                if buildings > 0 {
-                    pass.set_pipeline(&self.pipelines.building_prepass);
-                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
-                    pass.set_pipeline(&self.pipelines.building_color);
-                    count(self.draw_items(&mut pass, lists[4], buildings_bg_base));
-                }
+                count(slot_a(&mut pass));
 
                 if self.halo {
                     pass.set_pipeline(&self.pipelines.halo);
@@ -2386,6 +2467,10 @@ impl Renderer {
                 if host_buildings > 0 {
                     count(self.draw_items(&mut pass, lists[5], host_buildings_base));
                 }
+            }
+            if frame.world.meshes.iter().any(|m| m.pass == WorldPass::Fade) {
+                pass.set_pipeline(&self.pipelines.glass);
+                count(self.draw_world(&mut pass, &frame.world, world_base, WorldPass::Fade));
             }
             if pip_active && self.pip_has_rendered {
                 if let Some(pip_target) = &self.pip_target {

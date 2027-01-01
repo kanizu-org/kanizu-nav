@@ -22,7 +22,7 @@ use knz_core::package::{LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::{ConnectorKind, NodeIdx, NO_ASSET};
 use knz_core::routing::overlay::Freshness;
 use knz_core::routing::walk::WalkTier;
-use knz_core::routing::{Profile, Route, RouteOutcome, RouteRequest};
+use knz_core::routing::{CostQuery, Profile, Route, RouteOutcome, RouteRequest};
 use knz_core::search::category::QuickChip;
 use knz_core::search::SearchQuery;
 use knz_core::session::NavSession;
@@ -31,6 +31,10 @@ use knz_core::testkit::{demo_station, gated_station, random_station, rfc3339, De
 /// ADR gates.
 const ROUTE_GATE_US: f64 = 5_000.0;
 const SEARCH_GATE_US: f64 = 2_000.0;
+/// SPEC §13: `route.costs` with 10 targets. `ToEach` within 2× one route, `FromEach` within 10×.
+const TO_EACH_GATE: f64 = 2.0;
+const FROM_EACH_GATE: f64 = 10.0;
+const COST_TARGETS: usize = 10;
 
 const PAIRS: usize = 200;
 const ROUNDS: usize = 5;
@@ -168,6 +172,7 @@ struct Report {
     nearest_warm: Stats,
     nearest_hits: String,
     reroute_us: Stats,
+    walk_costs: String,
     safety: String,
     failures: Vec<String>,
 }
@@ -416,6 +421,83 @@ fn bench_nearest(pkg: &Arc<LoadedPackage>, origins: &[NodeIdx], report: &mut Rep
     }
 }
 
+/// Fastest of `runs` timings of `f`, in µs: the cost of the work, not of the machine's other load.
+fn best_of(runs: usize, mut f: impl FnMut()) -> f64 {
+    (0..runs)
+        .map(|_| {
+            let started = Instant::now();
+            f();
+            micros(started)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// `walk_costs` as car choice uses it: the access points of one platform,
+/// here the [`COST_TARGETS`] nodes of one zone nearest a random node. Each
+/// row must equal `route()` for its pair. `ToEach` is timed against the route
+/// to its farthest target (the one its search must reach), `FromEach`
+/// against the mean route back.
+fn bench_walk_costs(pkg: &Arc<LoadedPackage>, origins: &[NodeIdx], rng: &mut Rng, report: &mut Report) {
+    let graph = pkg.graph();
+    let mut session = NavSession::new(pkg.clone());
+    let (mut to_each, mut from_each, mut mismatches) = (Vec::new(), Vec::new(), 0usize);
+    for &from in origins.iter().take(20) {
+        let centre = graph.node_xyz(rng.below(graph.node_count() as u64) as NodeIdx);
+        let zone = graph.node_zone(from);
+        let distance = |n: NodeIdx| graph.node_xyz(n).iter().zip(centre).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+        let mut targets: Vec<NodeIdx> = (0..graph.node_count() as NodeIdx).filter(|&n| graph.node_zone(n) == zone && n != from).collect();
+        targets.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        targets.truncate(COST_TARGETS);
+        if targets.len() < COST_TARGETS {
+            continue;
+        }
+        let request = RouteRequest::new(from, from, Profile::StepFree);
+        let Ok(table) = session.walk_costs(CostQuery::ToEach { from, targets: &targets }, &request, 0) else {
+            report.failures.push("walk_costs refused a same-zone query".into());
+            return;
+        };
+        let back = session.walk_costs(CostQuery::FromEach { origins: &targets, to: from }, &request, 0).expect("known nodes");
+        for (row, &target) in table.rows.iter().zip(&targets) {
+            for (cost, pair) in [(row.cost, (from, target)), (back.rows[table.rows.iter().position(|r| r.node == target).unwrap()].cost, (target, from))] {
+                let route = session.route(&RouteRequest { from: pair.0, to: pair.1, ..request }, 0).ok();
+                let expected = route.as_ref().and_then(RouteOutcome::route).map(|r| (r.duration_s, r.distance_m));
+                if cost.map(|c| (c.duration_s, c.distance_m)) != expected {
+                    mismatches += 1;
+                }
+            }
+        }
+        let reached: Vec<NodeIdx> = table.rows.iter().filter(|r| r.cost.is_some()).map(|r| r.node).collect();
+        if reached.is_empty() {
+            continue;
+        }
+        let out = |to: NodeIdx| RouteRequest { to, ..request };
+        let farthest = reached.iter().map(|&t| best_of(5, || drop(session.route(&out(t), 0)))).fold(0.0, f64::max);
+        to_each.push(best_of(5, || drop(session.walk_costs(CostQuery::ToEach { from, targets: &targets }, &request, 0))) / farthest);
+        // The same routes in the same order, so both sides pay the same cache misses.
+        let routes_back = best_of(5, || {
+            for &o in &targets {
+                drop(session.route(&RouteRequest { from: o, to: from, ..request }, 0));
+            }
+        });
+        let back_mean = routes_back / targets.len() as f64;
+        from_each.push(best_of(5, || drop(session.walk_costs(CostQuery::FromEach { origins: &targets, to: from }, &request, 0))) / back_mean);
+    }
+    if to_each.is_empty() {
+        report.walk_costs = "no zone with enough reachable targets".into();
+        return;
+    }
+    let (to_each, from_each) = (median(to_each), median(from_each));
+    report.walk_costs = format!(
+        "StepFree, {COST_TARGETS} clustered targets: ToEach {to_each:.2}× the farthest route, FromEach {from_each:.2}× the mean route (medians); {mismatches} rows differ from route()"
+    );
+    if mismatches > 0 {
+        report.failures.push(format!("walk_costs: {mismatches} rows differ from route()"));
+    }
+    if to_each > TO_EACH_GATE || from_each > FROM_EACH_GATE {
+        report.failures.push(format!("walk_costs: ToEach {to_each:.2}× / FromEach {from_each:.2}× miss the {TO_EACH_GATE}× / {FROM_EACH_GATE}× gates"));
+    }
+}
+
 /// ADR-05 on real topology: block the elevators a step-free route uses, one
 /// tap at a time, until none is left. Every answer on the way must be a
 /// step-free route or a typed refusal.
@@ -589,6 +671,7 @@ fn bench(source: &Source) -> Report {
     bench_search(&pkg, &mut report);
     let origins: Vec<NodeIdx> = (0..PAIRS).map(|_| rng.below(graph.node_count() as u64) as NodeIdx).collect();
     bench_nearest(&pkg, &origins, &mut report);
+    bench_walk_costs(&pkg, &origins, &mut rng, &mut report);
     verify_step_free_safety(&pkg, &pairs, &mut report);
     report
 }
@@ -648,6 +731,7 @@ fn main() {
             report.nearest_hits
         );
         println!("- one-tap block + reroute: p50/p95/max {} µs over {} taps", report.reroute_us.summary(), report.reroute_us.samples.len());
+        println!("- walk costs: {}", report.walk_costs);
         println!("- StepFree safety: {}", report.safety);
         for failure in &report.failures {
             println!("- FAILURE: {failure}");

@@ -1,0 +1,21 @@
+[package]
+name = "knz-transit"
+description = "Sta.Navi transit engine: transit documents and their validators, car choice, catch math, train motion and data providers. Pure compute: no I/O, no clock."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+knz-core = { path = "../knz-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# The Slice 0.1 two-station fixture: real packages, calibration sidecars and `NavSession` walks.
+knz-core = { path = "../knz-core", features = ["testkit"] }
+knz-scene = { path = "../knz-scene", features = ["testkit"] }
+jsonschema = { version = "0.37", default-features = false }

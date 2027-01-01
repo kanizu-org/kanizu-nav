@@ -1,4 +1,4 @@
-//! ADR-01 / ADR-02: `knz-core`, `knz-nav`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` ship
+//! ADR-01 / ADR-02: `knz-core`, `knz-nav`, `knz-ffi`, `knz-position`, `knz-scene`, `knz-render` and `knz-transit` ship
 //! inside every client. Adding a server crate to the workspace must not put
 //! an async runtime, an HTTP stack, TLS or a database into any of them.
 //!
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-const CLIENT_CRATES: [&str; 6] = ["knz-core", "knz-nav", "knz-ffi", "knz-position", "knz-scene", "knz-render"];
+const CLIENT_CRATES: [&str; 7] = ["knz-core", "knz-nav", "knz-ffi", "knz-position", "knz-scene", "knz-render", "knz-transit"];
 
 /// Exact crate names, and prefixes ending in `-`, that must not appear.
 const BANNED: [&str; 24] = [
@@ -110,6 +110,12 @@ fn client_crates_stay_free_of_async_network_and_database_code() {
             );
             if name == "knz-position" {
                 assert!(!dependencies.contains("knz-nav"), "knz-position must not depend on knz-nav");
+            }
+            if name == "knz-transit" {
+                // SPEC §3: the transit engine joins plain cost tables; knz-ffi converts to scene types.
+                for engine in ["knz-nav", "knz-position", "knz-scene", "knz-render"] {
+                    assert!(!dependencies.contains(engine), "knz-transit must not depend on {engine}");
+                }
             }
             let offenders: Vec<&String> = dependencies.iter().filter(|dependency| is_banned(dependency)).collect();
             assert!(offenders.is_empty(), "{name}, {how}, reaches {offenders:?} — ADR-01/ADR-02 forbid server dependencies in client crates");

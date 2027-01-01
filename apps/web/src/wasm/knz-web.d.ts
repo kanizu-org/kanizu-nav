@@ -91,8 +91,21 @@ declare module '*knz-web.js' {
     contentImage(poiId: string): Uint8Array;
   }
 
-  export interface KnzMap {
+  export interface KnzTransit {
+    openPackage(pkg: KnzPackage, sha256: string): void;
+    call(method: string, payloadJson: string): string;
     free(): void;
+  }
+
+  export interface KnzMap {
+    setRailFrame(frame: string): boolean;
+    free(): void;
+    mount(pkg: KnzPackage, session: KnzSession): number;
+    unmount(): boolean;
+    worldState(): string;
+    worldBase(bytes: Uint8Array): void;
+    worldTile(x: number, y: number, bytes: Uint8Array): void;
+    mountRequested(pkg: KnzPackage, session: KnzSession, epoch: number): number | undefined;
     describe(): string;
     attach(canvas: HTMLCanvasElement, backend: string): Promise<string>;
     detach(): void;
@@ -136,9 +149,11 @@ declare module '*knz-web.js' {
     KnzPackage: new (bytes: Uint8Array, verify: string) => KnzPackage;
     KnzPackageBuilder: new (len: number) => KnzPackageBuilder;
     KnzSession: new (pkg: KnzPackage) => KnzSession;
+    KnzTransit?: { new(): KnzTransit; newDemo?(): KnzTransit };
     KnzMap: {
       new (pkg: KnzPackage, labelCapacity?: number | null): KnzMap;
       withSession(pkg: KnzPackage, session: KnzSession, labelCapacity?: number | null): KnzMap;
+      world(indexJson?: string, labelCapacity?: number | null): KnzMap;
       compiledBackends(): string[];
     };
     knzMemory(): WebAssembly.Memory;

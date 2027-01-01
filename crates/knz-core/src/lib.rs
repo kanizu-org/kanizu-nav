@@ -38,6 +38,7 @@
 #![deny(unsafe_code)]
 
 pub mod content;
+mod crc32;
 pub mod error;
 pub mod geo;
 pub mod guidance;
@@ -48,6 +49,7 @@ pub mod search;
 pub mod session;
 pub mod sort;
 pub mod time;
+pub mod world;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;

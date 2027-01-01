@@ -123,7 +123,7 @@ impl ZipWriter {
             flags: 0,
             payload,
             declared_uncompressed: data.len() as u64,
-            crc32: crc32fast::hash(data),
+            crc32: crate::crc32::hash(data),
         });
     }
 
@@ -304,7 +304,7 @@ impl Fixture {
     }
 }
 
-/// Places authored `(east, north)` metres around [`ANCHOR`].
+/// Places authored `(east, north)` metres around a fixture anchor (default: [`ANCHOR`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Geo {
     lon0: f64,
@@ -315,21 +315,20 @@ pub struct Geo {
 
 impl Default for Geo {
     fn default() -> Self {
-        const A: f64 = 6_378_137.0;
-        const E2: f64 = 0.006_694_379_990_141_32;
-        let (sin, cos) = ANCHOR.1.to_radians().sin_cos();
-        let w = (1.0 - E2 * sin * sin).sqrt();
-        let (meridional, normal) = (A * (1.0 - E2) / (w * w * w), A / w);
-        Self {
-            lon0: ANCHOR.0,
-            lat0: ANCHOR.1,
-            metres_per_deg_lon: normal * cos * std::f64::consts::PI / 180.0,
-            metres_per_deg_lat: meridional * std::f64::consts::PI / 180.0,
-        }
+        Self::at(ANCHOR.0, ANCHOR.1)
     }
 }
 
 impl Geo {
+    pub fn at(lon0: f64, lat0: f64) -> Self {
+        const A: f64 = 6_378_137.0;
+        const E2: f64 = 0.006_694_379_990_141_32;
+        let (sin, cos) = lat0.to_radians().sin_cos();
+        let w = (1.0 - E2 * sin * sin).sqrt();
+        let (meridional, normal) = (A * (1.0 - E2) / (w * w * w), A / w);
+        Self { lon0, lat0, metres_per_deg_lon: normal * cos * std::f64::consts::PI / 180.0, metres_per_deg_lat: meridional * std::f64::consts::PI / 180.0 }
+    }
+
     pub fn lon_lat(&self, east_m: f64, north_m: f64) -> (f64, f64) {
         (self.lon0 + east_m / self.metres_per_deg_lon, self.lat0 + north_m / self.metres_per_deg_lat)
     }

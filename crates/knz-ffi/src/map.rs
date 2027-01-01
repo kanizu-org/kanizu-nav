@@ -1,9 +1,8 @@
 //! One map view: a scene and its camera, the surface it is drawn to, and the
 //! session it mirrors.
 //!
-//! A [`Map`] shares its package's decoded [`SceneAssets`] and reads the
-//! session through a [`MapBridge`], so creating one costs neither a second
-//! decode nor a wait on the session's lock. Everything it reports is in
+//! A [`Map`] can outlive its station. It reads the mounted session through
+//! a [`MapBridge`] without waiting on the session's lock. Everything it reports is in
 //! logical points; physical pixels only size the swapchain.
 //!
 //! The frame loop is [`Map::render_frame`]: it applies what the session
@@ -19,10 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::reply_json as json;
 use knz_core::guidance::GuidedRoute;
 use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
 use knz_core::search::category::stanavi_icon_of_poi;
+use knz_core::world::{WorldBase, WorldIndex, WorldTarget};
 use knz_core::LoadedPackage;
 use knz_position::Tier;
 use knz_render::InstalledPages;
@@ -40,13 +41,14 @@ use knz_scene::glb::FeatureTable;
 use knz_scene::labels::SlabMask;
 use knz_scene::labels::{result_pin_under, LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
 use knz_scene::route::RoutePath;
+use knz_scene::world::{Phase, World};
 #[cfg(not(target_arch = "wasm32"))]
 use knz_scene::{build_remaining_plans, Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, FloorPlan, Palette, Props3dDecoded};
 use knz_scene::{
     build_storey_plan, ColorScheme, ConnectorViewKind, CutawayMode, FrameSnapshot, PickOptions, PipConfig, PlanPick2d, PlanStore, PositionAnchor, Scene,
     SceneAssets, SceneOptions, Theme, ThermalTier, UserPosition, ViewMode, Viewport, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::api::{ApiError, Package};
 use crate::json_parse as jp;
@@ -56,6 +58,8 @@ mod gate;
 mod nav;
 #[cfg(not(target_arch = "wasm32"))]
 mod pipeline_cache;
+#[cfg(any(not(target_arch = "wasm32"), feature = "transit"))]
+mod rail;
 pub mod records;
 #[cfg(test)]
 mod tests;
@@ -636,6 +640,7 @@ enum WorkerMsg {
 /// Progressive Stage 1 → Stage 2 build running on `knz-meshes` (native).
 #[cfg(not(target_arch = "wasm32"))]
 struct ProgressiveBuild {
+    thread: std::thread::JoinHandle<()>,
     rx: std::sync::mpsc::Receiver<WorkerMsg>,
     gate: Arc<gate::Gate>,
     priority: Arc<PriorityState>,
@@ -668,19 +673,34 @@ fn floor_priority(floor: usize, active: usize, route_mask: u32) -> (u8, usize) {
     }
 }
 
-/// A map of one package. See the module documentation.
+/// A mount identity local to this map. Unlike a package fence it changes
+/// even when the same package is mounted again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountToken {
+    pub generation: u64,
+}
+
+const EMPTY_FENCE: Fence = Fence { package_generation: 0, overlay_revision: 0 };
+
+fn no_station() -> ApiError {
+    ApiError::new("no_station", "no station is mounted")
+}
+
+/// A persistent view with at most one mounted station.
 pub struct Map {
     // Declaration order is drop order: the swapchain goes before the pipelines, the device last.
     presenter: SurfacePresenter,
     renderer: Option<Renderer>,
     gpu: Option<Gpu>,
     scene: Scene,
+    world: Option<World>,
+    mount_generation: u64,
     /// Per-map CPU plan buffer store consumed on GPU upload (never retained in `Arc<SceneAssets>`).
     plan_store: PlanStore,
     /// Bit `i` (`i < 64`) set once storey `i` has been scanned for IMDF 2D plan units,
     /// so switching to an empty storey does not re-scan IMDF on every `set_floor`.
     scanned_plan_floors: u64,
-    package: Arc<LoadedPackage>,
+    package: Option<Arc<LoadedPackage>>,
     bridge: Option<MapBridge>,
     /// The bridge revision already applied to the scene.
     seen_revision: Option<u64>,
@@ -793,21 +813,32 @@ impl Map {
     /// read); remaining 2D plans (Stage 1) and priority-queued 3D floors
     /// (Stage 2) decode and upload after a surface is attached.
     pub fn new(package: &Package, bridge: Option<MapBridge>) -> Result<Self, ApiError> {
-        let core = package.core().clone();
-        let options = SceneOptions { keep_geometry: false, ..SceneOptions::default() };
-        let (assets, plan_store, active) = SceneAssets::stage0_from_package(&core, None, &options)?;
-        let scanned_plan_floors = if active < 64 { 1u64 << active } else { 0 };
-        Ok(Self {
+        let mut map = Self::empty(None);
+        map.mount(package, bridge)?;
+        Ok(map)
+    }
+
+    /// A persistent map, initially framing all indexed stations.
+    pub fn world(index: Arc<WorldIndex>) -> Self {
+        Self::empty(Some(index))
+    }
+
+    pub(crate) fn empty(index: Option<Arc<WorldIndex>>) -> Self {
+        let mut scene = Scene::empty(390, 844);
+        let world = index.map(|index| World::new(index, scene.camera_mut()));
+        Self {
             presenter: SurfacePresenter::new(),
             renderer: None,
             gpu: None,
             // A placeholder size: nothing is framed or drawn before `set_viewport`.
-            scene: Scene::new(Arc::new(assets), 390, 844),
-            plan_store,
-            scanned_plan_floors,
-            fence: Fence { package_generation: core.generation(), overlay_revision: 0 },
-            package: core,
-            bridge,
+            scene,
+            world,
+            mount_generation: 0,
+            plan_store: PlanStore::default(),
+            scanned_plan_floors: 0,
+            fence: EMPTY_FENCE,
+            package: None,
+            bridge: None,
             seen_revision: None,
             route: None,
             guided: None,
@@ -833,7 +864,7 @@ impl Map {
             gesture_active_frames: 0,
             gpu_epoch: 0,
             prefer_gles: false,
-            load_stage: LoadStage::Stage0Active2d,
+            load_stage: LoadStage::Complete,
             max_resident_3d_floors: None,
             selected_poi: None,
             label_options: LabelOptions::default(),
@@ -867,11 +898,197 @@ impl Map {
             geometry_decodes: 0,
             #[cfg(test)]
             plan_scans: 0,
+        }
+    }
+
+    pub fn world_state(&self) -> Value {
+        let mut state = json!({
+            "station_id": self.package.as_ref().map(|p| &p.manifest().station_id),
+            "mount_generation": self.mount_generation,
+            "package_generation": self.package_generation(),
+            "has_index": self.world.is_some(),
+        });
+        if let Some(w) = &self.world {
+            let id = |i: usize| &w.index.stations[i].station_id;
+            let (tiles, bytes) = w.tile_stats();
+            let request = w.request.map(|r| {
+                json!({"station_id":id(r.station),"epoch":r.epoch,
+                "phase":match r.phase {Phase::Fetching=>"fetching",Phase::Opening=>"opening"},
+                "can_mount":w.can_mount(r.station,r.epoch)})
+            });
+            let camera = self.scene.camera();
+            let center = w.center(camera);
+            state["level"] = json!(w.level as u8);
+            state["span_m"] = json!(camera.rig().span);
+            state["center"] = json!([center.lon, center.lat]);
+            state["flying"] = json!(w.flying());
+            state["following_train"] = json!(w.following_train);
+            state["target"] = json!(w.target.map(id));
+            state["wanted_station_id"] = json!(w.wanted().map(id));
+            state["request"] = request.unwrap_or(Value::Null);
+            state["sessions"] = json!(w.sessions().into_iter().map(id).collect::<Vec<_>>());
+            state["confirm_station_id"] = json!(w.confirmation().map(id));
+            state["download_bytes"] = json!(w.download_size());
+            state["retry_station_id"] = json!(w.failed.map(id));
+            state["tile_center"] = json!(w.tile_center(camera));
+            state["tile_count"] = json!(tiles);
+            state["tile_bytes"] = json!(bytes);
+        }
+        state
+    }
+
+    pub fn world_base(&mut self, bytes: &[u8]) -> Result<(), ApiError> {
+        let w = self.world.as_mut().ok_or_else(|| invalid("no world index"))?;
+        w.set_base(WorldBase::from_json_bytes(bytes).map_err(|e| invalid(e.to_string()))?);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn world_tile(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<(), ApiError> {
+        let w = self.world.as_mut().ok_or_else(|| invalid("no world index"))?;
+        w.tile([x, y], bytes)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn evict_world_tile(&mut self, x: u32, y: u32) -> bool {
+        let removed = self.world.as_mut().is_some_and(|w| w.evict_tile([x, y]));
+        self.dirty |= removed;
+        removed
+    }
+
+    /// For a load started by world.state. Keep the package outside the map
+    /// until descent; never let a superseded result unmount a newer station.
+    pub fn mount_requested(&mut self, package: &Package, bridge: Option<MapBridge>, epoch: u64) -> Result<Option<MountToken>, ApiError> {
+        let Some(i) = self.world.as_ref().and_then(|w| w.station(&package.core().manifest().station_id).filter(|&i| w.can_mount(i, epoch))) else {
+            return Ok(None);
+        };
+        self.mount_inner(package, bridge, true).map(Some).inspect_err(|_| {
+            if let Some(w) = &mut self.world {
+                w.mount_failed(i);
+            }
         })
     }
 
+    /// Stage 0 reads only CPU plan data. No new GPU pages or 3D floors are
+    /// created until the previous station and its loader are gone.
+    pub fn mount(&mut self, package: &Package, bridge: Option<MapBridge>) -> Result<MountToken, ApiError> {
+        self.mount_inner(package, bridge, false)
+    }
+
+    fn mount_inner(&mut self, package: &Package, bridge: Option<MapBridge>, requested: bool) -> Result<MountToken, ApiError> {
+        let manifest = package.core().manifest();
+        let station = self
+            .world
+            .as_ref()
+            .map(|w| {
+                let i = w.station(&manifest.station_id).filter(|&i| w.index.stations[i].indoor).ok_or_else(|| invalid("station not in world index"))?;
+                if w.active.is_some_and(|a| a != i) {
+                    return Err(ApiError::new("confirmation_required", "end the active journey first"));
+                }
+                Ok(i)
+            })
+            .transpose()?;
+        let options = SceneOptions { keep_geometry: false, ..SceneOptions::default() };
+        let (assets, plans, active) = SceneAssets::stage0_from_package(package.core(), None, &options)?;
+        self.unmount();
+        if let (Some(w), Some(i)) = (&mut self.world, station) {
+            w.mount(self.scene.camera_mut(), i, manifest.anchor, requested);
+            if !requested {
+                self.scene.camera_mut().reset_north();
+            }
+        }
+        let descent = requested.then(|| self.scene.camera().clone());
+        self.scene.mount_station(Arc::new(assets));
+        if let Some(mut camera) = descent {
+            camera.set_scene_bounds(&self.scene.assets().bounds);
+            *self.scene.camera_mut() = camera;
+        }
+        self.plan_store = plans;
+        self.scanned_plan_floors = if active < 64 { 1u64 << active } else { 0 };
+        self.package = Some(package.core().clone());
+        self.fence = Fence { package_generation: package.generation(), overlay_revision: 0 };
+        self.bridge = bridge;
+        self.load_stage = LoadStage::Stage0Active2d;
+        self.auto_frame = if self.framed && !requested { AutoFrame::Station } else { AutoFrame::Off };
+        self.unrendered = true;
+        self.dirty = true;
+        let start = match (self.renderer.take(), self.presenter.format()) {
+            (Some(renderer), _) => self.start_station(renderer),
+            (None, Some(format)) => self.build_renderer(format),
+            (None, None) => Ok(()),
+        };
+        if let Err(error) = start {
+            self.unmount();
+            return Err(error);
+        }
+        self.mount_generation += 1;
+        Ok(MountToken { generation: self.mount_generation })
+    }
+
+    /// Stop the old producer before dropping its queued uploads and pages.
+    /// No surface detach, device reset or pipeline rebuild is involved.
+    pub fn unmount(&mut self) -> bool {
+        if self.package.take().is_none() {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(worker) = self.worker.take() {
+                worker.gate.cancel();
+                let _ = worker.thread.join();
+            }
+            self.resident_3d_floors.clear();
+            self.evicted_3d_floors.clear();
+            self.landing_reload_pending = None;
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.stepper = None;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.unmount_station();
+        }
+        self.scene.unmount_station();
+        if let Some(w) = &mut self.world {
+            w.unmount(self.scene.camera_mut());
+        }
+        self.plan_store = PlanStore::default();
+        self.scanned_plan_floors = 0;
+        self.frame = FrameSnapshot::default();
+        self.label_options = LabelOptions::default();
+        self.scratch = LabelScratch::default();
+        self.visible.clear();
+        self.selected_poi = None;
+        self.bridge = None;
+        self.seen_revision = None;
+        self.fence = EMPTY_FENCE;
+        self.route = None;
+        self.guided = None;
+        self.pip_plan_key = None;
+        self.last_pip_cached_hit = false;
+        self.estimate = None;
+        self.estimate_age_s = 0.0;
+        self.estimate_received_at = None;
+        #[cfg(test)]
+        {
+            self.test_clock_offset_s = 0.0;
+        }
+        self.last_stale = false;
+        self.tether_shown = false;
+        self.nav = None;
+        self.director = NavCamera::new();
+        self.glide = DisplayGlide::new();
+        self.pins_key = None;
+        self.auto_frame = AutoFrame::Off;
+        self.build_error = None;
+        self.load_stage = LoadStage::Complete;
+        self.dirty = true;
+        true
+    }
+
     pub fn package_generation(&self) -> u64 {
-        self.package.generation()
+        self.package.as_ref().map_or(0, |p| p.generation())
     }
 
     pub fn scene(&self) -> &Scene {
@@ -999,7 +1216,8 @@ impl Map {
         } else if self.is_floor_plan_scanned(floor) {
             return;
         }
-        if self.package.manifest().entries.imdf_manifest.is_none() {
+        let Some(package) = self.package.clone() else { return };
+        if package.manifest().entries.imdf_manifest.is_none() {
             return;
         }
         #[cfg(test)]
@@ -1007,14 +1225,14 @@ impl Map {
             self.plan_scans += 1;
         }
         let floor_asset = self.scene.assets().floors[floor].clone();
-        if let Ok((plan, _)) = build_storey_plan(&self.package, &floor_asset, false) {
+        if let Ok((plan, _)) = build_storey_plan(&package, &floor_asset, false) {
             self.mark_floor_plan_scanned(floor);
             if !plan.is_empty() {
                 if !has_meta {
                     let meta = plan.meta_only();
                     let pick2d = PlanPick2d::build(&plan, floor_asset.y);
                     let slab = plan.slab_mask();
-                    self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
+                    self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &package);
                     self.scene.refresh_camera_bounds();
                 }
                 if !self.suspended {
@@ -1035,7 +1253,8 @@ impl Map {
     /// suspended skipped [`upload_stage0_plans`](Self::upload_stage0_plans).
     #[cfg(any(target_arch = "wasm32", test))]
     fn ensure_shell_plan_ready(&mut self) {
-        if self.suspended || self.package.manifest().entries.imdf_manifest.is_none() {
+        let Some(package) = self.package.clone() else { return };
+        if self.suspended || package.manifest().entries.imdf_manifest.is_none() {
             return;
         }
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
@@ -1060,14 +1279,14 @@ impl Map {
         {
             self.plan_scans += 1;
         }
-        if let Ok((plan, shell)) = build_storey_plan(&self.package, &floor_asset, true) {
+        if let Ok((plan, shell)) = build_storey_plan(&package, &floor_asset, true) {
             self.mark_floor_plan_scanned(active);
             if !plan.is_empty() {
                 if self.scene.assets().plans.floor(active).is_none() {
                     let meta = plan.meta_only();
                     let pick2d = PlanPick2d::build(&plan, floor_asset.y);
                     let slab = plan.slab_mask();
-                    self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &self.package);
+                    self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &package);
                     self.scene.refresh_camera_bounds();
                 }
                 if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
@@ -1141,10 +1360,14 @@ impl Map {
         self.scene.set_viewport(viewport);
         let sized = viewport.width_px > 0 && viewport.height_px > 0;
         if sized && !self.framed {
-            self.scene.frame_station();
-            self.scene.settle();
             self.framed = true;
-            self.auto_frame = AutoFrame::Station;
+            if self.package.is_some() {
+                self.scene.frame_station();
+                self.scene.settle();
+                self.auto_frame = AutoFrame::Station;
+            } else if let Some(w) = self.world.as_ref().filter(|w| !w.flying() && self.unrendered && self.mount_generation == 0) {
+                w.fit_initial_view(self.scene.camera_mut());
+            }
         } else if sized && changed && !sliver {
             self.frame_again();
         }
@@ -1317,9 +1540,9 @@ impl Map {
     /// consuming CPU vectors from `self.plan_store` (or rebuilding from the
     /// package after device loss / format change when `plan_store` was already
     /// consumed).
-    fn upload_stage0_plans(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Result<(), ApiError> {
-        let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
-        let has_shell_source = has_imdf || self.package.context_plan_path().is_some();
+    fn upload_stage0_plans(&mut self, package: &LoadedPackage, gpu: &Gpu, renderer: &mut Renderer) -> Result<(), ApiError> {
+        let has_imdf = package.manifest().entries.imdf_manifest.is_some();
+        let has_shell_source = has_imdf || package.context_plan_path().is_some();
         let active = self.scene.active_floor();
         let mut need_rebuild_active = false;
         let mut need_rebuild_shell = false;
@@ -1344,14 +1567,14 @@ impl Map {
 
         if (need_rebuild_active || need_rebuild_shell) && active < self.scene.assets().floors.len() {
             let floor_asset = self.scene.assets().floors[active].clone();
-            if let Ok((plan, shell)) = build_storey_plan(&self.package, &floor_asset, need_rebuild_shell) {
+            if let Ok((plan, shell)) = build_storey_plan(package, &floor_asset, need_rebuild_shell) {
                 self.mark_floor_plan_scanned(active);
                 if need_rebuild_active && !plan.is_empty() {
                     if self.scene.assets().plans.floor(active).is_none() {
                         let meta = plan.meta_only();
                         let pick2d = PlanPick2d::build(&plan, floor_asset.y);
                         let slab = plan.slab_mask();
-                        self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &self.package);
+                        self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, package);
                     }
                     gpu.validated(|| {
                         renderer.install_plan(gpu, active, plan);
@@ -1391,17 +1614,27 @@ impl Map {
         let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
         let gpu = gpu.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        let mut renderer = {
+        let renderer = {
             let cache_dir = self.pipeline_cache_dir.clone().or_else(pipeline_cache::global_dir);
             pipeline_cache::build_renderer(&gpu, format, RendererOptions::for_gpu(&gpu), cache_dir.as_deref())?
         };
         #[cfg(target_arch = "wasm32")]
-        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
+        let renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
+        self.start_station(renderer)
+    }
 
+    /// Shared by a new device (including recovery) and a new station on a live device.
+    fn start_station(&mut self, mut renderer: Renderer) -> Result<(), ApiError> {
+        let Some(package) = self.package.clone() else {
+            self.renderer = Some(renderer);
+            self.load_stage = LoadStage::Complete;
+            return Ok(());
+        };
+        let gpu = self.gpu.clone().ok_or_else(|| ApiError::new("gpu_unavailable", "no device to draw with"))?;
         // Stage 0: when not suspended, upload the active storey 2D plan + shell
         // synchronously so frame 1 draws immediately with zero GLB bytes read.
         if !self.suspended {
-            self.upload_stage0_plans(&gpu, &mut renderer)?;
+            self.upload_stage0_plans(&package, &gpu, &mut renderer)?;
         }
         self.load_stage = LoadStage::Stage0Active2d;
 
@@ -1419,7 +1652,7 @@ impl Map {
             let shell_uploaded = renderer.has_plan_shell();
             let uploaded_plans_mask = renderer.plans_gpu_mask();
             let staged_store = std::mem::take(&mut self.plan_store);
-            let (worker_gpu, package, held, prio) = (gpu.clone(), self.package.clone(), gate.clone(), priority.clone());
+            let (worker_gpu, held, prio) = (gpu.clone(), gate.clone(), priority.clone());
             let spawned = std::thread::Builder::new().name("knz-meshes".to_owned()).spawn(move || {
                 let _done = held.finish_on_drop();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1448,8 +1681,8 @@ impl Map {
                     }
                 }
             });
-            if spawned.is_ok() {
-                self.worker = Some(ProgressiveBuild { rx, gate, priority });
+            if let Ok(thread) = spawned {
+                self.worker = Some(ProgressiveBuild { thread, rx, gate, priority });
                 self.renderer = Some(renderer);
                 self.dirty = true;
                 return Ok(());
@@ -1459,7 +1692,7 @@ impl Map {
 
         #[cfg(target_arch = "wasm32")]
         {
-            self.install_wasm_stepper(renderer);
+            self.install_wasm_stepper(&package, renderer);
             Ok(())
         }
 
@@ -1486,7 +1719,7 @@ impl Map {
         let (tx, rx) = std::sync::mpsc::channel();
         run_native_progressive_worker(
             gpu,
-            &self.package,
+            self.package.as_deref().ok_or_else(no_station)?,
             &gate,
             &prio,
             &tx,
@@ -1508,6 +1741,7 @@ impl Map {
     /// Applies one progressive packet delivered by `"knz-meshes"` on the calling thread.
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_worker_msg(&mut self, msg: WorkerMsg) {
+        let Some(package) = self.package.as_deref() else { return };
         self.dirty = true;
         match msg {
             WorkerMsg::ShellPlanReady { upload } => {
@@ -1516,7 +1750,7 @@ impl Map {
                 }
             }
             WorkerMsg::PlanReady { floor, meta, pick2d, slab, upload } => {
-                self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
+                self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, package);
                 self.scene.refresh_camera_bounds();
                 let _ = self.plan_store.take_floor(floor);
                 if let (Some(renderer), Some(upload)) = (&mut self.renderer, upload) {
@@ -1553,7 +1787,7 @@ impl Map {
                     }
                     return;
                 }
-                let range = self.scene.assets_mut().apply_floor_3d(decoded, &self.package);
+                let range = self.scene.assets_mut().apply_floor_3d(decoded, package);
                 self.scene.refresh_camera_bounds();
                 if let Some(renderer) = &mut self.renderer {
                     if self.resident_3d_floors.len() <= floor {
@@ -1644,19 +1878,18 @@ impl Map {
 
     /// Builds `WasmLoadStepper` for `renderer` and installs both onto `self`.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn install_wasm_stepper(&mut self, renderer: Renderer) {
+    fn install_wasm_stepper(&mut self, package: &LoadedPackage, renderer: Renderer) {
         let floor_count = self.scene.assets().floors.len();
-        let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
-        let has_shell_source = has_imdf || self.package.context_plan_path().is_some();
-        let manifest = self.package.manifest();
+        let manifest = package.manifest();
+        let has_imdf = manifest.entries.imdf_manifest.is_some();
+        let has_shell_source = has_imdf || package.context_plan_path().is_some();
         let shell_pending = has_shell_source && !renderer.has_plan_shell();
         let stage1_plans: Vec<usize> = if has_imdf { (0..floor_count).filter(|&f| !renderer.has_plan(f)).collect() } else { Vec::new() };
         let stage2_floors: Vec<usize> = (0..floor_count).collect();
         let circulation_pending =
             manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
-        let props_pending = manifest.entries.prop_instances.is_some() || self.package.context_props_path().is_some();
-        let context_pending =
-            manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || self.package.context_plan_path().is_some();
+        let props_pending = manifest.entries.prop_instances.is_some() || package.context_props_path().is_some();
+        let context_pending = manifest.entries.context_glb.is_some() || manifest.entries.context_ground_glb.is_some() || package.context_plan_path().is_some();
         let stepper =
             WasmLoadStepper { shell_pending, stage1_plans, stage2_floors, circulation_pending, props_pending, context_pending, resident_floors: Vec::new() };
         self.load_stage = if stepper.shell_pending || !stepper.stage1_plans.is_empty() {
@@ -1691,11 +1924,12 @@ impl Map {
         };
         #[cfg(target_arch = "wasm32")]
         let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::for_gpu(&gpu)))?;
+        let package = self.package.clone().ok_or_else(no_station)?;
         if !self.suspended {
-            self.upload_stage0_plans(&gpu, &mut renderer)?;
+            self.upload_stage0_plans(&package, &gpu, &mut renderer)?;
         }
         self.load_stage = LoadStage::Stage0Active2d;
-        self.install_wasm_stepper(renderer);
+        self.install_wasm_stepper(&package, renderer);
         Ok(())
     }
 
@@ -1752,7 +1986,9 @@ impl Map {
             self.load_stage = LoadStage::Stage2Meshes;
             if let Err(error) = self.execute_wasm_stage2_task(task, active, cap) {
                 self.stepper = None;
-                self.renderer = None;
+                if let Some(mut renderer) = self.renderer.take() {
+                    renderer.unmount_station();
+                }
                 self.reset_3d_gpu_state();
                 self.build_error = Some(ApiError::new("map_build_failed", format!("{}: {}", error.code, error.message)));
                 break;
@@ -1772,6 +2008,7 @@ impl Map {
     #[cfg(any(target_arch = "wasm32", test))]
     fn execute_wasm_stage2_task(&mut self, task: Stage2Task, active: usize, cap: Option<usize>) -> Result<(), ApiError> {
         let Some(gpu) = self.gpu.clone() else { return Ok(()) };
+        let package = self.package.as_deref().ok_or_else(no_station)?;
         let palette = self.scene.assets().palette;
         match task {
             Stage2Task::Floor(floor) => {
@@ -1789,10 +2026,10 @@ impl Map {
                     let f = &self.scene.assets().floors[floor];
                     (f.group, f.features.clone())
                 };
-                if let Some(mut decoded) = SceneAssets::decode_floor_3d(&self.package, floor, group, &prefix, &palette, true)? {
+                if let Some(mut decoded) = SceneAssets::decode_floor_3d(package, floor, group, &prefix, &palette, true)? {
                     let upload = gpu.validated(|| MeshBatchUpload::from_chunks(&gpu, &decoded.chunks))?;
                     decoded.release_geometry();
-                    let range = self.scene.assets_mut().apply_floor_3d(decoded, &self.package);
+                    let range = self.scene.assets_mut().apply_floor_3d(decoded, package);
                     self.scene.refresh_camera_bounds();
                     if let Some(renderer) = &mut self.renderer {
                         let pages = renderer.install_mesh_batch(range.start, upload);
@@ -1806,7 +2043,7 @@ impl Map {
             Stage2Task::Circulation => {
                 let floors = self.scene.assets().floors.clone();
                 let spec = self.scene.assets().circulation_spec.clone();
-                if let Some(mut decoded) = SceneAssets::decode_circulation_3d(&self.package, &floors, spec.as_ref(), &palette)? {
+                if let Some(mut decoded) = SceneAssets::decode_circulation_3d(package, &floors, spec.as_ref(), &palette)? {
                     let upload = gpu.validated(|| MeshBatchUpload::from_chunks(&gpu, &decoded.chunks))?;
                     decoded.release_geometry();
                     let range = self.scene.assets_mut().apply_circulation_3d(decoded);
@@ -1818,7 +2055,7 @@ impl Map {
             }
             Stage2Task::Props => {
                 let floors = self.scene.assets().floors.clone();
-                if let Some(decoded) = SceneAssets::decode_props_3d(&self.package, &floors, &palette)? {
+                if let Some(decoded) = SceneAssets::decode_props_3d(package, &floors, &palette)? {
                     let upload = gpu.validated(|| PropsUpload::from_decoded(&gpu, &decoded))?;
                     self.scene.assets_mut().apply_props_3d(decoded);
                     if let Some(renderer) = &mut self.renderer {
@@ -1828,7 +2065,7 @@ impl Map {
             }
             Stage2Task::Context => {
                 let floors = self.scene.assets().floors.clone();
-                if let Some(mut decoded) = SceneAssets::decode_context_3d(&self.package, &floors, &palette)? {
+                if let Some(mut decoded) = SceneAssets::decode_context_3d(package, &floors, &palette)? {
                     let slices = decoded.chunk_slices();
                     let upload = gpu.validated(|| MeshBatchUpload::from_chunk_slices(&gpu, &slices))?;
                     decoded.release_geometry();
@@ -1966,7 +2203,7 @@ impl Map {
             self.stepper = None;
         }
         self.reset_3d_gpu_state();
-        self.load_stage = LoadStage::Stage0Active2d;
+        self.load_stage = if self.package.is_some() { LoadStage::Stage0Active2d } else { LoadStage::Complete };
         // wgpu's web device does nothing when dropped: the browser keeps it until told otherwise.
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = self.gpu.as_ref().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu) {
@@ -2077,6 +2314,9 @@ impl Map {
         if ![cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad].iter().all(|v| v.is_finite()) || !(1e-4..=1e4).contains(&zoom_factor) {
             return;
         }
+        if let Some(w) = &mut self.world {
+            w.cancel();
+        }
         self.scene.gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
         self.auto_frame = AutoFrame::Off;
         self.gesture_active_frames = 2;
@@ -2085,7 +2325,7 @@ impl Map {
 
     /// Applies what the session published since the last frame.
     fn sync_bridge(&mut self) {
-        let Some(bridge) = &self.bridge else { return };
+        let (Some(bridge), Some(package)) = (&self.bridge, &self.package) else { return };
         // Copied out under the read lock; the route conversion below runs after it is released.
         let (fence, route, guided, progress_m, estimate, nav) = {
             let state = bridge.read();
@@ -2097,7 +2337,7 @@ impl Map {
         };
         self.fence = fence;
         // Node indices and coordinates of another package generation mean nothing in this one.
-        let ours = fence.package_generation == self.package.generation();
+        let ours = fence.package_generation == package.generation();
         let (route, guided, estimate, nav) = if ours { (route, guided, estimate, nav.filter(|n| n.active)) } else { (None, None, None, None) };
         let same_route = match (&self.route, &route) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -2113,7 +2353,7 @@ impl Map {
             // A reroute pins its own landmarks: the next nav view picks them afresh.
             self.pins_key = None;
             self.pip_plan_key = None;
-            self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, &self.package)));
+            self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, package)));
             self.scene.set_guided_transitions(guided.as_deref());
             self.route = route;
             self.guided = guided;
@@ -2171,7 +2411,7 @@ impl Map {
             }
             None => self.glide.clear(),
         }
-        self.scene.set_riding_elevator(nav::is_riding_elevator(nav.as_ref(), self.package.graph()));
+        self.scene.set_riding_elevator(self.package.as_ref().is_some_and(|p| nav::is_riding_elevator(nav.as_ref(), p.graph())));
         let age_s = self.current_estimate_age_s();
         let stale = estimate.as_ref().is_some_and(|e| nav::is_stale(e, nav.as_ref(), age_s));
         self.last_stale = stale;
@@ -2241,7 +2481,17 @@ impl Map {
             self.glide.tick(dt_s)
         };
         let thermal = self.scene.thermal_tier();
-        let animating = self.scene.tick(dt_s) | gliding | pacing_floor;
+        let mut animating = self.scene.tick(dt_s) | gliding | pacing_floor;
+        if let Some(world) = &mut self.world {
+            animating |= world.tick(self.scene.camera_mut(), dt_s);
+            if world.should_unmount() {
+                self.unmount();
+            }
+        }
+        if let Some(world) = &mut self.world {
+            let assets = self.scene.assets().clone();
+            world.prepare(self.scene.camera_mut(), &assets);
+        }
         self.ensure_landing_ghost_floor_ready();
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let labels_settling = !self.scene.reduced_motion() && !thermal.pause_non_essential_animations() && self.scratch.is_settling();
@@ -2257,13 +2507,14 @@ impl Map {
             // Nothing of the old device can be used again: attach a surface to open a new one.
             self.drop_gpu();
             status = FrameStatus::SurfaceLost;
-        } else if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
+        } else if self.gpu.is_some() && self.renderer.is_some() && self.presenter.is_attached() && !self.suspended {
             if !needs_gpu_render {
                 // Zero redundant GPU command-buffer submission when nothing changed since last presentation.
                 status = FrameStatus::Unchanged;
                 pip_cached_hit = self.last_pip_cached_hit;
             } else {
-                self.scene.snapshot_into(&mut self.frame);
+                self.snapshot_world();
+                let (gpu, renderer) = (self.gpu.as_ref().unwrap(), self.renderer.as_mut().unwrap());
                 let (st, stats) = self.presenter.render_to_surface(gpu, renderer, &self.frame);
                 status = st;
                 pip_cached_hit = stats.pip_cached_hit;
@@ -2316,6 +2567,13 @@ impl Map {
             pip_elevator,
             pip_cached_hit: pip_active && pip_ready && self.last_pip_cached_hit,
             pip_transition_index,
+        }
+    }
+
+    fn snapshot_world(&mut self) {
+        self.scene.snapshot_into(&mut self.frame);
+        if let Some(world) = &mut self.world {
+            world.decorate(&mut self.frame, self.scene.assets());
         }
     }
 
@@ -2383,7 +2641,8 @@ impl Map {
 
     /// The storey index of a level id, for a call that names one.
     fn floor_of_level_id(&self, id: &str) -> Result<usize, ApiError> {
-        let level = self.package.levels().index_of(id).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} is not in this package")))?;
+        let levels = self.package.as_ref().ok_or_else(no_station)?.levels();
+        let level = levels.index_of(id).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} is not in this package")))?;
         self.scene.assets().floor_of_level(level).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} has no floor mesh")))
     }
 
@@ -2408,18 +2667,18 @@ impl Map {
         self.scene.set_markers(markers).map_err(|e| invalid(e.to_string()))
     }
 
-    fn set_result_set(&mut self, call: &ResultSetCall) -> Value {
-        let pois = self.package.pois();
+    fn set_result_set(&mut self, package: &LoadedPackage, call: &ResultSetCall) -> Value {
+        let pois = package.pois();
         let resolved: Vec<PoiIdx> = call.poi_ids.iter().filter_map(|id| pois.index_of(id)).collect();
         let count = self.scene.set_result_set(&resolved);
         json!({ "count": count, "active": count > 0 })
     }
 
     /// The legs of the active route, as `map.route_floors` reports them.
-    fn route_floors(&self) -> Value {
-        let Some(route) = self.scene.route() else { return json!({ "floors": [] }) };
+    fn route_floors(&self, package: &LoadedPackage) -> Value {
+        let Some(route) = self.scene.route() else { return json!({ "floors": Value::Array(Vec::new()) }) };
         let assets = self.scene.assets();
-        let levels = self.package.levels();
+        let levels = package.levels();
         let anchor = |t: &knz_scene::route::LegTransition| {
             json!({
                 "east_m": t.enu[0],
@@ -2503,7 +2762,7 @@ impl Map {
         if self.pip_plan_key == Some((guided_ptr, idx)) && self.scene.pip_plan().is_some() {
             return;
         }
-        let plan = self.scene.plan_transition(&self.package, guided, idx);
+        let plan = self.package.as_ref().and_then(|p| self.scene.plan_transition(p, guided, idx));
         self.pip_plan_key = plan.as_ref().map(|_| (guided_ptr, idx));
         self.scene.set_pip_plan(plan);
     }
@@ -2561,7 +2820,7 @@ impl Map {
         });
         let mut stops = Vec::new();
         if let Some(plan) = plan {
-            let levels = self.package.levels();
+            let levels = self.package.as_ref().ok_or_else(no_station)?.levels();
             let (lo_id, lo_short, lo_door, hi_id, hi_short, hi_door) = if plan.anchors.from_y_m <= plan.anchors.to_y_m {
                 (
                     plan.key.from_level_id.as_str(),
@@ -2682,7 +2941,8 @@ impl Map {
     }
 
     fn level_id(&self, floor: usize) -> Option<&str> {
-        self.scene.assets().floors.get(floor).map(|f| self.package.levels().get(f.level).level_id.as_str())
+        let package = self.package.as_ref()?;
+        self.scene.assets().floors.get(floor).map(|f| package.levels().get(f.level).level_id.as_str())
     }
 
     /// `{package_generation, label_count, view, load}`: what a host needs to set up its overlay.
@@ -2690,12 +2950,12 @@ impl Map {
         let assets = self.scene.assets();
         let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
         json!({
-            "package_generation": self.package.generation(),
+            "package_generation": self.package_generation(),
             "label_count": assets.labels.len(),
             "gpu_epoch": self.gpu_epoch,
             "thermal_tier": self.scene.thermal_tier() as u8,
             "view": self.view_json(),
-            "load": {
+            "load": json!({
                 "stage": self.load_stage as u8,
                 "active_floor_3d": self.scene.is_floor_3d_ready(self.scene.active_floor()),
                 "ready_floors": self.scene.ready_3d_floors_count(),
@@ -2703,7 +2963,7 @@ impl Map {
                 "floors_3d_mask": self.scene.ready_3d_floors_mask(),
                 "floors_plan_mask": floors_plan_mask,
                 "load_i": self.scene.active_load_i(),
-            }
+            })
         })
     }
 
@@ -2740,7 +3000,7 @@ impl Map {
         })
     }
 
-    fn pick(&mut self, call: &PickCall) -> Value {
+    fn pick(&mut self, package: &LoadedPackage, call: &PickCall) -> Value {
         let mut options = PickOptions { labels: self.label_options, ..PickOptions::default() };
         if let Some(radius) = call.hit_radius_pt.filter(|r| r.is_finite() && *r >= 0.0) {
             options.hit_radius_pt = radius;
@@ -2774,18 +3034,18 @@ impl Map {
             None
         };
         if call.select {
-            self.selected_poi = hit.as_ref().and_then(|h| h.poi_id.as_deref()).and_then(|id| self.package.pois().index_of(id));
+            self.selected_poi = hit.as_ref().and_then(|h| h.poi_id.as_deref()).and_then(|id| package.pois().index_of(id));
             // The highlighted polygon is the selected POI's own, and none for a point POI: the
             // concourse under a gate's label was not what was tapped. Without a POI, the one under the tap.
             let unit = match self.selected_poi {
-                Some(poi) => self.package.pois().get(poi).unit_id.as_deref(),
+                Some(poi) => package.pois().get(poi).unit_id.as_deref(),
                 None => hit.as_ref().and_then(|h| h.unit_id.as_deref()),
             };
             self.scene.select_unit(unit);
         }
         json!({ "hit": hit.map(|h| json!({
             "floor": h.floor,
-            "level_id": self.package.levels().get(h.level).level_id,
+            "level_id": package.levels().get(h.level).level_id,
             "unit_id": h.unit_id,
             "poi_id": h.poi_id,
             "enu": h.enu,
@@ -2803,8 +3063,9 @@ impl Map {
             return false;
         }
         let Some(floor_asset) = self.scene.assets().floors.get(floor) else { return false };
-        let Some(group) = self.package.levels().groups().get(floor_asset.group as usize) else { return false };
-        !group.glb_path.is_empty() && self.package.glb_range(&group.glb_path).is_ok()
+        let Some(package) = &self.package else { return false };
+        let Some(group) = package.levels().groups().get(floor_asset.group as usize) else { return false };
+        !group.glb_path.is_empty() && package.glb_range(&group.glb_path).is_ok()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2829,7 +3090,8 @@ impl Map {
         let (tx, rx) = std::sync::mpsc::channel();
         let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
         let palette = self.scene.assets().palette;
-        let (worker_gpu, package, held, prio) = (gpu.clone(), self.package.clone(), gate.clone(), priority.clone());
+        let Some(package) = self.package.clone() else { return };
+        let (worker_gpu, held, prio) = (gpu.clone(), gate.clone(), priority.clone());
         let spawned = std::thread::Builder::new().name("knz-meshes".to_owned()).spawn(move || {
             let _done = held.finish_on_drop();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2845,8 +3107,8 @@ impl Map {
                 }
             }
         });
-        if spawned.is_ok() {
-            self.worker = Some(ProgressiveBuild { rx, gate, priority });
+        if let Ok(thread) = spawned {
+            self.worker = Some(ProgressiveBuild { thread, rx, gate, priority });
             self.load_stage = LoadStage::Stage2Meshes;
             self.dirty = true;
         } else if !self.suspended {
@@ -2854,7 +3116,8 @@ impl Map {
             let sync_prio = PriorityState::new(active, route_mask, initial_trim_epoch);
             let (sync_tx, sync_rx) = std::sync::mpsc::channel();
             let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
-            if run_native_floor_reload_worker(&gpu, &self.package, &sync_gate, &sync_prio, &sync_tx, floors, palette, vec![floor], initial_trim_epoch).is_ok() {
+            let Some(package) = &self.package else { return };
+            if run_native_floor_reload_worker(&gpu, package, &sync_gate, &sync_prio, &sync_tx, floors, palette, vec![floor], initial_trim_epoch).is_ok() {
                 drop(sync_tx);
                 for msg in sync_rx {
                     self.apply_worker_msg(msg);
@@ -3017,24 +3280,24 @@ impl Map {
     /// The logo of a building label, checked against the manifest's checksum
     /// (parsed via `serde_json::Value` to avoid `Deserialize` monomorphization bloat).
     #[inline(never)]
-    fn label_logo(&self, payload: &[u8]) -> Result<Value, ApiError> {
+    fn label_logo(&self, package: &LoadedPackage, payload: &[u8]) -> Result<Value, ApiError> {
         let bad = || invalid("invalid map.label_logo params");
         let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
         let label_id = root.get("label_id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(bad)?;
         let building = match self.scene.assets().labels.get(label_id as usize).map(|s| s.kind) {
-            Some(LabelKind::Building(index)) => &self.package.building_labels()[index as usize],
+            Some(LabelKind::Building(index)) => &package.building_labels()[index as usize],
             _ => return Err(invalid("label is not a building label")),
         };
-        let Some(path) = building.logo.as_deref() else { return Ok(json!({ "logo": null })) };
-        let bytes = self.package.label_logo(path).map_err(ApiError::from)?;
+        let Some(path) = building.logo.as_deref() else { return Ok(json!({ "logo": Value::Null })) };
+        let bytes = package.label_logo(path).map_err(ApiError::from)?;
         let mime = if path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("svg")) { "image/svg+xml" } else { "image/png" };
-        Ok(json!({ "logo": { "path": path, "mime": mime, "base64": crate::api::base64(&bytes) } }))
+        Ok(serde_json::json!({ "logo": { "path": path, "mime": mime, "base64": crate::api::base64(&bytes) } }))
     }
 
     #[inline(never)]
-    fn labels_catalog(&self) -> Value {
+    fn labels_catalog(&self, package: &LoadedPackage) -> Value {
         let assets = self.scene.assets();
-        let (levels, pois) = (self.package.levels(), self.package.pois());
+        let (levels, pois) = (package.levels(), package.pois());
         let labels: Vec<Value> = assets
             .labels
             .iter()
@@ -3061,7 +3324,7 @@ impl Map {
                     }
                     LabelKind::Building(index) => {
                         // Each language falls back to the other, so a shell picks `name[lang]` and is done.
-                        let label = &self.package.building_labels()[index as usize];
+                        let label = &package.building_labels()[index as usize];
                         out["kind"] = json!("building");
                         out["building_kind"] = json!(label.kind.name());
                         out["name"] = json!({ "ja": label.name(true), "en": label.name(false) });
@@ -3072,7 +3335,7 @@ impl Map {
                 out
             })
             .collect();
-        json!({ "package_generation": self.package.generation(), "labels": labels })
+        json!({ "package_generation": package.generation(), "labels": labels })
     }
 
     /// Dispatches one low-frequency call. `payload` is the method's JSON request.
@@ -3106,12 +3369,227 @@ impl Map {
     /// azimuth_rad, tilt_rad, span_m}`; `explode` is the spread drawn, `explode_requested` the one asked for and `explode_max`
     /// the widest the view allows (`1` for a single floor);
     /// the last three are where the camera is headed: what it shows once the current animation settles.
+    /// [`Self::world_state`] reports the mount identity even when station commands return `no_station`.
+    ///
+    /// On a world map, `world.search {query}`, `world.labels {}` and `world.state {}`
+    /// are read-only. `world.set_visible_lines {line_ids}` filters the network.
+    /// `world.pick {x_pt,y_pt,select?}` selects by default; `world.fly_to {line_id}`
+    /// fits and isolates a line without selecting a station; `world.fly_to`
+    /// accepts `{station_id,span_m?,azimuth_rad?,tilt_rad?}`. Supply catalog facts
+    /// with `world.set_package {station_id,size_bytes,cached,unmetered?}` and
+    /// reserve sessions with `world.set_journey {station_id?,companion_id?}`.
+    /// Echo `request.epoch` in `world.fetched` or `world.failed`, and use
+    /// [`Self::mount_requested`] when `can_mount` becomes true. `world.retry {}`
+    /// starts a new request for a failed package still in view.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "transit"))]
+        if method == "map.set_rail_frame" {
+            return Ok(self.set_rail_frame(payload)?.to_string());
+        }
+        #[cfg(any(not(target_arch = "wasm32"), feature = "transit"))]
+        if method == "world.follow_train" {
+            self.follow_train()?;
+            return Ok(self.world_state().to_string());
+        }
+        if let Some(command) = method.strip_prefix("world.") {
+            let result = self.world_call(command, payload)?;
+            self.dirty |= !matches!(command, "state" | "search" | "labels");
+            return Ok(result.to_string());
+        }
         let out = match method {
-            "map.pick" => {
-                let call = PickCall::parse(payload)?;
-                self.pick(&call)
+            "map.gesture_end" => {
+                self.scene.end_tilt_gesture();
+                self.view_json()
             }
+            "map.reset_north" => {
+                if let Some(w) = &mut self.world {
+                    w.cancel();
+                }
+                self.scene.camera_mut().reset_north();
+                json!({})
+            }
+            "map.set_reduced_motion" => {
+                let call = MotionCall::parse(payload)?;
+                self.scene.set_reduced_motion(call.reduced);
+                self.view_json()
+            }
+            "map.set_theme" => {
+                let call = ThemeCall::parse(payload)?;
+                let scheme = ColorScheme::from_name(&call.scheme).ok_or_else(|| invalid(format!("unknown theme scheme {:?}", call.scheme)))?;
+                self.scene.set_theme(Theme::for_scheme(scheme));
+                self.view_json()
+            }
+            "map.set_obstacles" => {
+                let call = ObstaclesCall::parse(payload)?;
+                let rects: Vec<[f32; 4]> = call.rects.iter().map(|r| [r.x, r.y, r.x + r.w, r.y + r.h]).collect();
+                let obstacles = Obstacles::new(&rects).ok_or_else(|| {
+                    invalid(format!("give at most {} rects of finite x, y and non-negative w, h within {} points", Obstacles::MAX, Viewport::MAX_SIZE_PT))
+                })?;
+                // Under a sheet leaving a sliver the station's framing stays put, as for a new padding; the next
+                // roomy padding frames it with these obstacles.
+                let sliver = self.auto_frame == AutoFrame::Station && !Self::roomy(&self.scene.viewport());
+                if self.scene.camera_mut().set_obstacles(obstacles) && self.framed && !sliver {
+                    self.frame_again();
+                }
+                self.view_json()
+            }
+            "map.set_thermal_tier" => self.set_thermal_tier_call(payload)?,
+            "map.recover" => self.recover_call(payload)?,
+            "map.set_backend" => self.set_backend_call(payload)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "map.set_pipeline_cache_dir" => self.set_pipeline_cache_dir_call(payload)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "map.trim_memory" => self.trim_memory_call(payload)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "map.prewarm_gpu" => prewarm_gpu_call(payload)?,
+            _ => self.station_call(method, payload)?,
+        };
+        // The selected POI's label stays on show under the chrome.
+        self.label_options.pinned = self.selected_poi.map(LabelKind::Poi);
+        self.dirty = true;
+        Ok(out.to_string())
+    }
+
+    // Engine and host handoff: world.state is a snapshot, not a queue. The
+    // host deduplicates work by epoch and echoes it at each completion.
+    fn world_call(&mut self, command: &str, payload: &[u8]) -> Result<Value, ApiError> {
+        if command == "state" {
+            return Ok(self.world_state());
+        }
+        let w = self.world.as_mut().ok_or_else(|| invalid("no world index"))?;
+        let station = |id: &str| w.station(id).ok_or_else(|| invalid("unknown world station"));
+        let camera = self.scene.camera();
+        match command {
+            "search" => {
+                let obj = jp::parse_obj(payload, &["query"])?;
+                let hits = w.search(camera, jp::req_str(&obj, "query")?);
+                let stations = &w.index.stations;
+                let name = |n: &knz_core::world::LocalizedName| json!({"ja":n.ja,"en":n.en});
+                let mut results = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    let mut result = match hit.target {
+                        WorldTarget::Station(i) => {
+                            json!({"kind":"station","station_id":stations[i].station_id,"name":name(&stations[i].name),"indoor":stations[i].indoor})
+                        }
+                        WorldTarget::Line(i) => {
+                            let l = &w.index.lines[i];
+                            json!({"kind":"line","line_id":l.line_id,"name":name(&l.name),"code":l.code,"color_rgb":l.color_rgb})
+                        }
+                        WorldTarget::Exit { station, exit } => {
+                            let s = &stations[station];
+                            let e = &s.exits[exit];
+                            json!({"kind":"exit","station_id":s.station_id,"node_id":e.node_id,"name":name(&e.name)})
+                        }
+                        WorldTarget::Facility { station, facility } => {
+                            let s = &stations[station];
+                            let f = &s.facilities[facility];
+                            json!({"kind":"facility","station_id":s.station_id,"poi_id":f.poi_id,"level_id":f.level_id,"category":f.category,"name":name(&f.name)})
+                        }
+                    };
+                    result["distance_m"] = json!(hit.distance_m);
+                    results.push(result);
+                }
+                return Ok(json!({"results":results}));
+            }
+            "labels" => {
+                let labels = w
+                    .labels(camera)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.visible)
+                    .map(|(i, a)| {
+                        let s = &w.index.stations[i];
+                        let badges = w
+                            .visible_lines()
+                            .filter(|l| s.line_ids.contains(&l.line_id))
+                            .map(|l| json!({"line_id":l.line_id,"code":l.code,"color_rgb":l.color_rgb}))
+                            .collect::<Vec<_>>();
+                        json!({"station_id":s.station_id,"x_pt":a.x,"y_pt":a.y,
+                            "name":json!({"ja":s.name.ja,"en":s.name.en}),"badges":badges,"station_codes":s.station_codes})
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(json!({"labels":labels}));
+            }
+            "set_visible_lines" => {
+                let obj = jp::parse_obj(payload, &["line_ids"])?;
+                let ids = jp::req_vec_str(&obj, "line_ids")?;
+                if ids.iter().any(|id| !w.index.lines.iter().any(|l| l.line_id == *id)) {
+                    return Err(invalid("unknown world line"));
+                }
+                w.set_visible_lines(&ids);
+            }
+            "pick" => {
+                let obj = jp::parse_obj(payload, &["x_pt", "y_pt", "select"])?;
+                let hit = w.pick(camera, jp::req_f32(&obj, "x_pt")?, jp::req_f32(&obj, "y_pt")?);
+                let select = jp::default_bool(&obj, "select", true)?;
+                if let Some(i) = hit.filter(|_| select) {
+                    let reduced = self.scene.reduced_motion();
+                    w.fly_to(self.scene.camera_mut(), i, 120., reduced);
+                    self.auto_frame = AutoFrame::Off;
+                }
+                return Ok(json!({"station_id":hit.map(|i|&w.index.stations[i].station_id)}));
+            }
+            "fly_to" => {
+                let obj = jp::parse_obj(payload, &["station_id", "span_m", "azimuth_rad", "tilt_rad", "line_id"])?;
+                if let Some(id) = jp::opt_str(&obj, "line_id")? {
+                    if ["station_id", "span_m", "azimuth_rad", "tilt_rad"].iter().any(|key| obj.get(key).is_some()) {
+                        return Err(invalid("line flight takes only line_id"));
+                    }
+                    let line = w.index.lines.iter().position(|l| l.line_id == id).ok_or_else(|| invalid("unknown world line"))?;
+                    let reduced = self.scene.reduced_motion();
+                    w.fit_line(self.scene.camera_mut(), line, reduced);
+                    self.auto_frame = AutoFrame::Off;
+                    return Ok(self.world_state());
+                }
+                let i = station(jp::req_str(&obj, "station_id")?)?;
+                let bearing = jp::opt_f32(&obj, "azimuth_rad")?;
+                let tilt = jp::opt_f32(&obj, "tilt_rad")?;
+                if tilt.is_some_and(|t| !(0.0..=knz_scene::camera::MAX_TILT).contains(&t)) {
+                    return Err(invalid("invalid tilt"));
+                }
+                let span = jp::opt_f32(&obj, "span_m")?.unwrap_or(120.);
+                if !(14.0..=120_000.).contains(&span) {
+                    return Err(invalid("invalid world span"));
+                }
+                let reduced = self.scene.reduced_motion();
+                w.fly_to_pose(self.scene.camera_mut(), i, span, [bearing, tilt], reduced);
+                self.auto_frame = AutoFrame::Off;
+            }
+            "set_package" => {
+                let obj = jp::parse_obj(payload, &["station_id", "size_bytes", "cached", "unmetered"])?;
+                let i = station(jp::req_str(&obj, "station_id")?)?;
+                let size = jp::opt_u64(&obj, "size_bytes")?.ok_or_else(|| invalid("missing package size"))?;
+                let cached = jp::req_bool(&obj, "cached")?;
+                w.unmetered = jp::default_bool(&obj, "unmetered", w.unmetered)?;
+                w.package(i, size, cached);
+            }
+            "set_journey" => {
+                let obj = jp::parse_obj(payload, &["station_id", "companion_id"])?;
+                let active = jp::opt_str(&obj, "station_id")?.map(station).transpose()?;
+                let companion = jp::opt_str(&obj, "companion_id")?.map(station).transpose()?;
+                w.journey(active, companion);
+                if w.should_unmount() {
+                    self.unmount();
+                }
+            }
+            "retry" => return Ok(json!({"accepted":w.retry()})),
+            "fetched" | "failed" => {
+                let obj = jp::parse_obj(payload, &["epoch"])?;
+                let epoch = jp::opt_u64(&obj, "epoch")?.ok_or_else(|| invalid("missing epoch"))?;
+                let accepted = if command == "fetched" { w.fetched(epoch) } else { w.fail(epoch) };
+                return Ok(json!({"accepted":accepted}));
+            }
+            _ => return Err(invalid("unknown world method")),
+        }
+        Ok(self.world_state())
+    }
+
+    /// Station-relative commands (including `map.fly_to` in local metres).
+    /// Check the mount before parsing any station-specific arguments.
+    fn station_call(&mut self, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
+        let package = self.package.clone().ok_or_else(no_station)?;
+        let out = match method {
+            "map.pick" => self.pick(&package, &PickCall::parse(payload)?),
             "map.set_floor" => {
                 self.set_floor(&FloorCall::parse(payload)?)?;
                 // Framing the focused place again would take the map back to its storey.
@@ -3133,31 +3611,12 @@ impl Map {
             "map.set_cutaway_mode" => self.set_cutaway_mode(payload)?,
             // The name the stack modes were set by before single-floor focus.
             "map.set_cutaway" => self.set_cutaway_mode(payload)?,
-            "map.gesture_end" => {
-                self.scene.end_tilt_gesture();
-                self.view_json()
-            }
-            "map.reset_north" => {
-                self.scene.camera_mut().reset_north();
-                json!({})
-            }
             "map.set_explode" => {
                 let call = ExplodeCall::parse(payload)?;
                 if !call.factor.is_finite() {
                     return Err(invalid("factor must be finite"));
                 }
                 self.scene.set_explode(call.factor);
-                self.view_json()
-            }
-            "map.set_reduced_motion" => {
-                let call = MotionCall::parse(payload)?;
-                self.scene.set_reduced_motion(call.reduced);
-                self.view_json()
-            }
-            "map.set_theme" => {
-                let call = ThemeCall::parse(payload)?;
-                let scheme = ColorScheme::from_name(&call.scheme).ok_or_else(|| invalid(format!("unknown theme scheme {:?}", call.scheme)))?;
-                self.scene.set_theme(Theme::for_scheme(scheme));
                 self.view_json()
             }
             "map.frame_station" => {
@@ -3187,7 +3646,7 @@ impl Map {
             "map.focus_poi" => {
                 let call = FocusCall::parse(payload)?;
                 let (poi, unit_id) = {
-                    let pois = self.package.pois();
+                    let pois = package.pois();
                     let poi =
                         pois.index_of(&call.poi_id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {:?} is not in this package", call.poi_id)))?;
                     (poi, pois.get(poi).unit_id.clone())
@@ -3213,6 +3672,7 @@ impl Map {
                     return Err(invalid("every value given must be finite"));
                 }
                 self.auto_frame = AutoFrame::Off;
+                let reduced = self.scene.reduced_motion();
                 let camera = self.scene.camera_mut();
                 let positioned = call.east.is_some() || call.north.is_some();
                 if positioned && call.azimuth_rad.is_none() {
@@ -3242,33 +3702,26 @@ impl Map {
                 if let Some(ms) = call.duration_ms.filter(|_| !call.follow && camera.goal() != before) {
                     camera.set_next_fly_duration_s(ms * 0.001);
                 }
-                self.view_json()
-            }
-            "map.set_obstacles" => {
-                let call = ObstaclesCall::parse(payload)?;
-                let rects: Vec<[f32; 4]> = call.rects.iter().map(|r| [r.x, r.y, r.x + r.w, r.y + r.h]).collect();
-                let obstacles = Obstacles::new(&rects).ok_or_else(|| {
-                    invalid(format!("give at most {} rects of finite x, y and non-negative w, h within {} points", Obstacles::MAX, Viewport::MAX_SIZE_PT))
-                })?;
-                // Under a sheet leaving a sliver the station's framing stays put, as for a new padding; the next
-                // roomy padding frames it with these obstacles.
-                let sliver = self.auto_frame == AutoFrame::Station && !Self::roomy(&self.scene.viewport());
-                if self.scene.camera_mut().set_obstacles(obstacles) && self.framed && !sliver {
-                    self.frame_again();
+                if let Some(world) = &mut self.world {
+                    if !call.follow && positioned {
+                        world.local_move(camera, reduced);
+                    } else {
+                        world.cancel();
+                    }
                 }
                 self.view_json()
             }
-            "map.labels_catalog" => self.labels_catalog(),
-            "map.label_logo" => self.label_logo(payload)?,
+            "map.labels_catalog" => self.labels_catalog(&package),
+            "map.label_logo" => self.label_logo(&package, payload)?,
             "map.set_markers" => {
                 self.set_markers(MarkersCall::parse(payload)?)?;
                 json!({ "markers": self.scene.markers().len() })
             }
-            "map.set_result_set" => self.set_result_set(&ResultSetCall::parse(payload)?),
+            "map.set_result_set" => self.set_result_set(&package, &ResultSetCall::parse(payload)?),
             "map.route_floors" => {
                 // A route planned since the last frame has its legs too.
                 self.sync_bridge();
-                self.route_floors()
+                self.route_floors(&package)
             }
             "map.show_route_floor" => {
                 self.sync_bridge();
@@ -3278,21 +3731,9 @@ impl Map {
                 self.sync_bridge();
                 self.set_pip(payload)?
             }
-            "map.set_thermal_tier" => self.set_thermal_tier_call(payload)?,
-            "map.recover" => self.recover_call(payload)?,
-            "map.set_backend" => self.set_backend_call(payload)?,
-            #[cfg(not(target_arch = "wasm32"))]
-            "map.set_pipeline_cache_dir" => self.set_pipeline_cache_dir_call(payload)?,
-            #[cfg(not(target_arch = "wasm32"))]
-            "map.trim_memory" => self.trim_memory_call(payload)?,
-            #[cfg(not(target_arch = "wasm32"))]
-            "map.prewarm_gpu" => prewarm_gpu_call(payload)?,
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
-        // The selected POI's label stays on show under the chrome.
-        self.label_options.pinned = self.selected_poi.map(LabelKind::Poi);
-        self.dirty = true;
-        Ok(out.to_string())
+        Ok(out)
     }
 }
 

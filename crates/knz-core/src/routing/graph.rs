@@ -802,43 +802,53 @@ impl Graph {
                 push(e.to, e.from, arc_flag::REVERSED);
             }
         }
-        // Two-pass split `(h_xy, h_z)` lower bound:
-        // 1. `c_xy = min_{dxy > 1e-6} (arc_min_cost / dxy)`
-        // 2. `c_z  = min_{dz  > 1e-6} ((arc_min_cost - c_xy * dxy).max(0.0) / dz)`
+        // Two-pass split `(h_xy, h_z)` lower bound over every arc, however
+        // short: in `ecef-enu` packages Earth curvature gives same-floor arcs
+        // vertical differences well below a micrometre, and the bound must
+        // hold across those too.
+        // 1. `c_xy = min_{dxy > 0} (arc_min_cost / dxy)`, and `k = c_xy * (1 - XY_SLACK)`.
+        // 2. `c_z  = min_{dz  > 0} ((arc_min_cost - k * dxy) / dz)`.
+        // Every arc then satisfies `k * dxy + c_z * dz <= max(cost, k * dxy) = cost`.
+        // Measuring the remainder against `k` rather than `c_xy` leaves every
+        // arc at least `XY_SLACK * cost` for its vertical part, so a flat arc
+        // that sets `c_xy` and dips by curvature cannot drive `c_z` to zero.
         // `arc_min_time` uses `ride_only = (time_s - board_s) * effort_factor`, which is
         // strictly `<=` both `riding == true` (`ride_only + dwell`) and `riding == false`
         // (`ride_only + board_s * wait_factor`) across every profile (including `Assisted`).
-        const EPS: f64 = 1e-6;
+        // Differences are exact (f32 coordinates subtracted in f64), as they
+        // are in the search's heuristic.
+        const XY_SLACK: f64 = 1e-3;
+        let extent = |tail: NodeIdx, head: NodeIdx| {
+            let (a, b) = (node_xyz[tail as usize], node_xyz[head as usize]);
+            let (dx, dy) = (f64::from(b[0]) - f64::from(a[0]), f64::from(b[1]) - f64::from(a[1]));
+            ((dx * dx + dy * dy).sqrt(), (f64::from(b[2]) - f64::from(a[2])).abs())
+        };
+        let min_effort_s = |arc: &HalfEdge| f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
         let (mut c_len_xy, mut c_time_xy) = (f64::INFINITY, f64::INFINITY);
         for &(tail, arc) in &arcs {
-            let (a, b) = (node_xyz[tail as usize], node_xyz[arc.node as usize]);
-            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
-            let dxy = (dx * dx + dy * dy).sqrt();
-            if dxy > EPS {
+            let (dxy, _) = extent(tail, arc.node);
+            if dxy > 0.0 {
                 c_len_xy = c_len_xy.min(f64::from(arc.len_m) / dxy);
-                let min_effort_s = f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
-                c_time_xy = c_time_xy.min(min_effort_s / dxy);
+                c_time_xy = c_time_xy.min(min_effort_s(&arc) / dxy);
             }
         }
-        let c_len_xy = if c_len_xy.is_finite() { c_len_xy.max(0.0) } else { 0.0 };
-        let c_time_xy = if c_time_xy.is_finite() { c_time_xy.max(0.0) } else { 0.0 };
+        let slack = |scale: f64| if scale.is_finite() { (scale * (1.0 - XY_SLACK)).max(0.0) } else { 0.0 };
+        let (k_len_xy, k_time_xy) = (slack(c_len_xy), slack(c_time_xy));
 
         let (mut c_len_z, mut c_time_z) = (f64::INFINITY, f64::INFINITY);
         for &(tail, arc) in &arcs {
-            let (a, b) = (node_xyz[tail as usize], node_xyz[arc.node as usize]);
-            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
-            let dxy = (dx * dx + dy * dy).sqrt();
-            let dz = f64::from(b[2] - a[2]).abs();
-            if dz > EPS {
-                let rem_len = (f64::from(arc.len_m) - c_len_xy * dxy).max(0.0);
+            let (dxy, dz) = extent(tail, arc.node);
+            if dz > 0.0 {
+                let rem_len = (f64::from(arc.len_m) - k_len_xy * dxy).max(0.0);
                 c_len_z = c_len_z.min(rem_len / dz);
-                let min_effort_s = f64::from((arc.time_s - arc.board_s) * arc.effort_factor);
-                let rem_time = (min_effort_s - c_time_xy * dxy).max(0.0);
+                let rem_time = (min_effort_s(&arc) - k_time_xy * dxy).max(0.0);
                 c_time_z = c_time_z.min(rem_time / dz);
             }
         }
-        // Shave one part in 10^6 so f32 coordinate rounding can never push the
-        // heuristic above the true remaining cost.
+        // Shave one part in 10^6 so f64 rounding can never push the heuristic
+        // above the true remaining cost: the heuristic stays strictly
+        // consistent, and a closed state never holds a worse path than one
+        // still open.
         let finish = |scale: f64| if scale.is_finite() { (scale * (1.0 - 1e-6)).max(0.0) } else { 0.0 };
         let forward = Csr::build(node_count, &arcs);
         // Walked backwards, an arc arrives at its tail: the ride flag follows.
@@ -872,9 +882,9 @@ impl Graph {
             asset_edges,
             asset_alias,
             anonymous,
-            h_len_xy: finish(c_len_xy),
+            h_len_xy: finish(k_len_xy),
             h_len_z: finish(c_len_z),
-            h_time_xy: finish(c_time_xy),
+            h_time_xy: finish(k_time_xy),
             h_time_z: finish(c_time_z),
             time_model,
             schema_version,

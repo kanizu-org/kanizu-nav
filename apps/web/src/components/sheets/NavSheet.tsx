@@ -39,6 +39,7 @@ import {
   subscribeNavProgress,
   subscribeRustNavState,
 } from '../../state/nav.ts';
+import { clock } from '../../lib/clock.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
 import type { RustConnectorKind, RustNavPrompt, RustStripSegment } from '../../wasm/types.ts';
@@ -568,7 +569,7 @@ export function NavHeader() {
   };
 
   const minutes = remainingS < 60 ? 0 : Math.max(1, Math.round(remainingS / 60));
-  const eta = new Date(Date.now() + remainingS * 1000);
+  const eta = new Date(clock.now() + remainingS * 1000);
   const etaText = `${eta.getHours()}:${String(eta.getMinutes()).padStart(2, '0')}`;
 
   const remainingLabel = arrived

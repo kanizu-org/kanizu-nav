@@ -19,6 +19,7 @@ interface FakeMapBehavior {
   pacing?: number;
   surfaceStatus?: number;
   buildError?: string | null;
+  failMount?: boolean;
   /** Outcomes for `attach()` calls AFTER the initial open attach (`'ok'`, `'cancelled'`, or an error message). */
   recoveryAttachOutcomes?: Array<'ok' | 'cancelled' | { error: string }>;
   onAttach?: (attempt: number) => Promise<void> | void;
@@ -115,6 +116,7 @@ function makeFakeModules(behavior: FakeMapBehavior) {
   let surfaceStatus = behavior.surfaceStatus ?? SURFACE.PRESENTED;
   let pendingBuildError = behavior.buildError ?? null;
   let attachCount = 0;
+  const lifecycle: string[] = [];
   let stepLoadCalls = 0;
   let takeBuildErrorCalls = 0;
   let resetGpuCalls = 0;
@@ -146,7 +148,17 @@ function makeFakeModules(behavior: FakeMapBehavior) {
   });
 
   const fakeMap: KnzMap = {
-    free() {},
+    free() { lifecycle.push('free'); },
+    mount() {
+      if (behavior.failMount) throw new Error('mount rejected');
+      return lifecycle.push('mount');
+    },
+    mountRequested() { throw new Error('unexpected request'); },
+    setRailFrame() { return false; },
+    worldBase() {},
+    worldTile() {},
+    unmount() { lifecycle.push('unmount'); return true; },
+    worldState: () => '{}',
     describe: () => describePayload,
     async attach() {
       attachCount++;
@@ -251,7 +263,7 @@ function makeFakeModules(behavior: FakeMapBehavior) {
     KnzPackageBuilder: FakePackageBuilder,
     KnzSession: FakeSession,
     KnzMap: {
-      withSession: () => fakeMap,
+      world() { lifecycle.push('world'); return fakeMap; },
       compiledBackends: () => ['webgl2'],
     },
     knzMemory: () => memory,
@@ -265,6 +277,7 @@ function makeFakeModules(behavior: FakeMapBehavior) {
 
   return {
     modules,
+    lifecycle,
     counts: () => ({ attachCount, stepLoadCalls, takeBuildErrorCalls, resetGpuCalls }),
     setState(next: { loadStage?: number; pacing?: number; surfaceStatus?: number }) {
       if (next.loadStage !== undefined) loadStage = next.loadStage;
@@ -273,6 +286,46 @@ function makeFakeModules(behavior: FakeMapBehavior) {
     },
   };
 }
+
+test('switches and superseded opens keep one map and one canvas', async () => {
+  const env = installEnv();
+  const fake = makeFakeModules({});
+  const runtime = new KnzWebRuntime({ modules: fake.modules });
+  const open = () => runtime.openBlob(new Blob(['fixture']), { source: 'synthetic' });
+  try {
+    assert.ok(await open());
+    const superseded = open();
+    assert.ok(await open());
+    assert.equal(await superseded, null);
+    assert.equal(fake.counts().attachCount, 1);
+    assert.deepEqual(fake.lifecycle, ['world', 'mount', 'mount']);
+  } finally {
+    runtime.dispose();
+    env.restore();
+  }
+  assert.deepEqual(fake.lifecycle.slice(-2), ['unmount', 'free']);
+});
+
+test('rejected Rust mount keeps the previous station and route generation', async () => {
+  const env = installEnv();
+  const behavior: FakeMapBehavior = {};
+  const fake = makeFakeModules(behavior);
+  const runtime = new KnzWebRuntime({ modules: fake.modules });
+  try {
+    const original = new Blob(['original']);
+    await runtime.openBlob(original, { source: 'synthetic' });
+    const epoch = runtime.getRouteEpoch();
+    behavior.failMount = true;
+    await assert.rejects(runtime.openBlob(new Blob(['broken']), { source: 'knznav' }), /mount rejected/);
+    assert.equal(runtime.getCurrentBlob(), original);
+    assert.equal(runtime.hasSession(), true);
+    assert.equal(runtime.getRouteEpoch(), epoch);
+    assert.deepEqual(fake.lifecycle, ['world', 'mount']);
+  } finally {
+    runtime.dispose();
+    env.restore();
+  }
+});
 
 test('KnzWebRuntime stops loading, reports build error, and does not loop endlessly', async () => {
   const env = installEnv();
@@ -353,6 +406,12 @@ test('KnzWebRuntime reports GPU stop error after two failed recovery attempts wi
 
     runtime.wake();
     assert.equal(env.pendingRafCount(), 0, 'wake() must stay stopped while GPU error is active');
+
+    // Opening another station retries the missing surface, not a new map.
+    await runtime.openBlob(new Blob(['next']), { source: 'synthetic' });
+    assert.equal(fake.counts().attachCount, 4);
+    assert.equal(runtime.getMapError(), null);
+    assert.deepEqual(fake.lifecycle, ['world', 'mount', 'mount']);
   } finally {
     runtime.dispose();
     env.restore();

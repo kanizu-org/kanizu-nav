@@ -340,7 +340,19 @@ function demoSidecarPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), demoSidecarPlugin()],
+  plugins: [react(), tailwindcss(), demoSidecarPlugin(), {
+    name: 'require-matching-transit-build',
+    apply: 'build',
+    configResolved(config) {
+      // Even a direct `vite build` must never copy a stale dev WASM module.
+      for (const backend of ['webgpu', 'webgl2']) {
+        const file = path.join(config.publicDir, 'wasm', `pkg-${backend}`, 'knz_ffi.js');
+        if (fs.readFileSync(file,'utf8').includes('newDemo(') !== (config.mode === 'demo')) {
+          throw new Error('Transit build mismatch. Use npm run build or npm run build:demo.');
+        }
+      }
+    },
+  }],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

@@ -343,7 +343,7 @@ fn block(soup: &mut TriSoup, cx: f32, cz: f32, base: f32, size: [f32; 3], side: 
     soup.aabb(vec3(cx - hx, base, cz - hz), vec3(cx + hx, base + size[1], cz + hz), side, top, class);
 }
 
-fn build(id: CatalogId, p: &Palette) -> TriSoup {
+pub(crate) fn build(id: CatalogId, p: &Palette) -> TriSoup {
     use MaterialClass::{Matte, Metal};
     let mut s = TriSoup::new();
     let c = |srgb: crate::palette::Srgb| srgb.vertex();

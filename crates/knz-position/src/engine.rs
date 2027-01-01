@@ -667,9 +667,9 @@ impl PositionEngine {
         info.near_elevator.is_none() && info.near_escalator.is_none() && info.near_stairs.is_none()
     }
 
-    /// Forgets the position, the floor lock, the barometer reference and the
-    /// input clock (a new timeline may start from any timestamp). Sequence
-    /// numbers keep counting up.
+    /// Forgets the position, the floor lock, the barometer reference, the
+    /// learned stride and the input clock (a new timeline may start from any
+    /// timestamp). Sequence numbers keep counting up.
     pub fn reset(&mut self) {
         self.hmm.clear();
         self.newest_ms = None;
@@ -2358,6 +2358,24 @@ impl PositionEngine {
     /// Learned multiplier on the platform's step length (1 until radio fixes calibrate it).
     pub fn stride_scale(&self) -> f32 {
         self.stride_scale
+    }
+
+    /// Radio fixes that calibrated [`stride_scale`](Self::stride_scale) here. A seed counts as none.
+    pub fn stride_samples(&self) -> u8 {
+        self.stride_fixes
+    }
+
+    /// Starts from a stride learned elsewhere, such as the station the
+    /// traveller boarded at. It is clamped to `stride_scale_range`, and the
+    /// sample count starts at 0, so this station's fixes go on learning.
+    /// Nothing else changes: position, heading, floor lock and barometer
+    /// reference belong to one station. A value that is not finite is ignored.
+    pub fn seed_stride_scale(&mut self, stride_scale: f32) {
+        if stride_scale.is_finite() {
+            let (lo, hi) = self.config.stride_scale_range;
+            self.stride_scale = stride_scale.clamp(lo, hi);
+            self.stride_fixes = 0;
+        }
     }
 
     /// Graph nodes around a radio fix on `level`'s storey; the HMM seeds

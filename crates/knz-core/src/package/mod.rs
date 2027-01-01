@@ -329,6 +329,20 @@ impl<'a> Verifier<'a> {
 }
 
 impl LoadedPackage {
+    /// SHA-256 of the whole archive file, as 64 lowercase hex digits: what
+    /// `sha256sum` prints for it. Reads every byte on each call, in pieces,
+    /// so an archive behind an [`ArchiveSource`] is never copied in whole.
+    pub fn archive_sha256(&self) -> Result<String, PackageError> {
+        let data = self.backing.data();
+        let (size, mut at, mut hasher) = (data.size(), 0, Sha256::new());
+        while at < size {
+            let len = (size - at).min(VERIFY_CHUNK_BYTES as u64);
+            hasher.update(&data.range(at, len as usize, "archive")?);
+            at += len;
+        }
+        Ok(sha256_tag_of_digest(hasher.finalize()).split_off("sha256:".len()))
+    }
+
     /// Maps `path` read-only and opens it.
     ///
     /// The caller must uphold ADR-02's storage contract: package files are

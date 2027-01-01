@@ -2,6 +2,7 @@ import { ChevronLeft, Search, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { useApp } from '../../state/store.ts';
+import { useWorld } from '../../state/world.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 
 /**
@@ -27,7 +28,8 @@ export function SheetSearchBar() {
     inputRef.current?.blur();
   }, [searching, pick]);
 
-  const placeholder = pick === 'from' ? t('searchFrom') : pick === 'to' ? t('searchTo') : t('searchPlaceholder');
+  const world = useWorld(s => s.snapshot !== null);
+  const placeholder = pick === 'from' ? t('searchFrom') : pick === 'to' ? t('searchTo') : world ? t('worldSearch') : t('searchPlaceholder');
 
   return (
     <div className="sn-sheet-search-wrap px-4 pb-2.5">
@@ -52,6 +54,8 @@ export function SheetSearchBar() {
           autoCapitalize="off"
           spellCheck={false}
           data-sheet-ignore
+          id="sn-search-input"
+          aria-controls={searching ? 'sn-search-results' : undefined}
           aria-label={placeholder}
           placeholder={placeholder}
           value={searching ? query : ''}
@@ -66,8 +70,23 @@ export function SheetSearchBar() {
             if (!searching) openSearch(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Escape') back();
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              back();
+              return;
+            }
+            const results = document.querySelectorAll<HTMLButtonElement>('#sn-search-results button:not(:disabled)');
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              results[e.key === 'ArrowDown' ? 0 : results.length - 1]?.focus();
+            }
             if (e.key === 'Enter') {
+              e.preventDefault();
+              if (world && !pick && results.length) {
+                results[0].click();
+                return;
+              }
               e.currentTarget.blur();
               if (searching && !pick && query.trim()) {
                 submitSearch(query);
