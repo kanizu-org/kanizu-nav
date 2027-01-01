@@ -20,6 +20,7 @@ use std::collections::BinaryHeap;
 
 use super::graph::{arc_flag, Csr, EdgeIdx, HalfEdge, NodeIdx, ZoneIdx, INTERMEDIATE_ELEVATOR_DWELL_S, UNPAID_ZONE};
 use super::overlay::{edge_flag, GraphOverlayMask};
+use super::RouteSummary;
 
 /// A search state: `node << 1 | riding`.
 type State = u32;
@@ -207,15 +208,8 @@ impl RouteScratch {
     /// `(tail, arc)` with `arc` an index into the CSR that was searched.
     pub(crate) fn path_arcs(&self, node: NodeIdx) -> Vec<(NodeIdx, u32)> {
         let mut out = Vec::new();
-        self.path_arcs_into(node, &mut out);
-        out
-    }
-
-    /// [`path_arcs`](Self::path_arcs) into a buffer the caller reuses.
-    pub(crate) fn path_arcs_into(&self, node: NodeIdx, out: &mut Vec<(NodeIdx, u32)>) {
-        out.clear();
         let Some(mut at) = self.best_state(node) else {
-            return;
+            return out;
         };
         while self.parent[at as usize] != NO_STATE {
             let parent = self.parent[at as usize];
@@ -223,6 +217,14 @@ impl RouteScratch {
             at = parent;
         }
         out.reverse();
+        out
+    }
+
+    /// Metres and seconds of the last search's cheapest path to `node`: the
+    /// sums a [`Route`](super::Route) along it reports, added in the same order.
+    pub(crate) fn summary(&self, node: NodeIdx) -> Option<RouteSummary> {
+        let (_, duration_s, distance_m) = self.label(self.best_state(node)?);
+        Some(RouteSummary { distance_m, duration_s })
     }
 }
 

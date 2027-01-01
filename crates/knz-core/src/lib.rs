@@ -38,6 +38,7 @@
 #![deny(unsafe_code)]
 
 pub mod content;
+mod crc32;
 pub mod error;
 pub mod geo;
 pub mod guidance;

@@ -124,6 +124,7 @@ impl Host {
         let session = match command.target {
             Target::SessionA => &mut self.a,
             Target::SessionB => &mut self.b,
+            Target::Map if command.method == "mount" => return Ok(json!({ "generation": 1 })),
             Target::Map | Target::Host => return Ok(json!({})),
         };
         let p = &command.payload;
@@ -147,25 +148,33 @@ impl Host {
                     .collect();
                 json!({ "fence": table.fence, "stale_overlay": table.stale_overlay, "rows": rows })
             }
-            "route.plan" if closed(&p["from"]) => json!({ "outcome": "no_route" }),
+            "route.plan" if closed(&p["from"]) => json!({ "outcome": "no_route", "fence": session.fence(), "stale_overlay_warning": false }),
             "route.plan" => {
                 assert!(!self.step_free || p["profile"] == "step_free", "sessions may use steps under any other profile");
                 let outcome = session.route(&RouteRequest::new(node(&p["from"]), node(&p["to"]), profile()), p["now_unix_ms"].as_i64().unwrap()).unwrap();
+                let (fence, stale) = (outcome.fence(), outcome.stale_overlay_warning());
+                let refusal = |outcome: &str| json!({ "outcome": outcome, "fence": fence, "stale_overlay_warning": stale });
                 match outcome {
                     RouteOutcome::Route(route) => {
                         let edges = pkg.graph().edges();
                         let steps = route.hops.iter().filter_map(|h| edges[h.edge as usize].connector).any(ConnectorKind::has_steps);
                         assert!(!self.step_free || (route.step_free && !steps), "a StepFree plan uses stairs or an escalator");
-                        json!({ "outcome": "route" })
+                        let guidance = if p["guidance"] == true { json!({ "transitions": [] }) } else { Value::Null };
+                        json!({
+                            "outcome": "route", "fence": fence, "stale_overlay_warning": stale,
+                            "duration_s": route.duration_s, "distance_m": route.distance_m, "guidance": guidance,
+                        })
                     }
-                    RouteOutcome::StepFreeBlockedByOutage(_) => json!({ "outcome": "step_free_blocked_by_outage" }),
-                    RouteOutcome::NoRoute(_) => json!({ "outcome": "no_route" }),
+                    RouteOutcome::StepFreeBlockedByOutage(_) => refusal("step_free_blocked_by_outage"),
+                    RouteOutcome::NoRoute(_) => refusal("no_route"),
                 }
             }
             "position.calibration" => {
                 json!({ "stride_milli": p["stride_milli"].as_i64().unwrap_or(1080), "samples": if p["stride_milli"].is_i64() { 0 } else { 7 } })
             }
-            "nav.start" | "nav.end" | "position.reset" | "position.pin" => json!({}),
+            "nav.start" => json!({ "nav": { "phase": { "kind": "guiding" } } }),
+            "position.pin" => json!({ "estimate": { "node_id": p["at"]["node_id"] } }),
+            "nav.end" | "position.reset" => json!({}),
             other => panic!("unknown session method {other}"),
         })
     }

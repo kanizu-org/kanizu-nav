@@ -206,7 +206,7 @@ impl Demo {
                 let station = payload["station"].as_str().map(|s| format!(" {s}")).unwrap_or_default();
                 let node = payload["node_id"].as_u64().map(|n| format!(" {n}")).unwrap_or_default();
                 self.say(format!("map {method}{station}{node}{car}"));
-                return Ok(json!({}));
+                return Ok(if method == "mount" { json!({ "generation": 1 }) } else { json!({}) });
             }
             Target::Host => {
                 let of = |key: &str| payload[key]["train_number"].as_str().map(|s| format!(" {s}")).unwrap_or_default();

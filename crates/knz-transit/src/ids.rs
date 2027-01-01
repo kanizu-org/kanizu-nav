@@ -28,6 +28,13 @@ macro_rules! text_id {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
+
+            /// Invented, such as `odpt.Railway:Synthetic.Demo`: the operator, which comes first
+            /// after the colon, is `Synthetic`. No real operator has that name.
+            pub fn is_synthetic(&self) -> bool {
+                let local = self.0.split_once(':').map_or(&*self.0, |(_, local)| local);
+                local.split('.').next().is_some_and(|operator| operator.eq_ignore_ascii_case("synthetic"))
+            }
         }
 
         impl TryFrom<String> for $name {

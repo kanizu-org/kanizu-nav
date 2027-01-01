@@ -41,6 +41,16 @@ pub enum HostTier {
     Synthetic,
 }
 
+impl NetworkDoc {
+    /// Says so itself, or names a line, station or direction that was invented.
+    pub fn is_synthetic(&self) -> bool {
+        self.source.host_tier == HostTier::Synthetic
+            || self.railway.is_synthetic()
+            || self.stations.iter().any(|s| s.id.is_synthetic())
+            || self.services.iter().any(|s| s.direction.is_synthetic())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Geometry {
@@ -130,7 +140,7 @@ impl Network {
     }
 
     pub fn new(doc: NetworkDoc, mode: DataMode) -> Result<Self, DocError> {
-        if doc.source.host_tier == HostTier::Synthetic && mode != DataMode::Demo {
+        if mode != DataMode::Demo && doc.is_synthetic() {
             return Err(DocError::SyntheticRefused);
         }
         if doc.valid_until_unix_ms <= doc.service_day_start_unix_ms {

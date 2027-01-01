@@ -48,6 +48,9 @@ impl PushedProvider {
     /// `live_seq` never goes backwards: an older document is ignored.
     pub fn push_live(&mut self, bytes: &[u8]) -> Result<LivePush, DocError> {
         let doc = LiveDoc::parse(bytes)?;
+        if self.mode != DataMode::Demo && doc.is_synthetic() {
+            return Err(DocError::SyntheticRefused);
+        }
         if self.live.get(&doc.railway).is_some_and(|held| held.live_seq > doc.live_seq) {
             return Ok(LivePush::Older);
         }

@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use knz_core::routing::graph::NodeKind;
 use knz_transit::calibration::{validate, CalibrationDoc, CalibrationError, FaceFault, OpenPackage};
-use knz_transit::ids::FormationId;
+use knz_transit::ids::{FormationId, RailwayId};
 use knz_transit::live::LiveDoc;
 use knz_transit::network::Network;
 use knz_transit::provider::{demo, demo_live_doc, demo_network_doc};
@@ -223,7 +223,12 @@ fn wrong_schema_repeated_and_missing_fields_are_rejected() {
 fn network_rules() {
     let bytes = |doc: &Value| serde_json::to_vec(doc).unwrap();
     assert_eq!(Network::parse(&bytes(&spec_network()), DataMode::Production), Err(DocError::SyntheticRefused));
+    // A public source does not make the demo's line real, nor do real ids make a synthetic source public.
     let mut public = spec_network();
+    public["source"]["host_tier"] = json!("public");
+    assert_eq!(Network::parse(&bytes(&public), DataMode::Production), Err(DocError::SyntheticRefused));
+    let mut public: Value = serde_json::from_str(&spec_network().to_string().replace(":Synthetic.", ":Example.")).unwrap();
+    assert_eq!(Network::parse(&bytes(&public), DataMode::Production), Err(DocError::SyntheticRefused));
     public["source"]["host_tier"] = json!("public");
     assert!(Network::parse(&bytes(&public), DataMode::Production).is_ok());
     let broken = [
@@ -253,6 +258,21 @@ fn network_rules() {
     let mut date = public;
     date["service_date"] = json!("2030-02-30");
     assert!(matches!(Network::parse(&bytes(&date), DataMode::Production), Err(DocError::Shape(_))));
+}
+
+#[test]
+fn a_synthetic_id_names_a_synthetic_operator() {
+    for (id, synthetic) in [
+        ("odpt.Railway:Synthetic.Demo", true),
+        ("odpt.Railway:synthetic.Demo", true),
+        ("odpt.Railway:Synthetic", true),
+        ("Synthetic.Demo", true),
+        ("odpt.Railway:Example.Synthetic", false),
+        ("odpt.Railway:SyntheticRubber.Line", false),
+        ("odpt.Railway:Example.Line", false),
+    ] {
+        assert_eq!(RailwayId::new(id).unwrap().is_synthetic(), synthetic, "{id}");
+    }
 }
 
 #[test]

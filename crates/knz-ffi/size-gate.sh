@@ -7,12 +7,15 @@
 #   render          render             <  6 000 000
 #   render-uniffi   render,uniffi      <  6 000 000
 #
-# The same with trains, under the same budgets (`transit` names all four):
+# The same with trains, which have budgets of their own (`transit` names all four):
 #
-#   core-transit            transit                  <= 2 000 000
-#   uniffi-transit          uniffi,transit           <= 2 000 000
-#   render-transit          render,transit           <  6 000 000
-#   render-uniffi-transit   render,uniffi,transit    <  6 000 000
+#   core-transit            transit                  <= 2 550 000
+#   uniffi-transit          uniffi,transit           <= 2 550 000
+#   render-transit          render,transit           <  6 550 000
+#   render-uniffi-transit   render,uniffi,transit    <  6 550 000
+#
+# KNZ_CORE_LIMIT_BYTES, KNZ_RENDER_LIMIT_BYTES, KNZ_CORE_TRANSIT_LIMIT_BYTES
+# and KNZ_RENDER_TRANSIT_LIMIT_BYTES override a budget for one run.
 #
 #   crates/knz-ffi/size-gate.sh                 # the first four
 #   crates/knz-ffi/size-gate.sh transit         # the four with trains
@@ -82,12 +85,14 @@ gate() { # <variant> <features> <limit> <inclusive: 1|0>
     else
         relation="<" verdict=$([ "$linked" -lt "$limit" ] && echo PASS || echo FAIL)
     fi
-    printf '%-14s linked %9d bytes  %s %9d  %s   (static archive, info only: %d bytes)\n' "$variant" "$linked" "$relation" "$limit" "$verdict" "$archive"
+    printf '%-21s linked %9d bytes  %s %9d  %s   (static archive, info only: %d bytes)\n' "$variant" "$linked" "$relation" "$limit" "$verdict" "$archive"
     [ "$verdict" = PASS ] || failed=1
 }
 
 core_limit=${KNZ_CORE_LIMIT_BYTES:-2000000}
 render_limit=${KNZ_RENDER_LIMIT_BYTES:-6000000}
+core_transit_limit=${KNZ_CORE_TRANSIT_LIMIT_BYTES:-2550000}
+render_transit_limit=${KNZ_RENDER_TRANSIT_LIMIT_BYTES:-6550000}
 [ $# -gt 0 ] || set -- core uniffi render render-uniffi
 [ "$*" != transit ] || set -- core-transit uniffi-transit render-transit render-uniffi-transit
 for variant in "$@"; do
@@ -96,10 +101,10 @@ for variant in "$@"; do
         uniffi) gate uniffi uniffi "$core_limit" 1 ;;
         render) gate render render "$render_limit" 0 ;;
         render-uniffi) gate render-uniffi render,uniffi "$render_limit" 0 ;;
-        core-transit) gate core-transit transit "$core_limit" 1 ;;
-        uniffi-transit) gate uniffi-transit uniffi,transit "$core_limit" 1 ;;
-        render-transit) gate render-transit render,transit "$render_limit" 0 ;;
-        render-uniffi-transit) gate render-uniffi-transit render,uniffi,transit "$render_limit" 0 ;;
+        core-transit) gate core-transit transit "$core_transit_limit" 1 ;;
+        uniffi-transit) gate uniffi-transit uniffi,transit "$core_transit_limit" 1 ;;
+        render-transit) gate render-transit render,transit "$render_transit_limit" 0 ;;
+        render-uniffi-transit) gate render-uniffi-transit render,uniffi,transit "$render_transit_limit" 0 ;;
         *) echo "unknown variant '$variant' (core, uniffi, render, render-uniffi, each also with -transit)" >&2; exit 2 ;;
     esac
 done

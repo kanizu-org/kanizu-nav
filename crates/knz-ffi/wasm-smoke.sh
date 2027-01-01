@@ -587,6 +587,15 @@ let network;
   });
   assert.deepEqual(offers.offers.map((offer) => offer.key.train_number), ["L2", "L3"]);
 
+  // The tables stay, the lift data behind them ages.
+  const lifts = (age_ms, more) => {
+    const overlay = { generated_at_unix_ms: time.now_unix_ms - age_ms, valid_until_unix_ms: time.now_unix_ms + 3_600_000 };
+    const end = (station, station_id, table) => ({ station, station_id, fence: table.fence, costs: { ...table, stale_overlay: false }, ...(more ?? overlay) });
+    const request = { ...time, profile: plan.profile, railway: plan.railway, direction: plan.direction, a: end(plan.a, A, costs.a), b: end(plan.b, B, costs.b) };
+    return call("transit.offers", request).lift_status_confirmed;
+  };
+  assert.deepEqual([lifts(590_000), lifts(610_000), lifts(0, {})], [true, false, false]);
+
   // journey.*: the host loop of SPEC 8.2
   const shown = [];
   const run = (commands) => {
@@ -603,7 +612,7 @@ let network;
         }
       } else {
         shown.push(payload.kind ?? method);
-        answer.reply = {};
+        answer.reply = method === "mount" ? 1 : {};
       }
       queue.push(...call("journey.reply", answer));
     }
@@ -619,6 +628,37 @@ let network;
   assert.ok(Array.isArray(caller(reopened)("journey.restore", { ...time, snapshot: state.snapshot, a: {}, b: {} })));
   assert.equal(caller(reopened)("journey.state").phase.kind, "planning", "a journey saved before the ride is planned anew");
   reopened.free();
+
+  // A garbled confirmation never leads to guidance, and a new export does not pull the package from under a journey.
+  {
+    const broken = bindings.KnzTransit.newDemo();
+    const tell = caller(broken);
+    const pkg = open(bindings, broken, A);
+    tell("transit.load", calibrations[A]);
+    tell("transit.load", { demo: true });
+    const sent = [];
+    const answer = (commands, garble) => {
+      for (const queue = [...commands]; queue.length > 0; ) {
+        const { id, revision, target, method, payload } = queue.shift();
+        sent.push(payload.guidance === true ? "guide" : method);
+        let reply = sessions[target] ? caller(sessions[target])(method, payload) : {};
+        if (method === garble) reply = "garbage";
+        queue.push(...tell("journey.reply", { id, revision, reply }));
+      }
+    };
+    const at_b = { platform_node_id: 411 };
+    answer(tell("journey.start", { ...time, plan, from: ENTRANCE, a: { station_id: A }, b: at_b }));
+    const renewed = Buffer.concat([archives[A], Buffer.from("2")]);
+    renewed[archives[A].length - 2] = 1;
+    const update = new bindings.KnzPackage(renewed, "full");
+    assert.equal(codeOf(() => broken.openPackage(update, sha256(archives[A]))), "package_hash_mismatch");
+    assert.equal(codeOf(() => broken.openPackage(update, sha256(renewed))), "package_in_use");
+    answer(tell("journey.event", { ...time, kind: "choose", service: offers.offers[0].key }), "route.plan");
+    assert.ok(sent.includes("route.plan") && !sent.includes("guide") && !sent.includes("nav.start"), sent.join());
+    assert.deepEqual(tell("journey.state").phase, { kind: "needs_help", reason: "fault" });
+    broken.openPackage(update, sha256(renewed));
+    for (const object of [update, pkg, broken]) object.free();
+  }
 
   // transit.frame: L2 stands at A, six cars, the chosen one tinted
   let frame;
@@ -651,14 +691,22 @@ let network;
   assert.equal(codeOf(() => call("transit.load", calibrations[A])), "package_not_open");
   const pkg = open(bindings, transit, A);
   assert.deepEqual(call("transit.load", calibrations[A]).faces, [], "no face with synthetic evidence is used");
-  const surveyed = structuredClone(calibrations[A]);
+  // The same documents as a public source would issue them, for a line of their own.
+  const issued = (doc) => JSON.parse(JSON.stringify(doc).replaceAll(":Synthetic.", ":Example."));
+  const surveyed = issued(calibrations[A]);
   for (const formation of surveyed.faces[0].formations) Object.assign(formation, { stop_evidence: "field_survey", numbering_evidence: "field_survey" });
   assert.equal(call("transit.load", surveyed).faces.length, 1);
-  call("transit.load", { ...network, source: { ...network.source, host_tier: "public" } });
+  const relabelled = { ...network, source: { ...network.source, host_tier: "public" } };
+  assert.equal(codeOf(() => call("transit.load", relabelled)), "synthetic_refused");
+  call("transit.load", issued(relabelled));
 
   const now = network.service_day_start_unix_ms + 32_400_000;
   const train = { train_number: "L1", direction: network.services[0].direction, from: 0, to: 1, delay_s: 60, cars: null, observed_at_unix_ms: now, valid_until_unix_ms: now + 300_000 };
-  const live = { schema: "transit-live.v1", railway: network.railway, live_seq: 7, generated_at_unix_ms: now, upstream: "ok", notices: [], trains: [train] };
+  const demoLive = { schema: "transit-live.v1", railway: network.railway, live_seq: 7, generated_at_unix_ms: now, upstream: "ok", notices: [], trains: [train] };
+  const live = issued(demoLive);
+  assert.equal(codeOf(() => call("transit.push_live", demoLive)), "synthetic_refused");
+  assert.equal(codeOf(() => call("transit.push_live", { ...demoLive, railway: live.railway })), "synthetic_refused", "a direction of the demo");
+  assert.deepEqual(call("transit.frame", { now_unix_ms: now }).world.trains.filter((dot) => dot.status.startsWith("live")), [], "nothing synthetic is drawn");
   assert.deepEqual(call("transit.push_live", live), { accepted: true, live_seq: 7 });
   assert.deepEqual(call("transit.push_live", { ...live, live_seq: 6 }), { accepted: false, live_seq: 7 });
   assert.equal(codeOf(() => transit.call("transit.push_live", JSON.stringify(live).replace('"live_seq":7', '"live_seq":8.0'))), "transit_malformed");
@@ -671,6 +719,11 @@ let network;
   assert.equal(codeOf(() => transit.call("transit.frame", "{")), "invalid_request");
   assert.equal(codeOf(() => call("journey.event", { now_unix_ms: now, kind: "tick" })), "no_journey");
   assert.equal(codeOf(() => transit.openPackage(pkg, "not a hash")), "invalid_argument");
+  for (const wrong of ["0".repeat(64), sha256(archives[B])]) {
+    const other = new bindings.KnzPackage(archives[A], "full");
+    for (const each of [pkg, other]) assert.equal(codeOf(() => transit.openPackage(each, wrong)), "package_hash_mismatch");
+    other.free();
+  }
   transit.free();
 }
 console.log("wasm transit smoke: ok");

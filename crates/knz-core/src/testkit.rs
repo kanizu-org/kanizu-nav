@@ -123,7 +123,7 @@ impl ZipWriter {
             flags: 0,
             payload,
             declared_uncompressed: data.len() as u64,
-            crc32: crc32fast::hash(data),
+            crc32: crate::crc32::hash(data),
         });
     }
 

@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crate::crc32;
 use crate::error::PackageError;
 
 const SIG_EOCD: u32 = 0x0605_4b50;
@@ -442,7 +443,7 @@ impl ArchiveIndex {
                 Cow::Owned(out)
             }
         };
-        if crc32fast::hash(&bytes) != entry.crc32 {
+        if crc32::hash(&bytes) != entry.crc32 {
             return Err(PackageError::CrcMismatch { name: name.to_owned() });
         }
         Ok(bytes)
@@ -470,7 +471,7 @@ impl ArchiveIndex {
         if entry.uncompressed_size > limit {
             return Err(PackageError::EntryTooLarge { name: name.to_owned(), size: entry.uncompressed_size, limit }.into());
         }
-        let mut crc = crc32fast::Hasher::new();
+        let mut crc = crc32::Hasher::new();
         match entry.method {
             Method::Stored => match data {
                 Data::Resident(_) => {
@@ -587,7 +588,7 @@ mod tests {
     }
 
     fn build_single_zip(name: &str, payload: &[u8], method: Method, declared_uncompressed: Option<u32>, crc_override: Option<u32>) -> Vec<u8> {
-        let crc = crc_override.unwrap_or_else(|| crc32fast::hash(payload));
+        let crc = crc_override.unwrap_or_else(|| crc32::hash(payload));
         let compressed = match method {
             Method::Stored => payload.to_vec(),
             Method::Deflated => miniz_oxide::deflate::compress_to_vec(payload, 6),

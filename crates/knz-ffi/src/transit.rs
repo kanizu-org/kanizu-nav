@@ -17,6 +17,7 @@
 
 use std::sync::{Arc, Weak};
 
+use knz_core::routing::overlay::STALE_AFTER_MS;
 use knz_core::routing::{CostTable, RouteSummary, WalkCost};
 use knz_core::{Fence, LoadedPackage, Profile};
 use knz_transit::calibration::{validate, Calibration, CalibrationDoc, CalibrationError, OpenPackage, ValidFace};
@@ -220,12 +221,19 @@ struct StationIn {
     // both
     fence: Option<Fence>,
     lift_out: bool,
-    // journey.start, journey.restore
     generated_at_unix_ms: Option<i64>,
     valid_until_unix_ms: Option<i64>,
 }
 
 impl StationIn {
+    /// As `OverlayStatus`: outage data counts only while it is provably fresh.
+    fn lifts_confirmed(&self, now: i64) -> Result<bool, ApiError> {
+        check_times([self.generated_at_unix_ms, self.valid_until_unix_ms])?;
+        let dated = self.generated_at_unix_ms.zip(self.valid_until_unix_ms);
+        let fresh = dated.is_some_and(|(generated, until)| now <= until && now - generated <= STALE_AFTER_MS);
+        Ok(self.no_indoor_map || (fresh && self.costs.as_ref().is_none_or(|costs| !costs.stale_overlay)))
+    }
+
     /// What the station's session says of its overlay, when the host already knows.
     fn overlay(&self, side: Side) -> Result<Option<Event>, ApiError> {
         let (generated_at_unix_ms, valid_until_unix_ms) = (self.generated_at_unix_ms, self.valid_until_unix_ms);
@@ -323,12 +331,6 @@ impl Args {
     }
 }
 
-/// Costs outside a day would overflow the sums made with them: no session returns any.
-fn sane_reply(reply: &Value) -> bool {
-    let sane = |row: &Value| row["cost"]["duration_s"].as_f64().is_none_or(|s| walk_ms(s).is_some());
-    reply["rows"].as_array().is_none_or(|rows| rows.iter().all(sane))
-}
-
 enum Provider {
     Pushed(PushedProvider),
     #[cfg(any(test, feature = "demo-transit"))]
@@ -403,6 +405,8 @@ impl Marks {
 
 struct Active {
     journey: Journey,
+    /// The exports its faces and node ids come from, by `station_id`.
+    packages: Vec<(String, PackageSha256)>,
     /// Added to the journey's own command ids, so that a late reply to the
     /// journey before it matches nothing.
     id_base: u64,
@@ -410,6 +414,15 @@ struct Active {
     fed: Option<(u64, Option<Arc<LiveDoc>>)>,
     clock: EngineClock,
     marks: Option<Marks>,
+}
+
+/// Both stations of a journey as the host gave them.
+struct Stations {
+    a: StationData,
+    b: StationData,
+    overlays: Vec<Event>,
+    /// See [`Active::packages`].
+    packages: Vec<(String, PackageSha256)>,
 }
 
 /// The transit documents, and at most one journey. See [`TransitSession::call`].
@@ -459,15 +472,34 @@ impl TransitSession {
     }
 
     /// Names a package the host has open, so that its calibration can be
-    /// checked against it. `sha256` is that of the exact archive bytes, which
-    /// the host compared with the signed catalog when it downloaded them.
+    /// checked against it. `sha256` is what the signed catalog says of the
+    /// archive. It is compared with the hash of the bytes `package` holds, so
+    /// this reads the whole archive, unless the same package is open already.
     /// The package is not kept in memory for this.
+    ///
+    /// `package_hash_mismatch` when they differ. `package_in_use` when it
+    /// would replace another export that a journey under way has faces and
+    /// nodes of: let the journey end or start another, or take its snapshot to
+    /// a new `TransitSession`. Nothing changes after an error.
     pub fn open_package(&mut self, package: &Package, sha256: &str) -> Result<(), ApiError> {
         let sha256 = PackageSha256::try_from(sha256.to_owned()).map_err(|e| ApiError::new("invalid_argument", e.to_string()))?;
-        let station_id = package.core().manifest().station_id.clone();
+        let core = package.core();
+        let known = self.opened.iter().find(|o| std::ptr::eq(o.package.as_ptr(), Arc::as_ptr(core))).map(|o| o.sha256.as_str() == sha256.as_str());
+        let matches = match known {
+            Some(matches) => matches,
+            None => core.archive_sha256().map_err(|e| ApiError::new("package_unreadable", e.to_string()))? == sha256.as_str(),
+        };
+        if !matches {
+            return Err(ApiError::new("package_hash_mismatch", "the package does not have this SHA-256"));
+        }
+        let station_id = core.manifest().station_id.clone();
+        let in_use = |a: &Active| !a.journey.phase().ended() && a.packages.iter().any(|(id, held)| *id == station_id && *held != sha256);
+        if self.active.as_ref().is_some_and(in_use) {
+            return Err(ApiError::new("package_in_use", format!("the journey under way uses another export of {station_id:?}")));
+        }
         self.calibrations.retain(|c| c.station_id != station_id || c.package_sha256 == sha256);
         self.opened.retain(|o| o.station_id != station_id);
-        self.opened.push(Opened { station_id, sha256, package: Arc::downgrade(package.core()) });
+        self.opened.push(Opened { station_id, sha256, package: Arc::downgrade(core) });
         Ok(())
     }
 
@@ -492,13 +524,19 @@ impl TransitSession {
     ///   uncertainty the clock counts as not sampled. Where time is optional,
     ///   the journey's last one is used.
     /// * **commands** is an array of `{id, revision, target, method, payload}`,
-    ///   to run in order. Each reply goes back through `journey.reply`.
+    ///   to run in order. Each reply goes back through `journey.reply`,
+    ///   verbatim: a session's JSON, or for `mount` the token the map returned.
+    ///   A reply without what its command must return counts as an `error`.
+    ///   Only the other map commands and the host's may answer anything.
     /// * **station** is `{station_id?, platform_node_id?, no_indoor_map?}`, and
     ///   the fields of its `overlay` event when the host has them already.
     ///   Without them the traveller first hears that the lifts are not confirmed.
-    /// * **end** is `{station, station_id?, costs?, fence?, lift_out?, no_indoor_map?}`:
-    ///   `costs` is a `route.costs` reply, verbatim, and `fence` the session's
-    ///   present one. For Assisted, price with `step_free`: a session's own
+    /// * **end** is `{station, station_id?, costs?, fence?, lift_out?,
+    ///   generated_at_unix_ms?, valid_until_unix_ms?, no_indoor_map?}`: `costs`
+    ///   is a `route.costs` reply, verbatim, and `fence` the session's present
+    ///   one. The two times are those of its `overlay.status`. Costs outlive
+    ///   them, so without them `lift_status_confirmed` is false for a profile
+    ///   that needs lifts. For Assisted, price with `step_free`: a session's own
     ///   `assisted` may take stairs.
     /// * **Events**: `tick`, `overlay {side, fence, lift_out,
     ///   generated_at_unix_ms, valid_until_unix_ms}`, `walk {side, reply}` with
@@ -541,20 +579,20 @@ impl TransitSession {
             }
             "journey.start" => {
                 let (clock, plan, from) = (args.clock()?, need(args.plan.take(), "plan")?, need(args.from.take(), "from")?);
-                let (a, b, overlays) = self.stations(&mut args, &plan)?;
+                let given = self.stations(&mut args, &plan)?;
                 args.done()?;
-                self.begin(Journey::new(plan, from, a, b), overlays, clock)
+                self.begin(Journey::new(plan, from, given.a, given.b), given.overlays, given.packages, clock)
             }
             "journey.restore" => {
                 let (clock, saved) = (args.clock()?, need(args.snapshot.take(), "snapshot")?);
                 if saved.revision >= MAX_COUNT {
                     return Err(invalid("`revision` is out of range"));
                 }
-                let (a, b, overlays) = self.stations(&mut args, &saved.plan)?;
+                let given = self.stations(&mut args, &saved.plan)?;
                 args.done()?;
-                let journey =
-                    Journey::restore(saved, a, b, clock).map_err(|_| ApiError::new("journey_expired", "the journey was saved more than 3 hours ago"))?;
-                self.begin(journey, overlays, clock)
+                let journey = Journey::restore(saved, given.a, given.b, clock)
+                    .map_err(|_| ApiError::new("journey_expired", "the journey was saved more than 3 hours ago"))?;
+                self.begin(journey, given.overlays, given.packages, clock)
             }
             "journey.event" => {
                 let (clock, event) = (args.clock()?, args.event()?);
@@ -567,8 +605,8 @@ impl TransitSession {
                 let reply = match (args.reply.take(), args.error.take()) {
                     (Some(_), Some(_)) => return Err(invalid("give `reply` or `error`, not both")),
                     (_, Some(error)) => Err(ReplyError { code: error.code, message: error.message }),
-                    (reply, None) if reply.as_ref().is_none_or(sane_reply) => Ok(reply.unwrap_or(Value::Null)),
-                    _ => Err(ReplyError { code: "invalid_reply".into(), message: "a cost is out of range".into() }),
+                    // The journey checks it against the command it answers.
+                    (reply, None) => Ok(reply.unwrap_or(Value::Null)),
                 };
                 args.done()?;
                 let base = self.active()?.id_base;
@@ -698,6 +736,7 @@ impl TransitSession {
         };
         args.done()?;
         self.provider.advance(clock.now);
+        let lifts_confirmed = a.lifts_confirmed(clock.now)? & b.lifts_confirmed(clock.now)?;
         let (a, b) = (self.end(a, "a", &railway, &direction)?, self.end(b, "b", &railway, &direction)?);
         let live = self.provider.live(&railway);
         let found = offers(&OfferQuery {
@@ -716,21 +755,20 @@ impl TransitSession {
             refused: &refused,
         })?;
         let mut out = to_value(&found);
-        out["lift_status_confirmed"] = json!(!(matches!(profile, Profile::StepFree | Profile::Assisted) && (a.stale_overlay || b.stale_overlay)));
+        out["lift_status_confirmed"] = json!(lifts_confirmed || !matches!(profile, Profile::StepFree | Profile::Assisted));
         Ok(out.to_string())
     }
 
     fn end(&self, end: StationIn, name: &str, railway: &RailwayId, direction: &RailDirection) -> Result<End<'_>, ApiError> {
-        let for_journey = end.platform_node_id.is_some() || end.generated_at_unix_ms.is_some() || end.valid_until_unix_ms.is_some();
-        if for_journey || (end.no_indoor_map && (name == "a" || end.costs.is_some())) {
-            return Err(invalid(format!("`{name}`: `platform_node_id` and the overlay's times belong to a journey, and `no_indoor_map` to `b` without costs")));
+        if end.platform_node_id.is_some() || (end.no_indoor_map && (name == "a" || end.costs.is_some())) {
+            return Err(invalid(format!("`{name}`: `platform_node_id` belongs to a journey, and `no_indoor_map` to `b` without costs")));
         }
         let station = need(end.station, "station")?;
         let face = self.face(end.station_id.as_deref(), railway, &station, direction);
         let Some(table) = end.costs else {
             let platform_walk = if end.no_indoor_map { PlatformWalk::NoIndoorMap } else { PlatformWalk::NotPriced };
             let fence = end.fence.unwrap_or(Fence { package_generation: 0, overlay_revision: 0 });
-            return Ok(End { station, face, costs: None, fence, lift_out: end.lift_out, platform_walk, stale_overlay: false });
+            return Ok(End { station, face, costs: None, fence, lift_out: end.lift_out, platform_walk });
         };
         let fence = need(end.fence, "fence")?;
         if table.fence != fence {
@@ -753,24 +791,27 @@ impl TransitSession {
             None => None,
         };
         let platform_walk = shortest.map_or(PlatformWalk::NoRoute, PlatformWalk::Ms);
-        Ok(End { station, face, costs, fence, lift_out: end.lift_out, platform_walk, stale_overlay: table.stale_overlay })
+        Ok(End { station, face, costs, fence, lift_out: end.lift_out, platform_walk })
     }
 
     // ---- the journey ----
 
-    fn stations(&self, args: &mut Args, plan: &JourneyPlan) -> Result<(StationData, StationData, Vec<Event>), ApiError> {
+    fn stations(&self, args: &mut Args, plan: &JourneyPlan) -> Result<Stations, ApiError> {
         span(plan.assistance_lead_ms, "assistance_lead_ms")?;
-        let mut overlays = Vec::new();
+        let (mut overlays, mut packages) = (Vec::new(), Vec::new());
         let mut data = |given: Option<StationIn>, side: Side, name: &str, station: &StationRef| {
             let given = need(given, name)?;
             if given.station.is_some() || given.costs.is_some() || (given.no_indoor_map && side == Side::A) {
                 return Err(invalid(format!("`{name}`: `station` and `costs` belong to `transit.offers`, and `no_indoor_map` to `b`")));
             }
             overlays.extend(given.overlay(side)?);
+            let opened = self.opened.iter().find(|o| Some(&o.station_id) == given.station_id.as_ref());
+            packages.extend(opened.map(|o| (o.station_id.clone(), o.sha256.clone())));
             let face = self.face(given.station_id.as_deref(), &plan.railway, station, &plan.direction).cloned();
             Ok(StationData { face, platform: given.platform_node_id, no_indoor_map: given.no_indoor_map })
         };
-        Ok((data(args.a.take(), Side::A, "a", &plan.a)?, data(args.b.take(), Side::B, "b", &plan.b)?, overlays))
+        let (a, b) = (data(args.a.take(), Side::A, "a", &plan.a)?, data(args.b.take(), Side::B, "b", &plan.b)?);
+        Ok(Stations { a, b, overlays, packages })
     }
 
     fn active(&self) -> Result<&Active, ApiError> {
@@ -790,9 +831,9 @@ impl TransitSession {
     }
 
     /// The journey hears of the lifts first, so that its first train list is made with them.
-    fn begin(&mut self, mut journey: Journey, overlays: Vec<Event>, clock: EngineClock) -> Result<String, ApiError> {
+    fn begin(&mut self, mut journey: Journey, overlays: Vec<Event>, packages: Vec<(String, PackageSha256)>, clock: EngineClock) -> Result<String, ApiError> {
         let first = overlays.into_iter().flat_map(|event| journey.on(event, clock)).collect();
-        self.active = Some(Active { journey, id_base: self.last_command_id, fed: None, clock, marks: None });
+        self.active = Some(Active { journey, packages, id_base: self.last_command_id, fed: None, clock, marks: None });
         self.advance(first, Some(Event::Tick), clock)
     }
 
@@ -851,7 +892,6 @@ struct End<'a> {
     fence: Fence,
     lift_out: bool,
     platform_walk: PlatformWalk,
-    stale_overlay: bool,
 }
 
 impl End<'_> {

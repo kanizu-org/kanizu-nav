@@ -40,6 +40,8 @@ pub const COSTS_REFRESH_MS: i64 = 5_000;
 pub const RESTORE_MAX_MS: i64 = 10_800_000;
 /// Height of the visible ground while following a train.
 const RIDE_SPAN_M: u32 = 1_200;
+/// No stride is a thousandth or ten times of what was assumed.
+const STRIDE_MILLI: std::ops::RangeInclusive<i64> = 1..=10_000;
 /// A snapshot may be stamped this far ahead: the clock was corrected since.
 const SNAPSHOT_SKEW_MS: i64 = crate::catch::UNSAMPLED_UNCERTAINTY_MS;
 
@@ -152,7 +154,7 @@ impl Phase {
         matches!(self, Self::Planning | Self::WalkToTrain { .. } | Self::OnPlatform { .. } | Self::ConfirmBoarding { .. })
     }
 
-    fn ended(&self) -> bool {
+    pub fn ended(&self) -> bool {
         matches!(self, Self::Done | Self::NeedsHelp { .. })
     }
 
@@ -361,8 +363,8 @@ impl Station {
     /// A session reply that says whether the overlay behind it was stale.
     /// Before the first [`Event::Overlay`] says how old it is, fresh data
     /// counts for the longest it can.
-    fn hear_lifts(&mut self, stale: &Value, now: UnixMs) {
-        if stale == true {
+    fn hear_lifts(&mut self, stale: bool, now: UnixMs) {
+        if stale {
             self.lifts_until = None;
         } else if !self.lifts_heard {
             self.lifts_until = Some(now + STALE_AFTER_MS);
@@ -452,6 +454,43 @@ enum Pending {
     Mount,
     /// The rest of the map, a prompt or a clean-up call: its failure does not stop the journey.
     Aside,
+}
+
+impl Pending {
+    /// Whether `reply` is an answer to the command at all. Nothing is taken
+    /// for granted: a field that is missing counts against the reply.
+    fn is_answered_by(self, reply: &Value) -> bool {
+        match self {
+            Self::Confirm(_) => is_route_reply(reply),
+            Self::Guide => is_route_reply(reply) && (reply["outcome"] != "route" || reply["guidance"].is_object()),
+            // It names an outcome only when it had to plan again, and has no trip when that failed.
+            Self::Start => match reply.get("outcome") {
+                None => reply["nav"].is_object(),
+                Some(outcome) => outcome == "route" && reply["nav"].is_object() || is_refusal(outcome),
+            },
+            Self::Pin => reply["estimate"].is_object(),
+            Self::Stride => reply["stride_milli"].as_i64().is_some_and(|s| STRIDE_MILLI.contains(&s)) && reply["samples"].is_u64(),
+            // The token of the mount: the browser's map returns the number alone.
+            Self::Mount => reply.is_u64() || reply["generation"].is_u64(),
+            // `take_costs` checks the table as it reads it.
+            Self::Costs(_) | Self::Aside => true,
+        }
+    }
+}
+
+fn is_refusal(outcome: &Value) -> bool {
+    outcome == "step_free_blocked_by_outage" || outcome == "no_route"
+}
+
+fn is_route_reply(reply: &Value) -> bool {
+    let fenced = Fence::deserialize(&reply["fence"]).is_ok() && reply["stale_overlay_warning"].is_boolean();
+    fenced && (is_refusal(&reply["outcome"]) || (reply["outcome"] == "route" && walked(reply).is_some()))
+}
+
+/// The length of a walk in a session's reply. None takes longer than a day.
+fn walked(reply: &Value) -> Option<RouteSummary> {
+    let (duration_s, distance_m) = (reply["duration_s"].as_f64()?, reply["distance_m"].as_f64()?);
+    ((0.0..=86_400.0).contains(&duration_s) && distance_m >= 0.0).then_some(RouteSummary { distance_m, duration_s })
 }
 
 #[derive(Debug, Clone)]
@@ -750,11 +789,12 @@ impl Journey {
         }
         let Some(at) = self.pending.iter().position(|&(pending, _)| pending == id) else { return };
         let (_, pending) = self.pending.swap_remove(at);
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(_) if matches!(pending, Pending::Aside | Pending::Stride) => return,
-            Err(_) if pending == Pending::Mount => return self.mount_failed(),
-            Err(_) => {
+        // A reply that is not an answer to the command is as good as an error.
+        let reply = match reply.ok().filter(|reply| pending.is_answered_by(reply)) {
+            Some(reply) => reply,
+            None if matches!(pending, Pending::Aside | Pending::Stride) => return,
+            None if pending == Pending::Mount => return self.mount_failed(),
+            None => {
                 self.fault(now);
                 if let (Pending::Pin, false, Some(place)) = (pending, self.phase.ended(), self.place.clone()) {
                     self.pin(if self.phase.before_riding() { Side::A } else { Side::B }, &place, now);
@@ -763,7 +803,7 @@ impl Journey {
             }
         };
         if let Pending::Confirm(side) = pending {
-            self.station_mut(side).hear_lifts(&reply["stale_overlay_warning"], now);
+            self.station_mut(side).hear_lifts(reply["stale_overlay_warning"] != false, now);
         }
         // `nav.start` names an outcome only when it had to plan again.
         let refused = reply["outcome"].as_str().is_some_and(|outcome| outcome != "route");
@@ -799,17 +839,19 @@ impl Journey {
     fn take_costs(&mut self, side: Side, reply: &Value, now: UnixMs) -> bool {
         let station = self.station_mut(side);
         let Some(from) = station.asked.take() else { return false };
+        let Some(stale) = reply["stale_overlay"].as_bool() else { return false };
         let Ok(fence) = Fence::deserialize(&reply["fence"]) else { return false };
         if station.fence.is_some_and(|known| fence < known) {
             return false;
         }
         let Some(replied) = reply["rows"].as_array() else { return false };
         let cost = |node: u32| {
-            let cost = &replied.iter().find(|r| r["node_id"] == node)?["cost"];
+            // `null` means no route. Left out it is no answer.
+            let cost = replied.iter().find(|r| r["node_id"] == node)?.get("cost")?;
             if cost.is_null() {
                 return Some(None);
             }
-            Some(Some(RouteSummary { duration_s: cost["duration_s"].as_f64()?, distance_m: cost["distance_m"].as_f64()? }))
+            walked(cost).map(Some)
         };
         let nodes = station.nodes();
         let Some(costs) = nodes.iter().map(|&node| cost(node)).collect::<Option<Vec<_>>>() else { return false };
@@ -819,7 +861,7 @@ impl Journey {
         });
         let rows = nodes.into_iter().zip(costs).map(|(node, cost)| (node, cost.map(|c| (c.duration_s * 1000.0).round() as i64))).collect();
         let moved = station.fence.replace(fence).is_some_and(|known| known != fence);
-        station.hear_lifts(&reply["stale_overlay"], now);
+        station.hear_lifts(stale, now);
         station.priced = Some(Priced { fence, rows, doors, from });
         if moved {
             self.refused.clear();

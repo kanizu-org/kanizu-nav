@@ -2,7 +2,7 @@
 //!
 //! ```js
 //! const transit = new KnzTransit();
-//! transit.openPackage(pkg, sha256Hex); // of the exact bytes `pkg` was made from
+//! transit.openPackage(pkg, sha256Hex); // as the signed catalog gives it
 //! transit.call("transit.load", calibrationText);
 //! transit.call("transit.load", networkText);
 //! transit.call("transit.push_live", liveText);
@@ -43,7 +43,10 @@ impl KnzTransit {
     }
 
     /// Names an open package, so that its calibration can be checked against
-    /// it. `sha256` is the lower-case hex hash of the exact archive bytes.
+    /// it. `sha256` is the lower-case hex hash the catalog gives for the
+    /// archive. The module hashes the archive itself and throws
+    /// `package_hash_mismatch` when they differ, or `package_in_use` when a
+    /// journey under way uses another export of the station.
     /// The package may be freed afterwards, once its calibration is loaded.
     #[wasm_bindgen(js_name = openPackage)]
     pub fn open_package(&mut self, package: &KnzPackage, sha256: &str) -> Result<(), JsError> {

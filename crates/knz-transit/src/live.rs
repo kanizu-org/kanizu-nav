@@ -56,6 +56,11 @@ impl LiveDoc {
         Ok(())
     }
 
+    /// Live data names no source, so only its ids tell that it is invented.
+    pub fn is_synthetic(&self) -> bool {
+        self.railway.is_synthetic() || self.trains.iter().any(|t| t.direction.is_synthetic())
+    }
+
     /// The whole line is suspended or cancelled: nothing on it is offered (§11).
     pub fn suspended(&self) -> bool {
         self.notices.iter().any(|n| matches!(n.kind, NoticeKind::Suspended | NoticeKind::Cancelled) && n.train_number.is_none())

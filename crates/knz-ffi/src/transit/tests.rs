@@ -50,9 +50,14 @@ fn calibration(station: &str) -> Value {
     serde_json::from_slice(world(&format!("{station}.transit-calibration.v1.json"))).unwrap()
 }
 
+/// `doc` with the ids of a line that is not the demo's: what a public source would send.
+fn issued(doc: &Value) -> Value {
+    serde_json::from_str(&doc.to_string().replace(":Synthetic.", ":Example.")).unwrap()
+}
+
 /// The fixture with evidence a surveyor could have given, as a real station's would read.
 fn surveyed(station: &str) -> Value {
-    let mut doc = calibration(station);
+    let mut doc = issued(&calibration(station));
     for face in doc["faces"].as_array_mut().unwrap() {
         for formation in face["formations"].as_array_mut().unwrap() {
             formation["stop_evidence"] = json!("field_survey");
@@ -64,9 +69,19 @@ fn surveyed(station: &str) -> Value {
 
 /// The demo's timetable as if a public source had issued it.
 fn public_network() -> Value {
-    let mut doc = serde_json::to_value(demo_network_doc()).unwrap();
+    let mut doc = issued(&serde_json::to_value(demo_network_doc()).unwrap());
     doc["source"]["host_tier"] = json!("public");
     doc
+}
+
+/// Another export of `station`: the same content in an archive with other bytes.
+fn new_export(station: &str) -> (Package, String) {
+    let mut bytes = world(&format!("{station}.knznav")).to_vec();
+    let comment_len = bytes.len() - 2;
+    bytes[comment_len] = 1;
+    bytes.push(b'2');
+    let sha = sha256_tag(&bytes).trim_start_matches("sha256:").to_owned();
+    (Package::from_vec(bytes, Verify::Full).unwrap(), sha)
 }
 
 fn live(now: i64) -> Value {
@@ -106,7 +121,7 @@ fn production_session(now: i64) -> TransitSession {
         call(&mut t, "transit.load", surveyed(station));
     }
     call(&mut t, "transit.load", public_network());
-    call(&mut t, "transit.push_live", live(now));
+    call(&mut t, "transit.push_live", issued(&live(now)));
     t
 }
 
@@ -194,7 +209,8 @@ fn a_calibration_needs_the_very_package_it_was_made_for() {
     let (a, b) = (package(A), package(B));
     t.open_package(&b, &sha(B)).unwrap();
     assert_eq!(code(&mut t, "transit.load", calibration(A)), "package_not_open", "another station is open");
-    t.open_package(&a, &"0".repeat(64)).unwrap();
+    let (exported, exported_sha) = new_export(A);
+    t.open_package(&exported, &exported_sha).unwrap();
     assert_eq!(code(&mut t, "transit.load", calibration(A)), "calibration_wrong_package");
     for bad in ["", "sha256:00", "zz", &"G".repeat(64)] {
         assert_eq!(t.open_package(&a, bad).unwrap_err().code, "invalid_argument", "{bad:?}");
@@ -208,8 +224,58 @@ fn a_calibration_needs_the_very_package_it_was_made_for() {
     t.open_package(&a, &sha(A)).unwrap();
     call(&mut t, "transit.load", calibration(A));
     assert!(frame(&mut t, T, A)["station"].is_object());
-    t.open_package(&a, &"0".repeat(64)).unwrap();
+    t.open_package(&exported, &exported_sha).unwrap();
     assert_eq!(frame(&mut t, T, A)["station"], Value::Null);
+}
+
+#[test]
+fn a_package_is_known_by_its_own_bytes_not_by_what_the_host_says() {
+    let mut t = TransitSession::new_demo();
+    let (a, (exported, exported_sha)) = (package(A), new_export(A));
+    for (open, wrong) in [(&a, "0".repeat(64)), (&a, sha(B)), (&a, exported_sha.clone()), (&exported, sha(A))] {
+        assert_eq!(t.open_package(open, &wrong).err().map(|e| e.code).as_deref(), Some("package_hash_mismatch"));
+        assert_eq!(code(&mut t, "transit.load", calibration(A)), "package_not_open", "nothing was opened");
+    }
+    // A refused package leaves the one before it, and its calibration, as they were.
+    t.open_package(&a, &sha(A)).unwrap();
+    call(&mut t, "transit.load", calibration(A));
+    assert!(t.open_package(&exported, &sha(A)).is_err());
+    assert!(t.open_package(&a, &exported_sha).is_err());
+    assert!(frame(&mut t, T, A)["station"].is_object());
+    call(&mut t, "transit.load", calibration(A));
+}
+
+/// A journey holds faces and node ids of the packages it started with.
+#[test]
+fn a_journey_keeps_the_packages_it_started_with() {
+    let mut t = demo_session();
+    call(&mut t, "journey.start", start_payload(T - 60_000, "step_free"));
+    let before = call(&mut t, "journey.state", json!({}));
+    for station in [A, B] {
+        let (exported, exported_sha) = new_export(station);
+        assert_eq!(t.open_package(&exported, &exported_sha).err().map(|e| e.code).as_deref(), Some("package_in_use"), "{station}");
+        assert!(frame(&mut t, T, station)["station"].is_object(), "its calibration is still there");
+        // The same bytes again are the same package, whoever holds them.
+        t.open_package(&package(station), &sha(station)).unwrap();
+        assert!(frame(&mut t, T, station)["station"].is_object());
+    }
+    assert_eq!(call(&mut t, "journey.state", json!({})), before);
+
+    // A journey that does not use the station does not hold its package.
+    let mut elsewhere = start_payload(T - 60_000, "step_free");
+    elsewhere["b"] = json!({ "no_indoor_map": true });
+    call(&mut t, "journey.start", elsewhere);
+    let (exported, exported_sha) = new_export(B);
+    t.open_package(&exported, &exported_sha).unwrap();
+    assert_eq!(frame(&mut t, T, B)["station"], Value::Null, "the new export has no calibration yet");
+
+    // Nor does one that has ended.
+    let mut host = Host::start("step_free");
+    host.garble("route.plan", |reply| *reply = json!("garbage"));
+    host.choose("L2");
+    assert_eq!(host.phase["kind"], "needs_help");
+    let (exported, exported_sha) = new_export(A);
+    host.transit.open_package(&exported, &exported_sha).unwrap();
 }
 
 #[test]
@@ -226,11 +292,53 @@ fn production_refuses_everything_synthetic() {
     assert_eq!((&drawn["world"]["trains"], &drawn["station"]["cars"]), (&json!([]), &json!([])));
 }
 
+/// A live document names no source, so its ids must tell. Every other document is held to the same rule.
+#[test]
+fn production_refuses_the_ids_of_the_demo_in_every_document() {
+    let mut t = production_session(T);
+    let before = frame(&mut t, T, A);
+    let newer = with(live(T + 20_000), json!({ "live_seq": 1_u64 << 40 }));
+    let public = issued(&newer);
+    let mut direction = public.clone();
+    direction["trains"][0]["direction"] = newer["trains"][0]["direction"].clone();
+    for doc in [newer.clone(), with(public.clone(), json!({ "railway": newer["railway"] })), direction, with(newer.clone(), json!({ "trains": [] }))] {
+        assert_eq!(code(&mut t, "transit.push_live", doc.clone()), "synthetic_refused", "{doc}");
+    }
+    // Demo ids under a public source.
+    let demo = serde_json::to_value(demo_network_doc()).unwrap();
+    let mut relabelled = vec![with(demo.clone(), json!({ "source": public_network()["source"] }))];
+    for at in ["/railway", "/stations/1/id", "/services/0/direction"] {
+        let mut doc = public_network();
+        *doc.pointer_mut(at).unwrap() = demo.pointer(at).unwrap().clone();
+        relabelled.push(doc);
+    }
+    for doc in relabelled {
+        assert_eq!(code(&mut t, "transit.load", doc), "synthetic_refused");
+    }
+    assert_eq!(frame(&mut t, T, A), before, "nothing was kept");
+    for at in ["/faces/0/railway", "/faces/0/station", "/faces/0/rail_directions/0"] {
+        let mut t = TransitSession::new();
+        let open = package(A);
+        t.open_package(&open, &sha(A)).unwrap();
+        let mut doc = surveyed(A);
+        *doc.pointer_mut(at).unwrap() = calibration(A).pointer(at).unwrap().clone();
+        assert_eq!(call(&mut t, "transit.load", doc)["faces"], json!([]), "{at}");
+    }
+
+    // The same document from a public source is taken, and a demo session takes both.
+    assert_eq!(call(&mut t, "transit.push_live", public.clone())["accepted"], true);
+    assert_eq!(dot(&frame(&mut t, T + 20_000, A), "L1").unwrap()["status"], "live_matched");
+    let mut demo = TransitSession::new_demo();
+    for doc in [newer, public] {
+        assert_eq!(call(&mut demo, "transit.push_live", doc)["accepted"], true);
+    }
+}
+
 #[test]
 fn live_data_never_goes_back() {
     let mut t = production_session(T);
     let held = live(T)["live_seq"].clone();
-    let pushed = |t: &mut TransitSession, now: i64| call(t, "transit.push_live", live(now));
+    let pushed = |t: &mut TransitSession, now: i64| call(t, "transit.push_live", issued(&live(now)));
     assert_eq!(pushed(&mut t, T - 60_000), json!({ "accepted": false, "live_seq": held }));
     assert_eq!(pushed(&mut t, T), json!({ "accepted": true, "live_seq": held }), "the same again is no step back");
     let observed = |t: &mut TransitSession| frame(t, T, A)["world"]["trains"][0]["observed_at_unix_ms"].clone();
@@ -250,7 +358,7 @@ fn bad_documents_are_refused_and_change_nothing() {
         }
         doc
     };
-    let newer = live(T + 20_000);
+    let newer = issued(&live(T + 20_000));
     for (at, value, expected) in [
         ("/schema", json!("transit-live.v2"), "transit_malformed"),
         ("/live_seq", json!(1.0), "transit_malformed"),
@@ -288,12 +396,12 @@ fn bad_documents_are_refused_and_change_nothing() {
 
 #[test]
 fn offers_join_two_real_cost_tables() {
-    for mut t in [demo_session(), production_session(T - 60_000)] {
-        let step_free = call(&mut t, "transit.offers", offers_payload(T - 60_000, "step_free"));
+    for (mut t, ids) in [(demo_session(), Value::clone as fn(&Value) -> Value), (production_session(T - 60_000), issued)] {
+        let step_free = call(&mut t, "transit.offers", ids(&offers_payload(T - 60_000, "step_free")));
         assert_eq!((numbers(&step_free["offers"]), numbers(&step_free["too_tight"])), (vec!["L2", "L3"], vec!["L1"]), "X1 passes B");
         assert_eq!(step_free["lift_status_confirmed"], false, "no overlay yet");
         assert_eq!(step_free["check_station_clock"], false);
-        let fastest = call(&mut t, "transit.offers", offers_payload(T - 60_000, "fastest"));
+        let fastest = call(&mut t, "transit.offers", ids(&offers_payload(T - 60_000, "fastest")));
         assert_eq!(numbers(&fastest["offers"]), ["L1", "L2", "L3"]);
         assert_eq!(fastest["lift_status_confirmed"], true, "stairs do not fail");
     }
@@ -353,6 +461,59 @@ fn offers_refuse_stale_or_partial_costs() {
     let list = call(&mut t, "transit.offers", plain);
     assert!(!list["offers"].as_array().unwrap().is_empty());
     assert!(!list.to_string().contains("\"number\":"), "no evidence, no car: {list}");
+}
+
+/// Costs stay valid while their fence does; what they say of the lifts ages all the same.
+#[test]
+fn cached_costs_do_not_vouch_for_lifts_for_ever() {
+    let mut t = demo_session();
+    let generated = T - 60_000;
+    let fresh = json!({ "generated_at_unix_ms": generated, "valid_until_unix_ms": generated + 3_600_000 });
+    let mut priced = offers_payload(generated, "step_free");
+    for side in ["a", "b"] {
+        priced[side]["costs"]["stale_overlay"] = json!(false);
+    }
+    // Nothing but the tables, fresh when they were priced: how old that is by now, nobody said.
+    assert_eq!(call(&mut t, "transit.offers", with(priced.clone(), json!({ "now_unix_ms": generated + 610_000 })))["lift_status_confirmed"], false);
+    for side in ["a", "b"] {
+        priced[side] = with(priced[side].clone(), fresh.clone());
+    }
+    let confirmed = |t: &mut TransitSession, now: i64, edit: &dyn Fn(&mut Value)| {
+        let mut payload = with(priced.clone(), json!({ "now_unix_ms": now }));
+        edit(&mut payload);
+        call(t, "transit.offers", payload)["lift_status_confirmed"].as_bool().unwrap()
+    };
+    for (age_s, expected) in [(0, true), (590, true), (600, true), (610, false), (3_000, false)] {
+        assert_eq!(confirmed(&mut t, generated + age_s * 1_000, &|_| {}), expected, "{age_s} s");
+    }
+    assert!(!confirmed(&mut t, generated + 600_001, &|_| {}));
+    let now = generated + 590_000;
+    for side in ["a", "b"] {
+        for (at, value) in [
+            ("generated_at_unix_ms", json!(now - 600_001)),
+            ("valid_until_unix_ms", json!(now - 1)),
+            // An age nobody knows is not a young one.
+            ("generated_at_unix_ms", Value::Null),
+            ("valid_until_unix_ms", Value::Null),
+        ] {
+            assert!(!confirmed(&mut t, now, &|p| p[side][at] = value.clone()), "{side}: {at} = {value}");
+        }
+        assert!(!confirmed(&mut t, now, &|p| p[side]["costs"]["stale_overlay"] = json!(true)), "{side}");
+        assert!(!confirmed(&mut t, now, &|p| drop(p[side].as_object_mut().unwrap().remove("generated_at_unix_ms"))), "{side}");
+        // A walk not priced yet says nothing of the lifts either way.
+        assert!(!confirmed(&mut t, generated + 610_000, &|p| drop(p[side].as_object_mut().unwrap().remove("costs"))), "{side}");
+    }
+    // The corrected clock decides, and the answer does not stick.
+    assert!(!confirmed(&mut t, now, &|p| p["clock_offset_ms"] = json!(20_000)));
+    assert!(confirmed(&mut t, now, &|_| {}));
+    // Without an indoor map at B only A's lifts count.
+    let no_map = json!({ "station": demo::STATION_B, "no_indoor_map": true });
+    assert!(confirmed(&mut t, now, &|p| p["b"] = no_map.clone()));
+    assert!(!confirmed(&mut t, generated + 610_000, &|p| p["b"] = no_map.clone()));
+    // Stairs do not fail.
+    assert!(confirmed(&mut t, generated + 610_000, &|p| p["profile"] = json!("fastest")));
+    let wild = with(priced.clone(), json!({ "a": with(priced["a"].clone(), json!({ "generated_at_unix_ms": i64::MIN })) }));
+    assert_eq!(code(&mut t, "transit.offers", wild), "invalid_request");
 }
 
 // ---- the picture ----
@@ -464,7 +625,7 @@ fn old_live_data_freezes_the_train_then_leaves_it_to_the_timetable() {
     assert_eq!(dot(&scheduled, "L1").unwrap()["observed_at_unix_ms"], Value::Null);
 
     // A train no timetable knows is drawn where it was seen. It never moves.
-    let mut stranger = live(T + 20_000);
+    let mut stranger = issued(&live(T + 20_000));
     stranger["trains"][0]["train_number"] = json!("Z9");
     call(&mut t, "transit.push_live", stranger);
     let drawn = frame(&mut t, T + 20_000, A);
@@ -473,7 +634,7 @@ fn old_live_data_freezes_the_train_then_leaves_it_to_the_timetable() {
 
 /// A busy line: `count` trains like L2, `every_s` apart, all on their way at T and reported.
 fn busy_line(count: i64, every_s: i64) -> (Value, Value) {
-    let (mut network, mut reported) = (public_network(), live(T));
+    let (mut network, mut reported) = (public_network(), issued(&live(T)));
     let (l2, train) = (network["services"][2].clone(), reported["trains"][0].clone());
     assert_eq!(l2["train_number"], "L2");
     let (mut services, mut trains) = (Vec::new(), Vec::new());
@@ -646,6 +807,9 @@ fn a_late_reply_to_an_earlier_journey_is_dropped() {
     assert_eq!(call(&mut t, "journey.state", json!({})), before);
 }
 
+/// A method, and what becomes of its replies.
+type Garble = (&'static str, fn(&mut Value));
+
 /// The host of §8.2 in the demo of §12, over JSON: it knows nothing of trains.
 struct Host {
     transit: TransitSession,
@@ -658,6 +822,10 @@ struct Host {
     out_of_service: [Vec<&'static str>; 2],
     phase: Value,
     script: Vec<String>,
+    /// Method and payload of every command run.
+    sent: Vec<(String, Value)>,
+    /// Spoils every reply to one method, as a broken host would.
+    garbled: Option<Garble>,
 }
 
 impl Host {
@@ -671,6 +839,8 @@ impl Host {
             out_of_service: [Vec::new(), Vec::new()],
             phase: Value::Null,
             script: Vec::new(),
+            sent: Vec::new(),
+            garbled: None,
         };
         host.session(0, "position.calibration", &json!({ "stride_milli": 1080 })).unwrap();
         let mut start = start_payload(host.now, profile);
@@ -685,6 +855,19 @@ impl Host {
     fn session(&mut self, side: usize, method: &str, payload: &Value) -> Result<Value, ApiError> {
         let session = self.sessions[side].as_mut().expect("no command after the session is dropped");
         session.call(method, payload.to_string().as_bytes()).map(|out| serde_json::from_str(&out).unwrap())
+    }
+
+    fn garble(&mut self, method: &'static str, how: fn(&mut Value)) {
+        self.garbled = Some((method, how));
+        self.sent.clear();
+    }
+
+    fn sent(&self, method: &str) -> usize {
+        self.sent.iter().filter(|(sent, _)| sent == method).count()
+    }
+
+    fn guided(&self) -> usize {
+        self.sent.iter().filter(|(method, payload)| method == "nav.start" || payload["guidance"] == true).count()
     }
 
     fn say(&mut self, what: String) {
@@ -705,8 +888,14 @@ impl Host {
         self.note_phase();
         while let Some(command) = queue.pop_front() {
             let mut reply = json!({ "id": command["id"], "revision": command["revision"] });
+            self.sent.push((command["method"].as_str().unwrap().to_owned(), command["payload"].clone()));
             match self.command(&command) {
-                Ok(result) => reply["reply"] = result,
+                Ok(mut result) => {
+                    if let Some((_, how)) = self.garbled.filter(|(method, _)| command["method"] == *method) {
+                        how(&mut result);
+                    }
+                    reply["reply"] = result;
+                }
                 Err(e) => reply["error"] = json!({ "code": e.code, "message": e.message }),
             }
             queue.extend(call(&mut self.transit, "journey.reply", reply).as_array().unwrap().clone());
@@ -737,7 +926,8 @@ impl Host {
                 let station = payload["station"].as_str().map(|s| format!(" {s}")).unwrap_or_default();
                 let node = payload["node_id"].as_u64().map(|n| format!(" {n}")).unwrap_or_default();
                 self.say(format!("map {method}{station}{node}{car}"));
-                return Ok(json!({}));
+                // `KnzMap.mount` returns its token.
+                return Ok(if method == "mount" { json!(self.sent.len()) } else { json!({}) });
             }
             _ => {
                 let of = |key: &str| payload[key]["train_number"].as_str().map(|s| format!(" {s}")).unwrap_or_default();
@@ -911,4 +1101,155 @@ fn a_ride_survives_a_restart() {
     let mut late = demo_session();
     assert_eq!(code(&mut late, "journey.restore", restore(host.now + 3 * 3_600_000 + 1)), "journey_expired");
     assert_eq!(call(&mut late, "journey.state", json!({})), Value::Null);
+}
+
+// ---- replies that answer nothing ----
+
+/// What is no answer to `route.plan`, whatever else the host sends.
+const NOT_A_ROUTE: [fn(&mut Value); 12] = [
+    |reply| *reply = json!("garbage"),
+    |reply| *reply = Value::Null,
+    |reply| *reply = json!({}),
+    |reply| *reply = json!([]),
+    |reply| *reply = json!(true),
+    |reply| drop(reply.as_object_mut().unwrap().remove("outcome")),
+    |reply| reply["outcome"] = json!("sure"),
+    |reply| drop(reply.as_object_mut().unwrap().remove("stale_overlay_warning")),
+    |reply| reply["stale_overlay_warning"] = json!("false"),
+    |reply| drop(reply.as_object_mut().unwrap().remove("duration_s")),
+    |reply| reply["distance_m"] = json!(-1.0),
+    |reply| drop(reply.as_object_mut().unwrap().remove("fence")),
+];
+
+/// Guidance starts only after the route was confirmed (SPEC §8.2).
+#[test]
+fn only_a_confirmed_route_is_guided() {
+    for (i, how) in NOT_A_ROUTE.into_iter().enumerate() {
+        let mut host = Host::start("step_free");
+        host.garble("route.plan", how);
+        host.choose("L2");
+        assert!(host.sent("route.plan") > 0, "{i}");
+        assert_eq!(host.guided(), 0, "{i}: {:?}", host.sent);
+        assert_eq!(host.phase, json!({ "kind": "needs_help", "reason": "fault" }), "{i}: planned once more, then help");
+
+        // Once only: the plan is made again, from a good reply.
+        let mut host = Host::start("step_free");
+        host.garble("route.plan", how);
+        let service = host.state()["offers"]["offers"][0]["key"].clone();
+        let commands = call(&mut host.transit, "journey.event", with(at(host.now), json!({ "kind": "choose", "service": service })));
+        let plan = commands.as_array().unwrap().iter().find(|c| c["method"] == "route.plan").unwrap().clone();
+        let mut reply = host.command(&plan).unwrap();
+        how(&mut reply);
+        host.garbled = None;
+        let next = call(&mut host.transit, "journey.reply", json!({ "id": plan["id"], "revision": plan["revision"], "reply": reply }));
+        assert!(next.as_array().unwrap().iter().all(|c| c["method"] == "route.costs"), "{i}: {next}");
+        host.run(next);
+        assert_eq!((host.phase["kind"].as_str(), host.guided()), (Some("walk_to_train"), 2), "{i}");
+    }
+}
+
+#[test]
+fn guidance_that_did_not_start_is_planned_again() {
+    let no_guidance: fn(&mut Value) = |reply| {
+        if let Some(guidance) = reply.get_mut("guidance") {
+            *guidance = Value::Null;
+        }
+    };
+    let cases: [Garble; 5] = [
+        ("route.plan", no_guidance),
+        ("nav.start", |reply| *reply = json!("garbage")),
+        ("nav.start", |reply| *reply = json!({})),
+        ("nav.start", |reply| reply["nav"] = Value::Null),
+        ("nav.start", |reply| reply["outcome"] = json!(7)),
+    ];
+    for (i, (method, how)) in cases.into_iter().enumerate() {
+        let mut host = Host::start("step_free");
+        host.garble(method, how);
+        host.choose("L2");
+        assert_eq!(host.phase, json!({ "kind": "needs_help", "reason": "fault" }), "{i}");
+    }
+}
+
+/// Every reply must say itself whether the lift data behind it was stale.
+#[test]
+fn costs_are_taken_whole_or_not_at_all() {
+    let cases: [fn(&mut Value); 12] = [
+        |reply| *reply = json!("garbage"),
+        |reply| *reply = Value::Null,
+        |reply| drop(reply.as_object_mut().unwrap().remove("stale_overlay")),
+        |reply| reply["stale_overlay"] = Value::Null,
+        |reply| reply["stale_overlay"] = json!(0),
+        |reply| drop(reply.as_object_mut().unwrap().remove("fence")),
+        |reply| reply["fence"] = json!({ "package_generation": 1 }),
+        |reply| drop(reply.as_object_mut().unwrap().remove("rows")),
+        |reply| drop(reply["rows"].as_array_mut().unwrap().pop()),
+        |reply| drop(reply["rows"][0].as_object_mut().unwrap().remove("cost")),
+        |reply| reply["rows"][0]["cost"] = json!({ "duration_s": "60", "distance_m": 1.0 }),
+        |reply| reply["rows"][0]["cost"] = json!({ "duration_s": -1.0, "distance_m": 1.0 }),
+    ];
+    for (i, how) in cases.into_iter().enumerate() {
+        let mut t = demo_session();
+        let mut host = Host::start("step_free");
+        host.garble("route.costs", how);
+        let commands = call(&mut t, "journey.start", start_payload(host.now, "step_free"));
+        std::mem::swap(&mut host.transit, &mut t);
+        host.run(commands);
+        assert_eq!(host.phase, json!({ "kind": "needs_help", "reason": "fault" }), "{i}");
+        assert_eq!(host.state()["offers"], Value::Null, "{i}: nothing was priced");
+        assert_eq!(host.sent("route.costs"), 4, "{i}: each side asked twice");
+    }
+}
+
+#[test]
+fn a_mount_counts_only_with_its_token() {
+    for (i, (how, mounts)) in [
+        ((|reply| *reply = json!("garbage")) as fn(&mut Value), 2),
+        (|reply| *reply = Value::Null, 2),
+        (|reply| *reply = json!({}), 2),
+        (|reply| *reply = json!(false), 2),
+        (|reply| *reply = json!(-1), 2),
+        (|_| {}, 1),
+        (|reply| *reply = json!({ "generation": 3 }), 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut host = Host::start("step_free");
+        host.choose("L2");
+        host.run_to(395);
+        host.event(json!({ "kind": "im_on", "car": "as_advised" }));
+        host.garble("mount", how);
+        host.run_to(600);
+        assert_eq!(host.sent("mount"), mounts, "{i}");
+        let told = host.sent.iter().filter(|(method, payload)| method == "notify" && payload["kind"] == "map_failed").count();
+        assert_eq!(told, mounts - 1, "{i}: tried once more, then said");
+        host.event(json!({ "kind": "tick" }));
+        assert_eq!(host.phase["kind"], "riding", "{i}: the journey goes on without the map");
+    }
+}
+
+/// The stride is a help, not a need: a bad one is dropped, and B starts from its own.
+#[test]
+fn a_bad_stride_is_not_carried_to_b() {
+    for (i, how) in [
+        (|reply| *reply = json!("garbage")) as fn(&mut Value),
+        |reply| *reply = json!({}),
+        |reply| reply["stride_milli"] = json!("1080"),
+        |reply| reply["stride_milli"] = json!(0),
+        |reply| reply["stride_milli"] = json!(i64::MAX),
+        |reply| drop(reply.as_object_mut().unwrap().remove("samples")),
+        |reply| reply["samples"] = json!(-1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut host = Host::start("step_free");
+        host.choose("L2");
+        host.run_to(395);
+        host.garble("position.calibration", how);
+        host.event(json!({ "kind": "im_on", "car": "as_advised" }));
+        assert_eq!(host.sent("position.calibration"), 1);
+        assert_eq!(host.state()["snapshot"]["stride_milli"], Value::Null, "{i}");
+        assert_eq!(host.phase["kind"], "riding", "{i}");
+    }
 }

@@ -25,6 +25,7 @@ use overlay::{edge_flag, GraphOverlayMask, OverlayStatus};
 
 use crate::package::LoadedPackage;
 use crate::search::category::PoiCategory;
+use crate::sort::shell_sort;
 use crate::time::UnixMillis;
 
 /// Clear width a wheelchair needs, applied to
@@ -361,40 +362,27 @@ fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteReque
     }
 }
 
-/// The hops of a path from [`RouteScratch::path_arcs`], in travel order.
-/// Whatever the search minimised, the reported time pays one wait per ride.
-fn path_hops<'a>(graph: &'a Graph, mask: &'a GraphOverlayMask, path: &'a [(NodeIdx, u32)]) -> impl Iterator<Item = RouteHop> + 'a {
-    let mut riding = false;
-    path.iter().map(move |&(from, arc_index)| {
-        let arc = graph.forward.arcs[arc_index as usize];
-        let duration_s = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
-        riding = arc.flags & arc_flag::RIDE != 0;
-        RouteHop { edge: arc.edge, reversed: arc.flags & arc_flag::REVERSED != 0, from, to: arc.node, duration_s }
-    })
-}
-
-/// Metres and seconds of `hop` added to `summary`, in the order [`collect_route`] adds them.
-fn add_hop(graph: &Graph, summary: &mut RouteSummary, hop: &RouteHop) {
-    summary.distance_m += f64::from(graph.edge(hop.edge).cost_m);
-    summary.duration_s += f64::from(hop.duration_s);
-}
-
 fn collect_route(graph: &Graph, mask: &GraphOverlayMask, scratch: &RouteScratch, req: &RouteRequest) -> (Vec<RouteHop>, RouteSummary, f64, bool, bool) {
     let mut hops = Vec::new();
-    let mut summary = RouteSummary { distance_m: 0.0, duration_s: 0.0 };
-    let mut outdoor_m = 0.0f64;
+    let (mut distance_m, mut duration_s, mut outdoor_m) = (0.0f64, 0.0f64, 0.0f64);
     let (mut step_free, mut width_unverified) = (true, false);
-    for hop in path_hops(graph, mask, &scratch.path_arcs(req.to)) {
-        let edge = graph.edge(hop.edge);
-        add_hop(graph, &mut summary, &hop);
-        hops.push(hop);
+    // Whatever the search minimised, the reported time pays one wait per ride.
+    let mut riding = false;
+    for (from, arc_index) in scratch.path_arcs(req.to) {
+        let arc = graph.forward.arcs[arc_index as usize];
+        let edge = graph.edge(arc.edge);
+        let hop_s = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
+        riding = arc.flags & arc_flag::RIDE != 0;
+        hops.push(RouteHop { edge: arc.edge, reversed: arc.flags & arc_flag::REVERSED != 0, from, to: arc.node, duration_s: hop_s });
+        distance_m += f64::from(edge.cost_m);
+        duration_s += f64::from(hop_s);
         if edge.outdoor {
             outdoor_m += f64::from(edge.cost_m);
         }
         step_free &= edge.step_free;
         width_unverified |= edge.width_m.is_none();
     }
-    (hops, summary, outdoor_m, step_free, width_unverified && req.min_width() > 0.0)
+    (hops, RouteSummary { distance_m, duration_s }, outdoor_m, step_free, width_unverified && req.min_width() > 0.0)
 }
 
 /// Sets the fare-zone rules [`plan`] uses for `req` and runs its search,
@@ -712,33 +700,16 @@ pub fn walk_costs(
     }
     let rows = match query {
         CostQuery::ToEach { from, targets } => to_each(graph, mask, scratch, &RouteRequest { from, ..*req }, targets)?,
-        CostQuery::FromEach { origins, to } => {
-            let mut path = Vec::new();
-            origins
-                .iter()
-                .map(|&from| {
-                    route_search(graph, mask, scratch, &RouteRequest { from, to, ..*req }, None);
-                    WalkCost { node: from, cost: path_summary(graph, mask, scratch, to, &mut path) }
-                })
-                .collect()
-        }
+        CostQuery::FromEach { origins, to } => origins
+            .iter()
+            .map(|&from| {
+                route_search(graph, mask, scratch, &RouteRequest { from, to, ..*req }, None);
+                WalkCost { node: from, cost: scratch.summary(to) }
+            })
+            .collect(),
     };
     let fence = Fence { package_generation: pkg.generation(), overlay_revision: mask.revision() };
     Ok(CostTable { fence, rows, stale_overlay: mask.status(now_unix_ms).stale })
-}
-
-/// What [`collect_route`] would report for the last search's path to `to`,
-/// or `None` when the search did not settle it. `path` is scratch space.
-fn path_summary(graph: &Graph, mask: &GraphOverlayMask, scratch: &RouteScratch, to: NodeIdx, path: &mut Vec<(NodeIdx, u32)>) -> Option<RouteSummary> {
-    if !scratch.is_settled(to) {
-        return None;
-    }
-    scratch.path_arcs_into(to, path);
-    let mut summary = RouteSummary { distance_m: 0.0, duration_s: 0.0 };
-    for hop in path_hops(graph, mask, path) {
-        add_hop(graph, &mut summary, &hop);
-    }
-    Some(summary)
 }
 
 /// [`plan`]'s search to every target at once: one goal-directed search per
@@ -755,14 +726,18 @@ fn to_each(graph: &Graph, mask: &GraphOverlayMask, scratch: &mut RouteScratch, r
         return Err(RouteError::MixedFareZones { first, other });
     }
     let goals = |strict: &[bool], pass: bool| {
-        let mut goals: Vec<NodeIdx> = targets.iter().zip(strict).filter(|&(_, &s)| s == pass).map(|(&t, _)| t).collect();
-        goals.sort_unstable();
+        let mut goals = Vec::new();
+        for (&target, &strict) in targets.iter().zip(strict) {
+            if strict == pass {
+                goals.push(target);
+            }
+        }
+        shell_sort(&mut goals);
         goals.dedup();
         goals
     };
     let zone_req = RouteRequest { to: first, ..*req };
     let spec = spec_for(graph, mask, req);
-    let mut path = Vec::new();
     // Per target: priced as a same-zone trip that crosses no gate.
     let mut strict = vec![same_zone(graph, &zone_req, req.fare_policy).is_some(); targets.len()];
     let zone = graph.node_zone(req.from);
@@ -782,7 +757,7 @@ fn to_each(graph: &Graph, mask: &GraphOverlayMask, scratch: &mut RouteScratch, r
         set_allowed_zones(graph, scratch, &zone_req, req.fare_policy, pass, None);
         search(&graph.forward, &graph.node_xyz, mask, &SearchSpec { forbid_gates: pass, ..spec }, scratch, req.from, &goals);
         for (row, _) in rows.iter_mut().zip(&strict).filter(|&(_, &s)| s == pass) {
-            row.cost = path_summary(graph, mask, scratch, row.node, &mut path);
+            row.cost = scratch.summary(row.node);
         }
     }
     Ok(rows)

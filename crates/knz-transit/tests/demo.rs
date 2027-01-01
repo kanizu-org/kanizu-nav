@@ -74,6 +74,10 @@ fn pushed_provider_checks_what_it_keeps() {
     let network = serde_json::to_vec(&demo_network_doc()).unwrap();
     let mut production = PushedProvider::new(DataMode::Production);
     assert_eq!(production.push_network(&network).unwrap_err(), DocError::SyntheticRefused);
+    let demo_live = serde_json::to_string(&knz_transit::provider::demo_live_doc(T)).unwrap();
+    assert_eq!(production.push_live(demo_live.as_bytes()).unwrap_err(), DocError::SyntheticRefused);
+    assert!(production.live(&ids().0).is_none());
+    assert_eq!(production.push_live(demo_live.replace(":Synthetic.", ":Example.").as_bytes()).unwrap(), LivePush::Accepted);
     let mut pushed = PushedProvider::new(DataMode::Demo);
     pushed.push_network(&network).unwrap();
     let (railway, _, date) = ids();
