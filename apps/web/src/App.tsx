@@ -175,6 +175,8 @@ function WorldLabels() {
 export function App() {
   const { t } = useT();
   const mode = useApp((s) => s.mode);
+  const pickingEndpoint = useApp(s => s.pick !== null);
+  const walking = mode === 'route' || mode === 'nav' || pickingEndpoint;
   const overview = useWorld(s => !!startAssets && !s.snapshot?.station_id);
   const starting = useWorld(s => !!startAssets && !s.snapshot);
   const detent = useApp((s) => s.detent);
@@ -216,6 +218,11 @@ export function App() {
   useLayoutEffect(() => {
     document.documentElement.dataset.style = stylePreset;
   }, [stylePreset]);
+
+  // The route owns its session even while the user is looking at the world.
+  useLayoutEffect(() => {
+    knzRuntime.world?.setWalking(walking);
+  }, [walking]);
 
   // Guidance can never outlive its route: fall back to the planner, which explains why — it never quietly
   // swaps in a different kind of route. A blocked trip keeps its prompt, Try again and End.
@@ -404,12 +411,12 @@ export function App() {
         {wide ? (
           <>
             <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
-            {!overview && <MapCluster />}
+            {(!overview || walking) && <MapCluster />}
           </>
         ) : (
           <>
             {!overview && <FloorRail />}
-            {!overview && <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />}
+            {(!overview || walking) && <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />}
             <BottomSheet
               key={sceneVersion > 0 ? 'ready' : 'init'}
               detent={detent}

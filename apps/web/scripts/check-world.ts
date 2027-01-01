@@ -116,6 +116,73 @@ await advance();
 assert.equal(current().meta.id, b);
 assert.ok(world.state.tile_count > 0);
 assert.ok(runtime.searchPois('Cafe', 'en', new Map(current().pois.map(p => [p.id, p]))).length);
+world.select(find('Cafe Sora', 'facility', b));
+await advance();
+assert.equal(selected, 'poi-cafe');
+const route = runtime.sessionCall<{ outcome: string }>('route.plan', {
+  from: { node_id: 100 }, to: { poi_id: selected }, profile: 'fastest', now_unix_ms: 1000, guidance: true,
+});
+assert.equal(route?.outcome, 'route');
+const draw = async (n = 120) => {
+  // A walking route can use slow pacing. Drive its CPU frames explicitly.
+  for (let i = 0; i < n; ++i) {
+    world.map.renderFrame(0.033);
+    world.sync();
+    await setImmediate();
+  }
+};
+for (const [w, h] of [[375, 812], [390, 700], [390, 664], [375, 667]]) {
+  world.map.setViewport(w, h, 1, 72, 68, h - 224, 0);
+  assert.ok(runtime.frameRoute());
+  const span = world.map.cameraSpanM();
+  assert.ok(span < 900, `${w}×${h}: ${span} m`);
+  await draw(40);
+  assert.equal(world.state.station_id, b);
+  console.log(`check-world: ${w}×${h} Cafe Sora route span ${span.toFixed(2)} m`);
+}
+world.setWalking(true);
+const zoomTo = async (span: number) => {
+  runtime.gesture(153.5, 148, 0, 0, world.map.cameraSpanM() / span, 0, 0);
+  await draw();
+};
+const epoch = runtime.getRouteEpoch();
+const initialReads = reads;
+await zoomTo(1100);
+assert.equal(world.state.station_id, null);
+assert.ok(runtime.hasSession());
+assert.equal(current().meta.id, b);
+await zoomTo(120);
+assert.equal(world.state.station_id, b);
+assert.ok(runtime.frameRoute(), 'preview bridge reattached');
+assert.equal(runtime.navStart({ mode: 'live', locale: 'en', nowMs: 1000 })?.nav?.phase.kind, 'guiding');
+runtime.sessionCall('position.scrub', { progress_m: 15, timestamp_ms: 2000 });
+const progress = runtime.navState()?.nav?.progress_m;
+assert.ok(progress && progress >= 14);
+await draw();
+await zoomTo(1100);
+assert.equal(world.state.station_id, null);
+assert.ok(world.map.cameraSpanM() > 1020);
+assert.equal(runtime.navState()?.nav?.progress_m, progress);
+await zoomTo(120);
+assert.equal(world.state.station_id, b);
+assert.equal(runtime.navState()?.nav?.progress_m, progress);
+assert.ok(runtime.frameRoute(), 'guidance bridge reattached');
+await zoomTo(1100);
+world.select(demoA);
+await draw();
+assert.equal(world.state.station_id, null, 'other station stays a shell');
+assert.equal(current().meta.id, b);
+runtime.flyTo({ east: 0, north: 0, span_m: 50, follow: true });
+await draw();
+assert.equal(world.state.station_id, b, 'recenter returns to the retained station');
+assert.equal(runtime.navState()?.nav?.phase.kind, 'guiding');
+assert.equal(runtime.navState()?.nav?.progress_m, progress);
+assert.equal(runtime.getRouteEpoch(), epoch);
+assert.equal(reads, initialReads, 'no replacement session or package on zoom');
+runtime.navEnd(3000);
+runtime.clearRoute();
+world.setWalking(false);
+world.map.setViewport(390, 844, 1, 64, 68, 180, 0);
 world.select(exit);
 await advance();
 assert.equal(current().meta.id, a);

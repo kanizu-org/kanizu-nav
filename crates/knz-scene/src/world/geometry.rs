@@ -314,7 +314,7 @@ impl World {
                 }
             }
         }
-        camera.set_scene_bounds(&bounds);
+        camera.set_clip_bounds(&bounds);
     }
 
     pub fn decorate(&mut self, frame: &mut FrameSnapshot, assets: &SceneAssets) {

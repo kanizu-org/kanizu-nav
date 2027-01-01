@@ -347,6 +347,22 @@ export class KnzWebRuntime {
     return this.session !== null && this.map !== null;
   }
 
+  public hasMountedStation(): boolean {
+    return this.hasSession() && (!this.world || !!this.world.state.station_id);
+  }
+
+  /** Restore only the map side of the existing package/session bridge. No
+   * new session, route epoch, navigation start or station-store replacement. */
+  public remountWalk(epoch: number) {
+    if (!this.map || !this.pkg || !this.session) throw new Error('No walking session to restore');
+    if (this.map.mountRequested(this.pkg, this.session, epoch) === undefined) return;
+    this.lastPipKey = this.lastMarkersKey = this.lastResultSetKey = '';
+    this.lastPipResponse = null;
+    this.lastLoadProgressKey = '';
+    this.loadNoProgressTicks = 0;
+    this.syncViewFromDescribe();
+  }
+
   public getRouteEpoch(): number {
     return this.routeEpoch;
   }
@@ -458,7 +474,7 @@ export class KnzWebRuntime {
   }
 
   public setPip(params: RustPipParams): RustPipResponse | null {
-    if (!this.map || !this.session) return null;
+    if (!this.hasMountedStation()) return null;
     const payload: Record<string, unknown> = params.enabled && params.rect_pt
       ? {
           enabled: true,
@@ -1296,6 +1312,9 @@ export class KnzWebRuntime {
       this.wake();
       return parsed;
     } catch (err) {
+      // A walking session can still emit station-local display updates
+      // while its floors are evicted. Rust remains the command authority.
+      if (this.world && err instanceof Error && err.message.startsWith('no_station:')) return null;
       console.warn(`[knz-web] map.call(${method}) failed:`, err);
       return null;
     }
@@ -1402,6 +1421,7 @@ export class KnzWebRuntime {
     follow?: boolean;
     duration_ms?: number;
   }): void {
+    if (this.world?.returnToWalk(opts)) return;
     this.mapCall('map.fly_to', opts);
   }
 

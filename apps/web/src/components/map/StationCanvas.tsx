@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
+import { useWorld } from '../../state/world.ts';
 import { resolveVoiceMode } from '../../state/cueDispatcher.ts';
 import { floorOf, useActiveRoute, useCategoryResults, useSavedSpots } from '../../state/derived.ts';
 import { buildMapMarkers, MARKER_TRANSITION_BACK_ID, MARKER_TRANSITION_NEXT_ID } from '../../state/mySpots.ts';
@@ -133,6 +134,7 @@ export function StationCanvas() {
 
   const station = useApp((s) => s.station);
   const sceneVersion = useApp((s) => s.sceneVersion);
+  const mountedId = useWorld(s => s.snapshot?.station_id);
   const viewMode = useApp((s) => s.viewMode);
   const activeLevel = useApp((s) => s.activeLevel);
   const explode = useApp((s) => s.explode);
@@ -301,7 +303,7 @@ export function StationCanvas() {
       }
       if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350) {
         const s = useApp.getState();
-        if (!knzRuntime.hasSession()) {
+        if (!knzRuntime.hasMountedStation()) {
           knzRuntime.world?.pick(tap.x, tap.y);
         } else if (s.mode !== 'nav' || s.mapPick) {
           const hit = knzRuntime.pick(tap.x, tap.y, s.mode !== 'nav' && !s.mapPick);
@@ -316,6 +318,7 @@ export function StationCanvas() {
     const onWheel = (e: WheelEvent) => {
       if (!shouldForwardMapWheel(e.target, host)) return;
       e.preventDefault();
+      notifyUserMove();
       const p = local(e);
       knzRuntime.gesture(p.x, p.y, 0, 0, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), 0, 0);
     };
@@ -386,12 +389,12 @@ export function StationCanvas() {
   }, [reduced, sceneVersion]);
 
   useLayoutEffect(() => {
-    if (!knzRuntime.hasSession()) return;
+    if (!knzRuntime.hasMountedStation()) return;
     knzRuntime.setMode(viewMode);
     knzRuntime.setCutawayMode(cutawayMode);
     knzRuntime.setExplode(viewMode === '3d' ? explode : 1);
     if (activeLevel) knzRuntime.setFloor(activeLevel);
-  }, [viewMode, explode, cutawayMode, activeLevel, sceneVersion]);
+  }, [viewMode, explode, cutawayMode, activeLevel, sceneVersion, mountedId]);
 
   // Keep Rust PositionEngine in sync with positionAvailable and hereNodeId when not actively walking.
   useEffect(() => {
@@ -444,7 +447,7 @@ export function StationCanvas() {
 
   // Map-picked pins + saved spot star pins (`saved_spot`) + route transition bubbles projected via `map.set_markers`.
   useEffect(() => {
-    if (!knzRuntime.hasSession()) return;
+    if (!knzRuntime.hasMountedStation()) return;
     const transitionMarkers: RustMarkerInput[] = [];
     if (mode === 'route' && previewFloors.length > 1) {
       const activeFloorLeg =
@@ -485,7 +488,7 @@ export function StationCanvas() {
       transitionMarkers,
     });
     knzRuntime.setMarkers(markers);
-  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, selectedMapPoint, savedSpots, previewFloors, previewLeg, activeLevel, station, sceneVersion]);
+  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, selectedMapPoint, savedSpots, previewFloors, previewLeg, activeLevel, station, sceneVersion, mountedId]);
 
   // Category: jump to a floor that has results and frame the station so results are visible.
   useEffect(() => {

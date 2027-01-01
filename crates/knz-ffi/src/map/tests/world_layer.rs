@@ -76,6 +76,31 @@ fn line_flight_fits_and_highlights_without_a_station() {
 }
 
 #[test]
+fn phone_route_framing_does_not_evict_the_station() {
+    let (mut map, _, b) = world();
+    let mut session = Session::new(&b);
+    map.mount(&b, Some(session.bridge())).unwrap();
+    session.call("route.plan", br#"{"from":{"node_id":100},"to":{"poi_id":"poi-cafe"},"profile":"fastest","now_unix_ms":1000,"guidance":true}"#).unwrap();
+    for (width, height) in [(375, 812), (390, 700), (390, 664), (375, 667)] {
+        // The sheet leaves just 8 pt after the route margins.
+        map.set_viewport(Viewport::new(width, height).with_padding_pt(72., 68., height as f32 - 224., 0.)).unwrap();
+        for mode in ["plan_2d", "oblique_3d"] {
+            map.call("map.set_mode", json!({"mode":mode}).to_string().as_bytes()).unwrap();
+            for (method, payload) in [("map.frame_station", ""), ("map.frame_route", ""), ("map.show_route_floor", r#"{"leg_index":0}"#)] {
+                map.call(method, payload.as_bytes()).unwrap();
+                let span = map.camera_span_m();
+                assert!(span < 900., "{width}x{height} {mode} {method}: {span}");
+                for _ in 0..35 {
+                    map.render_frame(0.033);
+                    assert!(map.package.is_some() && !map.world.as_ref().unwrap().should_unmount());
+                }
+                assert!(map.scene.route().is_some());
+            }
+        }
+    }
+}
+
+#[test]
 fn far_station_is_exact() {
     let _serial = serial();
     let Some(device) = gpu(&GpuOptions::default()) else { return };

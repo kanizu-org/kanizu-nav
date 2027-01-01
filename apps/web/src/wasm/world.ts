@@ -87,6 +87,8 @@ export class WorldMap {
   private work: AbortController | null = null;
   private fetched: { id: string; blob: Blob } | null = null;
   private station: Station | null = null;
+  private walking: string | null = null;
+  private localGoal: Parameters<KnzWebRuntime['flyTo']>[0] | null = null;
   private previous = '';
   state: WorldState;
   flat = false;
@@ -130,16 +132,44 @@ export class WorldMap {
   }
 
   select(hit: WorldHit, inside?: string) {
+    this.localGoal = null;
     if (hit.kind === 'line') {
       this.call('fly_to', { line_id: hit.line_id });
     } else {
       this.call('set_visible_lines', { line_ids: this.lineIds });
       this.call('fly_to', { station_id: hit.station_id });
     }
-    this.pending = { hit, inside };
+    // Inspecting a shell during a walk must never replace its sheet or trip.
+    this.pending = this.walking ? null : { hit, inside };
     this.previous = '';
     this.sync();
     this.runtime.wake();
+  }
+
+  /** Reserve the walking session in Rust independently of the visible floors.
+   * This also makes every other station shell-only until the walk ends. */
+  setWalking(active: boolean) {
+    const id = active ? this.station?.meta.id ?? null : null;
+    if (id === this.walking) return;
+    this.walking = id;
+    this.localGoal = null;
+    this.call('set_journey', id ? { station_id: id } : {});
+    this.previous = '';
+    this.sync();
+    this.runtime.wake();
+  }
+
+  /** A locate/follow request is in station-local coordinates, not world ENU. */
+  returnToWalk(goal: Parameters<KnzWebRuntime['flyTo']>[0]) {
+    if (!this.walking || (this.state.station_id && !this.localGoal)) return false;
+    // Live position updates during the flight may omit the original zoom.
+    this.localGoal = { ...this.localGoal, ...goal };
+    if (this.state.target !== this.walking) {
+      this.call('fly_to', { station_id: this.walking });
+      this.sync();
+      this.runtime.wake();
+    }
+    return true;
   }
 
   retry() {
@@ -150,6 +180,7 @@ export class WorldMap {
 
   restore(old: WorldMap, station: Station | null) {
     this.station = station;
+    if (old.walking) this.setWalking(true);
     const { pending } = old;
     if (pending) this.select(pending.hit, pending.inside);
     else this.sync();
@@ -173,7 +204,7 @@ export class WorldMap {
     }
     this.state = next;
     if (this.fetched?.id !== next.request?.station_id) this.fetched = null;
-    if (!next.station_id && this.station) {
+    if (!next.station_id && this.station && !this.walking) {
       this.runtime.releaseStation();
       this.station = null;
       this.host.station(null);
@@ -188,6 +219,11 @@ export class WorldMap {
     if (request && !this.work && (request.phase === 'fetching' || request.can_mount)) {
       this.work = new AbortController();
       void this.complete(request, this.work.signal);
+    }
+    if (this.localGoal && !next.flying && (next.station_id || next.target !== this.walking)) {
+      const goal = this.localGoal;
+      this.localGoal = null;
+      if (next.station_id === this.walking) this.runtime.flyTo(goal);
     }
     const intent = this.pending;
     if (!intent || intent.hit.kind === 'line') return;
@@ -207,6 +243,15 @@ export class WorldMap {
   private async complete(request: Request, signal: AbortSignal) {
     const { epoch, station_id } = request;
     try {
+      if (station_id === this.walking && request.can_mount) {
+        // Let renderFrame finish publishing the old frame before mounting.
+        await Promise.resolve();
+        if (signal.aborted) return;
+        this.runtime.remountWalk(epoch);
+        this.sync();
+        this.runtime.wake();
+        return;
+      }
       const blob = this.fetched?.blob ?? await this.assets.load(station_id);
       if (signal.aborted) return;
       if (request.phase === 'fetching') {

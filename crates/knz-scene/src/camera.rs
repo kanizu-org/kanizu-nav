@@ -626,21 +626,26 @@ impl Camera {
     pub fn set_scene_bounds(&mut self, bounds: &Aabb) {
         if self.world {
             self.bounds = [-100_000., -100_000., 100_000., 100_000.];
-            self.max_span = 120_000.;
+        } else if !bounds.is_empty() {
+            // World z is -north.
+            self.bounds = [bounds.min.x, -bounds.max.z, bounds.max.x, -bounds.min.z];
         }
+        if !bounds.is_empty() {
+            let e = bounds.extent();
+            self.max_span = (e.x.max(e.z) * 2.4).max(400.0);
+        }
+        self.set_clip_bounds(bounds);
+    }
+
+    // Neighbouring tiles affect the clip planes, not the station's framing limit.
+    pub(crate) fn set_clip_bounds(&mut self, bounds: &Aabb) {
         if bounds.is_empty() {
             self.scene_center = Vec3::ZERO;
             self.scene_half = vec3(140.0, 20.0, 140.0);
             return;
         }
-        let e = bounds.extent();
-        if !self.world {
-            // World z is -north.
-            self.bounds = [bounds.min.x, -bounds.max.z, bounds.max.x, -bounds.min.z];
-            self.max_span = (e.x.max(e.z) * 2.4).max(400.0);
-        }
         self.scene_center = (bounds.min + bounds.max) * 0.5;
-        self.scene_half = e * 0.5;
+        self.scene_half = bounds.extent() * 0.5;
     }
 
     pub fn mode(&self) -> ViewMode {
@@ -687,7 +692,8 @@ impl Camera {
     }
 
     fn widest_span(&self) -> f32 {
-        self.max_span * (self.viewport[1] / self.viewport[0]).max(1.0)
+        let limit = if self.world { 120_000. } else { self.max_span };
+        limit * (self.viewport[1] / self.viewport[0]).max(1.0)
     }
 
     /// Pulls the goal focus back inside the station (plus a margin). Internal
@@ -837,7 +843,11 @@ impl Camera {
         let span_v = (v_hi - v_lo) / free_h * self.viewport[1];
         let span_h = (u_hi - u_lo) / free_w * self.viewport[1];
         let min_span = options.min_span.unwrap_or(34.0);
-        let span = self.clamp_span(span_v.max(span_h).max(min_span));
+        // A nearly full sheet can leave a few points after margins. Indoor
+        // framing must not trigger the 900 m LOD exit, even in perspective.
+        // Gestures and world flights still have the full world range.
+        let frame_limit = if self.world { self.max_span.min(850.) } else { self.widest_span() };
+        let span = span_v.max(span_h).max(min_span).clamp(MIN_SPAN_M, frame_limit);
         let mpp = span / self.viewport[1];
         let f_mid = (v_mid + off_y * mpp - up * explode * tilt.sin()) / tilt.cos().max(0.2);
         let u_focus = u_mid - off_x * mpp;
@@ -874,7 +884,7 @@ impl Camera {
                 Some(goal.x + cos_a * du - sin_a * df),
                 Some(goal.n + sin_a * du + cos_a * df),
                 None,
-                Some((goal.span * scale).max(min_span)),
+                Some((goal.span * scale).max(min_span).min(frame_limit)),
                 None,
                 None,
             );
