@@ -5,6 +5,8 @@
 //! Without any adapter the tests skip (and say so); set `KNZ_REQUIRE_GPU=1`
 //! to turn a missing adapter into a failure.
 
+mod world_layer;
+
 use std::sync::Arc;
 
 use knz_core::Verify;

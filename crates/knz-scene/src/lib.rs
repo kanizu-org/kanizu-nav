@@ -68,6 +68,7 @@ pub mod scene;
 pub mod theme;
 pub mod thermal;
 pub mod transition;
+pub mod world;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;

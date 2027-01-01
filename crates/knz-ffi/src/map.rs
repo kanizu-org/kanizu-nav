@@ -22,7 +22,7 @@ use knz_core::guidance::GuidedRoute;
 use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
 use knz_core::search::category::stanavi_icon_of_poi;
-use knz_core::world::WorldIndex;
+use knz_core::world::{WorldBase, WorldIndex, WorldTarget};
 use knz_core::LoadedPackage;
 use knz_position::Tier;
 use knz_render::InstalledPages;
@@ -40,6 +40,7 @@ use knz_scene::glb::FeatureTable;
 use knz_scene::labels::SlabMask;
 use knz_scene::labels::{result_pin_under, LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
 use knz_scene::route::RoutePath;
+use knz_scene::world::{Phase, World};
 #[cfg(not(target_arch = "wasm32"))]
 use knz_scene::{build_remaining_plans, Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, FloorPlan, Palette, Props3dDecoded};
 use knz_scene::{
@@ -689,7 +690,7 @@ pub struct Map {
     renderer: Option<Renderer>,
     gpu: Option<Gpu>,
     scene: Scene,
-    index: Option<Arc<WorldIndex>>,
+    world: Option<World>,
     mount_generation: u64,
     /// Per-map CPU plan buffer store consumed on GPU upload (never retained in `Arc<SceneAssets>`).
     plan_store: PlanStore,
@@ -814,19 +815,21 @@ impl Map {
         Ok(map)
     }
 
-    /// A persistent map, initially showing only its background.
+    /// A persistent map, initially framing all indexed stations.
     pub fn world(index: Arc<WorldIndex>) -> Self {
         Self::empty(Some(index))
     }
 
     pub(crate) fn empty(index: Option<Arc<WorldIndex>>) -> Self {
+        let mut scene = Scene::empty(390, 844);
+        let world = index.map(|index| World::new(index, scene.camera_mut()));
         Self {
             presenter: SurfacePresenter::new(),
             renderer: None,
             gpu: None,
             // A placeholder size: nothing is framed or drawn before `set_viewport`.
-            scene: Scene::empty(390, 844),
-            index,
+            scene,
+            world,
             mount_generation: 0,
             plan_store: PlanStore::default(),
             scanned_plan_floors: 0,
@@ -896,28 +899,114 @@ impl Map {
     }
 
     pub fn world_state(&self) -> Value {
-        json!({
+        let mut state = json!({
             "station_id": self.package.as_ref().map(|p| &p.manifest().station_id),
             "mount_generation": self.mount_generation,
             "package_generation": self.package_generation(),
-            "has_index": self.index.is_some(),
+            "has_index": self.world.is_some(),
+        });
+        if let Some(w) = &self.world {
+            let id = |i: usize| &w.index.stations[i].station_id;
+            let (tiles, bytes) = w.tile_stats();
+            let request = w.request.map(|r| {
+                json!({"station_id":id(r.station),"epoch":r.epoch,
+                "phase":match r.phase {Phase::Fetching=>"fetching",Phase::Opening=>"opening"},
+                "can_mount":w.can_mount(r.station,r.epoch)})
+            });
+            let camera = self.scene.camera();
+            let center = w.center(camera);
+            state["level"] = json!(w.level as u8);
+            state["span_m"] = json!(camera.rig().span);
+            state["center"] = json!([center.lon, center.lat]);
+            state["flying"] = json!(w.flying());
+            state["target"] = json!(w.target.map(id));
+            state["wanted_station_id"] = json!(w.wanted().map(id));
+            state["request"] = request.unwrap_or(Value::Null);
+            state["sessions"] = json!(w.sessions().into_iter().map(id).collect::<Vec<_>>());
+            state["confirm_station_id"] = json!(w.confirmation().map(id));
+            state["download_bytes"] = json!(w.download_size());
+            state["retry_station_id"] = json!(w.failed.map(id));
+            state["tile_center"] = json!(w.tile_center(camera));
+            state["tile_count"] = json!(tiles);
+            state["tile_bytes"] = json!(bytes);
+        }
+        state
+    }
+
+    pub fn world_base(&mut self, bytes: &[u8]) -> Result<(), ApiError> {
+        let w = self.world.as_mut().ok_or_else(|| invalid("no world index"))?;
+        w.set_base(WorldBase::from_json_bytes(bytes).map_err(|e| invalid(e.to_string()))?);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn world_tile(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<(), ApiError> {
+        let w = self.world.as_mut().ok_or_else(|| invalid("no world index"))?;
+        w.tile([x, y], bytes)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn evict_world_tile(&mut self, x: u32, y: u32) -> bool {
+        let removed = self.world.as_mut().is_some_and(|w| w.evict_tile([x, y]));
+        self.dirty |= removed;
+        removed
+    }
+
+    /// For a load started by world.state. Keep the package outside the map
+    /// until descent; never let a superseded result unmount a newer station.
+    pub fn mount_requested(&mut self, package: &Package, bridge: Option<MapBridge>, epoch: u64) -> Result<Option<MountToken>, ApiError> {
+        let Some(i) = self.world.as_ref().and_then(|w| w.station(&package.core().manifest().station_id).filter(|&i| w.can_mount(i, epoch))) else {
+            return Ok(None);
+        };
+        self.mount_inner(package, bridge, true).map(Some).inspect_err(|_| {
+            if let Some(w) = &mut self.world {
+                w.mount_failed(i);
+            }
         })
     }
 
     /// Stage 0 reads only CPU plan data. No new GPU pages or 3D floors are
     /// created until the previous station and its loader are gone.
     pub fn mount(&mut self, package: &Package, bridge: Option<MapBridge>) -> Result<MountToken, ApiError> {
+        self.mount_inner(package, bridge, false)
+    }
+
+    fn mount_inner(&mut self, package: &Package, bridge: Option<MapBridge>, requested: bool) -> Result<MountToken, ApiError> {
+        let manifest = package.core().manifest();
+        let station = self
+            .world
+            .as_ref()
+            .map(|w| {
+                let i = w.station(&manifest.station_id).filter(|&i| w.index.stations[i].indoor).ok_or_else(|| invalid("station not in world index"))?;
+                if w.active.is_some_and(|a| a != i) {
+                    return Err(ApiError::new("confirmation_required", "end the active journey first"));
+                }
+                Ok(i)
+            })
+            .transpose()?;
         let options = SceneOptions { keep_geometry: false, ..SceneOptions::default() };
         let (assets, plans, active) = SceneAssets::stage0_from_package(package.core(), None, &options)?;
         self.unmount();
+        if let (Some(w), Some(i)) = (&mut self.world, station) {
+            w.mount(self.scene.camera_mut(), i, manifest.anchor, requested);
+            if !requested {
+                self.scene.camera_mut().reset_north();
+            }
+        }
+        let descent = requested.then(|| self.scene.camera().clone());
         self.scene.mount_station(Arc::new(assets));
+        if let Some(mut camera) = descent {
+            camera.set_scene_bounds(&self.scene.assets().bounds);
+            *self.scene.camera_mut() = camera;
+        }
         self.plan_store = plans;
         self.scanned_plan_floors = if active < 64 { 1u64 << active } else { 0 };
         self.package = Some(package.core().clone());
         self.fence = Fence { package_generation: package.generation(), overlay_revision: 0 };
         self.bridge = bridge;
         self.load_stage = LoadStage::Stage0Active2d;
-        self.auto_frame = if self.framed { AutoFrame::Station } else { AutoFrame::Off };
+        self.auto_frame = if self.framed && !requested { AutoFrame::Station } else { AutoFrame::Off };
         self.unrendered = true;
         self.dirty = true;
         let start = match (self.renderer.take(), self.presenter.format()) {
@@ -957,6 +1046,9 @@ impl Map {
             renderer.unmount_station();
         }
         self.scene.unmount_station();
+        if let Some(w) = &mut self.world {
+            w.unmount(self.scene.camera_mut());
+        }
         self.plan_store = PlanStore::default();
         self.scanned_plan_floors = 0;
         self.frame = FrameSnapshot::default();
@@ -1269,6 +1361,8 @@ impl Map {
                 self.scene.frame_station();
                 self.scene.settle();
                 self.auto_frame = AutoFrame::Station;
+            } else if let Some(w) = self.world.as_ref().filter(|w| !w.flying() && self.unrendered && self.mount_generation == 0) {
+                w.fit_initial_view(self.scene.camera_mut());
             }
         } else if sized && changed && !sliver {
             self.frame_again();
@@ -2216,6 +2310,9 @@ impl Map {
         if ![cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad].iter().all(|v| v.is_finite()) || !(1e-4..=1e4).contains(&zoom_factor) {
             return;
         }
+        if let Some(w) = &mut self.world {
+            w.cancel();
+        }
         self.scene.gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
         self.auto_frame = AutoFrame::Off;
         self.gesture_active_frames = 2;
@@ -2380,7 +2477,17 @@ impl Map {
             self.glide.tick(dt_s)
         };
         let thermal = self.scene.thermal_tier();
-        let animating = self.scene.tick(dt_s) | gliding | pacing_floor;
+        let mut animating = self.scene.tick(dt_s) | gliding | pacing_floor;
+        if let Some(world) = &mut self.world {
+            animating |= world.tick(self.scene.camera_mut(), dt_s);
+            if world.should_unmount() {
+                self.unmount();
+            }
+        }
+        if let Some(world) = &mut self.world {
+            let assets = self.scene.assets().clone();
+            world.prepare(self.scene.camera_mut(), &assets);
+        }
         self.ensure_landing_ghost_floor_ready();
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let labels_settling = !self.scene.reduced_motion() && !thermal.pause_non_essential_animations() && self.scratch.is_settling();
@@ -2396,13 +2503,14 @@ impl Map {
             // Nothing of the old device can be used again: attach a surface to open a new one.
             self.drop_gpu();
             status = FrameStatus::SurfaceLost;
-        } else if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
+        } else if self.gpu.is_some() && self.renderer.is_some() && self.presenter.is_attached() && !self.suspended {
             if !needs_gpu_render {
                 // Zero redundant GPU command-buffer submission when nothing changed since last presentation.
                 status = FrameStatus::Unchanged;
                 pip_cached_hit = self.last_pip_cached_hit;
             } else {
-                self.scene.snapshot_into(&mut self.frame);
+                self.snapshot_world();
+                let (gpu, renderer) = (self.gpu.as_ref().unwrap(), self.renderer.as_mut().unwrap());
                 let (st, stats) = self.presenter.render_to_surface(gpu, renderer, &self.frame);
                 status = st;
                 pip_cached_hit = stats.pip_cached_hit;
@@ -2455,6 +2563,13 @@ impl Map {
             pip_elevator,
             pip_cached_hit: pip_active && pip_ready && self.last_pip_cached_hit,
             pip_transition_index,
+        }
+    }
+
+    fn snapshot_world(&mut self) {
+        self.scene.snapshot_into(&mut self.frame);
+        if let Some(world) = &mut self.world {
+            world.decorate(&mut self.frame, self.scene.assets());
         }
     }
 
@@ -3251,13 +3366,31 @@ impl Map {
     /// the widest the view allows (`1` for a single floor);
     /// the last three are where the camera is headed: what it shows once the current animation settles.
     /// [`Self::world_state`] reports the mount identity even when station commands return `no_station`.
+    ///
+    /// On a world map, `world.search {query}`, `world.labels {}` and `world.state {}`
+    /// are read-only. `world.set_visible_lines {line_ids}` filters the network.
+    /// `world.pick {x_pt,y_pt,select?}` selects by default; `world.fly_to`
+    /// accepts `{station_id,span_m?,azimuth_rad?,tilt_rad?}`. Supply catalog facts
+    /// with `world.set_package {station_id,size_bytes,cached,unmetered?}` and
+    /// reserve sessions with `world.set_journey {station_id?,companion_id?}`.
+    /// Echo `request.epoch` in `world.fetched` or `world.failed`, and use
+    /// [`Self::mount_requested`] when `can_mount` becomes true. `world.retry {}`
+    /// starts a new request for a failed package still in view.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
+        if let Some(command) = method.strip_prefix("world.") {
+            let result = self.world_call(command, payload)?;
+            self.dirty |= !matches!(command, "state" | "search" | "labels");
+            return Ok(result.to_string());
+        }
         let out = match method {
             "map.gesture_end" => {
                 self.scene.end_tilt_gesture();
                 self.view_json()
             }
             "map.reset_north" => {
+                if let Some(w) = &mut self.world {
+                    w.cancel();
+                }
                 self.scene.camera_mut().reset_north();
                 json!({})
             }
@@ -3301,6 +3434,130 @@ impl Map {
         self.label_options.pinned = self.selected_poi.map(LabelKind::Poi);
         self.dirty = true;
         Ok(out.to_string())
+    }
+
+    // Engine and host handoff: world.state is a snapshot, not a queue. The
+    // host deduplicates work by epoch and echoes it at each completion.
+    fn world_call(&mut self, command: &str, payload: &[u8]) -> Result<Value, ApiError> {
+        if command == "state" {
+            return Ok(self.world_state());
+        }
+        let w = self.world.as_mut().ok_or_else(|| invalid("no world index"))?;
+        let station = |id: &str| w.station(id).ok_or_else(|| invalid("unknown world station"));
+        let camera = self.scene.camera();
+        match command {
+            "search" => {
+                let obj = jp::parse_obj(payload, &["query"])?;
+                let hits = w.search(camera, jp::req_str(&obj, "query")?);
+                let stations = &w.index.stations;
+                let name = |n: &knz_core::world::LocalizedName| json!({"ja":n.ja,"en":n.en});
+                let mut results = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    let mut result = match hit.target {
+                        WorldTarget::Station(i) => {
+                            json!({"kind":"station","station_id":stations[i].station_id,"name":name(&stations[i].name),"indoor":stations[i].indoor})
+                        }
+                        WorldTarget::Line(i) => {
+                            let l = &w.index.lines[i];
+                            json!({"kind":"line","line_id":l.line_id,"name":name(&l.name),"code":l.code,"color_rgb":l.color_rgb})
+                        }
+                        WorldTarget::Exit { station, exit } => {
+                            let s = &stations[station];
+                            let e = &s.exits[exit];
+                            json!({"kind":"exit","station_id":s.station_id,"node_id":e.node_id,"name":name(&e.name)})
+                        }
+                        WorldTarget::Facility { station, facility } => {
+                            let s = &stations[station];
+                            let f = &s.facilities[facility];
+                            json!({"kind":"facility","station_id":s.station_id,"poi_id":f.poi_id,"level_id":f.level_id,"category":f.category,"name":name(&f.name)})
+                        }
+                    };
+                    result["distance_m"] = json!(hit.distance_m);
+                    results.push(result);
+                }
+                return Ok(json!({"results":results}));
+            }
+            "labels" => {
+                let labels = w
+                    .labels(camera)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.visible)
+                    .map(|(i, a)| {
+                        let s = &w.index.stations[i];
+                        let badges = w
+                            .visible_lines()
+                            .filter(|l| s.line_ids.contains(&l.line_id))
+                            .map(|l| json!({"line_id":l.line_id,"code":l.code,"color_rgb":l.color_rgb}))
+                            .collect::<Vec<_>>();
+                        json!({"station_id":s.station_id,"x_pt":a.x,"y_pt":a.y,
+                            "name":{"ja":s.name.ja,"en":s.name.en},"badges":badges,"station_codes":s.station_codes})
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(json!({"labels":labels}));
+            }
+            "set_visible_lines" => {
+                let obj = jp::parse_obj(payload, &["line_ids"])?;
+                let ids = jp::req_vec_str(&obj, "line_ids")?;
+                if ids.iter().any(|id| !w.index.lines.iter().any(|l| l.line_id == *id)) {
+                    return Err(invalid("unknown world line"));
+                }
+                w.set_visible_lines(&ids);
+            }
+            "pick" => {
+                let obj = jp::parse_obj(payload, &["x_pt", "y_pt", "select"])?;
+                let hit = w.pick(camera, jp::req_f32(&obj, "x_pt")?, jp::req_f32(&obj, "y_pt")?);
+                let select = jp::default_bool(&obj, "select", true)?;
+                if let Some(i) = hit.filter(|_| select) {
+                    let reduced = self.scene.reduced_motion();
+                    w.fly_to(self.scene.camera_mut(), i, 120., reduced);
+                    self.auto_frame = AutoFrame::Off;
+                }
+                return Ok(json!({"station_id":hit.map(|i|&w.index.stations[i].station_id)}));
+            }
+            "fly_to" => {
+                let obj = jp::parse_obj(payload, &["station_id", "span_m", "azimuth_rad", "tilt_rad"])?;
+                let i = station(jp::req_str(&obj, "station_id")?)?;
+                let bearing = jp::opt_f32(&obj, "azimuth_rad")?;
+                let tilt = jp::opt_f32(&obj, "tilt_rad")?;
+                if tilt.is_some_and(|t| !(0.0..=knz_scene::camera::MAX_TILT).contains(&t)) {
+                    return Err(invalid("invalid tilt"));
+                }
+                let span = jp::opt_f32(&obj, "span_m")?.unwrap_or(120.);
+                if !(14.0..=120_000.).contains(&span) {
+                    return Err(invalid("invalid world span"));
+                }
+                let reduced = self.scene.reduced_motion();
+                w.fly_to_pose(self.scene.camera_mut(), i, span, [bearing, tilt], reduced);
+                self.auto_frame = AutoFrame::Off;
+            }
+            "set_package" => {
+                let obj = jp::parse_obj(payload, &["station_id", "size_bytes", "cached", "unmetered"])?;
+                let i = station(jp::req_str(&obj, "station_id")?)?;
+                let size = jp::opt_u64(&obj, "size_bytes")?.ok_or_else(|| invalid("missing package size"))?;
+                let cached = jp::req_bool(&obj, "cached")?;
+                w.unmetered = jp::default_bool(&obj, "unmetered", w.unmetered)?;
+                w.package(i, size, cached);
+            }
+            "set_journey" => {
+                let obj = jp::parse_obj(payload, &["station_id", "companion_id"])?;
+                let active = jp::opt_str(&obj, "station_id")?.map(station).transpose()?;
+                let companion = jp::opt_str(&obj, "companion_id")?.map(station).transpose()?;
+                w.journey(active, companion);
+                if w.should_unmount() {
+                    self.unmount();
+                }
+            }
+            "retry" => return Ok(json!({"accepted":w.retry()})),
+            "fetched" | "failed" => {
+                let obj = jp::parse_obj(payload, &["epoch"])?;
+                let epoch = jp::opt_u64(&obj, "epoch")?.ok_or_else(|| invalid("missing epoch"))?;
+                let accepted = if command == "fetched" { w.fetched(epoch) } else { w.fail(epoch) };
+                return Ok(json!({"accepted":accepted}));
+            }
+            _ => return Err(invalid("unknown world method")),
+        }
+        Ok(self.world_state())
     }
 
     /// Station-relative commands (including `map.fly_to` in local metres).
@@ -3391,6 +3648,7 @@ impl Map {
                     return Err(invalid("every value given must be finite"));
                 }
                 self.auto_frame = AutoFrame::Off;
+                let reduced = self.scene.reduced_motion();
                 let camera = self.scene.camera_mut();
                 let positioned = call.east.is_some() || call.north.is_some();
                 if positioned && call.azimuth_rad.is_none() {
@@ -3419,6 +3677,13 @@ impl Map {
                 }
                 if let Some(ms) = call.duration_ms.filter(|_| !call.follow && camera.goal() != before) {
                     camera.set_next_fly_duration_s(ms * 0.001);
+                }
+                if let Some(world) = &mut self.world {
+                    if !call.follow && positioned {
+                        world.local_move(camera, reduced);
+                    } else {
+                        world.cancel();
+                    }
                 }
                 self.view_json()
             }

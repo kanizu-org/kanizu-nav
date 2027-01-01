@@ -142,7 +142,11 @@ fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn, h_rel: f32) -> Vary
 fn vs_mesh(in: VertexIn) -> Varyings {
     let world = (draw.model * vec4<f32>(in.position.xyz, 1.0)).xyz;
     let normal = (draw.normal * vec4<f32>(in.normal.xyz, 0.0)).xyz;
-    return finish(world, normal, in, world.y - draw.params.w);
+    var out = finish(world, normal, in, world.y - draw.params.w);
+    if (draw.params.z == -24.0) {
+        out.clip = vec4<f32>(in.position.xy, 0.0, 1.0);
+    }
+    return out;
 }
 
 fn dist_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -329,11 +333,17 @@ fn vs_building(in: VertexIn) -> Varyings {
     let bldg_c = (draw.model * vec4<f32>(cx_n, in.position.y, cz_n, 1.0)).xyz;
     let full_bldg_h = (in.color.b * in.color.b) * BUILDING_MAX_HEIGHT_M;
     let r_bldg = in.color.a * BUILDING_MAX_RADIUS_M;
-    let rise = select(globals.haze_params.w, clamp(draw.params.w, 0.0, 1.0), is_host);
+    let world_item = draw.params.z < -1.5;
+    let rise = select(select(globals.haze_params.w, clamp(draw.params.w, 0.0, 1.0), is_host), 1.0, world_item);
     let full_h = max(full_bldg_h * rise, 0.0);
 
     var culled = select(full_h < 0.08 || rise <= 0.002 || draw.params.x <= 0.002, rise <= 0.002 || draw.params.x <= 0.002, is_host);
-    if (!culled && !is_host) {
+    if (world_item) {
+        // All vertices carry the same packed building centroid. The package
+        // is at identity, so test it once in render XZ, never per fragment.
+        let rect = draw.normal[3];
+        culled = draw.params.z == -2.0 && all(bldg_c.xz >= rect.xy) && all(bldg_c.xz <= rect.zw);
+    } else if (!culled && !is_host) {
         let slot_a = draw.params.z < -0.5;
         let slot_b = draw.params.z > 0.5;
         if (slot_a || slot_b) {
@@ -661,6 +671,9 @@ fn shade_fragment(in: Varyings) -> vec4<f32> {
 // TBDR Early-Z hidden surface removal stays active across every floor slab.
 @fragment
 fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
+    if (draw.params.z == -24.0) {
+        return vec4<f32>(display(globals.backdrop.rgb), in.opacity);
+    }
     return shade_fragment(in);
 }
 
@@ -776,6 +789,12 @@ fn fs_building(in: Varyings) -> @location(0) vec4<f32> {
     let edge = clamp(w_rim * mix(0.72, 0.65, scheme) + c_bev * mix(0.24, 0.22, scheme) + is_roof * mix(0.10, 0.08, scheme), 0.0, 1.0);
     var color = mix(surf, rim, edge) * (1.0 + jitter * select(mix(0.028, 0.030, scheme), 0.0, is_host));
 
+    if (draw.params.z < -1.5) {
+        if (draw.params.z == -3.0) {
+            color = mix(vec3<f32>(0.03, 0.27, 0.37), vec3<f32>(0.14, 0.54, 0.65), is_roof);
+        }
+        return vec4<f32>(display(color), in.opacity);
+    }
     let rise_fade = smoothstep(0.0, 0.18, clamp(in.h_rel, 0.0, 1.0));
     let haze = outdoor_haze(in.world_pos.xz);
     let v_rim = mix(vec3<f32>(0.98, 0.98, 0.99), vec3<f32>(0.26, 0.36, 0.58), scheme);

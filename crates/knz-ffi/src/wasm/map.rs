@@ -433,6 +433,33 @@ impl KnzMap {
         self.map.borrow_mut().unmount()
     }
 
+    /// Complete a world.state opening request. Undefined means stale or not
+    /// yet descending: only retry if the same epoch is still requested.
+    #[wasm_bindgen(js_name = mountRequested)]
+    pub fn mount_requested(&self, package: &KnzPackage, session: &KnzSession, epoch: f64) -> Result<Option<f64>, JsError> {
+        if epoch.fract() != 0. || !(1.0..=9_007_199_254_740_991.0).contains(&epoch) {
+            return Err(JsError::new("invalid request epoch"));
+        }
+        let token = self.map.borrow_mut().mount_requested(&package.inner, Some(session.inner.bridge()), epoch as u64).map_err(js_error)?;
+        Ok(token.map(|t| t.generation as f64))
+    }
+
+    #[wasm_bindgen(js_name = worldBase)]
+    pub fn world_base(&self, bytes: &[u8]) -> Result<(), JsError> {
+        self.map.borrow_mut().world_base(bytes).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = worldTile)]
+    pub fn world_tile(&self, x: u32, y: u32, bytes: &[u8]) -> Result<(), JsError> {
+        self.map.borrow_mut().world_tile(x, y, bytes).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = evictWorldTile)]
+    pub fn evict_world_tile(&self, x: u32, y: u32) -> bool {
+        self.map.borrow_mut().evict_world_tile(x, y)
+    }
+
+    /// Other world methods use `call("world.…", payload_json)` just like map methods.
     #[wasm_bindgen(js_name = worldState)]
     pub fn world_state(&self) -> String {
         self.map.borrow().world_state().to_string()

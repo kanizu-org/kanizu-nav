@@ -666,6 +666,86 @@ fn compare(golden: &[u8], frame: &[u8]) -> (Comparison, Vec<u8>) {
 }
 
 #[test]
+fn world_reference_frames() {
+    use knz_core::world::{WorldBase, WorldIndex};
+    use knz_scene::testkit::TransitFixture;
+    use knz_scene::world::{World, WorldPass};
+
+    let Some(gpu) = acquire() else { return };
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    let target = Offscreen::new(&gpu, GOLDEN_W, GOLDEN_H, FORMAT, renderer.options().sample_count);
+    let files = testkit::synthetic_world();
+    let package = testkit::open_station(&StationOptions { transit: Some(TransitFixture::A), ..StationOptions::v1_2() });
+    let assets = Arc::new(SceneAssets::from_package(&package, &SceneOptions::default()).unwrap());
+    let index = Arc::new(WorldIndex::from_json_bytes(&files["world-index.v1.json"]).unwrap());
+    for (theme_name, theme) in [("light", Theme::STA_NAVI), ("dark", Theme::STA_NAVI_DARK)] {
+        let mut scene = Scene::empty(GOLDEN_W, GOLDEN_H);
+        scene.set_theme(theme);
+        let mut world = World::new(index.clone(), scene.camera_mut());
+        world.set_base(WorldBase::from_json_bytes(&files["world-base.v1.json"]).unwrap());
+        for view in ["overview", "corridor", "station", "flight"] {
+            match view {
+                "corridor" => {
+                    scene.camera_mut().fly_to(None, None, None, Some(2500.), Some(-0.25), Some(0.75));
+                    scene.settle();
+                    world.tick(scene.camera_mut(), 0.);
+                    for x in 30037..=30040 {
+                        for y in 13518..=13520 {
+                            world.tile([x, y], &files[&format!("tiles/15/{x}/{y}.glb")]).unwrap();
+                        }
+                    }
+                }
+                "station" => {
+                    world.mount(scene.camera_mut(), 0, package.manifest().anchor, false);
+                    scene.mount_station(assets.clone());
+                    scene.camera_mut().fly_to(Some(0.), Some(0.), None, Some(290.), None, None);
+                    scene.settle();
+                    renderer.upload(&gpu, &assets);
+                }
+                "flight" => {
+                    world.fly_to(scene.camera_mut(), 1, 120., false);
+                    for _ in 0..27 {
+                        world.tick(scene.camera_mut(), 0.033);
+                        if world.should_unmount() {
+                            scene.unmount_station();
+                            world.unmount(scene.camera_mut());
+                            renderer.unmount_station();
+                        }
+                    }
+                    assert!(world.flying() && world.mounted.is_none());
+                }
+                _ => {}
+            }
+            let drawn = scene.assets().clone();
+            world.prepare(scene.camera_mut(), &drawn);
+            let mut snapshot = scene.snapshot();
+            world.decorate(&mut snapshot, &drawn);
+            let mut render = |frame: &knz_scene::FrameSnapshot| render_to_rgba(&gpu, &mut renderer, frame, &target).unwrap().0;
+            let pixels = render(&snapshot);
+            if view == "station" {
+                // The shader excludes entire buildings by their centroid, not individual vertices.
+                assert!((1..=9).contains(&snapshot.world.meshes.len()));
+                snapshot.world.context = [-5000., -5000., 5000., 5000.];
+                let culled = render(&snapshot);
+                assert!(culled != pixels, "tile buildings visible outside station context");
+                snapshot.world.meshes.retain(|m| m.pass != WorldPass::Building);
+                assert!(culled == render(&snapshot), "context rectangle hides every tile building");
+            }
+            let name = format!("world-{view}-{theme_name}");
+            let path = golden_dir().join(format!("{name}.png"));
+            if std::env::var_os("KNZ_UPDATE_GOLDENS").is_some() {
+                std::fs::write(path, png::encode_rgba(GOLDEN_W, GOLDEN_H, &pixels)).unwrap();
+            } else {
+                let (w, h, golden) = decode_png(&std::fs::read(path).unwrap());
+                assert_eq!((w, h), (GOLDEN_W, GOLDEN_H));
+                let (c, _) = compare(&golden, &pixels);
+                assert!(c.over_2 <= GOLDEN_SHARE_OVER_2 && c.over_12 <= GOLDEN_SHARE_OVER_12, "{name}: ΔE00 > 2: {}, > 12: {}", c.over_2, c.over_12);
+            }
+        }
+    }
+}
+
+#[test]
 fn golden_frames_match_light_dark_plan_and_oblique() {
     let Some(mut station) = Station::new() else { return };
     let update = std::env::var_os("KNZ_UPDATE_GOLDENS").is_some();

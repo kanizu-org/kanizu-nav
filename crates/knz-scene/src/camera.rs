@@ -18,6 +18,8 @@
 //! tilt limits are Kanizu's (`crates/kanizu/src/map/view3d/camera.rs` on
 //! `dev`).
 
+use knz_core::world::{OriginShift, WorldView};
+
 use crate::math::{spring_step, vec3, wrap_angle, Aabb, Mat4, Ray, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -92,6 +94,22 @@ pub struct Rig {
 
 impl Rig {
     const ZERO: Self = Self { x: 0.0, n: 0.0, y_m: 0.0, span: 0.0, azimuth: 0.0, tilt: 0.0, lens: 0.0, shift_x: 0.0, shift_y: 0.0 };
+
+    pub(crate) fn world_view(self) -> WorldView {
+        WorldView {
+            focus_enu: [self.x, self.n, self.y_m].map(f64::from),
+            span_m: self.span.into(),
+            bearing_rad: self.azimuth.into(),
+            tilt_rad: self.tilt.into(),
+        }
+    }
+
+    fn set_world_view(&mut self, view: WorldView) {
+        [self.x, self.n, self.y_m] = view.focus_enu.map(|v| v as f32);
+        self.azimuth = view.bearing_rad as f32;
+        self.span = view.span_m as f32;
+        self.tilt = view.tilt_rad as f32;
+    }
 
     fn fields(&mut self) -> [&mut f32; 9] {
         [&mut self.x, &mut self.n, &mut self.y_m, &mut self.span, &mut self.azimuth, &mut self.tilt, &mut self.lens, &mut self.shift_x, &mut self.shift_y]
@@ -422,6 +440,9 @@ pub struct Camera {
     bounds: [f32; 4],
     /// The most metres shown across the viewport's shorter side.
     max_span: f32,
+    world: bool,
+    /// Direct input also takes over a world flight, which has its own clock.
+    pub(crate) interaction: u64,
     /// Centre and half-extent of the station (explode factor 1), for the clip planes.
     scene_center: Vec3,
     scene_half: Vec3,
@@ -453,6 +474,8 @@ impl Camera {
             centred: false,
             bounds: [-50.0, -50.0, 50.0, 50.0],
             max_span: 400.0,
+            world: false,
+            interaction: 0,
             scene_center: Vec3::ZERO,
             scene_half: vec3(140.0, 20.0, 140.0),
             lead: 0.0,
@@ -557,6 +580,7 @@ impl Camera {
     /// at the free area's centre, and a shift still easing there stops where
     /// it is, so the map stays under the finger.
     fn take_over(&mut self) {
+        self.interaction = self.interaction.wrapping_add(1);
         self.centred = false;
         (self.goal.shift_x, self.goal.shift_y) = (self.cur.shift_x, self.cur.shift_y);
         self.hold(SHIFT_X);
@@ -570,15 +594,51 @@ impl Camera {
         [(x0 + x1 - self.viewport[0]) * 0.5, (y0 + y1 - self.viewport[1]) * 0.5]
     }
 
+    /// A world map must be able to leave the station even while its package is mounted.
+    pub(crate) fn enable_world(&mut self) {
+        self.world = true;
+        self.set_scene_bounds(&Aabb::EMPTY);
+    }
+
+    pub(crate) fn rebase(&mut self, shift: OriginShift) {
+        let mut velocity = [self.vel.x as f64, self.vel.n as f64];
+        let rigs = [&mut self.cur, &mut self.goal, &mut self.tween.from, &mut self.tween.to, &mut self.tween.aim, &mut self.spring];
+        let mut views = rigs.each_ref().map(|rig| rig.world_view());
+        shift.rebase_camera(&mut views, &mut velocity);
+        for (rig, view) in rigs.into_iter().zip(views) {
+            rig.set_world_view(view);
+        }
+        [self.vel.x, self.vel.n] = velocity.map(|v| v as f32);
+    }
+
+    /// A path sample becomes the entire camera state. Direct manipulation can
+    /// take over at this exact frame, without a residual tween or spring.
+    pub(crate) fn show_world_view(&mut self, view: WorldView) {
+        self.chase = [false; 9];
+        self.goal = self.cur;
+        self.goal.set_world_view(view);
+        self.goal.lens = crate::blend::lens(crate::blend::tau_from_tilt(self.goal.tilt));
+        self.mode = if self.goal.tilt > 0. { ViewMode::Oblique3d } else { ViewMode::Plan2d };
+        self.snap();
+    }
+
     /// Adopts the station's world bounds: pan limits, zoom limit, clip range.
     pub fn set_scene_bounds(&mut self, bounds: &Aabb) {
+        if self.world {
+            self.bounds = [-100_000., -100_000., 100_000., 100_000.];
+            self.max_span = 120_000.;
+        }
         if bounds.is_empty() {
+            self.scene_center = Vec3::ZERO;
+            self.scene_half = vec3(140.0, 20.0, 140.0);
             return;
         }
-        // World z is -north.
-        self.bounds = [bounds.min.x, -bounds.max.z, bounds.max.x, -bounds.min.z];
         let e = bounds.extent();
-        self.max_span = (e.x.max(e.z) * 2.4).max(400.0);
+        if !self.world {
+            // World z is -north.
+            self.bounds = [bounds.min.x, -bounds.max.z, bounds.max.x, -bounds.min.z];
+            self.max_span = (e.x.max(e.z) * 2.4).max(400.0);
+        }
         self.scene_center = (bounds.min + bounds.max) * 0.5;
         self.scene_half = e * 0.5;
     }
@@ -1016,10 +1076,12 @@ impl Camera {
 
     /// Animated zoom about the focus point.
     pub fn zoom_by(&mut self, factor: f32) {
+        self.interaction = self.interaction.wrapping_add(1);
         self.goal.span = self.clamp_span(self.goal.span * factor);
     }
 
     pub fn reset_north(&mut self) {
+        self.interaction = self.interaction.wrapping_add(1);
         self.release(AZIMUTH);
         self.cur.azimuth = wrap_angle(self.cur.azimuth);
         self.goal.azimuth = if self.mode == ViewMode::Oblique3d { AZIMUTH_3D } else { 0.0 };

@@ -396,6 +396,7 @@ impl Default for LandingGhostFrame {
 /// Everything one frame draws. No GPU types; cheap to clone or send.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameSnapshot {
+    pub world: crate::world::WorldDraw,
     pub camera: CameraSnapshot,
     pub mode: ViewMode,
     pub cutaway: CutawayMode,
@@ -473,6 +474,7 @@ pub struct FrameSnapshot {
 impl Default for FrameSnapshot {
     fn default() -> Self {
         Self {
+            world: crate::world::WorldDraw::default(),
             camera: CameraSnapshot::default(),
             mode: ViewMode::Plan2d,
             cutaway: CutawayMode::SingleFloor,
@@ -1855,6 +1857,7 @@ impl Scene {
     /// Builds the frame into `out`, reusing every draw-list allocation so
     /// steady-state frames make zero heap allocations.
     pub fn snapshot_into(&mut self, out: &mut FrameSnapshot) {
+        out.world = crate::world::WorldDraw::default();
         let ribbon = self.ribbon();
         let assets = &*self.assets;
         let k = self.explode.cur;
