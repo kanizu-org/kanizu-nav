@@ -242,8 +242,14 @@ export class WorldMap {
     if (!this.flat && next.level !== 0 && !next.tile_count) {
       for (const tile of this.assets.tiles) this.map.worldTile(tile.x, tile.y, tile.read());
     }
-    if (this.transit?.active) return;
     const request = next.request;
+    if (this.transit?.active) {
+      // The journey owns the session leases. Finish publishing this frame
+      // before replacing its scene, just as for an ordinary walking remount.
+      const transit = this.transit;
+      if (request?.can_mount) queueMicrotask(() => transit.mountRequested(request.epoch));
+      return;
+    }
     if (request && !this.work && (request.phase === 'fetching' || request.can_mount)) {
       this.work = new AbortController();
       void this.complete(request, this.work.signal);

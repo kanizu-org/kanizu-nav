@@ -27,12 +27,13 @@ const mime = {
   '.svg': 'image/svg+xml',
 };
 
-async function run(backend, prod = false) {
+async function run(backend, prod = false, phone) {
   const context = await browser.newContext({
     offline: true,
     locale: 'en-US',
     reducedMotion: backend === 'webgl2' ? 'reduce' : 'no-preference',
-    viewport: { width: 950, height: 680 },
+    viewport: phone?.viewport ?? { width: 950, height: 680 },
+    hasTouch: !!phone,
   });
   const root = path.resolve(prod ? 'dist' : 'dist-demo');
   await context.route('**/*', async (route) => {
@@ -155,8 +156,110 @@ async function run(backend, prod = false) {
     await p.getByText('Next stop: Demo B').waitFor();
     await checkIdentity();
   }
+  async function remountWalk(id) {
+    const indoor = () =>
+      p.evaluate(() => {
+        const { map, state } = window.__knzWeb.world;
+        return {
+          id: state.station_id,
+          generation: state.mount_generation,
+          pkg: state.package_generation,
+          level: JSON.parse(map.describe()).view.level_id,
+          route: JSON.parse(map.call('map.route_floors', '{}')).floors,
+          door: window.doors.at(-1),
+          updates: window.doors.length,
+        };
+      });
+    const before = await indoor();
+    assert.equal(before.id, id);
+    assert.ok(before.route.length && before.level && before.door?.class === 'designated_point');
+    const zoom = async (span) => {
+      const current = await p.evaluate(() => window.__knzWeb.world.map.cameraSpanM());
+      await p.mouse.move(phone.viewport.width / 2, 190);
+      await p.mouse.wheel(0, Math.log(span / current) / 0.002);
+    };
+    await zoom(1200);
+    await wait((id) => {
+      const { state } = window.__knzWeb.world;
+      return !state.station_id && state.span_m > 900 && state.request?.station_id === id && !state.request.can_mount;
+    }, id);
+    await zoom(150);
+    await station(id);
+    assert.deepEqual(await indoor(), { ...before, generation: before.generation + 1, updates: before.updates + 1 });
+    await checkIdentity();
+  }
+
+  async function phoneWalk() {
+    const { interrupt, viewport } = phone;
+    // The door may be on a different floor. Record only marker writes accepted
+    // by the real map rather than relying on the visibility of the DOM label.
+    if (!interrupt)
+      await p.evaluate(() => {
+        const { map } = window.__knzWeb.world;
+        const call = map.call.bind(map);
+        window.doors = [];
+        map.call = (method, payload) => {
+          const reply = call(method, payload);
+          if (method === 'map.set_markers') window.doors.push(...JSON.parse(payload).markers.filter((m) => m.id === 2));
+          return reply;
+        };
+      });
+    await p.locator('[data-service=L2]').press('Enter');
+    await phase('walk_to_train');
+    await advance(20);
+    if (!interrupt) await remountWalk(A);
+    await advance(435);
+    await board();
+    const generation = await p.evaluate(() => window.__knzWeb.world.state.mount_generation);
+    if (interrupt) {
+      // Keep the clock command pending while touch gestures cancel both
+      // descents. The final fly_to should still open B, without another tick.
+      await p.evaluate(() => {
+        window.arrival = window.__knzWeb.demo.advance(175000);
+      });
+      for (let i = 0; i < 2; i++) {
+        await wait((id) => {
+          const { state } = window.__knzWeb.world;
+          return state.flying && state.target === id && state.span_m > 600;
+        }, B);
+        await p.evaluate(() => {
+          const { canvas, world } = window.__knzWeb;
+          for (const [type, x] of [
+            ['pointerdown', 180],
+            ['pointermove', 185],
+            ['pointercancel', 185],
+          ]) {
+            canvas.dispatchEvent(
+              new PointerEvent(type, { bubbles: true, pointerType: 'touch', pointerId: 2, clientX: x, clientY: 180 }),
+            );
+          }
+          world.sync();
+          if (world.state.flying || world.state.station_id) throw Error('descent not interrupted');
+        });
+      }
+      await p.evaluate(() => window.arrival);
+    } else await advance(175);
+    await station(B);
+    const arrived = await p.evaluate(() => window.__knzWeb.world.state);
+    assert.equal(arrived.mount_generation, generation + 1);
+    assert.equal(arrived.request, null);
+    assert.ok(Math.abs(arrived.span_m - 120) < 1);
+    await advance(95);
+    await phase('confirm_alighting');
+    await button("I'm off").press('Enter');
+    await phase('walk_to_goal');
+    await advance(10);
+    if (!interrupt) await remountWalk(B);
+    await advance(225);
+    await phase('done');
+    await checkIdentity();
+    assert.deepEqual(errors, []);
+    const result = interrupt ? 'two interrupted descents → B mounted' : 'A and B remounted with route, floor and door';
+    console.log(`${backend} ${viewport.width}×${viewport.height}: ${result} → done`);
+  }
   try {
-    await start(true);
+    await start(!phone);
+    if (phone) return await phoneWalk();
     if (prod) {
       console.log('production: ?demo=transit refused in JS and both WASM modules');
       return;
@@ -242,12 +345,18 @@ async function run(backend, prod = false) {
     await context.close();
   }
 }
+async function phones() {
+  await run('webgl2', false, { viewport: { width: 390, height: 844 }, interrupt: false });
+  await run('webgpu', false, { viewport: { width: 375, height: 812 }, interrupt: true });
+}
 try {
-  if (process.argv[2] === 'production') await run('webgl2', true);
+  if (process.argv[2] === 'phones') await phones();
+  else if (process.argv[2] === 'production') await run('webgl2', true);
   else if (process.argv[2]) await run(process.argv[2]);
   else {
     await run('webgl2');
     await run('webgpu');
+    await phones();
     await run('webgl2', true);
   }
 } finally {

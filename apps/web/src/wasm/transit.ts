@@ -55,6 +55,7 @@ interface Frame {
 interface Walk {
   side: Side;
   guidance: RustGuidedRoute;
+  levelId: string;
   elapsed: number;
 }
 const sides: Side[] = ['a', 'b'];
@@ -73,6 +74,7 @@ export class Transit {
   private readonly ends: Partial<Record<Side, End>> = {};
   private ids?: [string, string];
   private walk?: Walk;
+  private indoorSide?: Side;
   private outages: string[] = [];
   private paused = false;
   private working = false;
@@ -151,27 +153,52 @@ export class Transit {
     return result;
   }
 
-  /** Start descent before waiting for can_mount. The host must return the
-   * real token to Rust, not an optimistic success or the request epoch. */
+  private doorMarker(walk: Walk) {
+    const end = this.ends[walk.side];
+    const door = walk.side === 'a' ? walk.guidance.points.at(-1) : walk.guidance.points[0];
+    if (!door || !end) return;
+    const [east_m, north_m] = door.xyz;
+    this.map('map.set_markers', {
+      markers: [{ id: 2, class: 'designated_point', level_id: end.face.level_id, east_m, north_m }],
+    });
+  }
+
+  /** A camera eviction or cancelled descent doesn't end the indoor lease.
+   * Reattaching the original session also restores its route and position bridge. */
+  mountRequested(epoch: number) {
+    const side = this.indoorSide;
+    if (this.dead || !this.active || !side) return;
+    const end = this.ends[side];
+    const { request } = this.world.state;
+    if (!end || !request?.can_mount || request.epoch !== epoch || request.station_id !== end.id) return;
+    try {
+      if (this.world.map.mountRequested(end.pkg, end.session, epoch) === undefined) return;
+      const walk = this.walk?.side === side ? this.walk : undefined;
+      this.map('map.set_mode', { mode: 'oblique_3d' });
+      this.map('map.set_floor', { level_id: walk?.levelId ?? end.face.level_id });
+      if (walk) this.doorMarker(walk);
+      this.lastFrame = '';
+    } catch (error) {
+      console.warn('[journey] station unavailable:', error);
+    }
+    this.world.sync();
+    this.wake();
+  }
+
+  /** Wait for the actual mount generation, not the request epoch. Only the
+   * command wait is cancelled by a gesture; later requests still use indoorSide. */
   private async mount(side: Side) {
-    const end = this.ends[side]!;
-    const station_id = end.id;
+    this.indoorSide = side;
+    const station_id = this.ends[side]!.id;
     const companion_id = this.ends[side === 'a' ? 'b' : 'a']?.id;
     this.map('world.set_journey', { station_id, companion_id });
     if (this.world.state.station_id === station_id) return this.world.state.mount_generation;
     this.map('world.fly_to', { station_id, span_m: 150, tilt_rad: 0.68 });
     this.world.sync();
     while (!this.dead && this.active) {
-      const { request, flying, target } = this.world.state;
-      if (request?.station_id === station_id && request.can_mount) {
-        const token = this.world.map.mountRequested(end.pkg, end.session, request.epoch);
-        if (token === undefined) break;
-        this.world.sync();
-        this.map('map.set_mode', { mode: 'oblique_3d' });
-        this.map('map.set_floor', { level_id: end.face.level_id });
-        return token;
-      }
-      if (!flying && target !== station_id) break;
+      const state = this.world.state;
+      if (state.station_id === station_id) return state.mount_generation;
+      if (state.retry_station_id === station_id || (!state.flying && state.target !== station_id && !state.request?.can_mount)) break;
       await new Promise(requestAnimationFrame);
     }
     throw new Error('mount_cancelled: interrupted flight');
@@ -198,6 +225,7 @@ export class Transit {
         return token;
       }
       if (method === 'unmount') {
+        this.indoorSide = undefined;
         this.world.map.unmount();
         this.world.sync();
       } else if (method === 'follow_train') this.follow();
@@ -212,16 +240,11 @@ export class Transit {
     }
     if (method === 'route.plan' && payload.guidance && reply.guidance) {
       const guidance: RustGuidedRoute = reply.guidance;
-      this.walk = { side, guidance, elapsed: 0 };
+      const levelId = this.walk?.side === side ? this.walk.levelId : this.ends[side]!.face.level_id;
+      this.walk = { side, guidance, elapsed: 0, levelId };
       const via = guidance.summary.connectors.flatMap((c) => (c.asset_id ? [c.asset_id] : []));
       update({ via, instruction: guidance.steps[0]?.instruction });
-      const door = side === 'a' ? guidance.points.at(-1) : guidance.points[0];
-      if (door && this.world.state.station_id === this.ends[side]?.id) {
-        const [east_m, north_m] = door.xyz;
-        this.map('map.set_markers', {
-          markers: [{ id: 2, class: 'designated_point', level_id: this.ends[side]!.face.level_id, east_m, north_m }],
-        });
-      }
+      if (this.world.state.station_id === this.ends[side]?.id) this.doorMarker(this.walk);
     }
     return reply;
   }
@@ -320,8 +343,9 @@ export class Transit {
           const progress_m = guidance.summary.distance_m * Math.min(1, walk.elapsed / (1000 * guidance.summary.duration_s));
           const reply: RustPositionResponse = this.session(side, 'position.scrub', { progress_m, timestamp_ms: clock.now() });
           const step = reply.nav && guidance.steps[reply.nav.step_index];
-          if (step && this.world.state.station_id === this.ends[side]?.id) {
-            this.map('map.set_floor', { level_id: step.level_id });
+          if (step) {
+            walk.levelId = step.level_id;
+            if (this.world.state.station_id === this.ends[side]?.id) this.map('map.set_floor', { level_id: step.level_id });
             update({ instruction: step.instruction });
           }
           await this.send('journey.event', { kind: 'walk', side, reply });
@@ -383,7 +407,7 @@ export class Transit {
     this.world.map.unmount();
     this.map('world.set_journey');
     for (const side of sides) this.release(side);
-    this.ids = this.walk = undefined;
+    this.ids = this.walk = this.indoorSide = undefined;
     this.outages = [];
     // Drop retained packages, the old service highlight and pending commands.
     this.engine.free();
