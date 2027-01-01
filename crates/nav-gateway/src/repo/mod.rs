@@ -28,6 +28,8 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 pub enum RepoError {
     #[error("alignment for {station_id} has RMS {rms_m:.3} m; the gate is {gate} m", gate = helmert::RMS_GATE_M)]
     AlignmentFailsGate { station_id: String, rms_m: f64 },
+    #[error("a publication of {station_id} at {published_at_ms} is not newer than its last one")]
+    PublicationNotNewest { station_id: String, published_at_ms: UnixMillis },
     #[error("storage backend failed: {0}")]
     Backend(String),
 }
@@ -69,12 +71,20 @@ pub trait Repository: Send + Sync {
     async fn put_upstream_snapshot(&self, station_id: &str, snapshot: &UpstreamSnapshot) -> RepoResult<()>;
     async fn upstream_snapshot(&self, station_id: &str) -> RepoResult<Option<UpstreamSnapshot>>;
 
-    async fn record_publication(&self, publication: &Publication) -> RepoResult<()>;
+    /// A timestamp for the next release of the catalog and the world index: at
+    /// least `at_least_ms`, and after every one handed out before and every
+    /// publication on record, whatever the clock does. Never handed out twice.
+    async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis>;
+
+    /// Stores the publication, which becomes the live one, and its audit entry:
+    /// both or neither. Refuses one that is not newer than the station's last.
+    async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()>;
     /// The live publication: the most recent one, unless it was withdrawn.
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
-    /// Stamps the live publication withdrawn and returns it. `None` when the
+    /// Stamps the live publication withdrawn, stores the audit entry — both or
+    /// neither — and returns the publication. `None`, and no entry, when the
     /// station has none. An older publication does not come back to life.
-    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis) -> RepoResult<Option<Publication>>;
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>>;
 
     /// Records the stamp of the overlay just published. Never moves a stored
     /// stamp backwards: each field keeps the larger of the stored and new value.
@@ -127,6 +137,13 @@ pub fn first_broken_link(entries: &[AuditEntry]) -> Option<u64> {
         prev_hash.clone_from(&entry.hash);
     }
     None
+}
+
+fn check_newest(publication: &Publication, last_ms: Option<UnixMillis>) -> RepoResult<()> {
+    if last_ms.is_some_and(|last_ms| publication.published_at_ms <= last_ms) {
+        return Err(RepoError::PublicationNotNewest { station_id: publication.station_id.clone(), published_at_ms: publication.published_at_ms });
+    }
+    Ok(())
 }
 
 fn check_gate(alignment: &NewAlignment) -> RepoResult<()> {
@@ -272,22 +289,38 @@ mod tests {
                 distance_m: Some(0.75),
             }],
             warnings: vec![],
+            listing: None,
             withdrawn_at_ms: None,
         };
-        repo.record_publication(&publication).await.unwrap();
+        // Release times only ever go up, and start after what is on record.
+        assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 45_000);
+        let published = || audit("publish.succeeded", Some("aoba-north"));
+        let withdrawal = || audit("publish.withdrawn", Some("aoba-north"));
+        repo.record_publication(&publication, published()).await.unwrap();
+        assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 50_001, "after the publication");
+        assert_eq!(repo.reserve_release_time(1_000).await.unwrap(), 50_002, "after the last reservation");
         publication.published_at_ms = 60_000;
         publication.upstream_stale = true;
-        repo.record_publication(&publication).await.unwrap();
+        repo.record_publication(&publication, published()).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
+        assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 2);
 
-        let withdrawn = repo.withdraw_publication("aoba-north", 70_000).await.unwrap().unwrap();
+        let withdrawn = repo.withdraw_publication("aoba-north", 70_000, withdrawal()).await.unwrap().unwrap();
         assert_eq!(withdrawn, Publication { withdrawn_at_ms: Some(70_000), ..publication.clone() });
         assert!(repo.publication("aoba-north").await.unwrap().is_none(), "the older publication stays superseded");
-        assert!(repo.withdraw_publication("aoba-north", 71_000).await.unwrap().is_none());
-        assert!(repo.withdraw_publication("no-such-station", 71_000).await.unwrap().is_none());
+        assert!(repo.withdraw_publication("aoba-north", 71_000, withdrawal()).await.unwrap().is_none());
+        assert!(repo.withdraw_publication("no-such-station", 71_000, withdrawal()).await.unwrap().is_none());
+        // One that could not become the live publication is refused, not lost.
+        for published_at_ms in [55_000, 60_000] {
+            let late = Publication { published_at_ms, ..publication.clone() };
+            assert!(matches!(repo.record_publication(&late, published()).await, Err(RepoError::PublicationNotNewest { .. })), "{published_at_ms}");
+        }
         publication.published_at_ms = 80_000;
-        repo.record_publication(&publication).await.unwrap();
+        repo.record_publication(&publication, published()).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
+        let so_far = repo.audit(&AuditFilter::default()).await.unwrap();
+        let actions: Vec<&str> = so_far.iter().map(|entry| entry.action.as_str()).collect();
+        assert_eq!(actions, ["publish.succeeded", "publish.withdrawn", "publish.succeeded", "publish.succeeded"], "one entry per change, none for a refusal");
 
         // Overlay stamps: per station, and never moved backwards.
         assert!(repo.overlay_stamp("aoba-north").await.unwrap().is_none());
@@ -301,16 +334,17 @@ mod tests {
         let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
         let third = repo.append_audit(audit("override.cleared", Some("sakuramachi-central"))).await.unwrap();
-        assert_eq!((first.seq, second.seq, third.seq), (1, 2, 3));
-        assert_eq!((first.prev_hash.as_str(), &second.prev_hash, &third.prev_hash), (GENESIS_HASH, &first.hash, &second.hash));
+        assert_eq!((first.seq, second.seq, third.seq), (5, 6, 7));
+        assert_eq!((&first.prev_hash, &second.prev_hash, &third.prev_hash), (&so_far[0].hash, &first.hash, &second.hash));
+        assert_eq!(so_far[3].prev_hash, GENESIS_HASH);
         let all = repo.audit(&AuditFilter::default()).await.unwrap();
-        assert_eq!(all, [third.clone(), second.clone(), first.clone()]);
+        assert_eq!(all[..3], [third.clone(), second.clone(), first.clone()]);
         assert_eq!(first_broken_link(&all), None);
         let by = |filter: AuditFilter| async move { repo.audit(&filter).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>() };
-        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [3, 2]);
-        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, [2, 1]);
-        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [3]);
-        assert_eq!(by(AuditFilter { before_seq: Some(3), limit: Some(1), ..AuditFilter::default() }).await, [2]);
+        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [7, 6]);
+        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, [6, 5, 4, 3, 2, 1]);
+        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [7]);
+        assert_eq!(by(AuditFilter { before_seq: Some(7), limit: Some(1), ..AuditFilter::default() }).await, [6]);
         assert_eq!(by(AuditFilter { actor: Some("nobody".into()), ..AuditFilter::default() }).await, [] as [u64; 0]);
     }
 
@@ -439,12 +473,12 @@ mod tests {
     fn sqlite_schema_mirrors_the_postgres_migrations() {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 7);
         let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
         let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
             postgres.keys().collect::<Vec<_>>(),
-            ["audit_log", "emergency_overrides", "helmert_alignments", "overlay_stamps", "publications", "stations", "upstream_snapshots"]
+            ["audit_log", "emergency_overrides", "helmert_alignments", "overlay_stamps", "publications", "release_stamp", "stations", "upstream_snapshots"]
         );
         assert_eq!(postgres, sqlite);
         // Both dialects make the audit log append-only in the schema itself.

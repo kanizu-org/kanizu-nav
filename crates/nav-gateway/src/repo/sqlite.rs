@@ -10,12 +10,12 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{check_gate, seal, NewAlignment, RepoError, RepoResult, Repository};
+use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
 use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
@@ -81,6 +81,18 @@ fn live_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publi
         .query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
         .optional()?;
     Ok(newest.filter(|publication| publication.withdrawn_at_ms.is_none()))
+}
+
+/// Appends to the audit log. Reading the tail and inserting in one
+/// transaction keeps the chain linear.
+fn append_audit(tx: &Transaction<'_>, entry: NewAudit) -> RepoResult<AuditEntry> {
+    let last = tx.query_row(&format!("SELECT {AUDIT_COLUMNS} FROM audit_log ORDER BY seq DESC LIMIT 1"), [], audit_of).optional()?;
+    let sealed = seal(last.as_ref(), entry);
+    tx.execute(
+        &format!("INSERT INTO audit_log ({AUDIT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        params![sealed.seq as i64, sealed.at_ms, sealed.actor, sealed.action, sealed.station_id, sealed.detail.to_string(), sealed.prev_hash, sealed.hash],
+    )?;
+    Ok(sealed)
 }
 
 fn station_of(row: &Row<'_>) -> rusqlite::Result<Station> {
@@ -320,11 +332,27 @@ impl Repository for SqliteRepository {
         })
     }
 
-    async fn record_publication(&self, publication: &Publication) -> RepoResult<()> {
+    async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis> {
         self.with(|c| {
-            c.execute(
-                // Two publishes of one station in the same millisecond are one history row: the later wins.
-                "INSERT OR REPLACE INTO publications (station_id, published_at, actor, package_sha256, alignment_version, alignment_rms_m, directory_sha256, report) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            let tx = c.transaction()?;
+            let last_ms: Option<UnixMillis> = tx.query_row(
+                "SELECT MAX(at) FROM (SELECT last_generated_at AS at FROM release_stamp UNION ALL SELECT published_at FROM publications)",
+                [],
+                |row| row.get(0),
+            )?;
+            let next_ms = last_ms.map_or(at_least_ms, |last_ms| at_least_ms.max(last_ms + 1));
+            tx.execute("INSERT INTO release_stamp (id, last_generated_at) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET last_generated_at = ?1", [next_ms])?;
+            tx.commit()?;
+            Ok(next_ms)
+        })
+    }
+
+    async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            check_newest(publication, tx.query_row("SELECT MAX(published_at) FROM publications WHERE station_id = ?1", [&publication.station_id], |row| row.get(0))?)?;
+            tx.execute(
+                "INSERT INTO publications (station_id, published_at, actor, package_sha256, alignment_version, alignment_rms_m, directory_sha256, report) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     publication.station_id,
                     publication.published_at_ms,
@@ -336,6 +364,8 @@ impl Repository for SqliteRepository {
                     to_json(publication)?
                 ],
             )?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -344,14 +374,17 @@ impl Repository for SqliteRepository {
         self.with(|c| live_publication(c, station_id))
     }
 
-    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis) -> RepoResult<Option<Publication>> {
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
         self.with(|c| {
-            let Some(mut live) = live_publication(c, station_id)? else { return Ok(None) };
+            let tx = c.transaction()?;
+            let Some(mut live) = live_publication(&tx, station_id)? else { return Ok(None) };
             live.withdrawn_at_ms = Some(at_ms);
-            c.execute(
+            tx.execute(
                 "UPDATE publications SET report = ?3 WHERE station_id = ?1 AND published_at = ?2",
                 params![station_id, live.published_at_ms, to_json(&live)?],
             )?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
             Ok(Some(live))
         })
     }
@@ -381,23 +414,8 @@ impl Repository for SqliteRepository {
 
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {
         self.with(|c| {
-            // Read-the-tail and insert in one transaction keeps the chain linear.
             let tx = c.transaction()?;
-            let last = tx.query_row(&format!("SELECT {AUDIT_COLUMNS} FROM audit_log ORDER BY seq DESC LIMIT 1"), [], audit_of).optional()?;
-            let sealed = seal(last.as_ref(), entry);
-            tx.execute(
-                &format!("INSERT INTO audit_log ({AUDIT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-                params![
-                    sealed.seq as i64,
-                    sealed.at_ms,
-                    sealed.actor,
-                    sealed.action,
-                    sealed.station_id,
-                    sealed.detail.to_string(),
-                    sealed.prev_hash,
-                    sealed.hash
-                ],
-            )?;
+            let sealed = append_audit(&tx, entry)?;
             tx.commit()?;
             Ok(sealed)
         })

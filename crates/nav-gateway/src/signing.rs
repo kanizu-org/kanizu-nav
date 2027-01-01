@@ -209,10 +209,11 @@ impl CatalogSigner {
         Ok(serde_json::to_vec_pretty(&self.envelope(SigningDomain::Catalog, catalog)?).expect("envelope serialises"))
     }
 
-    /// [`sign`](Self::sign) for a document of any domain, written compactly:
-    /// indentation would triple a file that is mostly coordinates.
+    /// [`sign`](Self::sign) for a document of any domain, written in the
+    /// canonical form: indentation would triple a file that is mostly
+    /// coordinates, and a size limit holds for the very bytes that were signed.
     pub fn sign_in(&self, domain: SigningDomain, document: &Value) -> Result<Vec<u8>, SigningError> {
-        Ok(serde_json::to_vec(&self.envelope(domain, document)?).expect("envelope serialises"))
+        canonical_json(&self.envelope(domain, document)?)
     }
 }
 

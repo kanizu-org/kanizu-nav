@@ -18,6 +18,7 @@
 //!   service while the upstream is unreachable.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -32,13 +33,13 @@ use crate::artifacts::{catalog, directory, overlay, world_index};
 use crate::clock::{Clock, UnixMillis};
 use crate::config::PipelineConfig;
 use crate::model::{
-    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment,
-    SnapOutcome, Station,
+    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, Listing, NewAudit, OverlayStamp, OverrideKind, Publication,
+    SavedAlignment, SnapOutcome, Station,
 };
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
 use crate::signing::{verify_catalog, CatalogSigner, PublicKeyInfo};
-use crate::store::{ArtifactKey, SnapshotStore, StoreError};
+use crate::store::{Artifact, ArtifactKey, SnapshotStore, StoreError};
 use crate::upstream::{HealthStatus, UpstreamError, UpstreamHealth, UpstreamProvider, UpstreamSnapshot};
 use crate::{helmert, sha256_hex};
 
@@ -153,13 +154,6 @@ pub struct CatalogStatus {
     pub station_count: usize,
     pub etag: Option<String>,
     pub key: PublicKeyInfo,
-}
-
-/// The two signed documents that say which stations exist. They are built
-/// together, so they always agree, and before anything is written.
-struct Release {
-    catalog: Vec<u8>,
-    world_index: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -293,10 +287,12 @@ impl Gateway {
         }
     }
 
+    fn audit_entry(&self, actor: &str, action: &str, station_id: Option<&str>, detail: Value) -> NewAudit {
+        NewAudit { at_ms: self.clock.now_ms(), actor: actor.to_owned(), action: action.to_owned(), station_id: station_id.map(str::to_owned), detail }
+    }
+
     async fn audit(&self, actor: &str, action: &str, station_id: Option<&str>, detail: Value) -> Result<AuditEntry> {
-        let entry =
-            NewAudit { at_ms: self.clock.now_ms(), actor: actor.to_owned(), action: action.to_owned(), station_id: station_id.map(str::to_owned), detail };
-        Ok(self.repo.append_audit(entry).await?)
+        Ok(self.repo.append_audit(self.audit_entry(actor, action, station_id, detail)).await?)
     }
 
     async fn require_station(&self, station_id: &str) -> Result<Station> {
@@ -306,13 +302,17 @@ impl Gateway {
     /// The station's package, opened and indexed.
     async fn package(&self, station: &Station) -> Result<Arc<StationPackage>> {
         let reference = station.package.as_ref().ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
-        if let Some(package) = lock(&self.packages).get(&reference.sha256) {
+        self.open_package(&station.id, &reference.sha256).await
+    }
+
+    async fn open_package(&self, station_id: &str, sha256: &str) -> Result<Arc<StationPackage>> {
+        if let Some(package) = lock(&self.packages).get(sha256) {
             return Ok(package.clone());
         }
-        let key = ArtifactKey::package(&reference.sha256).ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
-        let artifact = self.store.get(&key).await?.ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
+        let key = ArtifactKey::package(sha256).ok_or_else(|| GatewayError::NoPackage(station_id.to_owned()))?;
+        let artifact = self.store.get(&key).await?.ok_or_else(|| GatewayError::NoPackage(station_id.to_owned()))?;
         let package = Arc::new(StationPackage::load(Arc::from(artifact.bytes.as_ref())).map_err(|e| GatewayError::Package(e.to_string()))?);
-        lock(&self.packages).insert(reference.sha256.clone(), package.clone());
+        lock(&self.packages).insert(sha256.to_owned(), package.clone());
         Ok(package)
     }
 
@@ -679,53 +679,102 @@ impl Gateway {
         }
     }
 
-    /// Every station with a live publication, except `station_id`.
+    /// Every station with a live publication, except `station_id`, each as it
+    /// was published.
     async fn published_besides(&self, station_id: &str) -> Result<Vec<(Station, Publication)>> {
         let mut published = Vec::new();
         for station in self.repo.stations().await?.into_iter().filter(|station| station.id != station_id) {
             if let Some(publication) = self.repo.publication(&station.id).await? {
-                published.push((station, publication));
+                published.push((self.as_published(station, &publication).await?, publication));
             }
         }
         Ok(published)
     }
 
-    /// The timestamp of the next catalog. Clients refuse a catalog or a world
-    /// index older than the one they have, so it never goes back, even when
-    /// the clock does.
-    async fn release_time(&self) -> Result<UnixMillis> {
-        let now_ms = self.clock.now_ms();
-        let Some(stored) = self.store.get(&ArtifactKey::Catalog).await? else { return Ok(now_ms) };
-        let last_ms = verify_catalog(&stored.bytes, &self.signer.trusted_keys())
-            .ok()
-            .and_then(|catalog| catalog["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339));
-        Ok(last_ms.map_or(now_ms, |last_ms| now_ms.max(last_ms)))
+    /// `station` with the name and package of `publication`, which are not its
+    /// current ones when an upload has not been published yet.
+    async fn as_published(&self, mut station: Station, publication: &Publication) -> Result<Station> {
+        if let Some(listing) = publication.listing.clone() {
+            station.name = listing.name;
+            station.package = Some(listing.package);
+        } else if station.package.as_ref().is_none_or(|package| package.sha256 != publication.package_sha256) {
+            let package = self.open_package(&station.id, &publication.package_sha256).await?;
+            station.package = Some(package.package_ref(publication.published_at_ms));
+        }
+        Ok(station)
     }
 
-    async fn build_release(&self, published: &[(Station, Publication)]) -> Result<Release> {
-        let catalog = catalog::build(self.release_time().await?, published);
+    /// The timestamp of the next release. Clients refuse a catalog or a world
+    /// index older than the one they have, so each is later than every one
+    /// before it, even when the clock steps back. The stored catalog counts
+    /// too, for a repository that started empty.
+    async fn release_time(&self) -> Result<UnixMillis> {
+        let stored = self.store.get(&ArtifactKey::Catalog).await?;
+        let last_ms = stored
+            .and_then(|stored| verify_catalog(&stored.bytes, &self.signer.trusted_keys()).ok())
+            .and_then(|catalog| catalog["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339));
+        let now_ms = self.clock.now_ms();
+        Ok(self.repo.reserve_release_time(last_ms.map_or(now_ms, |last_ms| now_ms.max(last_ms + 1))).await?)
+    }
+
+    /// The two signed documents that say which stations exist. They are built
+    /// together, so they always agree, and before anything is written.
+    async fn build_release(&self, at_ms: UnixMillis, published: &[(Station, Publication)]) -> Result<Vec<(ArtifactKey, Bytes)>> {
+        let catalog = catalog::build(at_ms, published);
         let mut indoor = Vec::new();
         for (station, _) in published {
-            // One station's damaged package must not stop every other station
-            // from publishing. The station being published was checked already.
             let entry = match self.package(station).await {
                 Ok(package) => world_index::indoor_station(station, &package, &self.config.world).map_err(GatewayError::from),
                 Err(error) => Err(error),
             };
             match entry {
                 Ok((entry, _)) => indoor.push(entry),
+                // Possibly gone in a moment, so no reason to take a station off the map.
+                Err(error @ GatewayError::Store(_)) => return Err(error),
+                // One station's damaged package must not stop every other station
+                // from publishing. The station being published was checked already.
                 Err(error) => tracing::error!(station_id = %station.id, %error, "published station left out of the world index"),
             }
         }
         let world_index = world_index::sign(&world_index::build(catalog.generated_at.clone(), indoor, &self.config.world), &self.signer)?;
         let catalog = self.signer.sign(&serde_json::to_value(catalog).expect("catalog serialises")).map_err(|e| GatewayError::Invalid(e.to_string()))?;
-        Ok(Release { catalog, world_index })
+        Ok(vec![(ArtifactKey::WorldIndex, world_index.into()), (ArtifactKey::Catalog, catalog.into())])
     }
 
-    /// The catalog first: it is the authority, and the index only adds to it.
-    async fn write_release(&self, release: Release) -> Result<()> {
-        self.store.put(&ArtifactKey::Catalog, release.catalog.into()).await?;
-        self.store.put(&ArtifactKey::WorldIndex, release.world_index.into()).await?;
+    /// Writes `files` in order, then runs `record`, which puts the change in
+    /// the repository. When any of it fails, the files are put back as they
+    /// were: what clients read and what the repository says stay the same.
+    /// Callers hold `publish_lock`.
+    async fn commit<T>(&self, files: Vec<(ArtifactKey, Bytes)>, record: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        let mut previous = Vec::new();
+        for (key, _) in &files {
+            previous.push((key.clone(), self.store.get(key).await?));
+        }
+        let outcome = async {
+            for (key, bytes) in files {
+                self.store.put(&key, bytes).await?;
+            }
+            record.await
+        }
+        .await;
+        if outcome.is_err() {
+            for (key, artifact) in previous.into_iter().rev() {
+                if let Err(error) = self.restore(&key, artifact).await {
+                    tracing::error!(path = key.path(), %error, "a failed release could not be undone; publish or withdraw again to repair it");
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn restore(&self, key: &ArtifactKey, artifact: Option<Artifact>) -> Result<()> {
+        // A write that failed has usually changed nothing.
+        if self.store.get(key).await? != artifact {
+            match artifact {
+                Some(artifact) => drop(self.store.put(key, artifact.bytes).await?),
+                None => self.store.remove(key).await?,
+            }
+        }
         Ok(())
     }
 
@@ -753,9 +802,11 @@ impl Gateway {
             config: &self.config,
         });
         let directory_bytes = serde_json::to_vec(&built.doc).expect("directory serialises");
+        let mut published = self.published_besides(station_id).await?;
+        let at_ms = self.release_time().await?;
         let publication = Publication {
             station_id: station_id.to_owned(),
-            published_at_ms: now_ms,
+            published_at_ms: at_ms,
             actor: actor.to_owned(),
             package_sha256: package.sha256.clone(),
             alignment_version: saved.version,
@@ -767,19 +818,29 @@ impl Gateway {
             upstream_stale,
             snap_audit: built.snap_audit,
             warnings: built.warnings.into_iter().chain(world_warnings).collect(),
+            listing: station.package.clone().map(|package| Listing { name: station.name.clone(), package }),
             withdrawn_at_ms: None,
         };
-        let mut published = self.published_besides(station_id).await?;
         published.push((station, publication.clone()));
-        let release = self.build_release(&published).await?;
-
+        // The catalog is written last: it never points at artifacts that are not there.
         let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
-        self.store.put(&directory_key, directory_bytes.into()).await?;
+        let mut files = vec![(directory_key, Bytes::from(directory_bytes))];
+        files.extend(self.build_release(at_ms, &published).await?);
+
+        let snapped = publication.snap_audit.iter().filter(|row| row.outcome == SnapOutcome::Snapped).count();
+        let detail = json!({
+            "package_sha256": publication.package_sha256,
+            "alignment_version": publication.alignment_version,
+            "rms_mm": mm(publication.alignment_rms_m),
+            "facilities": publication.facility_count,
+            "stores": publication.store_count,
+            "snapped": snapped,
+            "upstream": if publication.upstream_stale { "last_known_good" } else { "live" },
+            "directory_sha256": publication.directory_sha256,
+        });
+        let entry = self.audit_entry(actor, "publish.succeeded", Some(station_id), detail);
         self.write_overlay(station_id, now_ms).await?;
-        // The catalog lists a station only once its publication is on record,
-        // and is written last: it never points at artifacts that are not there.
-        self.repo.record_publication(&publication).await?;
-        self.write_release(release).await?;
+        self.commit(files, async { Ok(self.repo.record_publication(&publication, entry).await?) }).await?;
         Ok(publication)
     }
 
@@ -791,14 +852,15 @@ impl Gateway {
         let publication = {
             let _guard = self.publish_lock.lock().await;
             let not_published = || GatewayError::NotPublished(station_id.to_owned());
-            self.repo.publication(station_id).await?.ok_or_else(not_published)?;
-            let release = self.build_release(&self.published_besides(station_id).await?).await?;
-            // Recorded last: if a write fails, the station still counts as
-            // published and the operator can simply withdraw it again.
-            self.write_release(release).await?;
-            self.repo.withdraw_publication(station_id, self.clock.now_ms()).await?.ok_or_else(not_published)?
+            let live = self.repo.publication(station_id).await?.ok_or_else(not_published)?;
+            let published = self.published_besides(station_id).await?;
+            let at_ms = self.release_time().await?;
+            let entry = self.audit_entry(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": live.package_sha256 }));
+            self.commit(self.build_release(at_ms, &published).await?, async {
+                self.repo.withdraw_publication(station_id, at_ms, entry).await?.ok_or_else(not_published)
+            })
+            .await?
         };
-        self.audit(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": publication.package_sha256 })).await?;
         tracing::info!(station_id, "withdrawn");
         Ok(WithdrawReport { publication, catalog: self.catalog_status().await? })
     }
@@ -817,18 +879,6 @@ impl Gateway {
         };
         match outcome {
             Ok(publication) => {
-                let snapped = publication.snap_audit.iter().filter(|row| row.outcome == SnapOutcome::Snapped).count();
-                let detail = json!({
-                    "package_sha256": publication.package_sha256,
-                    "alignment_version": publication.alignment_version,
-                    "rms_mm": mm(publication.alignment_rms_m),
-                    "facilities": publication.facility_count,
-                    "stores": publication.store_count,
-                    "snapped": snapped,
-                    "upstream": if publication.upstream_stale { "last_known_good" } else { "live" },
-                    "directory_sha256": publication.directory_sha256,
-                });
-                self.audit(actor, "publish.succeeded", Some(station_id), detail).await?;
                 tracing::info!(station_id, stale = publication.upstream_stale, "published");
                 Ok(PublishReport { publication, upstream: self.upstream_health(station_id), catalog: self.catalog_status().await? })
             }

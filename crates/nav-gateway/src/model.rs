@@ -269,6 +269,14 @@ pub enum SnapOutcome {
     Unplaced,
 }
 
+/// The name and package a station was published with. A later upload
+/// replaces the station's own, but reaches no client until it is published.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Listing {
+    pub name: L10n,
+    pub package: PackageRef,
+}
+
 /// What the last successful publish of a station produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Publication {
@@ -287,6 +295,10 @@ pub struct Publication {
     pub upstream_stale: bool,
     pub snap_audit: Vec<SnapAuditRow>,
     pub warnings: Vec<String>,
+    /// What the catalog and the world index say about the station until the
+    /// next publish. Absent in rows written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<Listing>,
     /// When an operator took the station off the catalog again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn_at_ms: Option<UnixMillis>,

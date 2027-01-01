@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use super::{check_gate, seal, NewAlignment, RepoResult, Repository};
+use super::{check_gate, check_newest, seal, NewAlignment, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::upstream::UpstreamSnapshot;
@@ -17,9 +17,19 @@ struct State {
     alignments: BTreeMap<String, Vec<SavedAlignment>>,
     overrides: Vec<EmergencyOverride>,
     snapshots: BTreeMap<String, UpstreamSnapshot>,
+    /// Oldest first, per station.
     publications: BTreeMap<String, Vec<Publication>>,
+    last_release_ms: Option<UnixMillis>,
     overlay_stamps: BTreeMap<String, OverlayStamp>,
     audit: Vec<AuditEntry>,
+}
+
+impl State {
+    fn append_audit(&mut self, entry: NewAudit) -> AuditEntry {
+        let sealed = seal(self.audit.last(), entry);
+        self.audit.push(sealed.clone());
+        sealed
+    }
 }
 
 #[derive(Debug, Default)]
@@ -106,22 +116,37 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| s.snapshots.get(station_id).cloned()))
     }
 
-    async fn record_publication(&self, publication: &Publication) -> RepoResult<()> {
-        self.with(|s| s.publications.entry(publication.station_id.clone()).or_default().push(publication.clone()));
-        Ok(())
-    }
-
-    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+    async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis> {
         Ok(self.with(|s| {
-            s.publications.get(station_id).and_then(|all| all.iter().max_by_key(|p| p.published_at_ms)).filter(|p| p.withdrawn_at_ms.is_none()).cloned()
+            let published = s.publications.values().flatten().map(|p| p.published_at_ms);
+            let last_ms = published.chain(s.last_release_ms).max();
+            let next_ms = last_ms.map_or(at_least_ms, |last_ms| at_least_ms.max(last_ms + 1));
+            s.last_release_ms = Some(next_ms);
+            next_ms
         }))
     }
 
-    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis) -> RepoResult<Option<Publication>> {
+    async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()> {
+        self.with(|s| {
+            let all = s.publications.entry(publication.station_id.clone()).or_default();
+            check_newest(publication, all.last().map(|p| p.published_at_ms))?;
+            all.push(publication.clone());
+            s.append_audit(entry);
+            Ok(())
+        })
+    }
+
+    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+        Ok(self.with(|s| s.publications.get(station_id)?.last().filter(|p| p.withdrawn_at_ms.is_none()).cloned()))
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
         Ok(self.with(|s| {
-            let live = s.publications.get_mut(station_id)?.iter_mut().max_by_key(|p| p.published_at_ms).filter(|p| p.withdrawn_at_ms.is_none())?;
+            let live = s.publications.get_mut(station_id)?.last_mut().filter(|p| p.withdrawn_at_ms.is_none())?;
             live.withdrawn_at_ms = Some(at_ms);
-            Some(live.clone())
+            let withdrawn = live.clone();
+            s.append_audit(entry);
+            Some(withdrawn)
         }))
     }
 
@@ -138,11 +163,7 @@ impl Repository for MemoryRepository {
     }
 
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {
-        Ok(self.with(|s| {
-            let sealed = seal(s.audit.last(), entry);
-            s.audit.push(sealed.clone());
-            sealed
-        }))
+        Ok(self.with(|s| s.append_audit(entry)))
     }
 
     async fn audit(&self, filter: &AuditFilter) -> RepoResult<Vec<AuditEntry>> {

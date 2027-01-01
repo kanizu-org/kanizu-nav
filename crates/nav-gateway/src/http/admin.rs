@@ -4,6 +4,7 @@
 //! operator the token belongs to — never a name the request supplies.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -20,7 +21,7 @@ use subtle::ConstantTimeEq;
 
 use super::{ApiError, AppState};
 use crate::config::Secret;
-use crate::gateway::NewOverride;
+use crate::gateway::{GatewayError, NewOverride};
 use crate::model::{AuditFilter, ControlPoint, L10n};
 
 /// Largest `.knznav` archive the upload route accepts (a mega-hub is ~15 MiB).
@@ -190,12 +191,21 @@ async fn clear_override(
     Ok(Json(json!(state.gateway.clear_override(&station_id, &override_id, &actor).await?)))
 }
 
+/// Runs `change` to its end even if the operator hangs up, which would
+/// otherwise stop it between two writes.
+async fn to_completion<T: Send + 'static>(change: impl Future<Output = Result<T, GatewayError>> + Send + 'static) -> Result<T, ApiError> {
+    match tokio::spawn(change).await {
+        Ok(outcome) => Ok(outcome?),
+        Err(panicked) => std::panic::resume_unwind(panicked.into_panic()),
+    }
+}
+
 async fn publish(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
-    Ok(Json(json!(state.gateway.publish(&station_id, &actor).await?)))
+    Ok(Json(json!(to_completion(async move { state.gateway.publish(&station_id, &actor).await }).await?)))
 }
 
 async fn withdraw(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
-    Ok(Json(json!(state.gateway.withdraw(&station_id, &actor).await?)))
+    Ok(Json(json!(to_completion(async move { state.gateway.withdraw(&station_id, &actor).await }).await?)))
 }
 
 #[cfg(feature = "demo")]

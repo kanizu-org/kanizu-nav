@@ -143,6 +143,9 @@ pub trait SnapshotStore: Send + Sync {
     async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError>;
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError>;
+
+    /// Takes `key` off the CDN. Removing what is not there is not an error.
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError>;
 }
 
 /// Keeps artifacts in process memory. For tests and throwaway demos.
@@ -168,6 +171,11 @@ impl SnapshotStore for MemoryStore {
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key).cloned())
+    }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(key);
+        Ok(())
     }
 }
 
@@ -223,6 +231,13 @@ impl SnapshotStore for LocalFsStore {
             Err(error) => Err(error.into()),
         }
     }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        match tokio::fs::remove_file(self.root.join(key.path())).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +282,9 @@ mod tests {
         assert_ne!(first, second);
         let read = store.get(&ArtifactKey::Catalog).await.unwrap().unwrap();
         assert_eq!((read.bytes.as_ref(), read.etag), (&b"{\"v\":2}"[..], second));
+        store.remove(&ArtifactKey::Catalog).await.unwrap();
+        assert!(store.get(&ArtifactKey::Catalog).await.unwrap().is_none());
+        store.remove(&ArtifactKey::Catalog).await.expect("removing nothing is fine");
 
         let package = b"not really a zip";
         for content_addressed in [ArtifactKey::package, ArtifactKey::world_base, ArtifactKey::world_tile] {

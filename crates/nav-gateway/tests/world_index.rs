@@ -13,9 +13,10 @@ use knz_core::time::parse_rfc3339;
 use knz_core::world::{WorldIndex, WorldStation};
 use nav_gateway::artifacts::world_index::{self, compressed_len, VerifyWorldError, WorldConfig};
 use nav_gateway::config::PipelineConfig;
+use nav_gateway::model::NewAudit;
 use nav_gateway::sha256_hex;
-use nav_gateway::signing::{verify_catalog, verify_in, SigningDomain, VerifyError};
-use nav_gateway::store::{ArtifactKey, SnapshotStore};
+use nav_gateway::signing::{canonical_json, verify_catalog, verify_in, SigningDomain, VerifyError};
+use nav_gateway::store::ArtifactKey;
 use serde_json::{json, Value};
 
 const INDEX: &str = "/cdn/world/index.json";
@@ -39,9 +40,10 @@ async fn catalog(h: &Harness) -> Value {
     verify_catalog(&h.get("/cdn/catalog.json").await.body, &h.trusted).unwrap()
 }
 
-async fn upload(h: &Harness, station_id: &str, package: Vec<u8>) {
+/// `target` is a station id, or a path below `/stations/` with a query.
+async fn upload(h: &Harness, target: &str, package: Vec<u8>) {
     let bearer = format!("Bearer {TOKEN}");
-    let path = format!("/api/admin/stations/{station_id}/package");
+    let path = format!("/api/admin/stations/{target}{}", if target.contains('/') { "" } else { "/package" });
     let reply = h.request("PUT", &path, &[("authorization", &bearer)], Some(("application/octet-stream", package))).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
 }
@@ -199,8 +201,15 @@ fn vertices(station: &WorldStation) -> usize {
 #[tokio::test]
 async fn a_very_large_station_stays_within_every_limit() {
     let h = Harness::start().await;
+    // 13 is over the limit when the size is measured in any other key order.
+    for seed in [13, 16] {
+        check_large_station(&h, seed).await;
+    }
+}
+
+async fn check_large_station(h: &Harness, seed: u64) {
     let mut large = fixture(|author| {
-        let mut rng = Rng::new(16);
+        let mut rng = Rng::new(seed);
         let categories = ["room", "elevator", "restroom.male", "food", "information", "ticketing", "atm", "shop"];
         let mut pois: Vec<Value> = (0..640)
             .map(|i| {
@@ -225,16 +234,19 @@ async fn a_very_large_station_stays_within_every_limit() {
         vec![[x, 0.0], [x + 9.0, 0.0], [x + 9.0, 7.0], [x, 7.0]]
     });
     large.texts.push(venue(&std::iter::once(hall.collect()).chain(kiosks).collect::<Vec<_>>()));
-    upload(&h, SAKURAMACHI_CENTRAL, large.build()).await;
-    let report = publish(&h, SAKURAMACHI_CENTRAL).await;
+    upload(h, SAKURAMACHI_CENTRAL, large.build()).await;
+    let report = publish(h, SAKURAMACHI_CENTRAL).await;
     assert_eq!(report.status, 200, "{}", report.text());
     assert!(report.json()["publication"]["warnings"].to_string().contains("cut to fit 4000 bytes"), "{}", report.text());
 
-    let (document, index) = index(&h).await;
+    let (document, index) = index(h).await;
     let station = index.stations.iter().find(|station| station.station_id == SAKURAMACHI_CENTRAL).unwrap();
-    let bytes = compressed_len(&serde_json::to_vec(find(&document["stations"], "station_id", SAKURAMACHI_CENTRAL)).unwrap());
-    eprintln!("{} vertices, {} facilities, {bytes} bytes compressed", vertices(station), station.facilities.len());
-    assert!(bytes <= 4_000, "{bytes}");
+    let entry = canonical_json(find(&document["stations"], "station_id", SAKURAMACHI_CENTRAL)).unwrap();
+    let served = h.get(INDEX).await.body;
+    assert!(served.windows(entry.len()).any(|window| window == entry), "what is measured is what is served");
+    let bytes = compressed_len(&entry);
+    eprintln!("seed {seed}: {} vertices, {} facilities, {bytes} bytes compressed", vertices(station), station.facilities.len());
+    assert!(bytes <= 4_000, "seed {seed}: {bytes}");
     assert!((3..=64).contains(&vertices(station)));
     assert!((20..=80).contains(&station.facilities.len()), "{}", station.facilities.len());
     assert_eq!(station.exits.len(), 30, "exits are never cut");
@@ -293,9 +305,47 @@ async fn an_entry_that_cannot_be_cut_to_size_is_refused_before_anything_is_writt
     assert_eq!(h.audit("?action=publish.refused").await[0]["detail"]["code"], "world_index_refused");
     assert_eq!((h.get(INDEX).await.body, h.get("/cdn/catalog.json").await.body), (served, catalog_before));
 
-    // Nor does it stop another station: that one publishes without it.
+    // Nor does it stop another station, or reach clients when that one publishes.
+    let listed = listings(&h, SAKURAMACHI_CENTRAL).await;
     assert_eq!(publish(&h, AOBA_NORTH).await.status, 200);
-    assert_eq!(ids(&index(&h).await.1), [AOBA_NORTH]);
+    assert_eq!(listings(&h, SAKURAMACHI_CENTRAL).await, listed);
+}
+
+/// What the catalog and the world index say about one station.
+async fn listings(h: &Harness, station_id: &str) -> [Value; 2] {
+    [catalog(h).await, index(h).await.0].map(|document| find(&document["stations"], "station_id", station_id).clone())
+}
+
+#[tokio::test]
+async fn an_upload_reaches_clients_only_when_its_own_station_is_published() {
+    let h = Harness::start().await;
+    let published = listings(&h, SAKURAMACHI_CENTRAL).await;
+    let replacement = fixture(|author| vec![author.poi("poi-new", json!({ "ja": "新出口", "en": "New Exit" }), "exit", LEVEL_1F, (0.0, 0.0), 100)]).build();
+    let sha256 = sha256_hex(&replacement);
+    // The upload renames the station as well.
+    upload(&h, &format!("{SAKURAMACHI_CENTRAL}/package?name_ja=新&name_en=New"), replacement).await;
+
+    h.clock.advance_ms(60_000);
+    assert_eq!(publish(&h, AOBA_NORTH).await.status, 200);
+    assert_eq!(listings(&h, SAKURAMACHI_CENTRAL).await, published, "after another station's publish");
+    assert_eq!(h.admin("POST", "/stations/aoba-north/withdraw", None).await.status, 200);
+    assert_eq!(listings(&h, SAKURAMACHI_CENTRAL).await, published, "after another station's withdrawal");
+
+    // A publication recorded before listings were: its package is still known by hash.
+    let mut legacy = h.repo.publication(SAKURAMACHI_CENTRAL).await.unwrap().unwrap();
+    assert!(legacy.listing.take().is_some());
+    legacy.published_at_ms += 1;
+    let entry = NewAudit { at_ms: 0, actor: "test".into(), action: "publish.succeeded".into(), station_id: None, detail: Value::Null };
+    h.repo.record_publication(&legacy, entry).await.unwrap();
+    assert_eq!(publish(&h, AOBA_NORTH).await.status, 200);
+    let [listed, entry] = listings(&h, SAKURAMACHI_CENTRAL).await;
+    assert_eq!(listed["package"], published[0]["package"]);
+    assert_eq!((&entry["exits"], &entry["facilities"]), (&published[1]["exits"], &published[1]["facilities"]));
+
+    assert_eq!(publish(&h, SAKURAMACHI_CENTRAL).await.status, 200);
+    let [listed, entry] = listings(&h, SAKURAMACHI_CENTRAL).await;
+    assert_eq!((&listed["package"]["sha256"], &listed["name"]["en"]), (&json!(sha256), &json!("New")));
+    assert_eq!((&entry["exits"][0]["name"]["en"], &entry["name"]["en"]), (&json!("New Exit"), &json!("New")));
 }
 
 #[tokio::test]

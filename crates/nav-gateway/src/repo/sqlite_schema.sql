@@ -102,3 +102,8 @@ CREATE TABLE IF NOT EXISTS overlay_stamps (
     last_generated_at INTEGER NOT NULL,
     last_overlay_seq  INTEGER NOT NULL CHECK (last_overlay_seq >= 1)
 );
+
+CREATE TABLE IF NOT EXISTS release_stamp (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    last_generated_at INTEGER NOT NULL
+);

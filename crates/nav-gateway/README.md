@@ -134,6 +134,13 @@ package's ground floor, and a difference over 2 m is a publish warning.
   passes for the other. `signing::verify_catalog` is the client-side check; a
   changed byte, a swapped package hash, an unknown key or a missing signature
   fails.
+- **A release happens whole or not at all.** A publish or a withdrawal changes
+  the catalog, the world index, the publication and the audit log together; if
+  one fails, the files are put back. Each release is built from what every
+  station last published, never from an upload still waiting for its publish,
+  and is newer than all before it even when the clock steps back. A process
+  killed between the files and the database is the exception: the next publish
+  or withdrawal rewrites both files from the database.
 - **The overlay is `knz-core`'s own format.** `overlay.json` is the document
   `knz_core::routing::overlay` parses: outages by `asset_id`, escalator
   direction flips, crowd multipliers, train-operation banners, `generated_at`
@@ -175,7 +182,8 @@ package's ground floor, and a difference over 2 m is a publish warning.
 `migrations/*.sql` is the PostgreSQL schema: stations, Helmert alignments,
 emergency overrides, publications, the audit log, and the last overlay stamp
 `(generated_at, overlay_seq)` per station, so a restarted gateway continues the
-overlay sequence even onto an empty snapshot store. The crate ships two
+overlay sequence even onto an empty snapshot store. The last release timestamp
+is kept for the same reason. The crate ships two
 repositories behind the `Repository` trait, an in-memory one and an embedded
 SQLite one, so it runs with no infrastructure. A unit test keeps the SQLite
 schema and the PostgreSQL migrations column-for-column in step. The migrations
@@ -198,4 +206,5 @@ cargo test -p nav-gateway
 | `secret_leak` | `apiUserId` and the upstream URL appear nowhere |
 | `public_surface` | Eight `GET` routes, no upload endpoints, admin auth, CORS |
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
+| `release_consistency` | Failed writes, failed audit entries, hang-ups and clock steps never leave the files, publications and audit log apart |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

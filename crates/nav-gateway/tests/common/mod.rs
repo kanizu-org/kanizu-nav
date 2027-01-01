@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use bytes::Bytes;
 use knz_core::testkit::NOW_MS;
 use nav_gateway::clock::ManualClock;
 use nav_gateway::config::{PipelineConfig, Secret, V0200Config};
@@ -15,7 +16,7 @@ use nav_gateway::gateway::Gateway;
 use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository};
 use nav_gateway::signing::{CatalogSigner, TrustedKeys};
-use nav_gateway::store::MemoryStore;
+use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, SnapshotStore, StoreError};
 use nav_gateway::upstream::mock::{self, MockControl};
 use nav_gateway::upstream::v0200::V0200Provider;
 use serde_json::Value;
@@ -32,9 +33,40 @@ pub const TOKEN: &str = "test-token-for-mika-0001";
 pub const SECOND_OPERATOR: &str = "ken";
 pub const SECOND_TOKEN: &str = "test-token-for-ken-00002";
 
+/// A store in memory whose writes can be made to fail or to take their time.
+#[derive(Default)]
+pub struct FaultyStore {
+    inner: MemoryStore,
+    /// Writes to the artifact at this path fail.
+    pub broken: Mutex<Option<String>>,
+    /// How long every write takes.
+    pub delay: Mutex<Duration>,
+}
+
+#[async_trait::async_trait]
+impl SnapshotStore for FaultyStore {
+    async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        if self.broken.lock().unwrap().as_ref() == Some(&key.path()) {
+            return Err(StoreError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into()));
+        }
+        self.inner.put(key, bytes).await
+    }
+
+    async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
+        self.inner.get(key).await
+    }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        self.inner.remove(key).await
+    }
+}
+
 pub struct Options {
     pub upstream_timeout: Duration,
     pub repo: Arc<dyn Repository>,
+    pub store: Arc<dyn SnapshotStore>,
     /// Roll both demo stations out before returning.
     pub roll_out: bool,
     pub config: PipelineConfig,
@@ -42,7 +74,13 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { upstream_timeout: Duration::from_millis(400), repo: Arc::new(MemoryRepository::new()), roll_out: true, config: PipelineConfig::default() }
+        Self {
+            upstream_timeout: Duration::from_millis(400),
+            repo: Arc::new(MemoryRepository::new()),
+            store: Arc::new(MemoryStore::new()),
+            roll_out: true,
+            config: PipelineConfig::default(),
+        }
     }
 }
 
@@ -76,7 +114,7 @@ pub struct Harness {
     pub clock: Arc<ManualClock>,
     pub mock: Arc<MockControl>,
     pub mock_address: SocketAddr,
-    pub store: Arc<MemoryStore>,
+    pub store: Arc<dyn SnapshotStore>,
     pub repo: Arc<dyn Repository>,
     pub stations: Vec<DemoStation>,
     pub trusted: TrustedKeys,
@@ -97,7 +135,7 @@ impl Harness {
         let mock_address = serve(Router::new().nest(&format!("/{SENTINEL_BASE_PATH}"), mock::router(mock.clone()))).await;
 
         let clock = Arc::new(ManualClock::new(NOW_MS));
-        let store = Arc::new(MemoryStore::new());
+        let store = options.store;
         let signer = CatalogSigner::ephemeral();
         let trusted = signer.trusted_keys();
         let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), options.config));

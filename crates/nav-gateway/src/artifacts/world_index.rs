@@ -20,7 +20,7 @@ use super::footprint::{self, Vertex};
 use crate::clock::UnixMillis;
 use crate::model::Station;
 use crate::package::StationPackage;
-use crate::signing::{verify_in, CatalogSigner, SigningDomain, SigningError, TrustedKeys, VerifyError};
+use crate::signing::{canonical_json, verify_in, CatalogSigner, SigningDomain, SigningError, TrustedKeys, VerifyError};
 
 pub const SCHEMA: &str = "world-index.v1";
 pub const MAX_FOOTPRINT_VERTICES: usize = 64;
@@ -210,8 +210,10 @@ impl ConfiguredStation {
     }
 }
 
+/// The bytes `value` takes up in the signed file. Key order matters to the
+/// compressor, so a size measured on any other form can be off.
 fn json<T: Serialize>(value: &T) -> Vec<u8> {
-    serde_json::to_vec(value).expect("world index types serialise")
+    canonical_json(&serde_json::to_value(value).expect("world index types serialise")).expect("world index types hold integers only")
 }
 
 /// Size of `bytes` as a CDN would send them.
@@ -362,9 +364,10 @@ pub enum VerifyWorldError {
 /// The client-side check of `world/index.json`: a signature in the world
 /// domain by a trusted key, a document `knz-core` reads, and no older than
 /// `newest_ms`, the `catalog_generated_at` of the newest index accepted so far.
+/// No two releases share a timestamp, so an equal one is that same index again.
 pub fn verify(envelope: &[u8], trusted: &TrustedKeys, newest_ms: Option<UnixMillis>) -> Result<WorldIndex, VerifyWorldError> {
     let document: Value = verify_in(SigningDomain::World, envelope, trusted)?;
-    let index = WorldIndex::from_json_bytes(&json(&document)).map_err(|e| VerifyWorldError::Document(e.to_string()))?;
+    let index = WorldIndex::from_json_bytes(&serde_json::to_vec(&document).expect("JSON serialises")).map_err(|e| VerifyWorldError::Document(e.to_string()))?;
     let generated_ms =
         parse_rfc3339(&index.catalog_generated_at).ok_or_else(|| VerifyWorldError::Document("catalog_generated_at is not a timestamp".to_owned()))?;
     if newest_ms.is_some_and(|newest_ms| generated_ms < newest_ms) {
@@ -392,7 +395,7 @@ mod tests {
     }
 
     fn parse(config: &Value) -> Result<WorldConfig, WorldIndexError> {
-        WorldConfig::parse(&json(config))
+        WorldConfig::parse(&serde_json::to_vec(config).unwrap())
     }
 
     #[test]

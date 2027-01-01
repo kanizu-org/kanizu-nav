@@ -7,7 +7,7 @@ mod common;
 use common::{Harness, TOKEN};
 use nav_gateway::http::public;
 use nav_gateway::sha256_hex;
-use nav_gateway::store::{ArtifactKey, SnapshotStore};
+use nav_gateway::store::ArtifactKey;
 use serde_json::json;
 
 /// Stands in for a base map and a tile; the gateway serves both as opaque bytes.
