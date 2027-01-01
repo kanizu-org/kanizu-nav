@@ -9,7 +9,7 @@ use crate::calibration::ValidFace;
 use crate::car::{choose_car, step_free, ActiveWalk, CarAdvice, CarChoice, CarQuery, CarSide, CostError, FacilityCar, NoCarReason, SideCosts};
 use crate::catch::{catch, observed_bound, scheduled_departure_ms, walk_hi_ms, Catch, CatchInput, EngineClock};
 use crate::doc::Name;
-use crate::ids::{FormationId, RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
+use crate::ids::{FormationId, RailDirection, RailwayId, ServiceKey, StationRef, TrainNumber, UnixMs};
 use crate::live::{match_train, LiveDoc, LiveStatus, LiveTrain, Sighting, TrainMatch};
 use crate::network::{active_day, Network, Service};
 
@@ -165,6 +165,11 @@ fn running<'n>(q: &OfferQuery<'n>) -> Result<Vec<&'n Network>, OfferStatus> {
     Ok(current)
 }
 
+/// A notice suspends the line or ends this train: it is neither offered nor boarded.
+pub(crate) fn ended(live: Option<&LiveDoc>, train_number: &TrainNumber) -> bool {
+    live.is_some_and(|l| l.suspended() || l.ends(train_number))
+}
+
 /// The one service `key` names, under the same rules as the list of [`offers`].
 pub(crate) fn offer_for(q: &OfferQuery<'_>, key: &ServiceKey) -> Result<Candidate, CostError> {
     let current = running(q).unwrap_or_default();
@@ -255,7 +260,7 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
     let now = q.clock.now;
     let Some(run) = Run::new(q.networks, q.live, network, service, [q.a.station, q.b.station], now) else { return Ok(Candidate::Skip) };
     let key = network.key(service);
-    if &service.direction != q.direction || q.locked_out.contains(&key) || q.live.is_some_and(|l| l.ends(&service.train_number)) {
+    if &service.direction != q.direction || q.locked_out.contains(&key) || ended(q.live, &service.train_number) {
         return Ok(Candidate::Skip);
     }
 

@@ -449,3 +449,15 @@ fn assisted_journeys_stay_step_free_in_real_sessions() {
     demo.outages(Side::A, &["ev-a", "ev-b"]);
     assert_eq!(demo.journey.phase(), &Phase::NeedsHelp { reason: HelpReason::NoStepFreeEntry }, "{:?}", demo.script);
 }
+
+/// "I'm on" comes after the train has reached B: A's stride still gets there.
+#[test]
+fn a_late_im_on_keeps_the_stride_between_real_sessions() {
+    let mut demo = Demo::start(Profile::StepFree);
+    demo.choose("L2");
+    demo.run_to(700);
+    demo.on(Event::ImOn(Boarded::AsAdvised));
+    demo.on(Event::ImOff);
+    let strides: Vec<_> = demo.script.iter().filter(|line| line.contains(" stride ")).collect();
+    assert_eq!(strides, ["T+700 stride a 1080 (0 samples)", "T+700 stride b 1080 (0 samples)"]);
+}

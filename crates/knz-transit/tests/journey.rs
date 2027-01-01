@@ -921,16 +921,114 @@ fn a_mount_answered_too_late_is_not_lost() {
         assert_eq!(calls(&out).iter().filter(|c| *c == "map mount").count(), failures.min(1) + 1, "{failures}");
         assert_eq!(notices(&out, "map_failed").len(), failures / 2);
     }
-    // Here the reply itself belongs to an older revision.
+    // Here a slow host answers the mount only after the next phase has begun.
+    let error = |c: &Command| Event::Reply { id: c.id, revision: c.revision, reply: Err(ReplyError { code: "internal".into(), message: String::new() }) };
+    let mount = |out: &[Command]| out.iter().find(|c| c.method == "mount").cloned();
     let mut host = Host::riding(Boarded::AsAdvised);
-    host.now = T + 570 * S;
-    let now = EngineClock::exact(host.now);
-    let alert = host.journey.on(Event::Tick, now);
-    let mount = alert.iter().find(|c| c.method == "mount").unwrap().clone();
-    let arrival = host.journey.on(Event::Tick, EngineClock::exact(T + 660 * S));
-    assert!(calls(&arrival).contains(&"map mount".into()), "sent again: {:?}", calls(&arrival));
-    let late = Err(ReplyError { code: "internal".into(), message: String::new() });
-    assert!(host.journey.on(Event::Reply { id: mount.id, revision: mount.revision, reply: late }, now).is_empty());
+    let first = mount(&host.journey.on(Event::Tick, EngineClock::exact(T + 570 * S))).unwrap();
+    let now = EngineClock::exact(T + 660 * S);
+    assert_eq!(mount(&host.journey.on(Event::Tick, now)), None, "still on its way");
+    let second = mount(&host.journey.on(error(&first), now)).expect("tried again after the arrival");
+    // "I'm off" makes a new revision: the mount is sent again, and the old reply is dropped.
+    assert!(mount(&host.journey.on(Event::ImOff, now)).is_some());
+    assert!(host.journey.on(error(&second), now).is_empty());
+}
+
+// ---- second review, of 42d75dca ----
+
+/// `kind` of every prompt, in order.
+fn prompts(commands: &[Command]) -> Vec<&str> {
+    commands.iter().filter(|c| c.method == "prompt").map(|c| c.payload["kind"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn an_ended_service_never_asks_who_boarded() {
+    for (train, alone, with_next) in [
+        (None, "Service on this line is suspended", "Service on this line is suspended"),
+        (Some("L2"), "This train is cancelled", "This train is cancelled. Take the next one, car 2?"),
+    ] {
+        // The notice comes on the platform, before the boarding prompt is due.
+        let mut host = Host::on_platform();
+        let live = with_notice(&host, train);
+        assert_eq!(prompts(&host.transit(Some(live.clone()))), ["next_service"]);
+        assert_eq!(en(host.journey.open_prompt().unwrap()), with_next);
+        for at in [359, 360, 390, 425, 500] {
+            host.now = T + at * S;
+            let out = host.transit(Some(live.clone()));
+            assert!(!prompts(&out).contains(&"boarding"), "{train:?} at T+{at}");
+            assert_eq!(host.phase(), &Phase::OnPlatform { offer: service("L2") });
+            assert_ne!(host.journey.open_prompt().unwrap()["kind"], "boarding");
+        }
+
+        // It comes while the prompt is open.
+        let mut host = Host::boarding();
+        let out = host.transit(Some(live.clone()));
+        assert_eq!(prompts(&out), ["next_service"], "{train:?}");
+        assert_eq!(en(host.journey.open_prompt().unwrap()), with_next);
+        for at in [365, 420, 430, 500] {
+            host.now = T + at * S;
+            assert!(!prompts(&host.transit(Some(live.clone()))).contains(&"boarding"), "{train:?} at T+{at}: no update and no repeat");
+        }
+        // Withdrawn, it is asked again.
+        let provided = host.provider.live(&host.journey.plan().railway.clone());
+        assert_eq!(prompts(&host.transit(provided)), ["boarding"]);
+
+        // It does not wait for prices either: here no session answers any more.
+        let mut host = Host::boarding();
+        let fence = Fence { overlay_revision: host.b.fence().overlay_revision + 1, ..host.b.fence() };
+        let now = EngineClock::exact(host.now);
+        let fresh = Some(START + 3_600 * S);
+        host.journey.on(Event::Overlay { side: Side::B, fence, lift_out: true, generated_at_unix_ms: fresh, valid_until_unix_ms: fresh }, now);
+        let network = host.provider.network(&host.journey.plan().railway.clone(), ServiceDate::new(2030, 1, 1).unwrap()).unwrap();
+        let out = host.journey.on(Event::Transit { networks: vec![network], live: Some(live) }, now);
+        assert_eq!(prompts(&out), ["next_service"]);
+        assert_eq!(en(host.journey.open_prompt().unwrap()), alone);
+    }
+}
+
+#[test]
+fn a_cancelled_train_leads_to_the_next_one() {
+    let mut host = Host::boarding();
+    let live = with_notice(&host, Some("L2"));
+    host.transit(Some(live));
+    assert_eq!(host.journey.open_prompt().unwrap()["service"], json!(service("L3")));
+    host.on(Event::Choose(service("L3")));
+    assert_eq!(host.phase(), &Phase::OnPlatform { offer: service("L3") }, "the same door");
+}
+
+#[test]
+fn a_late_im_on_keeps_the_stride() {
+    // L2 reached B at T+660, and the traveller answers at T+700.
+    let mut host = Host::boarding();
+    host.tick(T + 700 * S);
+    let out = host.on(Event::ImOn(Boarded::AsAdvised));
+    assert_eq!(calls(&out)[..3], ["a position.calibration", "a nav.end", "a position.reset"]);
+    assert_eq!(host.phase(), &Phase::ConfirmAlighting { service: service("L2") });
+    assert_eq!(host.journey.snapshot(EngineClock::exact(host.now)).stride_milli, Some(1080));
+    let out = host.on(Event::ImOff);
+    assert_eq!((calls(&out)[0].as_str(), &out[0].payload), ("b position.calibration", &json!({ "stride_milli": 1080 })));
+}
+
+#[test]
+fn a_slow_stride_reply_survives_the_arrival_and_a_fault() {
+    let mut host = Host::boarding();
+    let sent = host.journey.on(Event::ImOn(Boarded::AsAdvised), EngineClock::exact(T + 400 * S));
+    let stride = sent.iter().find(|c| c.method == "position.calibration").unwrap().clone();
+    // B's costs fail once, and the train arrives, before A has answered.
+    let clock = EngineClock::exact(T + 500 * S);
+    let fence = Fence { overlay_revision: host.b.fence().overlay_revision + 1, ..host.b.fence() };
+    let fresh = Some(START + 3_600 * S);
+    let out = host.journey.on(Event::Overlay { side: Side::B, fence, lift_out: false, generated_at_unix_ms: fresh, valid_until_unix_ms: fresh }, clock);
+    let costs = out.iter().find(|c| c.method == "route.costs").unwrap();
+    let error = Err(ReplyError { code: "internal".into(), message: String::new() });
+    let again = host.journey.on(Event::Reply { id: costs.id, revision: costs.revision, reply: error }, clock);
+    assert_eq!(calls(&again), ["b route.costs"]);
+    let clock = EngineClock::exact(T + 660 * S);
+    host.journey.on(Event::Tick, clock);
+    assert_eq!(host.phase(), &Phase::ConfirmAlighting { service: service("L2") });
+    let reply = Ok(json!({ "stride_milli": 1080, "samples": 7 }));
+    host.journey.on(Event::Reply { id: stride.id, revision: stride.revision, reply }, clock);
+    assert_eq!(host.journey.snapshot(clock).stride_milli, Some(1080));
 }
 
 // ---- restore ----
@@ -1001,6 +1099,8 @@ fn random_events_keep_the_promises() {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let profile = [Profile::StepFree, Profile::StepFree, Profile::Assisted, Profile::Fastest][rng.below(4) as usize];
         let mut host = Host::new(profile);
+        // The train a notice ended, or "" for the whole line.
+        let mut notice: Option<&str> = None;
         for _ in 0..60 {
             let before = host.phase().clone();
             let locked = host.journey.locked_out().to_vec();
@@ -1013,8 +1113,16 @@ fn random_events_keep_the_promises() {
             let mut im_on = false;
             match rng.below(20) {
                 0..=4 => {
-                    let now = host.now + rng.below(90) as i64 * S;
-                    host.tick(now);
+                    if rng.chance(15) {
+                        notice = [None, None, Some(""), Some("L1"), Some("L2")][rng.below(5) as usize];
+                    }
+                    host.now += rng.below(90) as i64 * S;
+                    host.provider.advance(host.now);
+                    let live = match notice {
+                        None => host.provider.live(&host.journey.plan().railway.clone()),
+                        Some(train) => Some(with_notice(&host, (!train.is_empty()).then_some(train))),
+                    };
+                    host.transit(live);
                 }
                 5..=7 => {
                     host.on(Event::Choose(service(["L1", "L2", "L3", "X1"][rng.below(4) as usize])));
@@ -1062,6 +1170,12 @@ fn random_events_keep_the_promises() {
                         }
                     }
                 }
+            }
+            if let (Some(train), Some(open)) = (notice, host.journey.open_prompt()) {
+                assert!(
+                    open["kind"] != "boarding" || (!train.is_empty() && open["service"]["train_number"] != train),
+                    "seed {seed}: an ended service asks who boarded"
+                );
             }
             let riding = |p: &Phase| matches!(p, Phase::Riding { .. } | Phase::ConfirmAlighting { .. });
             if riding(host.phase()) && !riding(&before) {

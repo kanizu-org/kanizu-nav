@@ -51,6 +51,15 @@ pub(super) fn nothing_to_offer(status: OfferStatus) -> Name {
     name("この時刻表に、間に合う後の列車はありません".into(), "There is no later train you can catch in this timetable".into())
 }
 
+pub(super) fn train_ended() -> Name {
+    name("この列車は運転を取りやめました".into(), "This train is cancelled".into())
+}
+
+pub(super) fn next_after_ended(label: Option<CarLabel>) -> Name {
+    let car = car(label);
+    name(format!("この列車は運転を取りやめました。次の列車の{}にしますか？", car.ja), format!("This train is cancelled. Take the next one, {}?", en(&car)))
+}
+
 /// `closed_at`: the station where the way from the present car's door is closed.
 pub(super) fn next_service(label: Option<CarLabel>, closed_at: Option<&Name>) -> Name {
     let car = car(label);

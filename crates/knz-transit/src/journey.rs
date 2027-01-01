@@ -23,7 +23,7 @@ use crate::doc::Name;
 use crate::ids::{FormationId, RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
 use crate::live::{LiveDoc, Sighting};
 use crate::network::Network;
-use crate::offers::{offer_for, offers, Candidate, Offer, OfferQuery, Offers, PlatformWalk, Run, StationSide};
+use crate::offers::{ended, offer_for, offers, Candidate, Offer, OfferQuery, OfferStatus, Offers, PlatformWalk, Run, StationSide};
 
 mod text;
 use text::Seen;
@@ -458,7 +458,8 @@ enum Pending {
 pub struct Journey {
     plan: JourneyPlan,
     phase: Phase,
-    /// Moves on with every phase and every new plan. Replies to older commands are dropped.
+    /// Moves on with every new plan, and with every phase but the arrival at B.
+    /// Replies to older commands are dropped.
     revision: u64,
     next_id: u64,
     pending: Vec<(u64, Pending)>,
@@ -848,7 +849,10 @@ impl Journey {
             return self.help(HelpReason::Fault, side, now);
         }
         self.faulted = true;
-        self.supersede();
+        if !self.on_train() {
+            // On the train only costs are replaced, and the stride read at A is still wanted.
+            self.supersede();
+        }
         self.unprice(Side::A);
         self.unprice(Side::B);
         self.replan = true;
@@ -1015,13 +1019,16 @@ impl Journey {
             Phase::WalkToTrain { offer } if self.at_door => self.enter(Phase::OnPlatform { offer }),
             Phase::WalkToTrain { offer } => self.keep_to(&offer, now),
             Phase::OnPlatform { offer } => match self.run(&offer, now.now).map(|run| run.estimated_arrival_a()) {
-                Some(arrival) if now.now >= arrival - BOARDING_PROMPT_MS => self.enter(Phase::ConfirmBoarding { offer }),
+                Some(arrival) if now.now >= arrival - BOARDING_PROMPT_MS && !self.ended(&offer) => self.enter(Phase::ConfirmBoarding { offer }),
                 _ => self.keep_to(&offer, now),
             },
             Phase::ConfirmBoarding { offer } => {
-                if self.chosen.is_some() || self.replan || !self.lead_open() {
+                if self.ended(&offer) && self.prompt.as_ref().is_some_and(|p| p.payload["kind"] == "boarding") {
+                    self.prompt = None;
+                }
+                if self.chosen.is_some() || self.replan || !self.lead_open() || self.ended(&offer) {
                     self.keep_to(&offer, now);
-                    if self.replan || !self.lead_open() {
+                    if self.replan || !self.lead_open() || self.ended(&offer) || self.phase.ended() {
                         return;
                     }
                 }
@@ -1119,6 +1126,16 @@ impl Journey {
 
     /// Keeps the service while it can be caught (§6.4), and its car up to date.
     fn keep_to(&mut self, followed: &OfferId, now: Time) {
+        if self.chosen.as_ref().is_some_and(|chosen| self.ended(chosen)) {
+            self.chosen = None;
+        }
+        if self.chosen.is_none() && self.ended(followed) {
+            // At once, whatever is being priced or confirmed for it.
+            if self.confirming.is_some() {
+                self.supersede();
+            }
+            return self.suggest_next(followed, now);
+        }
         if self.confirming.is_some() {
             return;
         }
@@ -1141,7 +1158,7 @@ impl Journey {
                 }
             }
             // Ready at the door. The margin was for getting here, and the train has not left.
-            Some(Candidate::Offer(_)) if self.at_door && !self.replan && self.lead_open() => {}
+            Some(Candidate::Offer(_)) if self.at_door && !self.replan && self.lead_open() => self.prompt = None,
             Some(_) => self.suggest_next(followed, now),
         }
     }
@@ -1149,15 +1166,22 @@ impl Journey {
     /// Suggests the next service and waits for a tap.
     fn suggest_next(&mut self, followed: &OfferId, now: Time) {
         // Judge the next train from here, not from where the walk began.
-        if self.a.priced.as_ref().is_some_and(|p| p.from != self.place) {
+        let list = if self.a.priced.as_ref().is_some_and(|p| p.from != self.place) { None } else { self.offers(now) };
+        let ended = self.ended(followed);
+        if list.is_none() && !ended {
             return;
         }
-        let Some(list) = self.offers(now) else { return };
-        let next = list.offers.iter().find(|o| &o.key != followed);
+        let next = list.iter().flat_map(|l| &l.offers).find(|o| &o.key != followed);
         let car = next.and_then(|o| o.car.advice.guidance_pick()).map(|p| p.label);
         let closed = self.lead.as_ref().and_then(|l| l.pick.as_ref()).is_some_and(|pick| !self.b.open(pick.alight_node));
         let closed_at = closed.then(|| self.name(Side::B));
-        let text = if next.is_some() { text::next_service(car, closed_at.as_ref()) } else { text::nothing_to_offer(list.status) };
+        let text = match next {
+            Some(_) if ended => text::next_after_ended(car),
+            Some(_) => text::next_service(car, closed_at.as_ref()),
+            None if self.live.as_ref().is_some_and(|l| l.suspended()) => text::nothing_to_offer(OfferStatus::Suspended),
+            None if ended => text::train_ended(),
+            None => text::nothing_to_offer(OfferStatus::Ok),
+        };
         self.ask(json!({ "kind": "next_service", "service": next.map(|o| &o.key), "car": car, "instead_of": followed, "text": text }), now.now);
     }
 
@@ -1218,7 +1242,9 @@ impl Journey {
             self.show(Side::B, door);
         }
         if now >= arrival {
-            self.enter(Phase::ConfirmAlighting { service });
+            // Not a new revision: what was sent for the ride, such as reading the stride at A, still counts.
+            self.phase = Phase::ConfirmAlighting { service };
+            self.prompt = None;
         }
     }
 
@@ -1304,6 +1330,11 @@ impl Journey {
         let network = self.networks.as_ref()?.iter().find(|n| n.railway() == &key.railway && n.service_date() == key.service_date)?;
         let service = network.services().iter().find(|s| s.train_number == key.train_number && s.direction == self.plan.direction)?;
         Some((network, service))
+    }
+
+    /// A notice suspended the line or ended this train.
+    fn ended(&self, key: &ServiceKey) -> bool {
+        ended(self.live.as_deref(), &key.train_number)
     }
 
     fn run(&self, key: &ServiceKey, now: UnixMs) -> Option<Run<'_>> {
