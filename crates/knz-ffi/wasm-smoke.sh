@@ -13,6 +13,11 @@
 # A panic inside the core would surface as a WebAssembly RuntimeError; any
 # of those fails the run. Drawing is `browser-smoke.sh`'s.
 #
+# Trains come last: `KnzTransit` in a released module (feature `transit`),
+# which takes checked documents and refuses everything synthetic, and in a
+# demo module (`demo-transit`), where it drives two sessions of the synthetic
+# two-station world through the start of a journey.
+#
 #   crates/knz-ffi/wasm-smoke.sh
 #
 # Needs wasm-pack, the wasm32-unknown-unknown target and node. Everything is
@@ -511,4 +516,162 @@ const glue = { webgpu: require(webgpuPath), webgl2: require(webgl2Path) };
   console.error(error);
   process.exit(1);
 });
+JS
+
+cargo run --quiet -p knz-scene --features testkit --example knz_scene_fixture -- --world-out "$work/world" >/dev/null
+wasm-pack build crates/knz-ffi --release --target nodejs --out-dir "$work/transit" -- --no-default-features --features wasm,transit
+wasm-pack build crates/knz-ffi --release --target nodejs --out-dir "$work/demo-transit" -- --no-default-features --features wasm,demo-transit
+
+node - "$work/transit/knz_ffi.js" "$work/demo-transit/knz_ffi.js" "$work/pkg/knz_ffi.js" "$work/world" <<'JS'
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const [released, demo, plain, world] = process.argv.slice(2);
+
+const codeOf = (run) => {
+  try {
+    run();
+  } catch (error) {
+    assert.ok(!(error instanceof WebAssembly.RuntimeError), `the core panicked: ${error}`);
+    return String(error.message).split(":")[0];
+  }
+  return "ok";
+};
+const caller = (object) => (method, payload) => JSON.parse(object.call(method, payload === undefined ? "" : JSON.stringify(payload)));
+
+const A = "synthetic-transit-a";
+const B = "synthetic-transit-b";
+const ENTRANCE = { node_id: 100 };
+const CARS = [412, 431, 432, 433, 434, 411].map((node_id) => ({ node_id }));
+const archives = Object.fromEntries([A, B].map((id) => [id, fs.readFileSync(path.join(world, `${id}.knznav`))]));
+const calibrations = Object.fromEntries([A, B].map((id) => [id, JSON.parse(fs.readFileSync(path.join(world, `${id}.transit-calibration.v1.json`), "utf8"))]));
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const open = (bindings, transit, id) => {
+  const pkg = new bindings.KnzPackage(archives[id], "full");
+  transit.openPackage(pkg, sha256(archives[id]));
+  return pkg;
+};
+
+// A module without the feature has none of this.
+assert.equal(require(plain).KnzTransit, undefined);
+
+// ---- the demo module ----
+let network;
+{
+  const bindings = require(demo);
+  const transit = bindings.KnzTransit.newDemo();
+  const call = caller(transit);
+  const sessions = {};
+  for (const id of [A, B]) {
+    const pkg = open(bindings, transit, id);
+    sessions[id === A ? "session_a" : "session_b"] = new bindings.KnzSession(pkg);
+    assert.deepEqual(call("transit.load", calibrations[id]).rejected, []);
+    pkg.free();
+  }
+  const loaded = call("transit.load", { demo: true });
+  network = loaded.network;
+  const time = { now_unix_ms: loaded.clock_start_unix_ms, clock_offset_ms: 0, clock_uncertainty_ms: 0 };
+  const plan = {
+    profile: "step_free", assistance_lead_ms: 0, railway: network.railway, direction: network.services[0].direction,
+    a: network.stations[1].id, b: network.stations[2].id, goal: ENTRANCE,
+  };
+
+  // transit.offers: two cost tables in, services and cars out
+  const price = (side, request) => caller(sessions[side])("route.costs", { ...request, profile: "step_free", now_unix_ms: time.now_unix_ms });
+  const costs = { a: price("session_a", { to_each: { from: ENTRANCE, targets: CARS } }), b: price("session_b", { from_each: { origins: CARS, to: ENTRANCE } }) };
+  const offers = call("transit.offers", {
+    ...time, profile: plan.profile, railway: plan.railway, direction: plan.direction,
+    a: { station: plan.a, station_id: A, fence: costs.a.fence, costs: costs.a },
+    b: { station: plan.b, station_id: B, fence: costs.b.fence, costs: costs.b },
+  });
+  assert.deepEqual(offers.offers.map((offer) => offer.key.train_number), ["L2", "L3"]);
+
+  // journey.*: the host loop of SPEC 8.2
+  const shown = [];
+  const run = (commands) => {
+    for (const queue = [...commands]; queue.length > 0; ) {
+      const { id, revision, target, method, payload } = queue.shift();
+      const answer = { id, revision };
+      if (sessions[target]) {
+        try {
+          answer.reply = caller(sessions[target])(method, payload);
+        } catch (error) {
+          assert.ok(!(error instanceof WebAssembly.RuntimeError), `the core panicked: ${error}`);
+          const [code, ...message] = error.message.split(": ");
+          answer.error = { code, message: message.join(": ") };
+        }
+      } else {
+        shown.push(payload.kind ?? method);
+        answer.reply = {};
+      }
+      queue.push(...call("journey.reply", answer));
+    }
+  };
+  assert.equal(call("journey.state"), null);
+  run(call("journey.start", { ...time, plan, from: ENTRANCE, a: { station_id: A }, b: { station_id: B } }));
+  assert.ok(shown.includes("choose_service"), shown.join());
+  assert.deepEqual(call("journey.state").offers.offers.map((offer) => offer.key.train_number), ["L2", "L3"]);
+  run(call("journey.event", { ...time, kind: "choose", service: offers.offers[0].key }));
+  const state = call("journey.state");
+  assert.equal(state.phase.kind, "walk_to_train");
+  const reopened = bindings.KnzTransit.newDemo();
+  assert.ok(Array.isArray(caller(reopened)("journey.restore", { ...time, snapshot: state.snapshot, a: {}, b: {} })));
+  assert.equal(caller(reopened)("journey.state").phase.kind, "planning", "a journey saved before the ride is planned anew");
+  reopened.free();
+
+  // transit.frame: L2 stands at A, six cars, the chosen one tinted
+  let frame;
+  for (let s = 380; s <= 418; s++) frame = call("transit.frame", { ...time, now_unix_ms: time.now_unix_ms + (60 + s) * 1000, station_id: A });
+  assert.equal(frame.station.cars.length, 6);
+  assert.equal(frame.station.animating, false, "a standing train lets the loop sleep");
+  assert.deepEqual(frame.station.cars.map((car) => car.highlight), [false, false, false, false, true, false], "car 2 of a train numbered 6 to 1");
+  const again = call("transit.frame", { ...time, now_unix_ms: time.now_unix_ms + 478_000, station_id: A });
+  assert.deepEqual(again, frame);
+
+  const took = [];
+  for (let i = 0; i < 20_000; i++) {
+    const payload = JSON.stringify({ ...time, now_unix_ms: time.now_unix_ms + 480_000 + i * 16, station_id: A });
+    const start = process.hrtime.bigint();
+    transit.call("transit.frame", payload);
+    took.push(Number(process.hrtime.bigint() - start) / 1e3);
+  }
+  took.sort((a, b) => a - b);
+  console.log(`transit.frame in wasm: p50 ${took[10_000].toFixed(1)} us, p99 ${took[19_800].toFixed(1)} us (information only; the target is 200 us)`);
+}
+
+// ---- the released module ----
+{
+  const bindings = require(released);
+  assert.equal(bindings.KnzTransit.newDemo, undefined, "no released module plays the demo");
+  const transit = new bindings.KnzTransit();
+  const call = caller(transit);
+  assert.equal(codeOf(() => call("transit.load", { demo: true })), "synthetic_refused");
+  assert.equal(codeOf(() => call("transit.load", network)), "synthetic_refused");
+  assert.equal(codeOf(() => call("transit.load", calibrations[A])), "package_not_open");
+  const pkg = open(bindings, transit, A);
+  assert.deepEqual(call("transit.load", calibrations[A]).faces, [], "no face with synthetic evidence is used");
+  const surveyed = structuredClone(calibrations[A]);
+  for (const formation of surveyed.faces[0].formations) Object.assign(formation, { stop_evidence: "field_survey", numbering_evidence: "field_survey" });
+  assert.equal(call("transit.load", surveyed).faces.length, 1);
+  call("transit.load", { ...network, source: { ...network.source, host_tier: "public" } });
+
+  const now = network.service_day_start_unix_ms + 32_400_000;
+  const train = { train_number: "L1", direction: network.services[0].direction, from: 0, to: 1, delay_s: 60, cars: null, observed_at_unix_ms: now, valid_until_unix_ms: now + 300_000 };
+  const live = { schema: "transit-live.v1", railway: network.railway, live_seq: 7, generated_at_unix_ms: now, upstream: "ok", notices: [], trains: [train] };
+  assert.deepEqual(call("transit.push_live", live), { accepted: true, live_seq: 7 });
+  assert.deepEqual(call("transit.push_live", { ...live, live_seq: 6 }), { accepted: false, live_seq: 7 });
+  assert.equal(codeOf(() => transit.call("transit.push_live", JSON.stringify(live).replace('"live_seq":7', '"live_seq":8.0'))), "transit_malformed");
+  const frame = call("transit.frame", { now_unix_ms: now, station_id: A });
+  assert.equal(frame.world.trains.find((dot) => dot.train_number === "L1").status, "live_matched");
+  assert.deepEqual(frame.station, { animating: false, cars: [] });
+
+  // failures are typed errors, not traps
+  assert.equal(codeOf(() => transit.call("no.such.method", "")), "unknown_method");
+  assert.equal(codeOf(() => transit.call("transit.frame", "{")), "invalid_request");
+  assert.equal(codeOf(() => call("journey.event", { now_unix_ms: now, kind: "tick" })), "no_journey");
+  assert.equal(codeOf(() => transit.openPackage(pkg, "not a hash")), "invalid_argument");
+  transit.free();
+}
+console.log("wasm transit smoke: ok");
 JS

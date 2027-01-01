@@ -2239,7 +2239,7 @@ mod route_costs_tests;
 
 #[cfg(test)]
 #[path = "journey_tests.rs"]
-mod journey_tests;
+pub(crate) mod journey_tests;
 
 #[cfg(test)]
 mod nav_tests {

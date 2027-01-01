@@ -25,6 +25,65 @@ const B: &str = "synthetic-transit-b";
 const ENTRANCE: u32 = 100;
 const T: i64 = demo::T_UNIX_MS;
 
+// What the traveller is shown in the three demos. `transit::tests` plays them through the JSON bridge.
+
+/// StepFree, the lift at B fails on the way to the platform.
+pub(crate) const STEP_FREE: &[&str] = &[
+    "T-60 planning",
+    "T-60 prompt choose_service services [L2 car 2, L3 car 2] too_tight [L1]: Choose a train",
+    "T-60 walk_to_train L2",
+    "T-60 guide 100 -> 434 via ev-b in 137298 ms",
+    "T-20 notify car_changed L2 car 6 (avoids_outage): a lift at Demo B is out of service",
+    "T-20 guide 101 -> 412 via ev-b in 164194 ms",
+    "T+141 on_platform L2",
+    "T+360 confirm_boarding L2",
+    "T+360 prompt boarding L2 car 6: Your train is arriving. Are you on car 6?",
+    "T+395 riding L2",
+    "T+395 stride a 1080 (0 samples)",
+    "T+395 map unmount a",
+    "T+395 map follow_train k=0",
+    "T+570 notify approaching L2: Demo B is next. Get ready to leave the train",
+    "T+570 map mount b",
+    "T+570 map fly_to b 412",
+    "T+660 confirm_alighting L2",
+    "T+660 prompt alighting L2: Arriving at Demo B. Are you off the train?",
+    "T+665 walk_to_goal",
+    "T+665 stride b 1080 (0 samples)",
+    "T+665 pin b 412",
+    "T+665 guide 412 -> 100 via ev-a in 211797 ms",
+    "T+873 done",
+];
+
+/// Both lifts at B fail during the ride.
+pub(crate) const LIFTS_OUT: &[&str] = &[
+    "T-60 planning",
+    "T-60 prompt choose_service services [L2 car 2, L3 car 2] too_tight [L1]: Choose a train",
+    "T-60 walk_to_train L2",
+    "T-60 guide 100 -> 434 via ev-b in 137298 ms",
+    "T+73 on_platform L2",
+    "T+360 confirm_boarding L2",
+    "T+360 prompt boarding L2 car 2: Your train is arriving. Are you on car 2?",
+    "T+395 riding L2",
+    "T+395 stride a 1080 (0 samples)",
+    "T+395 map unmount a",
+    "T+395 map follow_train k=4",
+    "T+450 needs_help no_step_free_exit",
+    "T+450 notify help (no_step_free_exit): There is no step-free way out of Demo B now. Stay on the train and contact staff",
+];
+
+/// Fastest, with a pause that misses L1.
+pub(crate) const FASTEST: &[&str] = &[
+    "T-60 planning",
+    "T-60 prompt choose_service services [L1 car 2, L2 car 2, L3 car 2] too_tight []: Choose a train",
+    "T-60 walk_to_train L1",
+    "T-60 guide 100 -> 434 via stairs-c in 118888 ms",
+    "T+23 prompt next_service L2 car 2: You will not reach this train in time. Take the next one, car 2?",
+    "T+60 walk_to_train L2",
+    "T+156 on_platform L2",
+    "T+360 confirm_boarding L2",
+    "T+360 prompt boarding L2 car 2: Your train is arriving. Are you on car 2?",
+];
+
 fn world() -> &'static BTreeMap<String, Vec<u8>> {
     static FILES: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
     FILES.get_or_init(synthetic_world)
@@ -278,34 +337,7 @@ fn demo_script_golden_step_free() {
     demo.on(Event::ImOff);
     demo.run_to(900);
     assert_eq!(demo.journey.phase(), &Phase::Done);
-    assert_script(
-        &demo,
-        &[
-            "T-60 planning",
-            "T-60 prompt choose_service services [L2 car 2, L3 car 2] too_tight [L1]: Choose a train",
-            "T-60 walk_to_train L2",
-            "T-60 guide 100 -> 434 via ev-b in 137298 ms",
-            "T-20 notify car_changed L2 car 6 (avoids_outage): a lift at Demo B is out of service",
-            "T-20 guide 101 -> 412 via ev-b in 164194 ms",
-            "T+141 on_platform L2",
-            "T+360 confirm_boarding L2",
-            "T+360 prompt boarding L2 car 6: Your train is arriving. Are you on car 6?",
-            "T+395 riding L2",
-            "T+395 stride a 1080 (0 samples)",
-            "T+395 map unmount a",
-            "T+395 map follow_train k=0",
-            "T+570 notify approaching L2: Demo B is next. Get ready to leave the train",
-            "T+570 map mount b",
-            "T+570 map fly_to b 412",
-            "T+660 confirm_alighting L2",
-            "T+660 prompt alighting L2: Arriving at Demo B. Are you off the train?",
-            "T+665 walk_to_goal",
-            "T+665 stride b 1080 (0 samples)",
-            "T+665 pin b 412",
-            "T+665 guide 412 -> 100 via ev-a in 211797 ms",
-            "T+873 done",
-        ],
-    );
+    assert_script(&demo, STEP_FREE);
 }
 
 #[test]
@@ -318,24 +350,7 @@ fn demo_script_golden_both_lifts_out_while_riding() {
     demo.outages(Side::B, &["ev-b", "ev-a"]);
     demo.run_to(700);
     assert_eq!(demo.journey.phase(), &Phase::NeedsHelp { reason: HelpReason::NoStepFreeExit });
-    assert_script(
-        &demo,
-        &[
-            "T-60 planning",
-            "T-60 prompt choose_service services [L2 car 2, L3 car 2] too_tight [L1]: Choose a train",
-            "T-60 walk_to_train L2",
-            "T-60 guide 100 -> 434 via ev-b in 137298 ms",
-            "T+73 on_platform L2",
-            "T+360 confirm_boarding L2",
-            "T+360 prompt boarding L2 car 2: Your train is arriving. Are you on car 2?",
-            "T+395 riding L2",
-            "T+395 stride a 1080 (0 samples)",
-            "T+395 map unmount a",
-            "T+395 map follow_train k=4",
-            "T+450 needs_help no_step_free_exit",
-            "T+450 notify help (no_step_free_exit): There is no step-free way out of Demo B now. Stay on the train and contact staff",
-        ],
-    );
+    assert_script(&demo, LIFTS_OUT);
 }
 
 #[test]
@@ -348,20 +363,7 @@ fn demo_script_golden_fastest_pause_suggests_l2() {
     demo.choose("L2");
     demo.paused = false;
     demo.run_to(395);
-    assert_script(
-        &demo,
-        &[
-            "T-60 planning",
-            "T-60 prompt choose_service services [L1 car 2, L2 car 2, L3 car 2] too_tight []: Choose a train",
-            "T-60 walk_to_train L1",
-            "T-60 guide 100 -> 434 via stairs-c in 118888 ms",
-            "T+23 prompt next_service L2 car 2: You will not reach this train in time. Take the next one, car 2?",
-            "T+60 walk_to_train L2",
-            "T+156 on_platform L2",
-            "T+360 confirm_boarding L2",
-            "T+360 prompt boarding L2 car 2: Your train is arriving. Are you on car 2?",
-        ],
-    );
+    assert_script(&demo, FASTEST);
 }
 
 /// 1.08 is read at A before the reset and seeded at B, and nothing else comes along.

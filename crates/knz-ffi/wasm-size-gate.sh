@@ -9,7 +9,11 @@
 #   webgpu   web-gpu    <=   650 000             KNZ_WASM_WEBGPU_LIMIT_BYTES
 #   webgl2   web-gl     <= 1 100 000             KNZ_WASM_WEBGL2_LIMIT_BYTES
 #
-#   crates/knz-ffi/wasm-size-gate.sh                # all three
+# The same with trains (`KnzTransit`), under the same budgets and overrides:
+# core-transit, webgpu-transit and webgl2-transit, or `transit` for all three.
+#
+#   crates/knz-ffi/wasm-size-gate.sh                # the first three
+#   crates/knz-ffi/wasm-size-gate.sh transit        # the three with trains
 #   crates/knz-ffi/wasm-size-gate.sh webgpu webgl2  # only these
 #
 # Needs wasm-pack, the wasm32-unknown-unknown target and node (for brotli).
@@ -42,12 +46,16 @@ core_limit=${KNZ_WASM_CORE_LIMIT_BYTES:-400000}
 webgpu_limit=${KNZ_WASM_WEBGPU_LIMIT_BYTES:-650000}
 webgl2_limit=${KNZ_WASM_WEBGL2_LIMIT_BYTES:-1100000}
 [ $# -gt 0 ] || set -- core webgpu webgl2
+[ "$*" != transit ] || set -- core-transit webgpu-transit webgl2-transit
 for module in "$@"; do
     case $module in
         core) gate core wasm "$core_limit" ;;
         webgpu) gate webgpu web-gpu "$webgpu_limit" ;;
         webgl2) gate webgl2 web-gl "$webgl2_limit" ;;
-        *) echo "unknown module '$module' (core, webgpu, webgl2)" >&2; exit 2 ;;
+        core-transit) gate core-transit wasm,transit "$core_limit" ;;
+        webgpu-transit) gate webgpu-transit web-gpu,transit "$webgpu_limit" ;;
+        webgl2-transit) gate webgl2-transit web-gl,transit "$webgl2_limit" ;;
+        *) echo "unknown module '$module' (core, webgpu, webgl2, each also with -transit)" >&2; exit 2 ;;
     esac
 done
 exit "$failed"
