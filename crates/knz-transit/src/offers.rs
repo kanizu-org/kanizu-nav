@@ -6,7 +6,7 @@ use knz_core::{Fence, Profile};
 use serde::Serialize;
 
 use crate::calibration::ValidFace;
-use crate::car::{choose_car, step_free, CarAdvice, CarChoice, CarQuery, CarSide, CostError, FacilityCar, NoCarReason, SideCosts};
+use crate::car::{choose_car, step_free, ActiveWalk, CarAdvice, CarChoice, CarQuery, CarSide, CostError, FacilityCar, NoCarReason, SideCosts};
 use crate::catch::{catch, observed_bound, scheduled_departure_ms, walk_hi_ms, Catch, CatchInput, EngineClock};
 use crate::doc::Name;
 use crate::ids::{RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
@@ -41,7 +41,7 @@ pub struct StationSide<'a> {
     pub costs: Option<&'a SideCosts>,
     pub fence: Fence,
     pub outage: bool,
-    /// Walk to (A) or from (B) the platform. Used only while `costs` is `None`.
+    /// Walk to (A) or from (B) the platform, from where the traveller is now. Used only while `costs` is `None`.
     pub platform_walk: PlatformWalk,
 }
 
@@ -69,8 +69,8 @@ pub struct OfferQuery<'a> {
     pub live: Option<&'a LiveDoc>,
     /// Services the traveller said they missed on this journey.
     pub locked_out: &'a [ServiceKey],
-    /// During the walk: `hud.remaining_s` in place of the planned walk to the door.
-    pub remaining_walk_a_ms: Option<i64>,
+    /// During the walk: `hud.remaining_s` in place of the planned walk, for the door it leads to and no other.
+    pub active_walk: Option<ActiveWalk>,
     pub facility: &'a [FacilityCar],
 }
 
@@ -206,7 +206,7 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
         catch(&CatchInput {
             now,
             profile: q.profile,
-            walk_a_hi_ms: walk_hi_ms(q.profile, q.remaining_walk_a_ms.unwrap_or(walk_ms)),
+            walk_a_hi_ms: walk_hi_ms(q.profile, walk_ms),
             assistance_lead_ms: q.assistance_lead_ms,
             clock_uncertainty_ms: q.clock.uncertainty_ms,
             scheduled_departure_ms: scheduled,
@@ -222,6 +222,7 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
             profile: q.profile,
             a: q.a.car_side(),
             b: q.b.car_side(),
+            active_walk: q.active_walk,
             reversals: service.reversals_between(a_pos, b_pos),
             known_cars,
             facility: q.facility,
@@ -229,8 +230,11 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
         },
         |walk_a_ms| catch_with(walk_a_ms).catchable,
     )?;
-    if let CarAdvice::None(reason @ (NoCarReason::NoStepFreeEntry | NoCarReason::NoStepFreeExit)) = car.advice {
-        return Ok(Candidate::Blocked(reason));
+    match car.advice {
+        CarAdvice::None(reason @ (NoCarReason::NoStepFreeEntry | NoCarReason::NoStepFreeExit)) => return Ok(Candidate::Blocked(reason)),
+        // Each platform can be reached, but not for one and the same car: two separate walks make no trip (§5.3).
+        CarAdvice::None(NoCarReason::NoCoveredCar) => return Ok(Candidate::Skip),
+        _ => {}
     }
     let (walk_a, walk_b) = match car.advice.guidance_pick() {
         Some(pick) => (pick.walk_a_ms, pick.walk_b_ms),

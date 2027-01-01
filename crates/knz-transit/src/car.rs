@@ -140,6 +140,7 @@ pub struct CarPick {
     pub wait_offset_mm: i32,
     /// Package node id at B for the door of this car (`position.pin` after "I'm off").
     pub alight_node: u32,
+    /// What remains of the walk, when the traveller is already walking to this door.
     pub walk_a_ms: i64,
     pub walk_b_ms: i64,
     pub reason: PickReason,
@@ -181,7 +182,8 @@ pub enum NoCarReason {
     NotPriced,
     NoStepFreeEntry,
     NoStepFreeExit,
-    /// No access point covers a car at both ends.
+    /// Both faces are calibrated, and no car can be reached at A and also left at B.
+    /// Step-free trips report [`Self::NoStepFreeEntry`] or [`Self::NoStepFreeExit`] instead.
     NoCoveredCar,
     /// Every priced car is too far to reach before the cutoff.
     NoCatchableCar,
@@ -223,11 +225,22 @@ pub struct CarSide<'a> {
     pub outage: bool,
 }
 
+/// The walk under way at A: what remains of it (`hud.remaining_s`), and the
+/// door it leads to, as in [`CarPick`]. It says nothing about any other door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveWalk {
+    pub wait_node: u32,
+    pub wait_offset_mm: i32,
+    pub remaining_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CarQuery<'a> {
     pub profile: Profile,
     pub a: CarSide<'a>,
     pub b: CarSide<'a>,
+    /// Replaces the priced A walk of the one door it leads to.
+    pub active_walk: Option<ActiveWalk>,
     /// Direction changes between A and B (§5.3).
     pub reversals: u32,
     /// Train length, when a source states it.
@@ -303,18 +316,16 @@ pub(crate) fn step_free(profile: Profile) -> bool {
 #[derive(Default)]
 struct Seen {
     calibrated: bool,
-    covered: bool,
+    /// Some car can be reached at A.
     a_cost: bool,
-    b_cost: bool,
+    /// Some car can be reached at A and left at B.
     both: bool,
 }
 
 impl Seen {
     fn merge(&mut self, other: &Self) {
         self.calibrated |= other.calibrated;
-        self.covered |= other.covered;
         self.a_cost |= other.a_cost;
-        self.b_cost |= other.b_cost;
         self.both |= other.both;
     }
 
@@ -322,14 +333,14 @@ impl Seen {
     fn reason(&self, profile: Profile) -> NoCarReason {
         if !self.calibrated {
             NoCarReason::Uncalibrated
-        } else if step_free(profile) && self.covered && !self.a_cost {
-            NoCarReason::NoStepFreeEntry
-        } else if step_free(profile) && self.covered && !self.b_cost {
-            NoCarReason::NoStepFreeExit
-        } else if !self.both {
-            NoCarReason::NoCoveredCar
-        } else {
+        } else if self.both {
             NoCarReason::NoCatchableCar
+        } else if !step_free(profile) {
+            NoCarReason::NoCoveredCar
+        } else if !self.a_cost {
+            NoCarReason::NoStepFreeEntry
+        } else {
+            NoCarReason::NoStepFreeExit
         }
     }
 }
@@ -398,18 +409,17 @@ pub fn choose_car(q: &CarQuery<'_>, catchable: impl Fn(i64) -> bool) -> Result<C
         let side = |face: &ValidFace, costs, f, k| walk(face.face(), costs, f, k);
         let mut candidates = Vec::new();
         for k in 0..fa.cars {
+            let kb = k_at_b(k, fa.cars, q.reversals);
+            let (a, b) = (side(face_a, costs_a, fa, k), side(face_b, costs_b, fb, kb));
+            seen.a_cost |= a.is_some();
             if q.refused.iter().any(|(id, rk)| id == &fa.formation_id && *rk == k) {
                 continue;
             }
-            let kb = k_at_b(k, fa.cars, q.reversals);
-            let covered_a = fa.car_s_mm(k).is_some_and(|s| face_a.face().access.iter().any(|a| a.covers(s)));
-            let covered_b = fb.car_s_mm(kb).is_some_and(|s| face_b.face().access.iter().any(|a| a.covers(s)));
-            seen.covered |= covered_a && covered_b;
-            let (a, b) = (side(face_a, costs_a, fa, k), side(face_b, costs_b, fb, kb));
-            seen.a_cost |= a.is_some();
-            seen.b_cost |= b.is_some();
-            if let (Some(a), Some(b)) = (a, b) {
+            if let (Some(mut a), Some(b)) = (a, b) {
                 seen.both = true;
+                if let Some(walk) = q.active_walk.filter(|w| w.wait_node == a.node_id && i64::from(w.wait_offset_mm) == a.offset_mm) {
+                    a.ms = walk.remaining_ms.max(0);
+                }
                 if catchable(a.ms) {
                     candidates.push(Candidate { k, kb, a, b });
                 }

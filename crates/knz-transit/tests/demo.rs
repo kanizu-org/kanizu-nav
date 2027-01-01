@@ -164,7 +164,7 @@ impl Plan {
             networks: &self.networks,
             live: live.as_deref(),
             locked_out: &[],
-            remaining_walk_a_ms: None,
+            active_walk: None,
             facility: &[],
         };
         offers(&q)

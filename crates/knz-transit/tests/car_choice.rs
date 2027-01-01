@@ -34,6 +34,7 @@ impl Ride {
             profile: Profile::StepFree,
             a: CarSide { face: Some(&self.a), costs: Some(&self.costs_a), fence: FENCE, outage: false },
             b: CarSide { face: Some(&self.b), costs: Some(&self.costs_b), fence: FENCE, outage: false },
+            active_walk: None,
             reversals: 0,
             known_cars: None,
             facility: &[],

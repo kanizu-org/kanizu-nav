@@ -4,7 +4,7 @@ mod common;
 use std::sync::{Arc, LazyLock};
 
 use knz_core::{Fence, Profile};
-use knz_transit::car::{CostError, NoCarReason};
+use knz_transit::car::{ActiveWalk, CostError, NoCarReason};
 use knz_transit::catch::{catch, observed_bound, scheduled_departure_ms, walk_hi_ms, CatchInput, ClockSample, EngineClock, UNSAMPLED_UNCERTAINTY_MS};
 use knz_transit::ids::{RailDirection, RailwayId, ServiceKey, StationRef, TrainNumber, UnixMs};
 use knz_transit::live::{match_train, LiveDoc, LiveStatus, LiveTrain, Notice, NoticeKind, TrainMatch, UpstreamStatus};
@@ -146,7 +146,7 @@ fn offer_query<'a>(
         networks,
         live,
         locked_out,
-        remaining_walk_a_ms: None,
+        active_walk: None,
         facility: &[],
     }
 }
@@ -383,8 +383,17 @@ struct Priced {
 impl Priced {
     /// Every access point `seconds` away from the entrance, or unreachable.
     fn new(edit: fn(&mut Value), seconds: [Option<f64>; 2]) -> Self {
+        Self::by_car(edit, seconds.map(|s| [s; 6]))
+    }
+
+    /// Seconds per car `k` of the 6-car formation (cars 6 to 1).
+    fn by_car(edit: fn(&mut Value), seconds: [[Option<f64>; 6]; 2]) -> Self {
         let faces = [common::face(common::A, edit), common::face(common::B, edit)];
-        let costs = [0, 1].map(|i| SideCosts::new(&faces[i], &common::table(&faces[i], &[seconds[i]; 6]), common::FENCE).unwrap());
+        let costs = [0, 1].map(|i| {
+            let mut by_access = seconds[i];
+            by_access.reverse();
+            SideCosts::new(&faces[i], &common::table(&faces[i], &by_access), common::FENCE).unwrap()
+        });
         Self { faces, costs, stations: stations() }
     }
 
@@ -620,4 +629,106 @@ fn line_wide_cancellation_offers_nothing() {
     assert_eq!(with(notice(NoticeKind::Suspended, None)), (OfferStatus::Suspended, 0, 0));
     assert_eq!(with(notice(NoticeKind::Info, None)), (OfferStatus::Ok, 3, 0));
     assert_eq!(with(notice(NoticeKind::Cancelled, TrainNumber::new("L1").ok())), (OfferStatus::Ok, 2, 0));
+}
+
+/// §5.3: both platforms can be reached, but no single car can be reached at A
+/// and left at B. Two separate walks are not a trip.
+#[test]
+fn no_shared_car_is_no_offer() {
+    let nets = [network()];
+    let only = |k: usize| {
+        let mut seconds = [None; 6];
+        seconds[k] = Some(20.0);
+        seconds
+    };
+    let calibrated: fn(&mut Value) = |_| {};
+    let split = Priced::by_car(calibrated, [only(4), only(0)]);
+    for (profile, blocked) in [
+        (Profile::StepFree, Some(NoCarReason::NoStepFreeExit)),
+        (Profile::Assisted, Some(NoCarReason::NoStepFreeExit)),
+        (Profile::Fastest, None),
+        (Profile::Shortest, None),
+    ] {
+        let out = offers(&split.query(&nets, None, T, profile)).unwrap();
+        assert_eq!((out.offers.len(), out.too_tight.len(), out.step_free_blocked), (0, 0, blocked), "{profile:?}");
+        // The same car at both ends is a trip.
+        let shared = Priced::by_car(calibrated, [only(4), only(4)]);
+        assert_eq!(numbers(&offers(&shared.query(&nets, None, T, profile)).unwrap().offers), ["L1", "L2", "L3"], "{profile:?}");
+        // Without a stop position nothing says which car stands where, so the platform walks still count.
+        let unknown = Priced::by_car(no_stop_position, [only(4), only(0)]);
+        let out = offers(&unknown.query(&nets, None, T, profile)).unwrap();
+        assert_eq!(numbers(&out.offers), ["L1", "L2", "L3"], "{profile:?}");
+        assert_eq!(out.offers[0].car.advice, CarAdvice::None(NoCarReason::Uncalibrated));
+    }
+    // Another length the train may have, without a stop position, does not bring the offer back.
+    let with_unknown_eight: fn(&mut Value) = |doc| {
+        let formations = doc["faces"][0]["formations"].as_array_mut().unwrap();
+        let mut eight = formations[0].clone();
+        eight["formation_id"] = json!("synthetic-8");
+        eight["cars"] = json!(8);
+        eight["nose_s_mm"] = Value::Null;
+        eight["numbers_front_to_back"] = Value::Null;
+        formations.push(eight);
+    };
+    let mixed = Priced::by_car(with_unknown_eight, [only(4), only(0)]);
+    let out = offers(&mixed.query(&nets, None, T, Profile::StepFree)).unwrap();
+    assert_eq!((out.offers.len(), out.step_free_blocked), (0, Some(NoCarReason::NoStepFreeExit)));
+    // A train that turns round between A and B brings k = 5 at A to k = 0 at B.
+    let mut turning = demo_network_doc();
+    turning
+        .stations
+        .push(knz_transit::network::NetworkStation { id: StationRef::new("odpt.Station:Synthetic.Demo.Turn").unwrap(), ..turning.stations[3].clone() });
+    for s in turning.services.iter_mut().filter(|s| s.train_number.as_str() != "X1") {
+        let left_a = s.stops[1].departure_s.unwrap();
+        s.stops.insert(2, knz_transit::network::Stop { station: 4, arrival_s: Some(left_a + 60), departure_s: Some(left_a + 90) });
+        s.reverses_after = vec![4];
+    }
+    let turning = [Arc::new(Network::new(turning, DataMode::Demo).unwrap())];
+    let offered = |k_a| {
+        let trip = Priced::by_car(calibrated, [only(k_a), only(0)]);
+        offers(&trip.query(&turning, None, T, Profile::StepFree)).unwrap().offers.len()
+    };
+    assert_eq!((offered(5), offered(0)), (3, 0));
+}
+
+/// What remains of the walk to car 2's door says nothing about car 6.
+#[test]
+fn remaining_walk_counts_only_for_its_own_door() {
+    let nets = [network()];
+    // StepFree: L1's cutoff is T+105, ten seconds away.
+    let now = T + 95 * S;
+    // At A, car 6 (k = 0) is 64 s away and car 2 (k = 4) 20 s by the last table.
+    let at_a = [Some(64.0), None, None, None, Some(20.0), None];
+    let to_car_2 = ActiveWalk { wait_node: 434, wait_offset_mm: 0, remaining_ms: 5 * S };
+    let plan = |at_b: [Option<f64>; 6], active_walk| {
+        let trip = Priced::by_car(|_| {}, [at_a, at_b]);
+        let mut q = trip.query(&nets, None, now, Profile::StepFree);
+        q.active_walk = active_walk;
+        let out = offers(&q).unwrap();
+        let picks: Vec<_> = out
+            .offers
+            .iter()
+            .map(|o| {
+                let pick = o.car.advice.guidance_pick().unwrap();
+                (o.key.train_number.to_string(), pick.k, pick.walk_a_ms, o.catch.ready_hi - now)
+            })
+            .collect();
+        (picks, numbers(&out.too_tight).join(" "))
+    };
+    let pick = |number: &str, k: u8, walk_s: i64| (number.to_owned(), k, walk_s * S, walk_s * S * 3 / 2);
+
+    // Both doors lead out at B, car 2's the long way round: L1 only with car 2, on the 5 s that remain.
+    let detour = [Some(150.0), None, None, None, Some(250.0), None];
+    assert_eq!(plan(detour, Some(to_car_2)), (vec![pick("L1", 4, 5), pick("L2", 0, 64), pick("L3", 0, 64)], String::new()));
+    // ev-b at B is out and car 2 has no exit: car 6 is 64 s away, not 5 s, so L1 is gone.
+    let cut = [Some(150.0), None, None, None, None, None];
+    assert_eq!(plan(cut, Some(to_car_2)), (vec![pick("L2", 0, 64), pick("L3", 0, 64)], "L1".to_owned()));
+    // Another node, or another door from the same node, is another walk: the table's 20 s are too long for L1.
+    for other in [None, Some(ActiveWalk { wait_node: 411, ..to_car_2 }), Some(ActiveWalk { wait_offset_mm: 1, ..to_car_2 })] {
+        assert_eq!(plan(detour, other), (vec![pick("L2", 0, 64), pick("L3", 0, 64)], "L1".to_owned()), "{other:?}");
+    }
+    // More left than the table says: what remains counts.
+    let slow = ActiveWalk { remaining_ms: 40 * S, ..to_car_2 };
+    let only_car_2 = [None, None, None, None, Some(100.0), None];
+    assert_eq!(plan(only_car_2, Some(slow)), (vec![pick("L2", 4, 40), pick("L3", 4, 40)], "L1".to_owned()));
 }
