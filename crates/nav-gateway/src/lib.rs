@@ -44,6 +44,7 @@ pub mod repo;
 pub mod signing;
 pub mod snap;
 pub mod store;
+pub mod transit;
 pub mod upstream;
 
 /// Lowercase hex of `bytes`.
