@@ -13,7 +13,7 @@ use knz_transit::calibration::Calibration;
 use knz_transit::car::{CarAdvice, CarLabel, CostError, NoCarReason, PickReason};
 use knz_transit::ids::{RailDirection, RailwayId, ServiceDate, StationRef, UnixMs};
 use knz_transit::live::LiveStatus;
-use knz_transit::offers::{offers, OfferQuery, Offers, StationSide};
+use knz_transit::offers::{offers, OfferQuery, Offers, PlatformWalk, StationSide};
 use knz_transit::provider::{demo, demo_network_doc, LivePush, PushedProvider};
 use knz_transit::{DataMode, DocError, EngineClock, ScriptedProvider, SideCosts, TransitDataProvider};
 use serde_json::{json, Value};
@@ -124,7 +124,14 @@ impl Station {
 }
 
 fn side<'s>(s: &'s Station, costs: &'s SideCosts, outage: bool) -> StationSide<'s> {
-    StationSide { station: &s.station, face: s.calibration.faces.first(), costs: Some(costs), fence: s.session.fence(), outage, platform_walk_ms: None }
+    StationSide {
+        station: &s.station,
+        face: s.calibration.faces.first(),
+        costs: Some(costs),
+        fence: s.session.fence(),
+        outage,
+        platform_walk: PlatformWalk::NotPriced,
+    }
 }
 
 struct Plan {

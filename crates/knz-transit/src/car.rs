@@ -151,7 +151,10 @@ pub struct CarPick {
 #[serde(rename_all = "snake_case")]
 pub enum CarAdvice {
     One(CarPick),
-    /// Train length unknown and the formations disagree: one pick per formation, by car count.
+    /// Train length unknown, and the formations disagree or some have no
+    /// answer: one pick per formation that has one, by car count. Each holds
+    /// only for its formation, also when it is the only pick; the rest are in
+    /// [`CarChoice::no_advice`].
     ByFormation(Vec<CarPick>),
     None(NoCarReason),
 }
@@ -170,7 +173,7 @@ impl CarAdvice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoCarReason {
-    /// No stop position for a formation that fits both faces.
+    /// No stop position for the formation on both faces.
     Uncalibrated,
     /// No single face serves this direction.
     UnknownFace,
@@ -234,9 +237,19 @@ pub struct CarQuery<'a> {
     pub refused: &'a [(FormationId, u8)],
 }
 
+/// A formation the train may have, for which no car can be named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoFormationAdvice {
+    pub formation_id: FormationId,
+    pub cars: u8,
+    pub reason: NoCarReason,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CarChoice {
     pub advice: CarAdvice,
+    /// Beside [`CarAdvice::ByFormation`]: the other formations the train may have, by car count.
+    pub no_advice: Vec<NoFormationAdvice>,
     /// Step-free, when the pick has no wheelchair space: the nearest catchable car that has one.
     pub wheelchair_option: Option<CarPick>,
     pub faults: Vec<CalibrationFault>,
@@ -244,7 +257,7 @@ pub struct CarChoice {
 
 impl CarChoice {
     fn none(reason: NoCarReason) -> Self {
-        Self { advice: CarAdvice::None(reason), wheelchair_option: None, faults: Vec::new() }
+        Self { advice: CarAdvice::None(reason), no_advice: Vec::new(), wheelchair_option: None, faults: Vec::new() }
     }
 }
 
@@ -255,6 +268,11 @@ pub fn k_at_b(k_a: u8, cars: u8, reversals: u32) -> u8 {
     } else {
         k_a
     }
+}
+
+/// The formation of `face` with the id and length of `f`. Never matched by printed number (§5.3).
+fn same_formation<'f>(face: &'f ValidFace, f: &Formation) -> Option<&'f Formation> {
+    face.formation(&f.formation_id).filter(|other| other.cars == f.cars)
 }
 
 struct Walk {
@@ -278,7 +296,7 @@ fn walk(face: &Face, costs: &SideCosts, formation: &Formation, k: u8) -> Option<
         .min_by_key(|w| (w.ms, w.offset_mm.abs()))
 }
 
-fn step_free(profile: Profile) -> bool {
+pub(crate) fn step_free(profile: Profile) -> bool {
     matches!(profile, Profile::StepFree | Profile::Assisted)
 }
 
@@ -289,6 +307,31 @@ struct Seen {
     a_cost: bool,
     b_cost: bool,
     both: bool,
+}
+
+impl Seen {
+    fn merge(&mut self, other: &Self) {
+        self.calibrated |= other.calibrated;
+        self.covered |= other.covered;
+        self.a_cost |= other.a_cost;
+        self.b_cost |= other.b_cost;
+        self.both |= other.both;
+    }
+
+    /// Why there is no pick.
+    fn reason(&self, profile: Profile) -> NoCarReason {
+        if !self.calibrated {
+            NoCarReason::Uncalibrated
+        } else if step_free(profile) && self.covered && !self.a_cost {
+            NoCarReason::NoStepFreeEntry
+        } else if step_free(profile) && self.covered && !self.b_cost {
+            NoCarReason::NoStepFreeExit
+        } else if !self.both {
+            NoCarReason::NoCoveredCar
+        } else {
+            NoCarReason::NoCatchableCar
+        }
+    }
 }
 
 struct Candidate {
@@ -306,31 +349,52 @@ struct FormationPick {
 
 /// Chooses a car (§5.4): `catchable(walk_a_ms)` says whether a car whose
 /// door is that far from the traveller can still be reached.
+///
+/// Both cost tables are checked against their fences first, whatever else is
+/// missing: callers fall back to them when there is no car advice. A
+/// step-free trip with no reachable node at B or A is refused next, also
+/// without calibration (invariant 2).
 pub fn choose_car(q: &CarQuery<'_>, catchable: impl Fn(i64) -> bool) -> Result<CarChoice, CostError> {
+    for side in [&q.a, &q.b] {
+        if let Some(costs) = side.costs.filter(|c| c.fence() != side.fence) {
+            return Err(CostError::StaleFence { table: costs.fence(), current: side.fence });
+        }
+    }
+    if step_free(q.profile) {
+        for (side, reason) in [(&q.b, NoCarReason::NoStepFreeExit), (&q.a, NoCarReason::NoStepFreeEntry)] {
+            if side.costs.is_some_and(|c| c.min_ms().is_none()) {
+                return Ok(CarChoice::none(reason));
+            }
+        }
+    }
     let (Some(face_a), Some(face_b)) = (q.a.face, q.b.face) else {
         return Ok(CarChoice::none(NoCarReason::UnknownFace));
     };
     let (Some(costs_a), Some(costs_b)) = (q.a.costs, q.b.costs) else {
         return Ok(CarChoice::none(NoCarReason::NotPriced));
     };
-    for (costs, current) in [(costs_a, q.a.fence), (costs_b, q.b.fence)] {
-        if costs.fence() != current {
-            return Err(CostError::StaleFence { table: costs.fence(), current });
-        }
-    }
 
-    let mut seen = Seen::default();
+    let possible = |f: &&Formation| q.known_cars.is_none_or(|n| n == f.cars);
+    let without_advice = |f: &Formation, reason| NoFormationAdvice { formation_id: f.formation_id.clone(), cars: f.cars, reason };
+
+    let mut all_seen = Seen::default();
     let mut picks: Vec<FormationPick> = Vec::new();
-    for fa in &face_a.face().formations {
-        let Some(fb) = face_b.formation(&fa.formation_id).filter(|fb| fb.cars == fa.cars) else { continue };
-        if q.known_cars.is_some_and(|n| n != fa.cars) {
+    // A formation only B lists is as possible as one only A lists.
+    let mut no_advice: Vec<NoFormationAdvice> = face_b
+        .face()
+        .formations
+        .iter()
+        .filter(possible)
+        .filter(|fb| same_formation(face_a, fb).is_none())
+        .map(|fb| without_advice(fb, NoCarReason::Uncalibrated))
+        .collect();
+    for fa in face_a.face().formations.iter().filter(possible) {
+        let calibrated = same_formation(face_b, fa).map(|fb| (fb, Tier::of(fa).weaker(Tier::of(fb)))).filter(|&(_, tier)| tier != Tier::Uncalibrated);
+        let Some((fb, tier)) = calibrated else {
+            no_advice.push(without_advice(fa, NoCarReason::Uncalibrated));
             continue;
-        }
-        let tier = Tier::of(fa).weaker(Tier::of(fb));
-        if tier == Tier::Uncalibrated {
-            continue;
-        }
-        seen.calibrated = true;
+        };
+        let mut seen = Seen { calibrated: true, ..Seen::default() };
         let side = |face: &ValidFace, costs, f, k| walk(face.face(), costs, f, k);
         let mut candidates = Vec::new();
         for k in 0..fa.cars {
@@ -351,28 +415,20 @@ pub fn choose_car(q: &CarQuery<'_>, catchable: impl Fn(i64) -> bool) -> Result<C
                 }
             }
         }
-        if let Some(pick) = pick_in_formation(q, fa, fb, tier, &candidates) {
-            picks.push(pick);
+        all_seen.merge(&seen);
+        match pick_in_formation(q, fa, fb, tier, &candidates) {
+            Some(pick) => picks.push(pick),
+            None => no_advice.push(without_advice(fa, seen.reason(q.profile))),
         }
     }
 
     if picks.is_empty() {
-        let reason = if !seen.calibrated {
-            NoCarReason::Uncalibrated
-        } else if step_free(q.profile) && seen.covered && !seen.a_cost {
-            NoCarReason::NoStepFreeEntry
-        } else if step_free(q.profile) && seen.covered && !seen.b_cost {
-            NoCarReason::NoStepFreeExit
-        } else if !seen.both {
-            NoCarReason::NoCoveredCar
-        } else {
-            NoCarReason::NoCatchableCar
-        };
-        return Ok(CarChoice::none(reason));
+        return Ok(CarChoice::none(all_seen.reason(q.profile)));
     }
 
     let faults = picks.iter().filter_map(|p| p.fault.clone()).collect();
-    let same_answer = picks.windows(2).all(|w| w[0].pick.label == w[1].pick.label);
+    // One answer only when every formation the train may have gives it.
+    let same_answer = no_advice.is_empty() && picks.windows(2).all(|w| w[0].pick.label == w[1].pick.label);
     let (advice, wheelchair_option) = if same_answer {
         let best = picks.into_iter().min_by_key(|p| p.pick.walk_a_ms).expect("picks is not empty");
         (CarAdvice::One(best.pick), best.wheelchair_option)
@@ -383,7 +439,8 @@ pub fn choose_car(q: &CarQuery<'_>, catchable: impl Fn(i64) -> bool) -> Result<C
         });
         (CarAdvice::ByFormation(picks.into_iter().map(|p| p.pick).collect()), None)
     };
-    Ok(CarChoice { advice, wheelchair_option, faults })
+    no_advice.sort_by(|x, y| (x.cars, &x.formation_id).cmp(&(y.cars, &y.formation_id)));
+    Ok(CarChoice { advice, no_advice, wheelchair_option, faults })
 }
 
 /// Steps 2 to 4 of §5.4 within one formation.

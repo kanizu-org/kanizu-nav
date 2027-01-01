@@ -1,6 +1,7 @@
 //! `transit-network.v1` (SPEC §4.2): one railway's timetable for one service date.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -185,8 +186,8 @@ impl Network {
     }
 
     /// Whether the service day has begun and the document is still valid.
-    /// Tomorrow's network, loaded beside today's, offers nothing yet: a
-    /// missed last train does not roll on to the next morning (§11).
+    /// Two service days overlap after midnight, until `valid_until_unix_ms`
+    /// of the earlier one. See [`active_day`] for the one that counts.
     pub fn is_current(&self, now: UnixMs) -> bool {
         (self.doc.service_day_start_unix_ms..self.doc.valid_until_unix_ms).contains(&now)
     }
@@ -200,6 +201,17 @@ impl Network {
         let (dx, dy) = ((rad(b.lon_e7) - rad(a.lon_e7)) * lat.cos(), rad(b.lat_e7) - rad(a.lat_e7));
         Some(EARTH_MM * dx.hypot(dy))
     }
+}
+
+/// The networks of `railway` for the one service day that is running at
+/// `now`: the earliest current one. The next day's timetable offers nothing
+/// before the earlier document expires, so a missed last train does not roll
+/// on to the next morning (§11).
+pub fn active_day<'n>(networks: &'n [Arc<Network>], railway: &RailwayId, now: UnixMs) -> Vec<&'n Network> {
+    let mut active: Vec<&Network> = networks.iter().map(Arc::as_ref).filter(|n| n.railway() == railway && n.is_current(now)).collect();
+    let day = active.iter().map(|n| n.service_date()).min();
+    active.retain(|n| Some(n.service_date()) == day);
+    active
 }
 
 fn check_service(service: &Service, station_count: usize) -> Result<(), String> {

@@ -6,17 +6,30 @@ use knz_core::{Fence, Profile};
 use serde::Serialize;
 
 use crate::calibration::ValidFace;
-use crate::car::{choose_car, CarAdvice, CarChoice, CarQuery, CarSide, CostError, FacilityCar, NoCarReason, SideCosts};
+use crate::car::{choose_car, step_free, CarAdvice, CarChoice, CarQuery, CarSide, CostError, FacilityCar, NoCarReason, SideCosts};
 use crate::catch::{catch, observed_bound, scheduled_departure_ms, walk_hi_ms, Catch, CatchInput, EngineClock};
 use crate::doc::Name;
 use crate::ids::{RailDirection, RailwayId, ServiceKey, StationRef, UnixMs};
 use crate::live::{match_train, LiveDoc, LiveStatus, LiveTrain, TrainMatch};
-use crate::network::{Network, Service};
+use crate::network::{active_day, Network, Service};
 
 /// At most this many catchable services are listed.
 pub const MAX_OFFERS: usize = 3;
 /// Time to leave the train at B, added before the walk to the goal.
 pub const ALIGHTING_MS: i64 = 15_000;
+
+/// The walk between the platform and the traveller's start or goal, for a
+/// station whose access points are not priced, for example without calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformWalk {
+    Ms(i64),
+    /// The package is open and the session finds no route under this profile.
+    NoRoute,
+    /// The package is open and the walk is not priced yet.
+    NotPriced,
+    /// The station has no indoor package at all: the ride is still offered, without a walk at B (§8.3).
+    NoIndoorMap,
+}
 
 /// One end of the journey.
 #[derive(Debug, Clone, Copy)]
@@ -28,8 +41,8 @@ pub struct StationSide<'a> {
     pub costs: Option<&'a SideCosts>,
     pub fence: Fence,
     pub outage: bool,
-    /// Walk to (A) or from (B) the platform when there is no car to price, for example without calibration.
-    pub platform_walk_ms: Option<i64>,
+    /// Walk to (A) or from (B) the platform. Used only while `costs` is `None`.
+    pub platform_walk: PlatformWalk,
 }
 
 impl StationSide<'_> {
@@ -37,8 +50,8 @@ impl StationSide<'_> {
         CarSide { face: self.face, costs: self.costs, fence: self.fence, outage: self.outage }
     }
 
-    fn platform_walk(&self) -> Option<i64> {
-        self.costs.and_then(SideCosts::min_ms).or(self.platform_walk_ms)
+    fn platform_walk(&self) -> PlatformWalk {
+        self.costs.map_or(self.platform_walk, |costs| costs.min_ms().map_or(PlatformWalk::NoRoute, PlatformWalk::Ms))
     }
 }
 
@@ -67,7 +80,7 @@ pub enum OfferStatus {
     Ok,
     /// No network document for the date: platform guidance only.
     Unavailable,
-    /// A notice suspends the line: nothing is offered.
+    /// A notice suspends or cancels the whole line: nothing is offered.
     Suspended,
 }
 
@@ -82,7 +95,7 @@ pub struct Offer {
     pub scheduled_departure_a: UnixMs,
     pub estimated_departure_a: UnixMs,
     pub estimated_arrival_b: UnixMs,
-    /// `estimated_arrival_B + 15 s + walk_B`.
+    /// `estimated_arrival_B + 15 s + walk_B`. Without an indoor map of B it leaves out the walk.
     pub finish: UnixMs,
     pub catch: Catch,
     pub car: CarChoice,
@@ -111,7 +124,7 @@ pub fn offers(q: &OfferQuery<'_>) -> Result<Offers, CostError> {
         step_free_blocked: None,
         check_station_clock: q.clock.check_station_clock,
     };
-    let current: Vec<&Network> = q.networks.iter().map(Arc::as_ref).filter(|n| n.railway() == q.railway && n.is_current(now)).collect();
+    let current = active_day(q.networks, q.railway, now);
     if current.is_empty() {
         out.status = OfferStatus::Unavailable;
         return Ok(out);
@@ -202,7 +215,8 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
         })
     };
 
-    let known_cars = train.and_then(|(_, t)| t.cars).or(service.cars);
+    // An expired sighting says nothing about this train's length either.
+    let known_cars = train.filter(|_| status.is_live()).and_then(|(_, t)| t.cars).or(service.cars);
     let car = choose_car(
         &CarQuery {
             profile: q.profile,
@@ -215,15 +229,29 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
         },
         |walk_a_ms| catch_with(walk_a_ms).catchable,
     )?;
-    let (walk_a, walk_b, force_tight) = match (&car.advice, car.advice.guidance_pick()) {
-        (_, Some(pick)) => (Some(pick.walk_a_ms), Some(pick.walk_b_ms), false),
-        (CarAdvice::None(reason @ (NoCarReason::NoStepFreeEntry | NoCarReason::NoStepFreeExit)), _) => return Ok(Candidate::Blocked(*reason)),
-        (CarAdvice::None(reason), _) => (q.a.platform_walk(), q.b.platform_walk(), *reason == NoCarReason::NoCatchableCar),
-        _ => (None, None, false),
+    if let CarAdvice::None(reason @ (NoCarReason::NoStepFreeEntry | NoCarReason::NoStepFreeExit)) = car.advice {
+        return Ok(Candidate::Blocked(reason));
+    }
+    let (walk_a, walk_b) = match car.advice.guidance_pick() {
+        Some(pick) => (pick.walk_a_ms, pick.walk_b_ms),
+        None => {
+            let no_route = |reason| if step_free(q.profile) { Candidate::Blocked(reason) } else { Candidate::Skip };
+            let walk_b = match q.b.platform_walk() {
+                PlatformWalk::Ms(ms) => ms,
+                PlatformWalk::NoIndoorMap => 0,
+                PlatformWalk::NoRoute => return Ok(no_route(NoCarReason::NoStepFreeExit)),
+                PlatformWalk::NotPriced => return Ok(Candidate::Skip),
+            };
+            let walk_a = match q.a.platform_walk() {
+                PlatformWalk::Ms(ms) => ms,
+                PlatformWalk::NoRoute => return Ok(no_route(NoCarReason::NoStepFreeEntry)),
+                PlatformWalk::NotPriced | PlatformWalk::NoIndoorMap => return Ok(Candidate::Skip),
+            };
+            (walk_a, walk_b)
+        }
     };
-    let Some(walk_a) = walk_a else { return Ok(Candidate::Skip) };
     let mut caught = catch_with(walk_a);
-    caught.catchable &= !force_tight;
+    caught.catchable &= car.advice != CarAdvice::None(NoCarReason::NoCatchableCar);
     let estimated_arrival_b = network.unix_ms(arrival_b_s) + delay_ms;
     Ok(Candidate::Offer(Box::new(Offer {
         key,
@@ -234,7 +262,7 @@ fn offer(q: &OfferQuery<'_>, network: &Network, service: &Service) -> Result<Can
         scheduled_departure_a: scheduled,
         estimated_departure_a: network.unix_ms(departure_s) + delay_ms,
         estimated_arrival_b,
-        finish: estimated_arrival_b + ALIGHTING_MS + walk_b.unwrap_or(0),
+        finish: estimated_arrival_b + ALIGHTING_MS + walk_b,
         catch: caught,
         car,
     })))

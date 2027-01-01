@@ -1,14 +1,18 @@
 //! Catch math, clock, data age and offers (SPEC §4.4, §6).
+mod common;
+
 use std::sync::{Arc, LazyLock};
 
 use knz_core::{Fence, Profile};
+use knz_transit::car::{CostError, NoCarReason};
 use knz_transit::catch::{catch, observed_bound, scheduled_departure_ms, walk_hi_ms, CatchInput, ClockSample, EngineClock, UNSAMPLED_UNCERTAINTY_MS};
 use knz_transit::ids::{RailDirection, RailwayId, ServiceKey, StationRef, TrainNumber, UnixMs};
 use knz_transit::live::{match_train, LiveDoc, LiveStatus, LiveTrain, Notice, NoticeKind, TrainMatch, UpstreamStatus};
 use knz_transit::network::{Network, NetworkDoc};
-use knz_transit::offers::{offers, OfferQuery, OfferStatus, Offers, StationSide};
+use knz_transit::offers::{offers, OfferQuery, OfferStatus, Offers, PlatformWalk, StationSide};
 use knz_transit::provider::{demo, demo_live_doc, demo_network_doc};
-use knz_transit::DataMode;
+use knz_transit::{CarAdvice, DataMode, SideCosts, ValidFace};
+use serde_json::{json, Value};
 
 const T: UnixMs = demo::T_UNIX_MS;
 static RAILWAY: LazyLock<RailwayId> = LazyLock::new(|| RailwayId::new(demo::RAILWAY).unwrap());
@@ -130,7 +134,7 @@ fn offer_query<'a>(
     locked_out: &'a [ServiceKey],
 ) -> OfferQuery<'a> {
     let fence = Fence { package_generation: 1, overlay_revision: 0 };
-    let side = |station| StationSide { station, face: None, costs: None, fence, outage: false, platform_walk_ms: Some(walk_ms) };
+    let side = |station| StationSide { station, face: None, costs: None, fence, outage: false, platform_walk: PlatformWalk::Ms(walk_ms) };
     OfferQuery {
         clock: EngineClock::exact(now),
         profile,
@@ -367,4 +371,253 @@ fn clock_correction() {
     assert!(unsure.check_station_clock);
     assert_eq!(numbers(&unsure.too_tight), ["L1"]);
     assert_eq!(unsure.offers[0].catch.cutoff, right.offers[1].catch.cutoff - 120 * S);
+}
+
+/// Both ends of a trip with real faces and priced access points.
+struct Priced {
+    faces: [ValidFace; 2],
+    costs: [SideCosts; 2],
+    stations: [StationRef; 2],
+}
+
+impl Priced {
+    /// Every access point `seconds` away from the entrance, or unreachable.
+    fn new(edit: fn(&mut Value), seconds: [Option<f64>; 2]) -> Self {
+        let faces = [common::face(common::A, edit), common::face(common::B, edit)];
+        let costs = [0, 1].map(|i| SideCosts::new(&faces[i], &common::table(&faces[i], &[seconds[i]; 6]), common::FENCE).unwrap());
+        Self { faces, costs, stations: stations() }
+    }
+
+    fn query<'a>(&'a self, networks: &'a [Arc<Network>], live: Option<&'a LiveDoc>, now: UnixMs, profile: Profile) -> OfferQuery<'a> {
+        let mut q = offer_query(networks, live, now, profile, 0, &self.stations, &[]);
+        for (i, side) in [&mut q.a, &mut q.b].into_iter().enumerate() {
+            (side.face, side.costs, side.fence) = (Some(&self.faces[i]), Some(&self.costs[i]), common::FENCE);
+            side.platform_walk = PlatformWalk::NotPriced;
+        }
+        q
+    }
+}
+
+fn no_stop_position(doc: &mut Value) {
+    doc["faces"][0]["formations"][0]["nose_s_mm"] = Value::Null;
+}
+
+/// Invariant 2: with every lift at B out, no calibration gap turns into an offer.
+#[test]
+fn step_free_never_offers_an_unreachable_goal() {
+    let nets = [network()];
+    let mut ten_cars = demo_network_doc();
+    ten_cars.services.iter_mut().for_each(|s| s.cars = Some(10));
+    let ten_cars = [Arc::new(Network::new(ten_cars, DataMode::Demo).unwrap())];
+    type Strip = for<'q> fn(&mut OfferQuery<'q>);
+    let keep: Strip = |_| {};
+    let no_faces: Strip = |q| (q.a.face, q.b.face) = (None, None);
+    let calibrated: fn(&mut Value) = |_| {};
+    for (what, edit, networks, strip) in [
+        ("calibrated", calibrated, &nets, keep),
+        ("no stop position", no_stop_position, &nets, keep),
+        ("no face", calibrated, &nets, no_faces),
+        ("no formation of that length", calibrated, &ten_cars, keep),
+    ] {
+        for profile in [Profile::StepFree, Profile::Assisted] {
+            let cut = Priced::new(edit, [Some(20.0), None]);
+            let mut q = cut.query(networks, None, T, profile);
+            strip(&mut q);
+            let out = offers(&q).unwrap();
+            assert!(out.offers.is_empty() && out.too_tight.is_empty(), "{what}");
+            assert_eq!(out.step_free_blocked, Some(NoCarReason::NoStepFreeExit), "{what}");
+            // A walk the host still holds from before the outage does not bring the offer back.
+            q.b.platform_walk = PlatformWalk::Ms(30 * S);
+            assert!(offers(&q).unwrap().offers.is_empty(), "{what}");
+
+            // With the lifts back, the real walk counts.
+            let open = Priced::new(edit, [Some(20.0), Some(200.0)]);
+            let mut q = open.query(networks, None, T, profile);
+            strip(&mut q);
+            let out = offers(&q).unwrap();
+            assert_eq!((numbers(&out.offers), out.step_free_blocked), (vec!["L1", "L2", "L3"], None), "{what}");
+            assert_eq!(out.offers[0].finish, T + 420 * S + 15 * S + 200 * S, "{what}");
+            // Priced before an outage: refused, also where no car is chosen from the table.
+            q.b.fence.overlay_revision += 1;
+            assert_eq!(offers(&q).unwrap_err(), CostError::StaleFence { table: common::FENCE, current: q.b.fence }, "{what}");
+        }
+        // Without a route, no other profile gets a walk of zero seconds either.
+        let cut = Priced::new(edit, [Some(20.0), None]);
+        let mut q = cut.query(networks, None, T, Profile::Fastest);
+        strip(&mut q);
+        assert!(offers(&q).unwrap().offers.is_empty(), "{what}");
+    }
+}
+
+/// §8.3: no indoor package at B still offers the ride. A loaded one without a walk does not.
+#[test]
+fn missing_package_at_b_is_not_a_cut_exit() {
+    let (nets, st) = ([network()], stations());
+    let run = |profile, b| {
+        let mut q = offer_query(&nets, None, T, profile, 20 * S, &st, &[]);
+        q.b.platform_walk = b;
+        offers(&q).unwrap()
+    };
+    for profile in [Profile::StepFree, Profile::Fastest] {
+        let out = run(profile, PlatformWalk::NoIndoorMap);
+        assert_eq!((numbers(&out.offers), out.step_free_blocked), (vec!["L1", "L2", "L3"], None));
+        assert_eq!(out.offers[0].finish, T + 420 * S + 15 * S);
+        assert!(run(profile, PlatformWalk::NoRoute).offers.is_empty());
+        let out = run(profile, PlatformWalk::NotPriced);
+        assert_eq!((out.offers.len(), out.step_free_blocked), (0, None));
+    }
+    assert_eq!(run(Profile::StepFree, PlatformWalk::NoRoute).step_free_blocked, Some(NoCarReason::NoStepFreeExit));
+    let mut q = offer_query(&nets, None, T, Profile::StepFree, 20 * S, &st, &[]);
+    q.a.platform_walk = PlatformWalk::NoRoute;
+    assert_eq!(offers(&q).unwrap().step_free_blocked, Some(NoCarReason::NoStepFreeEntry));
+}
+
+/// A sighting that no longer counts does not say how long the train is.
+#[test]
+fn expired_sighting_does_not_set_the_length() {
+    let eight = |doc: &mut Value| {
+        let formations = doc["faces"][0]["formations"].as_array_mut().unwrap();
+        let mut eight = formations[0].clone();
+        eight["formation_id"] = json!("synthetic-8");
+        eight["cars"] = json!(8);
+        eight["car_pitch_mm"] = json!(18_000);
+        eight["numbers_front_to_back"] = json!([8, 7, 6, 5, 4, 3, 2, 1]);
+        formations.push(eight);
+    };
+    let trip = Priced::new(eight, [Some(20.0), Some(20.0)]);
+    let nets = [network()];
+    let mut stated = demo_network_doc();
+    stated.services.iter_mut().for_each(|s| s.cars = Some(8));
+    let stated = [Arc::new(Network::new(stated, DataMode::Demo).unwrap())];
+    let l1 = |networks: &[Arc<Network>], age_s: i64, edit: fn(&mut LiveDoc)| {
+        let mut doc = live(vec![LiveTrain { cars: Some(6), ..train("L1", 0, Some(1), Some(0), T - age_s * S) }]);
+        edit(&mut doc);
+        let out = offers(&trip.query(networks, Some(&doc), T, Profile::Fastest)).unwrap();
+        let offer = out.offers.into_iter().find(|o| o.key.train_number.as_str() == "L1").unwrap();
+        let length = match offer.car.advice {
+            CarAdvice::One(pick) => Some(pick.formation_id.as_str().to_owned()),
+            CarAdvice::ByFormation(picks) if picks.len() == 2 => None,
+            other => panic!("{other:?}"),
+        };
+        (offer.live, length)
+    };
+    let (six, eight) = (Some("synthetic-6".to_owned()), Some("synthetic-8".to_owned()));
+    let down: fn(&mut LiveDoc) = |doc| doc.upstream = UpstreamStatus::Down;
+    let expired: fn(&mut LiveDoc) = |doc| doc.trains[0].valid_until_unix_ms = T - 1;
+    assert_eq!(l1(&nets, 10, |_| {}), (LiveStatus::LiveMatched, six.clone()));
+    assert_eq!(l1(&nets, 100, |_| {}), (LiveStatus::LiveAging, six.clone()));
+    assert_eq!(l1(&stated, 10, |_| {}), (LiveStatus::LiveMatched, six));
+    for (age_s, edit) in [(151, (|_| {}) as fn(&mut LiveDoc)), (10, down), (10, expired)] {
+        assert_eq!(l1(&nets, age_s, edit), (LiveStatus::TimetableFallback, None), "length unknown again");
+        assert_eq!(l1(&stated, age_s, edit), (LiveStatus::TimetableFallback, eight.clone()), "the timetable's length");
+    }
+}
+
+/// Invariant 3: a sighting from the future proves nothing and never raises the cutoff.
+#[test]
+fn future_sighting_is_not_fresh() {
+    let nets = [network()];
+    let l1 = service(&nets[0], "L1");
+    let now = T + 100 * S;
+    for (ahead_ms, status) in [
+        (0, LiveStatus::LiveMatched),
+        (1, LiveStatus::LiveAging),
+        (30 * S, LiveStatus::LiveAging),
+        (30 * S + 1, LiveStatus::TimetableFallback),
+        (3_600 * S, LiveStatus::TimetableFallback),
+    ] {
+        let t = train("L1", 0, None, Some(600), now + ahead_ms);
+        assert_eq!(LiveStatus::of(&t, UpstreamStatus::Ok, true, now), status, "{ahead_ms} ms ahead");
+        let bound = observed_bound(l1, 1, &t, t.locate(l1).unwrap(), now);
+        assert_eq!(bound.is_some(), ahead_ms == 0, "{ahead_ms} ms ahead");
+        let out = run(&nets, Some(&live(vec![t])), now, Profile::Fastest, 10 * S, &[]);
+        let offer = out.offers.iter().find(|o| o.key.train_number.as_str() == "L1").unwrap();
+        let cutoff = if ahead_ms == 0 { now + 169 * S - 30 * S } else { T + 150 * S };
+        assert_eq!((offer.live, offer.catch.cutoff), (status, cutoff), "{ahead_ms} ms ahead");
+    }
+    // Within clock skew, "already left A" still takes the train off the list.
+    let left = live(vec![train("L1", 1, Some(2), Some(0), now + S)]);
+    assert_eq!(numbers(&run(&nets, Some(&left), now, Profile::Fastest, 10 * S, &[]).offers), ["L2", "L3"]);
+    // Extreme stamps do not overflow.
+    for at in [i64::MIN, i64::MAX] {
+        let t = LiveTrain { valid_until_unix_ms: i64::MAX, observed_at_unix_ms: at, ..train("L1", 0, None, None, now) };
+        assert_eq!(LiveStatus::of(&t, UpstreamStatus::Ok, true, now), LiveStatus::TimetableFallback);
+        assert_eq!(observed_bound(l1, 1, &t, t.locate(l1).unwrap(), now), None);
+    }
+}
+
+/// Only a real departure and a real arrival make a running time. A dwell is not one.
+#[test]
+fn missing_stop_times_credit_no_running_time() {
+    // Prev → A → B; the train is near A and the traveller boards at B. A to B runs 240 s, after 1,000 s at A.
+    let now = T + 1_000 * S;
+    let bound = |a: (Option<i32>, Option<i32>), b: (Option<i32>, Option<i32>)| {
+        let mut doc = demo_network_doc();
+        let l1 = doc.services.iter_mut().find(|s| s.train_number.as_str() == "L1").unwrap();
+        for (stop, (arrival, departure)) in l1.stops[1..3].iter_mut().zip([a, b]) {
+            (stop.arrival_s, stop.departure_s) = (arrival.map(|s| demo::T_S + s), departure.map(|s| demo::T_S + s));
+        }
+        l1.stops[3].arrival_s = Some(demo::T_S + 5_000);
+        let net = Network::new(doc, DataMode::Demo).unwrap();
+        let (l1, t) = (service(&net, "L1"), train("L1", 1, None, None, now));
+        observed_bound(l1, 2, &t, t.locate(l1).unwrap(), now).map(|b| (b - now) / S)
+    };
+    assert_eq!(bound((Some(150), Some(1_150)), (Some(1_390), Some(2_390))), Some(144), "0.85 × 240 − 60");
+    assert_eq!(bound((Some(150), None), (Some(1_390), Some(2_390))), Some(0), "no departure: its arrival would add the dwell at A");
+    assert_eq!(bound((Some(150), Some(1_150)), (None, Some(2_390))), Some(0), "no arrival: its departure would add the dwell at B");
+    assert_eq!(bound((Some(150), None), (None, Some(2_390))), Some(0));
+    assert_eq!(bound((Some(150), Some(1_390)), (Some(1_390), Some(2_390))), Some(0), "no time between them");
+}
+
+/// §11: after midnight, missing the last train does not roll on to the next morning.
+#[test]
+fn missed_last_train_does_not_roll_on() {
+    const DAY_MS: i64 = 86_400 * S;
+    // The last train leaves A at 24:03 of 1 January.
+    let mut first_day = demo_network_doc();
+    let to_midnight = 86_400 - demo::T_S;
+    let mut last = first_day.services.iter().find(|s| s.train_number.as_str() == "L1").unwrap().clone();
+    last.train_number = TrainNumber::new("LAST").unwrap();
+    for stop in &mut last.stops {
+        stop.arrival_s = stop.arrival_s.map(|s| s + to_midnight);
+        stop.departure_s = stop.departure_s.map(|s| s + to_midnight);
+    }
+    first_day.services.push(last);
+    let mut second_day = demo_network_doc();
+    second_day.service_date = knz_transit::ids::ServiceDate::new(2030, 1, 2).unwrap();
+    second_day.service_day_start_unix_ms += DAY_MS;
+    second_day.valid_until_unix_ms += DAY_MS;
+    let [first_day, second_day] = [first_day, second_day].map(|doc| Arc::new(Network::new(doc, DataMode::Demo).unwrap()));
+    let midnight = second_day.doc().service_day_start_unix_ms;
+    let rollover = first_day.doc().valid_until_unix_ms;
+    assert!(midnight < rollover, "the two service days overlap");
+    for nets in [[first_day.clone(), second_day.clone()], [second_day, first_day]] {
+        let at = |now| run(&nets, None, now, Profile::Fastest, 10 * S, &[]);
+        assert_eq!(numbers(&at(midnight - 60 * S).offers), ["LAST"]);
+        assert_eq!(numbers(&at(midnight + 60 * S).offers), ["LAST"], "00:01: only the last train of the running service day");
+        let too_late = at(midnight + 170 * S);
+        assert_eq!((numbers(&too_late.offers), numbers(&too_late.too_tight)), (vec![], vec!["LAST"]));
+        for now in [midnight + 300 * S, rollover - 1] {
+            let missed = at(now);
+            assert_eq!((missed.status, missed.offers.len(), missed.too_tight.len()), (OfferStatus::Ok, 0, 0));
+        }
+        // From the rollover on, the next day runs.
+        assert_eq!(numbers(&at(rollover).offers), ["L1", "L2", "L3"]);
+    }
+}
+
+#[test]
+fn line_wide_cancellation_offers_nothing() {
+    let nets = [network()];
+    let notice = |kind, train_number| Notice { kind, train_number, text: knz_transit::doc::Name { ja: "運休".into(), en: None } };
+    let with = |n: Notice| {
+        let mut doc = demo_live_doc(T - 60 * S);
+        doc.notices.push(n);
+        let out = run(&nets, Some(&doc), T - 60 * S, Profile::Fastest, 10 * S, &[]);
+        (out.status, out.offers.len(), out.too_tight.len())
+    };
+    assert_eq!(with(notice(NoticeKind::Cancelled, None)), (OfferStatus::Suspended, 0, 0));
+    assert_eq!(with(notice(NoticeKind::Suspended, None)), (OfferStatus::Suspended, 0, 0));
+    assert_eq!(with(notice(NoticeKind::Info, None)), (OfferStatus::Ok, 3, 0));
+    assert_eq!(with(notice(NoticeKind::Cancelled, TrainNumber::new("L1").ok())), (OfferStatus::Ok, 2, 0));
 }

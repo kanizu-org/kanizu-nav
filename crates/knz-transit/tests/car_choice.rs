@@ -378,3 +378,128 @@ fn no_evidence_gives_no_car() {
     }
     assert!(seen_number > 10 && seen_none > 50 && seen_front > 50, "{seen_number} {seen_none} {seen_front}");
 }
+
+/// A 6-car formation with a good answer (car 2) never speaks for another
+/// length that has none, whatever that one lacks and on whichever face.
+#[test]
+fn a_formation_without_an_answer_blocks_the_single_car() {
+    type Edit = fn(&mut Value);
+    let with_eight = |edit: Edit| {
+        move |doc: &mut Value| {
+            let mut eight = eight_cars();
+            edit(&mut eight);
+            add_formation(doc, eight);
+        }
+    };
+    let same: Edit = |_| {};
+    let no_stop: Edit = |f| f["nose_s_mm"] = Value::Null;
+    let no_evidence: Edit = |f| f["stop_evidence"] = json!("unknown");
+    let other_length: Edit = |f| {
+        f["cars"] = json!(7);
+        f["numbers_front_to_back"] = json!([7, 6, 5, 4, 3, 2, 1]);
+    };
+    let eight = |reason| vec![("synthetic-8", 8, reason)];
+    let uncalibrated = NoCarReason::Uncalibrated;
+    for (what, a, b, expected) in [
+        ("no stop position at A", face(A, with_eight(no_stop)), face(B, with_eight(same)), eight(uncalibrated)),
+        ("no stop evidence at B", face(A, with_eight(same)), face(B, with_eight(no_evidence)), eight(uncalibrated)),
+        ("listed at A only", face(A, with_eight(same)), face(B, |_| {}), eight(uncalibrated)),
+        ("listed at B only", face(A, |_| {}), face(B, with_eight(same)), eight(uncalibrated)),
+        (
+            "another length at B",
+            face(A, with_eight(same)),
+            face(B, with_eight(other_length)),
+            vec![("synthetic-8", 7, uncalibrated), ("synthetic-8", 8, uncalibrated)],
+        ),
+    ] {
+        let ride = Ride::new(a, b, &by_k(ALL_LIFTS), &by_k(ALL_LIFTS));
+        let choice = ride.choose(|_| {});
+        let CarAdvice::ByFormation(picks) = &choice.advice else { panic!("{what}: {:?}", choice.advice) };
+        assert_eq!(picks.iter().map(|p| (p.formation_id.as_str(), p.label)).collect::<Vec<_>>(), [("synthetic-6", CarLabel::Number(2))], "{what}");
+        assert_eq!(choice.no_advice.iter().map(|n| (n.formation_id.as_str(), n.cars, n.reason)).collect::<Vec<_>>(), expected, "{what}");
+        // A stated length leaves one formation: one answer, or none.
+        let six = ride.choose(|q| q.known_cars = Some(6));
+        assert_eq!((one(&six).label, six.no_advice.len()), (CarLabel::Number(2), 0), "{what}");
+        assert_eq!(ride.choose(|q| q.known_cars = Some(8)).advice, CarAdvice::None(uncalibrated), "{what}");
+    }
+
+    // Calibrated, but no access point covers a car: only 45 m is reachable, and no 8-car door stands there.
+    let narrow = |doc: &mut Value| {
+        let mut eight = eight_cars();
+        eight["car_pitch_mm"] = json!(5_000);
+        add_formation(doc, eight);
+        for a in doc["faces"][0]["access"].as_array_mut().unwrap() {
+            let s = a["s_mm"].as_i64().unwrap();
+            a["clear_mm"] = json!([s - 100, s + 100]);
+        }
+    };
+    let mut only_45 = vec![None; 6];
+    only_45[1] = Some(100.0);
+    let mut ride = Ride::new(face(A, narrow), face(B, narrow), &only_45, &only_45);
+    let choice = ride.choose(|q| q.profile = Profile::Fastest);
+    assert!(matches!(&choice.advice, CarAdvice::ByFormation(picks) if picks.len() == 1), "{:?}", choice.advice);
+    assert_eq!((choice.no_advice[0].cars, choice.no_advice[0].reason), (8, NoCarReason::NoCoveredCar));
+
+    // Calibrated and covered, but no car of that length can be caught.
+    let eight_far = |doc: &mut Value| {
+        let mut eight = eight_cars();
+        eight["car_pitch_mm"] = json!(5_000);
+        add_formation(doc, eight);
+    };
+    ride = Ride::new(face(A, eight_far), face(B, eight_far), &by_k(ALL_LIFTS), &by_k(ALL_LIFTS));
+    let choice = choose_car(&ride.query(), |walk_a_ms| walk_a_ms < 140_000).unwrap();
+    assert!(matches!(&choice.advice, CarAdvice::ByFormation(picks) if picks.len() == 1 && picks[0].k == 4), "{:?}", choice.advice);
+    assert_eq!((choice.no_advice[0].cars, choice.no_advice[0].reason), (8, NoCarReason::NoCatchableCar));
+}
+
+/// Fences are checked, and a cut step-free exit is refused, before a missing
+/// face, missing costs or missing calibration ends the choice.
+#[test]
+fn fences_and_reachability_come_before_missing_calibration() {
+    let newer = Fence { package_generation: 1, overlay_revision: 1 };
+    let no_stop = |doc: &mut Value| formation(doc)["nose_s_mm"] = Value::Null;
+    type Strip = for<'q> fn(&mut CarQuery<'q>);
+    let strips: [(&str, Strip); 4] = [
+        ("nothing missing", |_| {}),
+        ("no faces", |q| (q.a.face, q.b.face) = (None, None)),
+        ("unmatched length", |q| q.known_cars = Some(10)),
+        ("no face at A", |q| q.a.face = None),
+    ];
+    for calibrated in [true, false] {
+        let faces = || if calibrated { (face(A, |_| {}), face(B, |_| {})) } else { (face(A, no_stop), face(B, no_stop)) };
+        for (what, strip) in strips {
+            let what = format!("{what}, calibrated: {calibrated}");
+            let (a, b) = faces();
+            let ride = Ride::new(a, b, &by_k(ALL_LIFTS), &by_k(ALL_LIFTS));
+            let stale = Err(CostError::StaleFence { table: FENCE, current: newer });
+            let edits: [(&str, Strip); 2] = [("A", |q| q.a.fence.overlay_revision = 1), ("B", |q| q.b.fence.overlay_revision = 1)];
+            for (side, edit) in edits {
+                let mut q = ride.query();
+                strip(&mut q);
+                edit(&mut q);
+                assert_eq!(choose_car(&q, |_| true), stale, "{what}: stale {side}");
+            }
+            // The other table is not priced at all.
+            let mut q = ride.query();
+            strip(&mut q);
+            q.a.costs = None;
+            q.b.fence = newer;
+            assert_eq!(choose_car(&q, |_| true), stale, "{what}: stale B, A not priced");
+
+            for (at_a, at_b, reason) in [
+                (by_k(ALL_LIFTS), vec![None; 6], NoCarReason::NoStepFreeExit),
+                (vec![None; 6], vec![None; 6], NoCarReason::NoStepFreeExit),
+                (vec![None; 6], by_k(ALL_LIFTS), NoCarReason::NoStepFreeEntry),
+            ] {
+                let (a, b) = faces();
+                let cut = Ride::new(a, b, &at_a, &at_b);
+                for profile in [Profile::StepFree, Profile::Assisted] {
+                    let mut q = cut.query();
+                    strip(&mut q);
+                    q.profile = profile;
+                    assert_eq!(choose_car(&q, |_| true).unwrap().advice, CarAdvice::None(reason), "{what}");
+                }
+            }
+        }
+    }
+}

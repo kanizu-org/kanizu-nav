@@ -15,6 +15,8 @@ pub const FRESH_MS: i64 = 60_000;
 pub const AGING_MS: i64 = 150_000;
 /// A sighting raises the catch bound only while at most this old (§6.1).
 pub const BOUND_MAX_AGE_MS: i64 = 90_000;
+/// A sighting stamped at most this far ahead of the clock is clock skew (§7.2). Further ahead, it does not count.
+pub const FUTURE_SKEW_MS: i64 = 30_000;
 /// A timetable service is a match candidate from this long before its first
 /// departure until this long after its last arrival.
 const MATCH_WINDOW_MS: i64 = 30 * 60_000;
@@ -54,9 +56,9 @@ impl LiveDoc {
         Ok(())
     }
 
-    /// The line is suspended: nothing on it is offered (§11).
+    /// The whole line is suspended or cancelled: nothing on it is offered (§11).
     pub fn suspended(&self) -> bool {
-        self.notices.iter().any(|n| n.kind == NoticeKind::Suspended && n.train_number.is_none())
+        self.notices.iter().any(|n| matches!(n.kind, NoticeKind::Suspended | NoticeKind::Cancelled) && n.train_number.is_none())
     }
 
     /// A notice ends this train's run.
@@ -113,9 +115,9 @@ pub struct LiveTrain {
 }
 
 impl LiveTrain {
-    /// `now − observed_at`; a sighting stamped in the future counts as new.
+    /// `now − observed_at`. Negative for a sighting stamped in the future, whose real age is unknown.
     pub fn age_ms(&self, now: UnixMs) -> i64 {
-        (now - self.observed_at_unix_ms).max(0)
+        now.saturating_sub(self.observed_at_unix_ms)
     }
 
     /// Where the train is in terms of `service`'s stops. `None` when it is
@@ -157,10 +159,11 @@ pub enum LiveStatus {
     /// Age ≤ 60 s and valid: position, delay and `observed_bound`.
     LiveMatched,
     /// 60 s < age ≤ 150 s and valid: position with its age, and delay. The train stops moving.
+    /// Also a sighting stamped up to 30 s in the future: it cannot prove that it is fresh.
     LiveAging,
     /// Fresh, but no single timetable match: drawn, never offered.
     LiveUnscheduled,
-    /// Older, or the upstream is down: timetable only, labelled "scheduled".
+    /// Older, stamped far in the future, or the upstream is down: timetable only, labelled "scheduled".
     TimetableFallback,
     /// No network document for the date: platform guidance only.
     Unavailable,
@@ -170,11 +173,11 @@ impl LiveStatus {
     /// Status of one live train at `now`. `matched` is true when it matches exactly one service.
     pub fn of(train: &LiveTrain, upstream: UpstreamStatus, matched: bool, now: UnixMs) -> Self {
         let age = train.age_ms(now);
-        if upstream == UpstreamStatus::Down || age > AGING_MS || now > train.valid_until_unix_ms {
+        if upstream == UpstreamStatus::Down || !(-FUTURE_SKEW_MS..=AGING_MS).contains(&age) || now > train.valid_until_unix_ms {
             Self::TimetableFallback
         } else if !matched {
             Self::LiveUnscheduled
-        } else if age <= FRESH_MS {
+        } else if (0..=FRESH_MS).contains(&age) {
             Self::LiveMatched
         } else {
             Self::LiveAging

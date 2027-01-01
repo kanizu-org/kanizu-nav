@@ -190,6 +190,16 @@ fn wrong_schema_repeated_and_missing_fields_are_rejected() {
         wrong["schema"] = json!("transit-other.v1");
         assert!(matches!(read(kind, &serde_json::to_vec(&wrong).unwrap()), Err(DocError::Shape(_))), "{kind}");
         assert!(!schema(kind).is_valid(&wrong));
+        // Serde's other spellings of a unit variant, and other types, are not the string.
+        let tag = doc["schema"].as_str().unwrap().to_owned();
+        for shape in
+            [json!({tag.as_str(): null}), json!({tag.as_str(): {}}), json!({tag.as_str(): []}), json!([tag]), json!(null), json!(0), json!(1), json!("V1")]
+        {
+            let mut wrong = doc.clone();
+            wrong["schema"] = shape;
+            assert!(matches!(read(kind, &serde_json::to_vec(&wrong).unwrap()), Err(DocError::Shape(_))), "{kind} accepted schema {}", wrong["schema"]);
+            assert!(!schema(kind).is_valid(&wrong));
+        }
         // The same key twice.
         let text = serde_json::to_string(&doc).unwrap().replacen("\"schema\":", "\"station_id\":\"x\",\"railway\":\"y\",\"schema\":", 1);
         assert!(read(kind, text.as_bytes()).is_err(), "{kind} accepted a repeated field");

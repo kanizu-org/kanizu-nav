@@ -79,13 +79,16 @@ pub fn scheduled_departure_ms(network: &Network, departure_s: i32) -> UnixMs {
 }
 
 /// `observed_at + max(0, 0.85 × run(next → A) − 60 s)`, or `None` when the
-/// sighting is older than 90 s, or cannot be placed before A.
+/// sighting is older than 90 s, is stamped in the future, or cannot be
+/// placed before A.
 ///
 /// `run` is the scheduled time from `next`'s departure to A's arrival, 0 when
-/// `next` is A. Starting from `to` matters: a train seen between stations
-/// may be about to arrive there. `0.85 × run` is rounded down to the second.
+/// `next` is A. It is also 0 when either of those two times is missing: the
+/// other time of the stop would count a dwell as running time. Starting from
+/// `to` matters: a train seen between stations may be about to arrive there.
+/// `0.85 × run` is rounded down to the second.
 pub fn observed_bound(service: &Service, a_pos: usize, train: &LiveTrain, sighting: Sighting, now: UnixMs) -> Option<UnixMs> {
-    if train.age_ms(now) > BOUND_MAX_AGE_MS {
+    if !(0..=BOUND_MAX_AGE_MS).contains(&train.age_ms(now)) {
         return None;
     }
     let next = sighting.next();
@@ -95,10 +98,10 @@ pub fn observed_bound(service: &Service, a_pos: usize, train: &LiveTrain, sighti
     let run_ms = if next == a_pos {
         0
     } else {
-        let (from, a) = (&service.stops[next], &service.stops[a_pos]);
-        let leave = from.departure_s.or(from.arrival_s)?;
-        let reach = a.arrival_s.or(a.departure_s)?;
-        i64::from(reach - leave) * 1000
+        match (service.stops[next].departure_s, service.stops[a_pos].arrival_s) {
+            (Some(leave), Some(reach)) => i64::from(reach - leave).max(0) * 1000,
+            _ => 0,
+        }
     };
     let credited = (run_ms * 85 / 100) / 1000 * 1000;
     Some(train.observed_at_unix_ms + (credited - 60_000).max(0))

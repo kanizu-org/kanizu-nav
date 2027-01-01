@@ -6,7 +6,8 @@
 
 use std::fmt;
 
-use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use serde::de::{self, DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Whether synthetic data is acceptable. Production refuses it (§4.1, §4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,11 +66,35 @@ pub struct Name {
 macro_rules! schema_tag {
     ($(#[$doc:meta])* $name:ident = $tag:literal) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
         pub enum $name {
             #[default]
             #[serde(rename = $tag)]
             V1,
+        }
+
+        /// Only the string itself. A derived reader would also take serde's
+        /// other spelling of a unit variant, `{"tag": null}`.
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Tag;
+                impl de::Visitor<'_> for Tag {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str(concat!("the string \"", $tag, "\""))
+                    }
+
+                    fn visit_str<E: de::Error>(self, text: &str) -> Result<$name, E> {
+                        if text == $tag {
+                            Ok($name::V1)
+                        } else {
+                            Err(E::invalid_value(de::Unexpected::Str(text), &self))
+                        }
+                    }
+                }
+                d.deserialize_str(Tag)
+            }
         }
     };
 }
