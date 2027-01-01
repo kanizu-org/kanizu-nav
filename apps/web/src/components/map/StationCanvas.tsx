@@ -299,9 +299,11 @@ export function StationCanvas() {
           if (s.viewMode !== nextMode) s.setViewMode(nextMode);
         }
       }
-      if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350 && knzRuntime.hasSession()) {
+      if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350) {
         const s = useApp.getState();
-        if (s.mode !== 'nav' || s.mapPick) {
+        if (!knzRuntime.hasSession()) {
+          knzRuntime.world?.pick(tap.x, tap.y);
+        } else if (s.mode !== 'nav' || s.mapPick) {
           const hit = knzRuntime.pick(tap.x, tap.y, s.mode !== 'nav' && !s.mapPick);
           handlePick(hit);
         }

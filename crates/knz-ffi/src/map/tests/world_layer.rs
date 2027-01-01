@@ -53,6 +53,29 @@ fn world_commands_tap_and_journey_guard() {
 }
 
 #[test]
+fn line_flight_fits_and_highlights_without_a_station() {
+    let (mut map, a, _) = world();
+    map.set_viewport(Viewport::new(400, 800)).unwrap();
+    map.mount(&a, None).unwrap();
+    assert!(map.call("world.fly_to", br#"{"line_id":"missing"}"#).is_err());
+    assert!(map.call("world.fly_to", br#"{"line_id":"synthetic-demo","station_id":"synthetic-transit-a"}"#).is_err());
+    map.call("world.fly_to", br#"{"line_id":"synthetic-demo"}"#).unwrap();
+    for _ in 0..150 {
+        map.render_frame(0.033);
+    }
+    let state = map.world_state();
+    assert!(state["station_id"].is_null() && state["request"].is_null() && state["target"].is_null());
+    let world = map.world.as_ref().unwrap();
+    assert_eq!(world.visible_lines().count(), 1);
+    let line = world.visible_lines().next().unwrap();
+    assert_eq!(line.line_id, "synthetic-demo");
+    for &point in line.path_e7.iter().flatten() {
+        let p = map.scene.camera().snapshot(1.).project(knz_scene::math::Vec3::from_enu(world.origin.project(point, 0.)));
+        assert!((0.0..400.).contains(&p.x) && (0.0..800.).contains(&p.y));
+    }
+}
+
+#[test]
 fn far_station_is_exact() {
     let _serial = serial();
     let Some(device) = gpu(&GpuOptions::default()) else { return };

@@ -27,6 +27,10 @@ import { isDevBuild } from './data/aboutContent.ts';
 import { DEV_TOOLS } from './state/devTools.ts';
 import { storeSections } from './data/placeContent.ts';
 import { useT } from './i18n/index.ts';
+import { STR } from './i18n/strings.ts';
+import { useWorld } from './state/world.ts';
+import { emptyStation } from './wasm/stationAdapter.ts';
+import { bundledWorld, isStationLink, type StationHit, type WorldHost } from './wasm/world.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
 import { useWakeLock } from './lib/useWakeLock.ts';
 import { knzRuntime } from './wasm/runtime.ts';
@@ -117,9 +121,62 @@ function applyStartupDeepLinks(params: URLSearchParams): void {
   if (poiId) useApp.getState().selectPoi(poiId);
 }
 
+const worldHost: WorldHost = {
+  state(snapshot, flat) { useWorld.setState({ snapshot, flat }); },
+  station(station) {
+    const s = useApp.getState();
+    const overview = emptyStation();
+    overview.meta = { ...overview.meta, id: '', name: STR.worldMap, source: 'knznav' };
+    s.usePackage(station ?? overview);
+    // A background mount or eviction must not dismiss a newer search.
+    if (s.mode === 'search' && !s.pick) useApp.setState({ mode: 'search', query: s.query, detent: 'full' });
+  },
+  place(id) { useApp.getState().selectPoi(id); },
+  inside(query) { useApp.getState().submitSearch(query); },
+};
+
+// Render the bundled directory on the first paint, before even requesting the
+// renderer. Once WASM starts, Rust supplies the view-relative ordering instead.
+const startAssets = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search)) ? bundledWorld() : null;
+function StationDirectory() {
+  const { t } = useT();
+  const flat = useWorld(s => s.flat);
+  const stations: StationHit[] = JSON.parse(startAssets!.index).stations;
+  return (
+    <section className="px-4">
+      <h2 className="sn-sec__title">{t('worldMap')} · {t('worldDemo')}</h2>
+      {flat && <p role="status">{t('worldFlat')}</p>}
+      <ul>{stations.map(s => <li className="sn-row" key={s.station_id}>{t(s.name)}</li>)}</ul>
+    </section>
+  );
+}
+
+function WorldLabels() {
+  const { t } = useT();
+  const { snapshot, flat } = useWorld();
+  if (!snapshot || flat || snapshot.station_id) return null;
+  return (
+    <div className="absolute inset-0 pointer-events-none overflow-hidden" aria-hidden="true">
+      {knzRuntime.world?.labels().map(label => (
+        <span key={label.station_id} className="absolute sn-material rounded-lg px-1.5 whitespace-nowrap text-xs font-bold"
+          style={{ left: label.x_pt, top: label.y_pt, transform: 'translate(-50%, -150%)' }}>
+          {label.badges.map(badge => (
+            <span key={badge.code} className="mr-1" style={{ borderBottom: `3px solid rgb(${badge.color_rgb.join(',')})` }}>
+              {label.station_codes.find(code => code.startsWith(badge.code)) ?? badge.code}
+            </span>
+          ))}
+          {t(label.name)}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function App() {
   const { t } = useT();
   const mode = useApp((s) => s.mode);
+  const overview = useWorld(s => !!startAssets && !s.snapshot?.station_id);
+  const starting = useWorld(s => !!startAssets && !s.snapshot);
   const detent = useApp((s) => s.detent);
   const mapPick = useApp((s) => s.mapPick);
   const setDetent = useApp((s) => s.setDetent);
@@ -166,13 +223,22 @@ export function App() {
     if (navRouteLost) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
   }, [navRouteLost]);
 
-  // Startup bundle discovery, auto-preload (dev/preview), and deep links (?bundle=<slug|synthetic>, ?poi=<uuid>).
+  // Only a direct station link needs the legacy bundle discovery path.
   useEffect(() => {
     const search = location.search;
     if (handledStartupSearch === search) return;
     handledStartupSearch = search;
     const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
+    if (startAssets) {
+      worldHost.station(null);
+      applyStartupDeepLinks(params);
+      void knzRuntime.startWorld(startAssets, worldHost).catch(error => {
+        console.error('[knz-web] world start failed:', error);
+        useWorld.setState({ flat: true });
+      });
+      return;
+    }
 
     if (bundle === 'synthetic') {
       void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
@@ -324,25 +390,26 @@ export function App() {
     if (useApp.getState().sidebarCollapsed) useApp.getState().setSidebarCollapsed(false);
   }, [mode, selectedPoiId, mapPick]);
 
-  const sheet = SHEETS[mode];
   const browseMode = mode === 'home' || mode === 'search';
+  const sheet = starting && browseMode ? { header: null, body: <StationDirectory /> } : SHEETS[mode];
 
 
   return (
     <MotionConfig reducedMotion="user">
       <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
         <StationCanvas />
+        <WorldLabels />
         <MarkersLayer />
         {wide && <CutawayPipOverlay wide sidebarCollapsed={collapsed} />}
         {wide ? (
           <>
             <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
-            <MapCluster />
+            {!overview && <MapCluster />}
           </>
         ) : (
           <>
-            <FloorRail />
-            <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />
+            {!overview && <FloorRail />}
+            {!overview && <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />}
             <BottomSheet
               key={sceneVersion > 0 ? 'ready' : 'init'}
               detent={detent}

@@ -20,6 +20,115 @@
       "ko": "역",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "worldMap": {
+      "targets": ["web"],
+      "ja": "路線図",
+      "en": "Rail map",
+      "zh-Hant": "路線圖",
+      "zh-Hans": "线路图",
+      "ko": "노선도",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldDemo": {
+      "targets": ["web"],
+      "ja": "シミュレーション",
+      "en": "Simulated",
+      "zh-Hant": "模擬資料",
+      "zh-Hans": "模拟数据",
+      "ko": "시뮬레이션",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldSearch": {
+      "targets": ["web"],
+      "ja": "駅・路線・出口・設備を検索",
+      "en": "Search stations, lines, exits and facilities",
+      "zh-Hant": "搜尋車站、路線、出口和設施",
+      "zh-Hans": "搜索车站、线路、出口和设施",
+      "ko": "역, 노선, 출구, 시설 검색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "nearbyStations": {
+      "targets": ["web"],
+      "ja": "地図の中心に近い駅",
+      "en": "Stations near the map centre",
+      "zh-Hant": "地圖中心附近的車站",
+      "zh-Hans": "地图中心附近的车站",
+      "ko": "지도 중심에서 가까운 역",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "searchInside": {
+      "targets": ["web"],
+      "params": [{ "name": "station", "type": "string" }],
+      "ja": "{station}の構内を検索",
+      "en": "Search inside {station}",
+      "zh-Hant": "搜尋{station}站內",
+      "zh-Hans": "搜索{station}站内",
+      "ko": "{station} 역내 검색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldExit": {
+      "targets": ["web"],
+      "ja": "出入口",
+      "en": "Exit",
+      "zh-Hant": "出入口",
+      "zh-Hans": "出入口",
+      "ko": "출입구",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldFacility": {
+      "targets": ["web"],
+      "ja": "設備",
+      "en": "Facility",
+      "zh-Hant": "設施",
+      "zh-Hans": "设施",
+      "ko": "시설",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldFromHere": {
+      "targets": ["web"],
+      "ja": "ここから",
+      "en": "From here",
+      "zh-Hant": "從這裡出發",
+      "zh-Hans": "从这里出发",
+      "ko": "여기서 출발",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldToHere": {
+      "targets": ["web"],
+      "ja": "ここまで",
+      "en": "To here",
+      "zh-Hant": "到這裡",
+      "zh-Hans": "到这里",
+      "ko": "여기로 도착",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldUnavailable": {
+      "targets": ["web"],
+      "ja": "構内図はダウンロードされていません",
+      "en": "Station map not downloaded",
+      "zh-Hant": "尚未下載站內地圖",
+      "zh-Hans": "尚未下载站内地图",
+      "ko": "역내 지도를 다운로드하지 않았습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldRetry": {
+      "targets": ["web"],
+      "ja": "再試行",
+      "en": "Retry",
+      "zh-Hant": "重試",
+      "zh-Hans": "重试",
+      "ko": "다시 시도",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "worldFlat": {
+      "targets": ["web"],
+      "ja": "地図を表示できません。駅一覧から選んでください。",
+      "en": "Map unavailable. Choose a station from the list.",
+      "zh-Hant": "無法顯示地圖，請從清單選擇車站。",
+      "zh-Hans": "无法显示地图，请从列表选择车站。",
+      "ko": "지도를 표시할 수 없습니다. 목록에서 역을 선택하세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "searchPlaceholder": {
       "targets": ["web", "android", "ios"],
       "ja": "店・設備・のりばを検索",

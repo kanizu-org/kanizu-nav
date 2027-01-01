@@ -96,6 +96,9 @@ declare module '*knz-web.js' {
     mount(pkg: KnzPackage, session: KnzSession): number;
     unmount(): boolean;
     worldState(): string;
+    worldBase(bytes: Uint8Array): void;
+    worldTile(x: number, y: number, bytes: Uint8Array): void;
+    mountRequested(pkg: KnzPackage, session: KnzSession, epoch: number): number | undefined;
     describe(): string;
     attach(canvas: HTMLCanvasElement, backend: string): Promise<string>;
     detach(): void;

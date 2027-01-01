@@ -3369,7 +3369,8 @@ impl Map {
     ///
     /// On a world map, `world.search {query}`, `world.labels {}` and `world.state {}`
     /// are read-only. `world.set_visible_lines {line_ids}` filters the network.
-    /// `world.pick {x_pt,y_pt,select?}` selects by default; `world.fly_to`
+    /// `world.pick {x_pt,y_pt,select?}` selects by default; `world.fly_to {line_id}`
+    /// fits and isolates a line without selecting a station; `world.fly_to`
     /// accepts `{station_id,span_m?,azimuth_rad?,tilt_rad?}`. Supply catalog facts
     /// with `world.set_package {station_id,size_bytes,cached,unmetered?}` and
     /// reserve sessions with `world.set_journey {station_id?,companion_id?}`.
@@ -3516,7 +3517,17 @@ impl Map {
                 return Ok(json!({"station_id":hit.map(|i|&w.index.stations[i].station_id)}));
             }
             "fly_to" => {
-                let obj = jp::parse_obj(payload, &["station_id", "span_m", "azimuth_rad", "tilt_rad"])?;
+                let obj = jp::parse_obj(payload, &["station_id", "span_m", "azimuth_rad", "tilt_rad", "line_id"])?;
+                if let Some(id) = jp::opt_str(&obj, "line_id")? {
+                    if ["station_id", "span_m", "azimuth_rad", "tilt_rad"].iter().any(|key| obj.get(key).is_some()) {
+                        return Err(invalid("line flight takes only line_id"));
+                    }
+                    let line = w.index.lines.iter().position(|l| l.line_id == id).ok_or_else(|| invalid("unknown world line"))?;
+                    let reduced = self.scene.reduced_motion();
+                    w.fit_line(self.scene.camera_mut(), line, reduced);
+                    self.auto_frame = AutoFrame::Off;
+                    return Ok(self.world_state());
+                }
                 let i = station(jp::req_str(&obj, "station_id")?)?;
                 let bearing = jp::opt_f32(&obj, "azimuth_rad")?;
                 let tilt = jp::opt_f32(&obj, "tilt_rad")?;

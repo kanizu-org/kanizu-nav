@@ -14,6 +14,8 @@ import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag, Pill } from '../ui/Pill.tsx';
 import { PoiRow } from './PoiRow.tsx';
+import { WorldResults } from './SearchSheet.tsx';
+import { useStationPair, useWorld } from '../../state/world.ts';
 
 /** "青葉線 1番線（星見ヶ原方面）" or "１番線" → the part a hurrying person reads: the direction. */
 export function platformParts(p: Poi, locale: 'ja' | 'en') {
@@ -32,6 +34,45 @@ export function platformParts(p: Poi, locale: 'ja' | 'en') {
  * "Nearest now" and the full category list live one detent up.
  */
 export function HomeHeader() {
+  const { t } = useT();
+  const { snapshot, flat } = useWorld();
+  const pair = useStationPair();
+  const world = knzRuntime.world;
+  if (!snapshot || !world) return <StationHeader />;
+  const id = snapshot.target ?? snapshot.station_id ?? snapshot.wanted_station_id;
+  const station = id && world.info(id);
+  const retry = snapshot.retry_station_id && snapshot.retry_station_id === snapshot.wanted_station_id;
+  return (
+    <>
+      <div className="px-4 pb-2 flex flex-wrap items-center gap-2" data-sheet-ignore>
+        <Pill tone="warn">{t('worldDemo')}</Pill>
+        <span role="status" className="sn-row__title">{station ? t(station.name) : t('worldMap')}</span>
+        {flat && <p className="sn-sub m-0">{t('worldFlat')}</p>}
+        {retry ? (
+          <div role="alert" className="flex items-center gap-2">
+            <span className="sn-sub">{t('worldUnavailable')}</span>
+            <Button size="sm" onClick={() => world.retry()}>{t('worldRetry')}</Button>
+          </div>
+        ) : snapshot.request && <span role="status" className="sn-sub">{t('loadingStation')}</span>}
+        {id && station && id === snapshot.station_id && (
+          <div role="group" aria-label={t(station.name)} className="flex gap-2">
+            <Button size="sm" variant={pair.from === id ? 'primary' : 'soft'} aria-pressed={pair.from === id}
+              onClick={() => useStationPair.setState({ from: id, to: pair.to === id ? null : pair.to })}>
+              {t('worldFromHere')}
+            </Button>
+            <Button size="sm" variant={pair.to === id ? 'primary' : 'soft'} aria-pressed={pair.to === id}
+              onClick={() => useStationPair.setState({ to: id, from: pair.from === id ? null : pair.from })}>
+              {t('worldToHere')}
+            </Button>
+          </div>
+        )}
+      </div>
+      {snapshot.station_id && <StationHeader />}
+    </>
+  );
+}
+
+function StationHeader() {
   const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const savedSpots = useSavedSpots();
@@ -119,6 +160,18 @@ export function HomeHeader() {
 const NEAREST: CategoryId[] = ['restroom', 'locker', 'elevator', 'gate', 'food'];
 
 export function HomeBody() {
+  const { t } = useT();
+  const snapshot = useWorld(s => s.snapshot);
+  if (!snapshot || snapshot.station_id) return <StationBody />;
+  return (
+    <section>
+      <h2 className="sn-sec__title px-4">{t('nearbyStations')}</h2>
+      <WorldResults hits={knzRuntime.world?.search('') ?? []} />
+    </section>
+  );
+}
+
+function StationBody() {
   const { t, locale, lang } = useT();
   const station = useApp((s) => s.station);
   const savedSpots = useSavedSpots();

@@ -1,5 +1,7 @@
 import {
   attachFresh,
+  backendOrder,
+  loadModule,
   DEGRADE,
   FrameReader,
   initialised,
@@ -84,6 +86,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
 }
 import { WALK_SPEED_MPS, type L10n, type Lang, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
+import { WorldMap, type WorldAssets, type WorldHost } from './world.ts';
 import type { ContentSummary } from '../data/placeContent.ts';
 import type { CutawayMode } from '../state/floorRail.ts';
 import {
@@ -225,6 +228,7 @@ export class KnzWebRuntime {
   private canvas: HTMLCanvasElement | null = null;
   private pkg: KnzPackage | null = null;
   private session: KnzSession | null = null;
+  world: WorldMap | null = null;
   private map: KnzMap | null = null;
   private module: LoadedWasmModule | null = null;
   private reader: FrameReader | null = null;
@@ -238,6 +242,7 @@ export class KnzWebRuntime {
   private levelIdsByFloor: string[] = [];
   private levelAlias: Record<string, string> = {};
   private currentBlob: Blob | null = null;
+  private currentSource: 'knznav' | 'synthetic' = 'synthetic';
   private syntheticBlobPromise: Promise<Blob> | null = null;
   private view: RustMapView | null = null;
   private viewDirty = false;
@@ -453,7 +458,7 @@ export class KnzWebRuntime {
   }
 
   public setPip(params: RustPipParams): RustPipResponse | null {
-    if (!this.map) return null;
+    if (!this.map || !this.session) return null;
     const payload: Record<string, unknown> = params.enabled && params.rect_pt
       ? {
           enabled: true,
@@ -606,12 +611,99 @@ export class KnzWebRuntime {
     return canvas;
   };
 
+  private configureMap(map: KnzMap) {
+    if (isLowRamWebDevice()) map.setMaxResident3dFloors(2);
+    map.call('map.set_reduced_motion', JSON.stringify({ reduced: this.reducedMotion }));
+    map.call('map.set_theme', JSON.stringify({ scheme: this.themeScheme }));
+    map.onGpuLost(() => {
+      if (this.map === map) this.scheduleOrRecover('WebGPU device lost');
+    });
+    const { w, h, dpr } = this.viewportMetrics();
+    const { top, right, bottom, left } = this.padding;
+    map.setViewport(w, h, dpr, top, right, bottom, left);
+  }
+
+  /** Attach a world with no station. Even without a working surface, the CPU
+   * scene can still advance flights and open stations from the flat list. */
+  public async startWorld(assets: WorldAssets, host: WorldHost, deferPresent = false) {
+    const seq = ++this.openSeq;
+    const order = await backendOrder({ only: this.stickyBackend });
+    for (const backend of order) {
+      let world: WorldMap | undefined;
+      try {
+        const module = await loadModule(this.getModules(), backend);
+        if (seq !== this.openSeq) return;
+        world = new WorldMap(module.glue, assets, host, this);
+        const map = world.map;
+        this.configureMap(map);
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+          const result = await attachFresh(map, backend, this.makeCanvas);
+          if (!result.cancelled) canvas = result.canvas;
+        } catch (error) {
+          if (backend !== order.at(-1)) throw error;
+        }
+        world.flat = !canvas;
+        if (seq !== this.openSeq) {
+          canvas?.remove();
+          world.dispose();
+          return;
+        }
+        if (backend === 'webgl2' && this.tried.length) this.stickyBackend = backend;
+        this.world = world;
+        this.map = map;
+        this.module = module;
+        this.backend = backend;
+        this.canvas = canvas;
+        this.reader = new FrameReader(module.memory, map);
+        this.gpuDesc = map.gpuDescription() ?? null;
+        this.setMapError(null);
+        if (canvas && this.container) this.mountCanvasInternal(canvas);
+        if (!deferPresent) this.presentWorld();
+        return;
+      } catch (error) {
+        world?.dispose();
+        this.tried.push({ backend, error: String(error) });
+        if (backend === order.at(-1)) throw error;
+      }
+    }
+  }
+
+  private presentWorld() {
+    this.applyViewport(true);
+    this.renderOnce(0);
+    this.publishDebugHandle();
+    this.wake();
+  }
+
+  /** Backends live in different WASM memories. Rebuild the world before
+   * reopening its station, then replay an interrupted flight, not its epoch. */
+  private async fallbackToWebGL() {
+    // Do not discard the CPU scene if the fallback module itself is missing.
+    const losingMap = this.map;
+    await loadModule(this.getModules(), 'webgl2');
+    if (this.map !== losingMap) return;
+    const world = this.world;
+    const blob = this.currentBlob;
+    const view = this.getView();
+    this.dispose();
+    this.stickyBackend = 'webgl2';
+    if (world) await this.startWorld(world.assets, world.host, true);
+    const opened = blob && await this.openBlob(blob, {
+      source: this.currentSource, initialViewMode: this.viewMode, positionAvailable: false, deferMount: !!world,
+    });
+    if (opened && view?.level_id) this.setFloor(view.level_id);
+    if (world && this.world) {
+      this.world.restore(world, opened?.station ?? null);
+      this.presentWorld();
+    }
+    this.recoveryCount++;
+  }
+
   /**
-   * Clean GPU / surface recovery preserving camera, active floor, view mode, route,
-   * theme, markers, obstacles, and PiP state inside the existing Rust `KnzMap`.
-   * On attach Rust rebuilds the pipelines first, then restarts the mounted station's
-   * uploads (if any). The CPU scene and session therefore need no replay here.
-   * Retries once after ~1 s on failure; if both attempts fail while visible, reports a map error.
+   * Same-backend recovery preserves the Rust CPU scene and session. On attach,
+   * Rust rebuilds the pipelines before restarting any station uploads. Retry
+   * once, then fall back to WebGL2 or the accessible CPU-only world.
    */
   public async recover(why = 'Manual recovery', canvas: HTMLCanvasElement | null = this.canvas): Promise<void> {
     if (this.recovering || !this.map || !this.backend) return;
@@ -678,6 +770,19 @@ export class KnzWebRuntime {
             }
             continue;
           }
+          if (targetBackend === 'webgpu') {
+            try {
+              await this.fallbackToWebGL();
+              return;
+            } catch (fallbackError) {
+              err = fallbackError;
+            }
+          }
+          if (this.world) {
+            this.world.flat = true;
+            this.world.host.state(this.world.state, true);
+            return;
+          }
           this.stopLoop();
           this.setMapError({ kind: 'gpu', detail: err instanceof Error ? err.message : String(err) });
           return;
@@ -687,6 +792,7 @@ export class KnzWebRuntime {
       this.abortRecoveryWait();
       this.activeRecoveryReason = null;
       this.recovering = false;
+      if (this.canvas || this.world) this.wake();
       if (!this.isTabHidden() && this.pendingRecoveryReason && this.map === targetMap) {
         const next = this.pendingRecoveryReason;
         this.pendingRecoveryReason = null;
@@ -724,6 +830,7 @@ export class KnzWebRuntime {
       initialCutawayMode?: CutawayMode;
       positionAvailable?: boolean;
       deferMount?: boolean;
+      worldEpoch?: number;
     },
   ): Promise<OpenedStationResult | null> {
     const seq = ++this.openSeq;
@@ -750,19 +857,7 @@ export class KnzWebRuntime {
           try {
             map = module.glue.KnzMap.world();
             map.mount(pkg, session);
-            if (isLowRamWebDevice()) {
-              map.setMaxResident3dFloors(2);
-            }
-            if (this.reducedMotion) {
-              map.call('map.set_reduced_motion', JSON.stringify({ reduced: true }));
-            }
-            if (this.themeScheme !== 'light') {
-              map.call('map.set_theme', JSON.stringify({ scheme: this.themeScheme }));
-            }
-            map.onGpuLost(() => this.scheduleOrRecover('WebGPU device lost'));
-            const { w, h, dpr } = this.viewportMetrics();
-            const { top, right, bottom, left } = this.padding;
-            map.setViewport(w, h, dpr, top, right, bottom, left);
+            this.configureMap(map);
           } catch (err) {
             map?.onGpuLost(null);
             map?.free();
@@ -792,8 +887,15 @@ export class KnzWebRuntime {
         let session: KnzSession | null = null;
         try {
           session = new this.module.glue.KnzSession(pkg);
-          this.unmount();
-          this.map.mount(pkg, session);
+          if (opts.worldEpoch === undefined) {
+            this.map.mount(pkg, session);
+          } else if (this.map.mountRequested(pkg, session, opts.worldEpoch) === undefined) {
+            session.free();
+            pkg.free();
+            return null;
+          }
+          // Rust validates Stage 0 before it replaces the existing mount.
+          this.releaseStation();
         } catch (err) {
           session?.free();
           pkg.free();
@@ -826,6 +928,7 @@ export class KnzWebRuntime {
         this.reader = new FrameReader(result.module.memory, result.map);
       }
       this.currentBlob = blob;
+      this.currentSource = opts.source;
       this.lastViewportKey = '';
 
       if (this.canvas && this.container && !opts.deferMount) {
@@ -877,7 +980,7 @@ export class KnzWebRuntime {
         this.viewMode = '2d';
         this.map.call('map.set_mode', JSON.stringify({ mode: 'plan_2d' }));
       }
-      this.map.call('map.frame_station', '');
+      if (opts.worldEpoch === undefined) this.map.call('map.frame_station', '');
 
       if (opts.positionAvailable !== false && station.hereNodeId) {
         try {
@@ -892,7 +995,7 @@ export class KnzWebRuntime {
 
       this.applyViewport(true);
       this.syncViewFromDescribe();
-      if (!this.canvas && !this.recovering) {
+      if (!this.canvas && !this.recovering && !this.world?.flat) {
         // A previous loss may have exhausted both retries. Never report a
         // healthy switch while keeping a map permanently detached.
         await this.recover('Opening station after GPU loss');
@@ -934,11 +1037,10 @@ export class KnzWebRuntime {
     this.wake();
   }
 
-  private unmount(): void {
+  /** Release JS handles only after Rust replaced or evicted its mount. */
+  public releaseStation(): void {
     this.routeEpoch++;
     this.lastRouteFramed = null;
-    this.stopLoop();
-    this.map?.unmount();
     this.session?.free();
     this.pkg?.free();
     this.session = null;
@@ -973,9 +1075,15 @@ export class KnzWebRuntime {
     this.abortRecoveryWait();
     this.activeRecoveryReason = null;
     this.pendingRecoveryReason = null;
-    this.unmount();
-    this.map?.onGpuLost(null);
-    this.map?.free();
+    this.stopLoop();
+    this.map?.unmount();
+    this.releaseStation();
+    if (this.world) this.world.dispose();
+    else {
+      this.map?.onGpuLost(null);
+      this.map?.free();
+    }
+    this.world = null;
     this.canvas?.remove();
     this.map = null;
     this.module = null;
@@ -1019,7 +1127,7 @@ export class KnzWebRuntime {
   /* ─────────────────────────── render loop ─────────────────────────── */
 
   public wake(): void {
-    if (this.running || this.suspended || !this.map || this.mapError?.kind === 'gpu') return;
+    if (this.running || this.suspended || this.recovering || !this.map || this.mapError?.kind === 'gpu') return;
     this.running = true;
     this.lastTime = performance.now();
     this.rafId = requestAnimationFrame(this.tick);
@@ -1107,6 +1215,7 @@ export class KnzWebRuntime {
     if (!this.map || !this.reader) return null;
     const shown = this.map.renderFrame(dt);
     const out = this.reader.frameOut();
+    this.world?.sync();
     this.lastFrameOut = out;
     this.lastLabelCount = shown;
 

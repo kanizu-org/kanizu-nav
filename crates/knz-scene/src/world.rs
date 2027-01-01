@@ -122,7 +122,9 @@ impl World {
 
     /// The map may be constructed before the host knows the canvas size.
     pub fn fit_initial_view(&self, camera: &mut Camera) {
-        let [width, height] = camera.viewport();
+        camera.centre_on_free_area();
+        let [x0, y0, x1, y1] = camera.snapshot(1.).free_area();
+        let [_, height] = camera.viewport();
         let rig = camera.rig();
         let extent = self
             .index
@@ -130,7 +132,7 @@ impl World {
             .iter()
             .map(|s| {
                 let [x, n, _] = self.origin.project(s.center_e7, 0.);
-                ((x - rig.x).abs() * height / width).max((n - rig.n).abs())
+                height * ((x - rig.x).abs() / (x1 - x0)).max((n - rig.n).abs() / (y1 - y0))
             })
             .fold(0., f32::max);
         camera.fly_to(None, None, None, Some((extent * 2.5).max(8200.)), None, None);
@@ -334,6 +336,31 @@ impl World {
                 || self.active.is_some_and(|j| j != i)
                 || (self.descending() && (self.target.is_some_and(|j| j != i) || self.view != Some(i)))
         })
+    }
+
+    /// Fit the whole line north-up, keeping it clear of the sheet. A line is
+    /// not a station target, even if it passes through the centre of the view.
+    pub fn fit_line(&mut self, camera: &mut Camera, line: usize, reduced: bool) {
+        let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for &point in self.index.lines[line].path_e7.iter().flatten() {
+            let [x, n, _] = self.origin.project(point, 0.);
+            bounds = [bounds[0].min(x), bounds[1].min(n), bounds[2].max(x), bounds[3].max(n)];
+        }
+        let [west, south, east, north] = bounds;
+        let [x0, y0, x1, y1] = camera.snapshot(1.).free_area();
+        let span = camera.viewport()[1] * 1.2 * ((east - west) / (x1 - x0)).max((north - south) / (y1 - y0));
+        let end = WorldView {
+            focus_enu: [f64::from(west + east) * 0.5, f64::from(south + north) * 0.5, 0.],
+            span_m: span.clamp(1000., 120_000.).into(),
+            bearing_rad: 0.,
+            tilt_rad: 0.,
+        };
+        self.set_visible_lines(&[self.index.lines[line].line_id.clone()]);
+        self.target = None;
+        self.dwell = 0.;
+        self.failed = None;
+        self.launch(camera, end, true, reduced);
+        self.reconcile();
     }
 
     pub fn fly_to(&mut self, camera: &mut Camera, i: usize, span: f32, reduced: bool) {

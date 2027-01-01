@@ -19,6 +19,7 @@ interface FakeMapBehavior {
   pacing?: number;
   surfaceStatus?: number;
   buildError?: string | null;
+  failMount?: boolean;
   /** Outcomes for `attach()` calls AFTER the initial open attach (`'ok'`, `'cancelled'`, or an error message). */
   recoveryAttachOutcomes?: Array<'ok' | 'cancelled' | { error: string }>;
   onAttach?: (attempt: number) => Promise<void> | void;
@@ -148,7 +149,13 @@ function makeFakeModules(behavior: FakeMapBehavior) {
 
   const fakeMap: KnzMap = {
     free() { lifecycle.push('free'); },
-    mount() { return lifecycle.push('mount'); },
+    mount() {
+      if (behavior.failMount) throw new Error('mount rejected');
+      return lifecycle.push('mount');
+    },
+    mountRequested() { throw new Error('unexpected request'); },
+    worldBase() {},
+    worldTile() {},
     unmount() { lifecycle.push('unmount'); return true; },
     worldState: () => '{}',
     describe: () => describePayload,
@@ -290,12 +297,33 @@ test('switches and superseded opens keep one map and one canvas', async () => {
     assert.ok(await open());
     assert.equal(await superseded, null);
     assert.equal(fake.counts().attachCount, 1);
-    assert.deepEqual(fake.lifecycle, ['world', 'mount', 'unmount', 'mount']);
+    assert.deepEqual(fake.lifecycle, ['world', 'mount', 'mount']);
   } finally {
     runtime.dispose();
     env.restore();
   }
   assert.deepEqual(fake.lifecycle.slice(-2), ['unmount', 'free']);
+});
+
+test('rejected Rust mount keeps the previous station and route generation', async () => {
+  const env = installEnv();
+  const behavior: FakeMapBehavior = {};
+  const fake = makeFakeModules(behavior);
+  const runtime = new KnzWebRuntime({ modules: fake.modules });
+  try {
+    const original = new Blob(['original']);
+    await runtime.openBlob(original, { source: 'synthetic' });
+    const epoch = runtime.getRouteEpoch();
+    behavior.failMount = true;
+    await assert.rejects(runtime.openBlob(new Blob(['broken']), { source: 'knznav' }), /mount rejected/);
+    assert.equal(runtime.getCurrentBlob(), original);
+    assert.equal(runtime.hasSession(), true);
+    assert.equal(runtime.getRouteEpoch(), epoch);
+    assert.deepEqual(fake.lifecycle, ['world', 'mount']);
+  } finally {
+    runtime.dispose();
+    env.restore();
+  }
 });
 
 test('KnzWebRuntime stops loading, reports build error, and does not loop endlessly', async () => {
@@ -382,7 +410,7 @@ test('KnzWebRuntime reports GPU stop error after two failed recovery attempts wi
     await runtime.openBlob(new Blob(['next']), { source: 'synthetic' });
     assert.equal(fake.counts().attachCount, 4);
     assert.equal(runtime.getMapError(), null);
-    assert.deepEqual(fake.lifecycle, ['world', 'mount', 'unmount', 'mount']);
+    assert.deepEqual(fake.lifecycle, ['world', 'mount', 'mount']);
   } finally {
     runtime.dispose();
     env.restore();
