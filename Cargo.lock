@@ -1488,6 +1488,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.3.4",
+ "httpdate",
  "knz-core",
  "reqwest",
  "rusqlite",
