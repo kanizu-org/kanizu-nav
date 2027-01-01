@@ -90,6 +90,67 @@ fn gtfs_exception_applies_to_the_previous_service_day_after_midnight() {
     assert!(!names.contains(&json!("odpt.Calendar:Weekday")));
 }
 
+// A figure-six route with an hour between hub visits, crossing midnight JST.
+fn loop_recovery(sightings: [(&str, &str, Option<&str>, i64); 2]) -> Value {
+    let dir = scratch();
+    let trips = json!([{"odpt:railway":"odpt.Railway:Toei.Oedo","odpt:trainNumber":"L7","odpt:railDirection":"Loop",
+    "odpt:trainTimetableObject":[
+        {"odpt:departureStation":"Stem","odpt:departureTime":"22:50"},
+        {"odpt:departureStation":"Hub","odpt:departureTime":"23:00"},
+        {"odpt:departureStation":"Bend","odpt:departureTime":"23:55"},
+        {"odpt:arrivalStation":"Hub","odpt:arrivalTime":"00:00","odpt:departureStation":"Hub","odpt:departureTime":"00:00"},
+        {"odpt:arrivalStation":"End","odpt:arrivalTime":"00:10"}
+    ]}]);
+    fs::write(dir.join("odpt:TrainTimetable.json"), trips.to_string()).unwrap();
+    for (time, from, to, delay) in sightings {
+        let day = if time.starts_with("23:") { "2027-01-04" } else { "2027-01-05" };
+        let date = format!("{day}T{time}+09:00");
+        let poll = sample(
+            &date,
+            json!([{"odpt:railway":"odpt.Railway:Toei.Oedo","odpt:trainNumber":"L7","odpt:railDirection":"Loop",
+            "dc:date":date,"odpt:fromStation":from,"odpt:toStation":to,"odpt:delay":delay}]),
+        );
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("live-{day}.ndjson"))).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&poll).unwrap()).unwrap();
+    }
+    let mut report = analyze::report(&dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    report["recovery"].take()
+}
+
+#[test]
+fn approaching_or_passing_second_hub_does_not_invent_a_loop() {
+    for start in [("00:01:30", "Bend", Some("Hub"), 120), ("00:02:00", "Hub", None, 120)] {
+        let recovery = loop_recovery([start, ("00:12:00", "End", None, 120)]);
+        assert_eq!(recovery["below_0.85_run_minus_60s"]["total"], 1);
+        assert_eq!(recovery["below_0.85_run_minus_60s"]["count"], 0);
+        assert_eq!(recovery["below_0.85_run"]["count"], 0);
+    }
+}
+
+#[test]
+fn standing_at_first_hub_is_not_a_trip_around_the_loop() {
+    let first = ("23:02:00", "Hub", None, 120);
+    let standing = loop_recovery([first, ("23:02:30", "Hub", None, 120)]);
+    assert_eq!(standing["elapsed_over_scheduled_run"]["n"], 0);
+    let full_loop = loop_recovery([first, ("00:02:00", "Hub", None, 120)]);
+    assert_eq!(full_loop["elapsed_over_scheduled_run"]["p50"], 1.0);
+}
+
+#[test]
+fn recovery_from_second_hub_uses_only_the_remaining_ten_minutes() {
+    let recovery = loop_recovery([("00:02:00", "Hub", None, 120), ("00:10:00", "End", None, 0)]);
+    assert_eq!(recovery["max_gain_over_scheduled_run"]["p50"], 0.2);
+    assert_eq!(recovery["elapsed_over_scheduled_run"]["p50"], 0.8);
+    assert_eq!(recovery["below_0.85_run_minus_60s"]["count"], 0);
+}
+
+#[test]
+fn equidistant_hub_calls_are_not_guessed() {
+    let recovery = loop_recovery([("23:32:00", "Hub", None, 120), ("00:12:00", "End", None, 120)]);
+    assert_eq!(recovery["elapsed_over_scheduled_run"]["n"], 0);
+}
+
 #[test]
 fn offline_report_recovers_only_known_delays_and_respects_direction_and_line() {
     let dir = scratch();

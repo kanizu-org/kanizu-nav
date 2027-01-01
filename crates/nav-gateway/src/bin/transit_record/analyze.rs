@@ -173,12 +173,38 @@ fn seconds(s: &Value) -> Option<i64> {
 }
 
 impl Trip {
-    // Departure from next to arrival at the later sighting's from station.
-    fn run(&self, next: &str, later: &str) -> Option<i64> {
-        let mut stops = self.stops.iter();
-        let start = stops.find(|s| s["odpt:departureStation"] == next)?;
-        let departure = seconds(&start["odpt:departureTime"])?;
-        let end = stops.find(|s| s["odpt:arrivalStation"] == later || s["odpt:departureStation"] == later)?;
+    // Oedo can call at the same hub twice. Resolve each sighting independently,
+    // using its own delay. Circular clock distance handles both 00:xx and 24:xx.
+    fn call(&self, station: &str, observed_ms: i64, delay_s: i64) -> Option<usize> {
+        let scheduled_ms = observed_ms + JST - delay_s * 1000;
+        let mut nearest = i64::MAX;
+        let mut index = None;
+        for (i, stop) in self.stops.iter().enumerate() {
+            if stop["odpt:arrivalStation"] != station && stop["odpt:departureStation"] != station {
+                continue;
+            }
+            let distance = [&stop["odpt:arrivalTime"], &stop["odpt:departureTime"]]
+                .into_iter()
+                .filter_map(seconds)
+                .map(|s| ((scheduled_ms - s * 1000 + 43_200_000).rem_euclid(86_400_000) - 43_200_000).abs())
+                .min()?;
+            if distance < nearest {
+                nearest = distance;
+                index = Some(i);
+            } else if distance == nearest {
+                index = None; // indistinguishable visits
+            }
+        }
+        index
+    }
+
+    // Departure from next to arrival at a genuinely later call, never the same dwell.
+    fn run(&self, next: usize, later: usize) -> Option<i64> {
+        if later <= next {
+            return None;
+        }
+        let departure = seconds(&self.stops[next]["odpt:departureTime"])?;
+        let end = &self.stops[later];
         let arrival = seconds(&end["odpt:arrivalTime"]).or_else(|| seconds(&end["odpt:departureTime"]))?;
         let run = (arrival - departure).rem_euclid(86400);
         (run > 0).then_some(run)
@@ -188,7 +214,7 @@ impl Trip {
 #[derive(Default)]
 struct Service {
     last: Option<i64>,
-    delayed: Option<(i64, i64, Option<String>)>, // peak positive delay, observation time, fresh next
+    delayed: Option<(i64, i64, Option<usize>)>, // peak positive delay, observation time, fresh next call
     followed: bool,
     recovered: i64,
     fastest: Option<i64>, // fraction of scheduled seconds saved, in parts per million
@@ -218,13 +244,19 @@ impl Recovery {
         service.followed |= service.delayed.is_some();
         if delay > service.delayed.as_ref().map_or(0, |d| d.0) {
             let next = row["odpt:toStation"].as_str().or_else(|| row["odpt:fromStation"].as_str());
-            service.delayed = Some((delay, observed, next.filter(|_| fresh).map(String::from)));
+            let call = trip.filter(|_| fresh).and_then(|t| t.call(next?, observed, delay));
+            service.delayed = Some((delay, observed, call));
             return;
         }
-        let Some((initial, start, next)) = &service.delayed else { return };
+        let Some((initial, start, next)) = service.delayed else { return };
         let gain = initial - delay;
         service.recovered = service.recovered.max(gain);
-        let Some(run) = trip.and_then(|t| t.run(next.as_ref()?, row["odpt:fromStation"].as_str()?)) else { return };
+        let Some(run) = trip.and_then(|t| {
+            let later = t.call(row["odpt:fromStation"].as_str()?, observed, delay)?;
+            t.run(next?, later)
+        }) else {
+            return;
+        };
         let elapsed_ms = observed - start;
         self.comparisons += 1;
         self.below_85 += u64::from(elapsed_ms < 850 * run);
