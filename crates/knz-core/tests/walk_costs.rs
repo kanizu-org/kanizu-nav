@@ -7,17 +7,14 @@ use std::sync::Arc;
 
 use common::{demo, demo_v1_0, node, open, overlay_json};
 use knz_core::package::LoadedPackage;
-use knz_core::routing::graph::NodeIdx;
-use knz_core::routing::{CostQuery, CostTable, FarePolicy, Profile, RouteError, RouteRequest};
+use knz_core::routing::graph::{ConnectorKind, NodeIdx};
+use knz_core::routing::{CostQuery, CostTable, FarePolicy, Profile, RouteError, RouteRequest, RouteSummary};
 use knz_core::session::NavSession;
-use knz_core::testkit::{gated_station, random_station, Rng, NOW_MS};
+use knz_core::testkit::{fake_glb, gated_station, random_station, rfc3339, Fixture, GraphAuthor, Rng, ANCHOR, NOW_MS};
+use serde_json::{json, Value};
 
 const PROFILES: [Profile; 4] = [Profile::Shortest, Profile::Fastest, Profile::StepFree, Profile::Assisted];
 const POLICIES: [FarePolicy; 2] = [FarePolicy::AvoidUnrelatedZones, FarePolicy::Ignore];
-
-fn close(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
-}
 
 /// Each row of `table` equals `route()` for `(from, to)` of that row.
 fn assert_rows_equal_route(session: &mut NavSession, table: &CostTable, pairs: &[(NodeIdx, NodeIdx)], base: &RouteRequest, label: &str) {
@@ -29,7 +26,7 @@ fn assert_rows_equal_route(session: &mut NavSession, table: &CostTable, pairs: &
         match (row.cost, outcome.route()) {
             (None, None) => {}
             (Some(cost), Some(route)) => assert!(
-                close(cost.duration_s, route.duration_s) && close(cost.distance_m, route.distance_m),
+                cost.duration_s == route.duration_s && cost.distance_m == route.distance_m,
                 "{label} {from}->{to}: walk_costs {cost:?}, route {}s {}m",
                 route.duration_s,
                 route.distance_m
@@ -201,4 +198,212 @@ fn walk_costs_leave_route_and_costs_from_unchanged() {
     assert_eq!(serde_json::to_value(&before).unwrap(), serde_json::to_value(&after).unwrap());
     assert_eq!(costs, session.costs_from(&req).unwrap());
     assert_eq!(session.fence(), before.fence());
+}
+
+// ------------------------------------------------- tie and precision regressions
+
+/// A one-building package over `graph`, with one floor per `(level_id, z_m)`.
+fn package(graph: &GraphAuthor, floors: &[(&str, f64)]) -> Arc<LoadedPackage> {
+    let floor_list: Vec<Value> = floors
+        .iter()
+        .enumerate()
+        .map(|(i, (id, z))| json!({ "level_id": id, "ordinal": i, "short_name": format!("{}F", i + 1), "z_m": z, "glb_path": format!("3d/floors/{i}.glb") }))
+        .collect();
+    open(&Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "tie-station",
+            "name": { "ja": "同点駅", "en": "Tie Station" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "floors": floor_list,
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": [],
+        }),
+        graph: graph.graph("1.1"),
+        pois: json!([]),
+        blobs: (0..floors.len()).map(|i| (format!("3d/floors/{i}.glb"), fake_glb(256, i as u8))).collect(),
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    })
+}
+
+/// `route()`, `ToEach` and `FromEach` for `from -> to`; all three must agree exactly.
+fn priced_three_ways(pkg: &Arc<LoadedPackage>, from: u32, to: u32, profile: Profile) -> RouteSummary {
+    let mut session = NavSession::new(pkg.clone());
+    let (from, to) = (node(pkg, from), node(pkg, to));
+    let req = RouteRequest::new(from, to, profile);
+    let route = session.route(&req, NOW_MS).unwrap();
+    let route = route.route().expect("a route");
+    let routed = RouteSummary { distance_m: route.distance_m, duration_s: route.duration_s };
+    let to_each = session.walk_costs(CostQuery::ToEach { from, targets: &[to] }, &req, NOW_MS).unwrap().rows[0].cost;
+    let from_each = session.walk_costs(CostQuery::FromEach { origins: &[from], to }, &req, NOW_MS).unwrap().rows[0].cost;
+    assert_eq!(to_each, Some(routed), "{profile:?} ToEach");
+    assert_eq!(from_each, Some(routed), "{profile:?} FromEach");
+    routed
+}
+
+/// Insertion orders and offsets that change which of two tied parents a
+/// search meets first: `(tied parent inserted first, its sideways offset,
+/// the other's offset, edges reversed)`.
+const EXPLORATION_ORDERS: [(bool, f64, f64, bool); 8] = [
+    (true, 1.0, 1.0, false),
+    (false, 1.0, 1.0, false),
+    (true, 1.0, 1.0, true),
+    (false, 1.0, 1.0, true),
+    (true, 3.0, 0.5, false),
+    (false, 3.0, 0.5, false),
+    (true, 0.5, 3.0, true),
+    (false, 0.5, 3.0, true),
+];
+
+/// `ToEach` toward `to` alone and toward `to` with `decoy` (a wider target box), plus
+/// `route()` and `FromEach`: all four must agree exactly.
+fn priced_every_way(pkg: &Arc<LoadedPackage>, from: u32, to: u32, decoy: u32, profile: Profile) -> RouteSummary {
+    let routed = priced_three_ways(pkg, from, to, profile);
+    let mut session = NavSession::new(pkg.clone());
+    let (from, to, decoy) = (node(pkg, from), node(pkg, to), node(pkg, decoy));
+    if pkg.graph().node_zone(decoy) == pkg.graph().node_zone(to) {
+        let req = RouteRequest::new(from, to, profile);
+        let wide = session.walk_costs(CostQuery::ToEach { from, targets: &[decoy, to] }, &req, NOW_MS).unwrap();
+        assert_eq!(wide.rows[1].cost, Some(routed), "{profile:?} ToEach with a decoy");
+    }
+    routed
+}
+
+#[test]
+fn equal_time_paths_report_the_shorter_one_in_every_search() {
+    // A to B: walk 2 × 3.125 m, or moving walkway 2 × 4.75 m. Both take
+    // exactly 5 s at effort 1.0, so the objective and the seconds tie and
+    // only the metres differ.
+    for (walk_first, walk_y, walkway_y, reversed) in EXPLORATION_ORDERS {
+        let mut g = GraphAuthor::new();
+        let level = ("level-1f", 0.0);
+        g.node(1, 0.0, 0.0, level, "walk");
+        let middles = [(2, walk_y), (3, -walkway_y)];
+        for (id, y) in if walk_first { middles } else { [middles[1], middles[0]] } {
+            g.node(id, 3.125, y, level, "walk");
+        }
+        g.node(4, 6.25, 0.0, level, "walk");
+        g.node(5, 6.25, -8.0, level, "walk");
+        let mut edges = vec![
+            (1, 2, json!({ "cost_m": 3.125 })),
+            (2, 4, json!({ "cost_m": 3.125 })),
+            (1, 3, json!({ "cost_m": 4.75, "connector": "moving_walkway" })),
+            (3, 4, json!({ "cost_m": 4.75, "connector": "moving_walkway" })),
+            (3, 5, json!({})),
+        ];
+        if reversed {
+            edges.reverse();
+        }
+        for (a, b, extra) in edges {
+            g.edge(a, b, extra);
+        }
+        let pkg = package(&g, &[level]);
+        for profile in [Profile::StepFree, Profile::Fastest, Profile::Assisted] {
+            for (from, to) in [(1, 4), (4, 1)] {
+                let cost = priced_every_way(&pkg, from, to, 5, profile);
+                assert_eq!(cost, RouteSummary { distance_m: 6.25, duration_s: 5.0 }, "{profile:?} {from}->{to} {walk_first} {walk_y} {walkway_y} {reversed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shortest_charges_one_boarding_for_a_continuous_lift_ride() {
+    // 1F to 3F by 10 m of lift either way: one car stopping at 2F (one
+    // boarding, 30 + 5 + 6 + 5 = 46 s), or two cars that share the 2F stop
+    // (two boardings, 70 s). Shortest ties on metres and must report the ride
+    // it would actually time, whatever order it explores in.
+    let floors = [("level-1f", 0.0), ("level-2f", 5.0), ("level-3f", 10.0)];
+    for (through_first, through_x, change_x, reversed) in EXPLORATION_ORDERS {
+        let mut g = GraphAuthor::new();
+        g.node(1, 0.0, 0.0, floors[0], "elevator");
+        let middles = [(2, through_x - 1.0), (3, change_x - 1.0)];
+        for (id, x) in if through_first { middles } else { [middles[1], middles[0]] } {
+            g.node(id, x, 0.0, floors[1], "elevator");
+        }
+        g.node(4, 0.0, 0.0, floors[2], "elevator");
+        g.node(5, 0.0, 8.0, floors[2], "walk");
+        let lift = |asset: &str| json!({ "connector": "elevator", "asset_id": asset, "cost_m": 5.0, "width_m": 1.0 });
+        let mut edges = vec![(1, 2, lift("ev-1")), (2, 4, lift("ev-1")), (1, 3, lift("ev-2")), (3, 4, lift("ev-3")), (4, 5, json!({}))];
+        if reversed {
+            edges.reverse();
+        }
+        for (a, b, extra) in edges {
+            g.edge(a, b, extra);
+        }
+        let pkg = package(&g, &floors);
+        for profile in PROFILES {
+            for (from, to, decoy) in [(1, 4, 5), (4, 1, 1)] {
+                let cost = priced_every_way(&pkg, from, to, decoy, profile);
+                assert_eq!(
+                    cost,
+                    RouteSummary { distance_m: 10.0, duration_s: 46.0 },
+                    "{profile:?} {from}->{to} {through_first} {through_x} {change_x} {reversed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn short_edges_near_a_far_target_box_keep_every_search_exact() {
+    // A chain of 1.3 m links along y = 0 toward a target at x = 100 m. Near
+    // its start, twin nodes U (ramp onward) and W (walk onward) stand at the
+    // same point: both give V the same metres, W fewer seconds. U is stored
+    // first, so it pops first and opens V. V must not pop before W, or V
+    // keeps U's slower tie. The heuristic is tight along the chain, so any
+    // rounding in it beyond the edge's slack lets V jump the queue; here
+    // subtracting 100 m from a small coordinate in f32 rounds by microns.
+    let level = ("level-1f", 0.0);
+    let mut wrong = Vec::new();
+    for trial in 0..400u32 {
+        let start = f64::from(trial) * 0.0917 % 45.0;
+        let mut g = GraphAuthor::new();
+        g.node(1, start, 0.0, level, "walk");
+        g.node(2, start + 1.3, 0.0, level, "walk"); // U
+        g.node(3, start + 1.3, 0.0, level, "walk"); // W
+        let mut x = start + 2.6;
+        let mut chain = vec![4u64];
+        g.node(4, x, 0.0, level, "walk"); // V
+        while x + 1.3 < 100.0 {
+            x += 1.3;
+            chain.push(chain.len() as u64 + 4);
+            g.node(*chain.last().unwrap(), x, 0.0, level, "walk");
+        }
+        let (target, decoy) = (1_000u64, 1_001u64);
+        g.node(target, 100.0, 0.0, level, "walk");
+        g.node(decoy, 101.3, 0.0, level, "walk");
+        g.edge(1, 2, json!({}));
+        g.edge(1, 3, json!({}));
+        g.edge(2, 4, json!({ "connector": "ramp" }));
+        g.edge(3, 4, json!({}));
+        for pair in chain.windows(2) {
+            g.edge(pair[0], pair[1], json!({}));
+        }
+        g.edge(*chain.last().unwrap(), target, json!({}));
+        g.edge(target, decoy, json!({}));
+        let pkg = package(&g, &[level]);
+        let mut session = NavSession::new(pkg.clone());
+        let (from, to, wide) = (node(&pkg, 1), node(&pkg, target as u32), node(&pkg, decoy as u32));
+        let ramp = pkg.graph().edges().iter().position(|e| e.connector == Some(ConnectorKind::Ramp)).unwrap() as u32;
+        for profile in PROFILES {
+            let req = RouteRequest::new(from, to, profile);
+            let outcome = session.route(&req, NOW_MS).unwrap();
+            let route = outcome.route().map(|r| RouteSummary { distance_m: r.distance_m, duration_s: r.duration_s });
+            if outcome.route().is_some_and(|r| r.hops.iter().any(|h| h.edge == ramp)) {
+                wrong.push(format!("start {start:.4} {profile:?}: route() keeps the slower tie through the ramp"));
+            }
+            for targets in [&[to][..], &[to, wide]] {
+                let row = session.walk_costs(CostQuery::ToEach { from, targets }, &req, NOW_MS).unwrap().rows[0].cost;
+                if row != route {
+                    wrong.push(format!("start {start:.4} {profile:?} {} targets: {row:?} vs route {route:?}", targets.len()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong answers, e.g. {:?}", wrong.len(), &wrong[..wrong.len().min(3)]);
 }

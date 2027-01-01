@@ -215,11 +215,7 @@ fn assert_rows_equal_route(session: &mut NavSession, table: &CostTable, pairs: &
         assert_eq!(table.stale_overlay, outcome.stale_overlay_warning(), "{label}");
         let expected = outcome.route().map(|r| (r.duration_s, r.distance_m));
         let got = row.cost.map(|c| (c.duration_s, c.distance_m));
-        let same = match (got, expected) {
-            (Some((s, m)), Some((rs, rm))) => (s - rs).abs() <= 1e-9 * rs.max(1.0) && (m - rm).abs() <= 1e-9 * rm.max(1.0),
-            (a, b) => a == b,
-        };
-        assert!(same, "{label} {from}->{to}: walk_costs {got:?}, route {expected:?}");
+        assert_eq!(got, expected, "{label} {from}->{to}");
     }
 }
 

@@ -29,9 +29,9 @@ const RIDING: State = 1;
 #[derive(Debug, Clone, Copy)]
 struct Open {
     key: f64,
-    /// Objective and real seconds of the state's path when it was pushed.
-    g: f64,
-    seconds: f32,
+    /// Real seconds and metres of the state's path when it was pushed.
+    seconds: f64,
+    metres: f64,
     state: State,
 }
 
@@ -51,15 +51,15 @@ impl PartialOrd for Open {
 
 impl Ord for Open {
     /// Reversed so `BinaryHeap` pops the smallest key. Equal keys pop the
-    /// cheaper path first, then the one with fewer real seconds, then the
-    /// smallest state: a state never pops before a predecessor that ties it,
-    /// and every search is fully deterministic.
+    /// path with fewer real seconds, then fewer metres, then the smallest
+    /// state: a state never pops before a predecessor across a zero-weight
+    /// arc, and every search is fully deterministic.
     fn cmp(&self, other: &Self) -> Ordering {
         other
             .key
             .total_cmp(&self.key)
-            .then_with(|| other.g.total_cmp(&self.g))
             .then_with(|| other.seconds.total_cmp(&self.seconds))
+            .then_with(|| other.metres.total_cmp(&self.metres))
             .then_with(|| other.state.cmp(&self.state))
     }
 }
@@ -83,9 +83,10 @@ pub struct RouteScratch {
     /// Un-penalised seconds, metres and outdoor metres along each state's
     /// best path. The objective `g` applies MLIT effort multipliers, weights
     /// outdoor edges ×5 under `prefer_indoor`, or counts metres under
-    /// `Shortest`; these never do.
-    real_s: Vec<f32>,
-    real_m: Vec<f32>,
+    /// `Shortest`; these never do. Seconds and metres add each arc in `f64`
+    /// in travel order, exactly as a route's `duration_s` and `distance_m` do.
+    real_s: Vec<f64>,
+    real_m: Vec<f64>,
     outdoor_m: Vec<f32>,
     /// Tiered floods only: gate crossings so far, the zone the traveller is
     /// in, and the first gate crossed.
@@ -127,8 +128,8 @@ impl RouteScratch {
     /// `next`'s real travel = `from`'s plus one arc.
     #[inline(always)]
     fn carry_real(&mut self, from: usize, next: usize, arc: &HalfEdge, seconds: f32) {
-        self.real_s[next] = self.real_s[from] + seconds;
-        self.real_m[next] = self.real_m[from] + arc.len_m;
+        self.real_s[next] = self.real_s[from] + f64::from(seconds);
+        self.real_m[next] = self.real_m[from] + f64::from(arc.len_m);
         self.outdoor_m[next] = self.outdoor_m[from] + if arc.flags & arc_flag::OUTDOOR != 0 { arc.len_m } else { 0.0 };
     }
 
@@ -153,14 +154,20 @@ impl RouteScratch {
         self.settled.clear();
     }
 
-    /// The cheaper settled state of `node`, then the one with fewer real
-    /// seconds; on foot wins a full tie.
+    /// `(objective, real seconds, real metres)` of a state: what searches
+    /// minimise, in that order.
+    fn label(&self, state: State) -> (f64, f64, f64) {
+        let i = state as usize;
+        (self.g[i], self.real_s[i], self.real_m[i])
+    }
+
+    /// The settled state of `node` with the smallest [`label`](Self::label); on foot wins a full tie.
     fn best_state(&self, node: NodeIdx) -> Option<State> {
         let closed = self.epoch + 1;
-        [node << 1, node << 1 | RIDING]
-            .into_iter()
-            .filter(|&state| self.stamp[state as usize] == closed)
-            .min_by(|&a, &b| self.g[a as usize].total_cmp(&self.g[b as usize]).then(self.real_s[a as usize].total_cmp(&self.real_s[b as usize])))
+        [node << 1, node << 1 | RIDING].into_iter().filter(|&state| self.stamp[state as usize] == closed).min_by(|&a, &b| {
+            let (a, b) = (self.label(a), self.label(b));
+            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2))
+        })
     }
 
     /// True when the last search settled `node` (its cost is final).
@@ -185,7 +192,7 @@ impl RouteScratch {
             .map(|state| {
                 let i = state as usize;
                 let (tier, gate) = if tiered { (self.tier[i], self.gate[i]) } else { (0, NO_GATE) };
-                RealCost { g: self.g[i], seconds: self.real_s[i], metres: self.real_m[i], outdoor_m: self.outdoor_m[i], tier, gate }
+                RealCost { g: self.g[i], seconds: self.real_s[i] as f32, metres: self.real_m[i] as f32, outdoor_m: self.outdoor_m[i], tier, gate }
             })
             .min_by(|a, b| a.tier.cmp(&b.tier).then(a.g.total_cmp(&b.g)))
     }
@@ -397,8 +404,8 @@ pub(crate) fn approach(
             let metres = arc.len_m * share;
             Some(RealCost {
                 g: scratch.g[i] + f64::from(weight),
-                seconds: scratch.real_s[i] + seconds,
-                metres: scratch.real_m[i] + metres,
+                seconds: (scratch.real_s[i] + f64::from(seconds)) as f32,
+                metres: (scratch.real_m[i] + f64::from(metres)) as f32,
                 outdoor_m: scratch.outdoor_m[i] + if outdoor { metres } else { 0.0 },
                 tier,
                 gate,
@@ -480,7 +487,7 @@ pub(crate) fn flood_tiers(
     scratch.tier[origin] = 0;
     scratch.entry_zone[origin] = rules.origin_zone;
     scratch.gate[origin] = NO_GATE;
-    scratch.heap.push(Open { key: 0.0, g: 0.0, seconds: 0.0, state: origin as State });
+    scratch.heap.push(Open { key: 0.0, seconds: 0.0, metres: 0.0, state: origin as State });
 
     let ride_bit = if spec.time_weighted { arc_flag::RIDE } else { 0 };
     while let Some(Open { state, .. }) = scratch.heap.pop() {
@@ -522,7 +529,12 @@ pub(crate) fn flood_tiers(
                 scratch.entry_zone[next] = next_zone;
                 scratch.gate[next] = gate;
                 scratch.carry_real(at, next, arc, seconds);
-                scratch.heap.push(Open { key: g_next + f64::from(next_tier) * TIER_KEY, g: g_next, seconds: scratch.real_s[next], state: next as State });
+                scratch.heap.push(Open {
+                    key: g_next + f64::from(next_tier) * TIER_KEY,
+                    seconds: scratch.real_s[next],
+                    metres: scratch.real_m[next],
+                    state: next as State,
+                });
             }
         }
     }
@@ -549,20 +561,27 @@ pub(crate) fn search(
     let zone_allowed = std::mem::take(&mut scratch.zone_allowed);
 
     let use_h = !goals.is_empty() && (spec.h_xy > 0.0 || spec.h_z > 0.0);
-    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for &goal in goals {
         let xyz = node_xyz[goal as usize];
         for axis in 0..3 {
-            lo[axis] = lo[axis].min(xyz[axis]);
-            hi[axis] = hi[axis].max(xyz[axis]);
+            lo[axis] = lo[axis].min(f64::from(xyz[axis]));
+            hi[axis] = hi[axis].max(f64::from(xyz[axis]));
         }
     }
+    // Coordinates widen to f64 before subtracting: a difference of two f32
+    // values is then exact, and the rates' 1e-6 shave only has to cover f64
+    // rounding. Subtracting in f32 rounds by microns at 100 m, more than a
+    // short edge's slack, and a closed state would keep a worse path.
     let heuristic = |node: NodeIdx| -> f64 {
         if !use_h {
             return 0.0;
         }
         let p = node_xyz[node as usize];
-        let gap = |axis: usize| f64::from(p[axis] - p[axis].clamp(lo[axis], hi[axis]));
+        let gap = |axis: usize| {
+            let v = f64::from(p[axis]);
+            v - v.clamp(lo[axis], hi[axis])
+        };
         let (dx, dy, dz) = (gap(0), gap(1), gap(2).abs());
         (dx * dx + dy * dy).sqrt() * spec.h_xy + dz * spec.h_z
     };
@@ -577,10 +596,11 @@ pub(crate) fn search(
     scratch.real_m[origin as usize] = 0.0;
     scratch.outdoor_m[origin as usize] = 0.0;
     scratch.node_tier.clear();
-    scratch.heap.push(Open { key: heuristic(start), g: 0.0, seconds: 0.0, state: origin });
+    scratch.heap.push(Open { key: heuristic(start), seconds: 0.0, metres: 0.0, state: origin });
 
-    // Metres do not depend on how an arc was reached: one state per node.
-    let ride_bit = if spec.time_weighted { arc_flag::RIDE } else { 0 };
+    // Every profile tracks the ride, even `Shortest`: its metres do not
+    // depend on it, but the seconds that break its ties do.
+    let ride_bit = arc_flag::RIDE;
     let mut found = false;
     while let Some(Open { state, .. }) = scratch.heap.pop() {
         if scratch.stamp[state as usize] == closed {
@@ -606,19 +626,23 @@ pub(crate) fn search(
             }
             let (weight, seconds) = arc_weight(spec, mask, arc, riding);
             let g_next = g_here + f64::from(weight);
-            // Among paths that tie on the objective, the one with fewer real
-            // seconds wins, so a flood and a goal-directed search settle on
-            // the same path whatever order they explore in.
-            let better = scratch.stamp[next] != open
-                || g_next < scratch.g[next]
-                || (g_next == scratch.g[next] && scratch.real_s[state as usize] + seconds < scratch.real_s[next]);
-            if better {
+            // Paths that tie on the objective are ranked by real seconds, then
+            // real metres, so a flood and a goal-directed search settle on the
+            // same path whatever order they explore in.
+            let (_, s_here, m_here) = scratch.label(state);
+            let label = (g_next, s_here + f64::from(seconds), m_here + f64::from(arc.len_m));
+            if scratch.stamp[next] != open || label < scratch.label(next as State) {
                 scratch.stamp[next] = open;
                 scratch.g[next] = g_next;
                 scratch.parent[next] = state;
                 scratch.parent_arc[next] = first_arc + i as u32;
                 scratch.carry_real(state as usize, next, arc, seconds);
-                scratch.heap.push(Open { key: g_next + heuristic(arc.node), g: g_next, seconds: scratch.real_s[next], state: next as State });
+                scratch.heap.push(Open {
+                    key: g_next + heuristic(arc.node),
+                    seconds: scratch.real_s[next],
+                    metres: scratch.real_m[next],
+                    state: next as State,
+                });
             }
         }
     }

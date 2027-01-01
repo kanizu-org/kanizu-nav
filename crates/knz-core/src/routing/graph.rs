@@ -812,7 +812,7 @@ impl Graph {
         let (mut c_len_xy, mut c_time_xy) = (f64::INFINITY, f64::INFINITY);
         for &(tail, arc) in &arcs {
             let (a, b) = (node_xyz[tail as usize], node_xyz[arc.node as usize]);
-            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+            let (dx, dy) = (f64::from(b[0]) - f64::from(a[0]), f64::from(b[1]) - f64::from(a[1]));
             let dxy = (dx * dx + dy * dy).sqrt();
             if dxy > EPS {
                 c_len_xy = c_len_xy.min(f64::from(arc.len_m) / dxy);
@@ -826,9 +826,9 @@ impl Graph {
         let (mut c_len_z, mut c_time_z) = (f64::INFINITY, f64::INFINITY);
         for &(tail, arc) in &arcs {
             let (a, b) = (node_xyz[tail as usize], node_xyz[arc.node as usize]);
-            let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+            let (dx, dy) = (f64::from(b[0]) - f64::from(a[0]), f64::from(b[1]) - f64::from(a[1]));
             let dxy = (dx * dx + dy * dy).sqrt();
-            let dz = f64::from(b[2] - a[2]).abs();
+            let dz = (f64::from(b[2]) - f64::from(a[2])).abs();
             if dz > EPS {
                 let rem_len = (f64::from(arc.len_m) - c_len_xy * dxy).max(0.0);
                 c_len_z = c_len_z.min(rem_len / dz);
@@ -837,8 +837,11 @@ impl Graph {
                 c_time_z = c_time_z.min(rem_time / dz);
             }
         }
-        // Shave one part in 10^6 so f32 coordinate rounding can never push the
-        // heuristic above the true remaining cost.
+        // Differences above are exact (f32 coordinates subtracted in f64),
+        // as they are in the search's heuristic. Shave one part in 10^6 so
+        // f64 rounding can never push the heuristic above the true remaining
+        // cost: the heuristic stays strictly consistent, and a closed state
+        // never holds a worse path than one still open.
         let finish = |scale: f64| if scale.is_finite() { (scale * (1.0 - 1e-6)).max(0.0) } else { 0.0 };
         let forward = Csr::build(node_count, &arcs);
         // Walked backwards, an arc arrives at its tail: the ride flag follows.
