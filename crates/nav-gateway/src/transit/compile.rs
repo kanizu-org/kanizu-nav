@@ -5,7 +5,7 @@ use knz_core::time::parse_rfc3339;
 use knz_transit::doc::{LiveSchema, Name, NetworkSchema};
 use knz_transit::ids::{ServiceDate, StationRef};
 use knz_transit::live::{LiveTrain, FUTURE_SKEW_MS};
-use knz_transit::network::{Geometry, GeometryKind, NetworkDoc, NetworkStation, Service, Stop};
+use knz_transit::network::{Geometry, GeometryKind, NetworkDoc, Service, Stop};
 use knz_transit::{DataMode, LiveDoc, Network, UnixMs};
 use serde::Serialize;
 
@@ -60,13 +60,14 @@ pub fn compile_static(bundle: &StaticBundle, now: UnixMs) -> Result<Vec<Compiled
     let rollover = i64::from(bundle.rollover_s) * 1000;
     let today = (now + JST - rollover).div_euclid(DAY) * DAY - JST;
     let days = [today - DAY, today, today + DAY].into_iter().map(|start| active_calendars(bundle, start)).collect::<Result<Vec<_>, _>>()?;
+    let station_names = bundle.stations.values().flatten().map(|s| (&s.id, &s.name)).collect();
     let mut docs = Vec::new();
     for (railway, stations) in &bundle.stations {
         let indexes: BTreeMap<_, _> =
             stations.iter().enumerate().map(|(i, s)| Ok((&s.id, u16::try_from(i).map_err(|_| BadTrip)?))).collect::<Result<_, CompileError>>()?;
         let mut services = Vec::new();
         for trip in bundle.trips.iter().filter(|t| &t.line == railway) {
-            services.push((&trip.calendar, service(trip, stations, &indexes, bundle.rollover_s as i32)?));
+            services.push((&trip.calendar, service(trip, &station_names, &indexes, bundle.rollover_s as i32)?));
         }
         for (start, date, calendars) in &days {
             let doc = NetworkDoc {
@@ -89,7 +90,7 @@ pub fn compile_static(bundle: &StaticBundle, now: UnixMs) -> Result<Vec<Compiled
     Ok(docs)
 }
 
-fn service(t: &Timetable, stations: &[NetworkStation], indexes: &BTreeMap<&StationRef, u16>, rollover: i32) -> Result<Service, CompileError> {
+fn service(t: &Timetable, station_names: &BTreeMap<&StationRef, &Name>, indexes: &BTreeMap<&StationRef, u16>, rollover: i32) -> Result<Service, CompileError> {
     let mut stops = Vec::new();
     let mut previous = rollover;
     for s in &t.stops {
@@ -125,17 +126,102 @@ fn service(t: &Timetable, stations: &[NetworkStation], indexes: &BTreeMap<&Stati
             departure_s: s.departure_time.as_deref().map(next).transpose()?,
         });
     }
-    let terminal = stops.last().ok_or(BadTrip)?.station;
-    let destination = t.destination.first().and_then(|id| indexes.get(id)).copied().unwrap_or(terminal);
-    let kind = t.train_type.rsplit('.').next().ok_or(BadTrip)?;
+    // The end of this operator's timetable may be a handoff, not the destination on the train.
+    let destination = match t.destination.first() {
+        Some(id) => station_names.get(id).copied().cloned().unwrap_or_else(|| through_destination(id.as_str())),
+        None => bilingual(UNKNOWN),
+    };
     Ok(Service {
         train_number: t.number.clone(),
         direction: t.direction.clone(),
-        train_type: Name { ja: kind.into(), en: None },
-        destination: stations[usize::from(destination)].name.clone(),
+        train_type: train_type(&t.train_type),
+        destination,
         cars: t.cars,
         reverses_after: Vec::new(),
         stops,
+    })
+}
+
+const UNKNOWN: (&str, &str) = ("不明", "Unknown");
+
+fn bilingual((ja, en): (&str, &str)) -> Name {
+    Name { ja: ja.into(), en: Some(en.into()) }
+}
+
+// Local is also the label recognised by knz-ffi's local/express renderer.
+fn train_type(id: &str) -> Name {
+    bilingual(match id.rsplit(['.', ':']).next().unwrap_or_default() {
+        "Local" => ("各停", "Local"),
+        "Express" => ("急行", "Express"),
+        "Rapid" => ("快速", "Rapid"),
+        "LimitedExpress" => ("特急", "Limited Express"),
+        "AccessExpress" => ("アクセス特急", "Access Express"),
+        "AirportLimitedExpress" | "AirportRapidLimitedExpress" | "AirportKaitoku" => ("エアポート快特", "Airport Limited Express"),
+        "CommuterLimitedExpress" => ("通勤特急", "Commuter Limited Express"),
+        "SemiExpress" => ("準急", "Semi-Express"),
+        "RapidLimitedExpress" => ("快速特急", "Rapid Limited Express"),
+        "Kaitoku" => ("快特", "Rapid Limited Express"),
+        "RapidExpress" => ("快速急行", "Rapid Express"),
+        "AirportExpress" => ("エアポート急行", "Airport Express"),
+        "CommuterExpress" => ("通勤急行", "Commuter Express"),
+        "CommuterRapid" => ("通勤快速", "Commuter Rapid"),
+        "SectionExpress" => ("区間急行", "Section Express"),
+        "SpecialExpress" => ("特急", "Special Express"),
+        _ => UNKNOWN,
+    })
+}
+
+// Bilingual terminal labels only, not inferred stops. Scope aliases to their operator:
+// several railways can name a junction but an unrelated station can share the suffix.
+fn through_destination(id: &str) -> Name {
+    let Some((operator, route)) = id.strip_prefix("odpt.Station:").and_then(|s| s.split_once('.')) else {
+        return bilingual(UNKNOWN);
+    };
+    let terminal = route.rsplit('.').next().unwrap_or_default();
+    bilingual(match (operator, terminal) {
+        ("Keikyu", "HanedaAirportTerminal1and2" | "HanedaAirportTerminal1And2" | "HanedaAirportDomesticTerminal") => {
+            ("羽田空港第1・第2ターミナル", "Haneda Airport Terminal 1 & 2")
+        }
+        ("Keikyu", "Misakiguchi") => ("三崎口", "Misakiguchi"),
+        ("Keikyu", "KeikyuKurihama") => ("京急久里浜", "Keikyu Kurihama"),
+        ("Keikyu", "Uraga") => ("浦賀", "Uraga"),
+        ("Keikyu", "KanazawaBunko" | "Kanazawabunko") => ("金沢文庫", "Kanazawa-bunko"),
+        ("Keikyu", "KanazawaHakkei" | "Kanazawahakkei") => ("金沢八景", "Kanazawa-hakkei"),
+        ("Keikyu", "ShinZushi" | "Shinzushi" | "ZushiHayama") => ("逗子・葉山", "Zushi-Hayama"),
+        ("Keikyu", "KeikyuKawasaki") => ("京急川崎", "Keikyu Kawasaki"),
+        ("Keikyu", "Shinagawa") => ("品川", "Shinagawa"),
+        ("Keisei", "NaritaAirport" | "NaritaAirportTerminal1") => ("成田空港", "Narita Airport Terminal 1"),
+        ("Keisei" | "Hokuso", "InbaNihonIdai" | "ImbaNihonIdai") => ("印旛日本医大", "Imba-Nihon-Idai"),
+        ("Hokuso", "InzaiMakinohara") => ("印西牧の原", "Inzai-Makinohara"),
+        ("Keisei" | "Hokuso", "KeiseiTakasago") => ("京成高砂", "Keisei Takasago"),
+        ("Keisei", "KeiseiSakura") => ("京成佐倉", "Keisei Sakura"),
+        ("Keisei", "KeiseiNarita") => ("京成成田", "Keisei Narita"),
+        ("Keisei", "KeiseiTsudanuma") => ("京成津田沼", "Keisei Tsudanuma"),
+        ("Keisei", "KeiseiUsui") => ("京成臼井", "Keisei Usui"),
+        ("Keisei", "Aoto") => ("青砥", "Aoto"),
+        ("Keisei", "Sogosando") => ("宗吾参道", "Sogosando"),
+        ("Shibayama" | "ShibayamaRailway", "ShibayamaChiyoda") => ("芝山千代田", "Shibayama-Chiyoda"),
+        ("Keio", "Hashimoto") => ("橋本", "Hashimoto"),
+        ("Keio", "Takaosanguchi" | "TakaoSanguchi") => ("高尾山口", "Takaosanguchi"),
+        ("Keio", "KeioHachioji") => ("京王八王子", "Keio-Hachioji"),
+        ("Keio", "Sakurajosui" | "SakuraJosui") => ("桜上水", "Sakurajosui"),
+        ("Keio", "Sasazuka") => ("笹塚", "Sasazuka"),
+        ("Keio", "Chofu") => ("調布", "Chofu"),
+        ("Keio", "Wakabadai") => ("若葉台", "Wakabadai"),
+        ("Keio", "KeioTamaCenter") => ("京王多摩センター", "Keio Tama Center"),
+        ("Keio", "Takahatafudo") => ("高幡不動", "Takahatafudo"),
+        ("Tokyu", "Hiyoshi") => ("日吉", "Hiyoshi"),
+        ("Tokyu", "MusashiKosugi") => ("武蔵小杉", "Musashi-Kosugi"),
+        ("Tokyu", "Okusawa") => ("奥沢", "Okusawa"),
+        ("Tokyu" | "Sotetsu", "ShinYokohama") => ("新横浜", "Shin-Yokohama"),
+        ("Sotetsu", "Ebina") => ("海老名", "Ebina"),
+        ("Sotetsu", "Shonandai") => ("湘南台", "Shonandai"),
+        ("Sotetsu", "Yamato") => ("大和", "Yamato"),
+        ("SaitamaRailway" | "SR", "UrawaMisono") => ("浦和美園", "Urawa-Misono"),
+        ("SaitamaRailway" | "SR", "Hatogaya") => ("鳩ヶ谷", "Hatogaya"),
+        ("SaitamaRailway" | "SR" | "TokyoMetro", "AkabaneIwabuchi") => ("赤羽岩淵", "Akabane-Iwabuchi"),
+        ("Toei", "NishiTakashimadaira") => ("西高島平", "Nishi-Takashimadaira"),
+        _ => UNKNOWN,
     })
 }
 

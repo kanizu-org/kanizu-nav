@@ -101,6 +101,43 @@ pub enum RepoConfig {
     Sqlite(PathBuf),
 }
 
+impl RepoConfig {
+    fn for_deployment(challenge: bool, db: Option<String>, challenge_db: Option<String>) -> Result<Self, ConfigError> {
+        let (variable, value) = if challenge {
+            if db.is_some() {
+                return Err(ConfigError::Invalid("NAV_GATEWAY_DB", "production DB setting refused in Challenge"));
+            }
+            ("NAV_GATEWAY_CHALLENGE_DB", challenge_db.ok_or(ConfigError::Missing("NAV_GATEWAY_CHALLENGE_DB"))?)
+        } else {
+            if challenge_db.is_some() {
+                return Err(ConfigError::Invalid("NAV_GATEWAY_CHALLENGE_DB", "Challenge DB setting refused in production"));
+            }
+            ("NAV_GATEWAY_DB", db.unwrap_or_else(|| "memory".to_owned()))
+        };
+        if value == "memory" {
+            return Ok(Self::Memory);
+        }
+        // Use a file marker inside SQLite, not a filename convention: aliases and copies keep it.
+        // Do not let SQLite reinterpret a URI differently from the path checked here.
+        let path = value
+            .strip_prefix("sqlite:")
+            .filter(|p| !p.is_empty() && !p.starts_with("file:"))
+            .ok_or(ConfigError::Invalid(variable, "expected `memory` or `sqlite:<path>`"))?;
+        let path = PathBuf::from(path);
+        let invalid = ConfigError::Invalid(variable, "database deployment marker is missing, unreadable or for the wrong tier");
+        if challenge || path.try_exists().map_err(|_| invalid.clone())? {
+            const CHALLENGE_ID: i32 = i32::from_be_bytes(*b"KNZC");
+            let id: i32 = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|c| c.query_row("PRAGMA application_id", [], |r| r.get(0)))
+                .map_err(|_| invalid.clone())?;
+            if (id == CHALLENGE_ID) != challenge {
+                return Err(invalid);
+            }
+        }
+        Ok(Self::Sqlite(path))
+    }
+}
+
 /// Tunables of the publish pipeline.
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -211,7 +248,8 @@ impl ServerConfig {
     /// |---|---|
     /// | `NAV_GATEWAY_BIND` | Listen address; default `127.0.0.1:8787` |
     /// | `NAV_GATEWAY_DATA_DIR` | Directory for published artifacts; unset keeps them in memory |
-    /// | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>` |
+    /// | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>`; forbidden for Challenge |
+    /// | `NAV_GATEWAY_CHALLENGE_DB` | Required only in Challenge: `memory` or `sqlite:<path>` to a separate DB preprovisioned with `PRAGMA application_id = 0x4b4e5a43` (`KNZC`) |
     /// | `NAV_GATEWAY_ADMIN_TOKENS` | `actor=token,actor=token` |
     /// | `NAV_GATEWAY_SIGNING_KEY` | Ed25519 seed, 64 hex digits |
     /// | `NAV_GATEWAY_TRANSIT_TIER` | `challenge` requires `NAV_GATEWAY_TRANSIT_AUDIENCE=challenge` and dedicated `NAV_GATEWAY_CHALLENGE_DATA_DIR` and `NAV_GATEWAY_CHALLENGE_SIGNING_KEY` instead of the production variables |
@@ -227,14 +265,6 @@ impl ServerConfig {
 
         let bind = get("NAV_GATEWAY_BIND").unwrap_or_else(|| "127.0.0.1:8787".to_owned());
         let bind = bind.parse().map_err(|_| ConfigError::Invalid("NAV_GATEWAY_BIND", "expected host:port"))?;
-
-        let repo = match get("NAV_GATEWAY_DB").as_deref() {
-            None | Some("memory") => RepoConfig::Memory,
-            Some(other) => match other.strip_prefix("sqlite:") {
-                Some(path) if !path.is_empty() => RepoConfig::Sqlite(PathBuf::from(path)),
-                _ => return Err(ConfigError::Invalid("NAV_GATEWAY_DB", "expected `memory` or `sqlite:<path>`")),
-            },
-        };
 
         let mut admin_tokens = Vec::new();
         for pair in get("NAV_GATEWAY_ADMIN_TOKENS").unwrap_or_default().split(',').filter(|p| !p.trim().is_empty()) {
@@ -254,6 +284,7 @@ impl ServerConfig {
             None | Some("public" | "registered") => false,
             _ => return Err(ConfigError::Invalid("NAV_GATEWAY_TRANSIT_TIER", "unknown tier")),
         };
+        let repo = RepoConfig::for_deployment(challenge, get("NAV_GATEWAY_DB"), get("NAV_GATEWAY_CHALLENGE_DB"))?;
         let (data_dir, signing_seed) = if challenge {
             // Fail before main opens either resource. Never inherit production defaults, even in demo mode.
             if get("NAV_GATEWAY_DATA_DIR").is_some()

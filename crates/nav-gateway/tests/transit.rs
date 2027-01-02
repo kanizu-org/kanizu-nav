@@ -149,6 +149,61 @@ fn holiday_exceptions() {
 }
 
 #[test]
+fn local_and_express_have_bilingual_display_names() {
+    let cases = [
+        ("Local", "各停", "Local"),
+        ("Express", "急行", "Express"),
+        ("AirportLimitedExpress", "エアポート快特", "Airport Limited Express"),
+        ("UnlistedService", "不明", "Unknown"),
+    ];
+    let trips = cases
+        .iter()
+        .map(|(kind, _, _)| {
+            let mut t = timetable(LINE, kind);
+            t["odpt:trainType"] = json!(format!("odpt.TrainType:Toei.{kind}"));
+            t
+        })
+        .collect();
+    let docs = compile_static(&bundle(&source(), &[LINE], trips, DATES), NOW).unwrap();
+    for (service, (kind, ja, en)) in docs[1].network.services().iter().zip(cases) {
+        let name = &service.train_type;
+        assert_eq!((name.ja.as_str(), name.en.as_deref()), (ja, Some(en)));
+        // knz-ffi/src/transit/frame.rs::express recognises these three labels.
+        assert_eq!(matches!(name.ja.as_str(), "各停" | "各駅停車" | "普通"), kind == "Local");
+    }
+}
+
+#[test]
+fn through_destination_is_not_the_last_local_stop() {
+    let other = "odpt.Railway:Toei.Ink";
+    let other_stop = station(other, "A");
+    let cases = [
+        (other_stop.as_str(), "架空A", "A"),
+        ("odpt.Station:Keikyu.Airport.HanedaAirportTerminal1and2", "羽田空港第1・第2ターミナル", "Haneda Airport Terminal 1 & 2"),
+        ("odpt.Station:Keio.Sagamihara.Hashimoto", "橋本", "Hashimoto"),
+        ("odpt.Station:Keisei.Main.NaritaAirport", "成田空港", "Narita Airport Terminal 1"),
+        ("odpt.Station:Hokuso.Hokuso.ImbaNihonIdai", "印旛日本医大", "Imba-Nihon-Idai"),
+        ("odpt.Station:Paper.Unknown.Hashimoto", "不明", "Unknown"),
+    ];
+    let trips = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _, _))| {
+            let mut t = timetable(LINE, &format!("X{i}"));
+            t["odpt:destinationStation"] = json!([id]);
+            t
+        })
+        .collect();
+    let docs = compile_static(&bundle(&source(), &[LINE, other], trips, DATES), NOW).unwrap();
+    let services = docs.iter().find(|doc| doc.network.railway().as_str() == LINE).unwrap().network.services();
+    assert_eq!(services.len(), cases.len());
+    for (service, (_, ja, en)) in services.iter().zip(cases) {
+        assert_eq!((service.destination.ja.as_str(), service.destination.en.as_deref()), (ja, Some(en)));
+        assert_eq!(service.stops.last().unwrap().station, 1);
+    }
+}
+
+#[test]
 fn after_midnight() {
     let mut t = timetable(LINE, "Night");
     t["odpt:trainTimetableObject"][0]["odpt:departureTime"] = json!("23:58");
@@ -243,18 +298,34 @@ fn challenge_tier_refuses_production_store() {
     std::fs::create_dir_all(&dir).unwrap();
     let key = "55".repeat(32);
     let id = nav_gateway::signing::CatalogSigner::from_seed_hex(&key).unwrap().public_key().key_id;
+    let db_path = dir.with_extension("sqlite");
+    let db = format!("sqlite:{}", db_path.display());
     let challenge = [
         ("NAV_GATEWAY_TRANSIT_TIER", "challenge"),
+        ("NAV_GATEWAY_CHALLENGE_DB", db.as_str()),
         ("NAV_GATEWAY_TRANSIT_AUDIENCE", "challenge"),
         ("NAV_GATEWAY_CHALLENGE_SIGNING_KEY", key.as_str()),
         ("NAV_GATEWAY_CHALLENGE_DATA_DIR", dir.to_str().unwrap()),
         ("NAV_GATEWAY_PRODUCTION_KEY_ID", "0123456789abcdef"),
     ];
-    // Even a production directory supplied under the Challenge variable must be refused.
+    // Provision the SQLite marker independently from the store marker.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA application_id = 0x4b4e5a43").unwrap();
     assert!(server(&challenge).is_err());
     std::fs::write(dir.join(".nav-gateway-challenge-key-id"), &id).unwrap();
+    assert!(server(&challenge).is_ok());
+    for tier in ["public", "registered"] {
+        assert!(server(&[("NAV_GATEWAY_TRANSIT_TIER", tier), ("NAV_GATEWAY_DB", db.as_str())]).is_err());
+    }
+    assert!(server(&[("NAV_GATEWAY_DB", db.as_str())]).is_err());
+    conn.execute_batch("PRAGMA application_id = 0").unwrap();
+    assert!(server(&[("NAV_GATEWAY_DB", db.as_str())]).is_ok());
+    assert!(server(&challenge).is_err(), "an unmarked production DB must not pass under the Challenge variable");
+    conn.execute_batch("PRAGMA application_id = 0x4b4e5a43").unwrap();
+    drop(conn);
     for item in [
         ("NAV_GATEWAY_DATA_DIR", "production"),
+        ("NAV_GATEWAY_DB", "sqlite:production.db"),
         ("NAV_GATEWAY_SIGNING_KEY", "shared"),
         ("NAV_GATEWAY_TRANSIT_AUDIENCE", "public"),
         ("NAV_GATEWAY_PRODUCTION_KEY_ID", id.as_str()),
@@ -266,6 +337,7 @@ fn challenge_tier_refuses_production_store() {
     let clock = Arc::new(ManualClock::new(NOW));
     assert!(OdptSource::new(&server(&[]).unwrap(), config(HostTier::Challenge), clock.clone()).is_err());
     assert!(OdptSource::new(&server(&challenge).unwrap(), config(HostTier::Challenge), clock).is_ok());
+    std::fs::remove_file(db_path).unwrap();
     std::fs::remove_file(dir.join(".nav-gateway-challenge-key-id")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

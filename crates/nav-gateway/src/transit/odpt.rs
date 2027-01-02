@@ -11,18 +11,19 @@ use knz_transit::ids::{RailDirection, RailwayId, StationRef, TrainNumber};
 use knz_transit::live::{Notice, NoticeKind, UpstreamStatus};
 use knz_transit::network::{NetworkStation, Source};
 use knz_transit::Network;
-use reqwest::{header, Client, StatusCode, Url};
+use reqwest::{header, Client, Method, Request, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 
 use super::compile::jst_date;
 use super::source::{HostTier, LiveBundle, StaticBundle, TransitSource};
 use crate::clock::Clock;
-use crate::config::{ConfigError, ServerConfig, TransitConfig};
+use crate::config::{ConfigError, Secret, ServerConfig, TransitConfig};
 use crate::upstream::UpstreamError;
 
 const WIRE: UpstreamError = UpstreamError::Decode("ODPT");
 const GTFS: UpstreamError = UpstreamError::Decode("GTFS calendars");
+const DUMP_HOST: &str = "dataodpt.blob.core.windows.net";
 const OEDO: &str = "odpt.Railway:Toei.Oedo";
 
 pub struct OdptSource {
@@ -34,7 +35,7 @@ pub struct OdptSource {
 impl OdptSource {
     pub fn new(server: &ServerConfig, config: TransitConfig, clock: Arc<dyn Clock>) -> Result<Self, ConfigError> {
         config.validate(server)?;
-        // Query credentials are for this exact host. Never follow Location or send a Referer.
+        // Handle signed dump redirects explicitly; never let the HTTP client forward credentials.
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
@@ -49,9 +50,16 @@ impl OdptSource {
         let feed = &self.config.entitlements[0];
         let url = endpoint_url(feed.tier, &feed.operator, endpoint, self.config.api_key.as_ref());
         let sent = self.clock.now_ms();
-        let mut response = self.client.get(url).send().await.map_err(classify)?;
+        let mut response =
+            fetch_response(
+                endpoint,
+                url,
+                DUMP_HOST,
+                self.config.api_key.as_ref(),
+                |request| async move { self.client.execute(request).await.map_err(classify) },
+            )
+            .await?;
         let received = self.clock.now_ms();
-        check_status(response.status())?;
         let skewed = clock_skew(response.headers().get(header::DATE).and_then(|v| v.to_str().ok()), sent, received);
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(classify)? {
@@ -166,7 +174,40 @@ impl TransitSource for OdptSource {
     }
 }
 
-fn endpoint_url(tier: HostTier, operator: &str, endpoint: &'static str, key: Option<&crate::config::Secret>) -> Url {
+/// The request after a 302/303/307 is built from scratch, never by joining the signed
+/// Location to a credential-bearing URL. A second redirect goes straight to check_status.
+async fn fetch_response<F: std::future::Future<Output = Result<Response, UpstreamError>>>(
+    endpoint: &str,
+    url: Url,
+    dump_host: &str,
+    key: Option<&Secret>,
+    mut send: impl FnMut(Request) -> F,
+) -> Result<Response, UpstreamError> {
+    let mut response = send(Request::new(Method::GET, url)).await?;
+    let status = response.status();
+    if matches!(endpoint, "Railway.json" | "Station.json" | "TrainTimetable.json")
+        && matches!(status, StatusCode::FOUND | StatusCode::SEE_OTHER | StatusCode::TEMPORARY_REDIRECT)
+    {
+        let rejected = UpstreamError::Rejected(status.as_u16());
+        let target = response.headers().get(header::LOCATION).and_then(|h| h.to_str().ok()).and_then(|s| Url::parse(s).ok()).ok_or_else(|| rejected.clone())?;
+        if target.scheme() != "https"
+            || target.host_str() != Some(dump_host)
+            || target.port().is_some()
+            || !target.username().is_empty()
+            || target.password().is_some()
+            || target.fragment().is_some()
+            || key.is_some_and(|k| target.as_str().contains(k.expose()))
+            || target.query_pairs().any(|(name, value)| name.eq_ignore_ascii_case("acl:consumerKey") || key.is_some_and(|k| value.contains(k.expose())))
+        {
+            return Err(rejected);
+        }
+        response = send(Request::new(Method::GET, target)).await?;
+    }
+    check_status(response.status())?;
+    Ok(response)
+}
+
+fn endpoint_url(tier: HostTier, operator: &str, endpoint: &'static str, key: Option<&Secret>) -> Url {
     let host = match tier {
         HostTier::Public => "api-public.odpt.org",
         HostTier::Registered => "api.odpt.org",
@@ -379,6 +420,70 @@ mod tests {
                 assert_eq!(pairs["odpt:operator"], operator);
                 assert_eq!(pairs.get("acl:consumerKey").map(|s| s.as_ref()), (tier != HostTier::Public).then_some("planted&key"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn static_dump_follows_one_clean_https_hop_only() {
+        const SIGNED: &str = "https://dataodpt.blob.core.windows.net/files-open/dumps/example?sig=planted-signature%2B";
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Capture::default();
+        let sink = logs.clone();
+        let _guard = tracing::subscriber::set_default(crate::logging::subscriber(Some("trace"), move || sink.clone(), false));
+        let key = Secret::new("planted-key");
+        let response = |code, location| Response::from(axum::http::Response::builder().status(code).header(header::LOCATION, location).body("").unwrap());
+        for code in [302, 303, 307] {
+            let first = endpoint_url(HostTier::Registered, "odpt.Operator:Paper", "Station.json", Some(&key));
+            let mut requests = vec![];
+            let result = fetch_response("Station.json", first, DUMP_HOST, Some(&key), |request| {
+                requests.push(request);
+                std::future::ready(Ok(response(if requests.len() == 1 { code } else { 200 }, SIGNED)))
+            })
+            .await;
+            assert!(result.is_ok());
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].url().as_str().contains("planted-key"));
+            assert!(requests[1].url().as_str() == SIGNED);
+            assert!(requests[1].headers().is_empty());
+        }
+        for (endpoint, code, location, expected) in [
+            ("Train", 302, SIGNED, 1),
+            ("TrainInformation", 307, SIGNED, 1),
+            ("Railway.json", 301, SIGNED, 1),
+            ("Station.json", 302, "https://dataodpt.blob.core.windows.net.invalid/?sig=planted-signature", 1),
+            ("Station.json", 302, "http://dataodpt.blob.core.windows.net/dump", 1),
+            ("Station.json", 302, "https://user@dataodpt.blob.core.windows.net/dump", 1),
+            ("Station.json", 302, "https://dataodpt.blob.core.windows.net:444/dump", 1),
+            ("Station.json", 302, "https://dataodpt.blob.core.windows.net/dump?acl%3AconsumerKey=planted-key", 1),
+            ("TrainTimetable.json", 302, SIGNED, 2),
+        ] {
+            let url = endpoint_url(HostTier::Registered, "odpt.Operator:Paper", endpoint, Some(&key));
+            let mut calls = 0;
+            let result = fetch_response(endpoint, url, DUMP_HOST, Some(&key), |_| {
+                calls += 1;
+                std::future::ready(Ok(response(code, location)))
+            })
+            .await;
+            assert_eq!(calls, expected);
+            let error = result.err().unwrap();
+            assert_eq!(error, UpstreamError::Rejected(code));
+            tracing::warn!(?error, %error, "dump rejected");
+        }
+        let logs = logs.0.lock().unwrap();
+        let report = String::from_utf8_lossy(&logs);
+        assert!(report.contains("dump rejected"));
+        for secret in ["planted-key", "planted-signature", "https://", DUMP_HOST, "sig="] {
+            assert!(!report.contains(secret));
         }
     }
 
