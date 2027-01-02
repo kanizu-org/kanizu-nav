@@ -1,6 +1,9 @@
-# Station names whose characters belong in the preloaded fonts, so that an ordinary Tokyo map or
+# Station names whose characters belong in the core fonts, so that an ordinary Tokyo map or
 # search never has to fetch an extended file. Only the characters matter; order and repeats do not.
 # Read by scripts/subset-fonts.mjs. Lines that start with # are ignored.
+
+# Full-width digits and letters, as in 「１番線」 and 「Ａ１出口」
+０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ
 
 # Bundled demo world and sample station
 架空 サンプル総合駅

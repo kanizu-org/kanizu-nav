@@ -3,7 +3,7 @@
  * Run: `npm --prefix apps/web run test:labels`
  */
 import assert from 'node:assert/strict';
-import { commitRenderedLabel, DOT_PALETTE, dotColor, LabelBitmapCache, MAX_LABEL_CACHE_BYTES, placeLabelCacheKey } from '../src/components/map/labelCache.ts';
+import { commitRenderedLabel, DOT_PALETTE, dotColor, labelFontFamily, LabelBitmapCache, MAX_LABEL_CACHE_BYTES, placeLabelCacheKey } from '../src/components/map/labelCache.ts';
 import {
   DEGRADE,
   LABEL_DEGRADE_MASK,
@@ -136,8 +136,8 @@ assert.notEqual(packedFlags & LABEL_ROUTE_FLOOR, 0);
 
   // Frame 1 (en): label 10 is already cached; label 11 starts drawing asynchronously in English.
   langCache.invalidateIfNeeded(gen, theme, 'en', dpr);
-  const enKey10 = placeLabelCacheKey('en', 10, DEGRADE.FULL, false, 1);
-  const enKey11 = placeLabelCacheKey('en', 11, DEGRADE.FULL, false, 1);
+  const enKey10 = placeLabelCacheKey('evolved', 'en', 10, DEGRADE.FULL, false, 1);
+  const enKey11 = placeLabelCacheKey('evolved', 'en', 11, DEGRADE.FULL, false, 1);
   const enBitmap10 = new MockBitmap();
   assert.equal(commitRenderedLabel(langCache, gen, theme, 'en', dpr, enKey10, { bitmap: asBitmap(enBitmap10), bytes: 1024, widthPt: 64, heightPt: 20 }), true);
 
@@ -152,7 +152,7 @@ assert.notEqual(packedFlags & LABEL_ROUTE_FLOOR, 0);
   assert.equal(langCache.size(), 0, 'en -> ko switch must empty the cache');
 
   // Frame 2 (ko): start drawing Korean label 11; its key must not collide with the pending English key.
-  const koKey11 = placeLabelCacheKey('ko', 11, DEGRADE.FULL, false, 1);
+  const koKey11 = placeLabelCacheKey('evolved', 'ko', 11, DEGRADE.FULL, false, 1);
   assert.notEqual(koKey11, enKey11, 'place label cache keys must include language');
   const koBitmap11 = new MockBitmap();
 
@@ -179,6 +179,14 @@ assert.notEqual(packedFlags & LABEL_ROUTE_FLOOR, 0);
   assert.equal(langCache.get(enKey11), undefined);
   assert.equal(koBitmap11.closed, false);
   langCache.clear();
+}
+
+// 8. Labels use the face of the active preset, and a preset switch never reuses the other preset's bitmap
+{
+  assert.match(labelFontFamily('evolved'), /^"M PLUS 2", "Noto Sans JP",/);
+  assert.match(labelFontFamily('reference'), /^"Noto Sans JP",/);
+  assert.doesNotMatch(labelFontFamily('reference'), /M PLUS/);
+  assert.notEqual(placeLabelCacheKey('evolved', 'ja', 10, DEGRADE.FULL, false, 1), placeLabelCacheKey('reference', 'ja', 10, DEGRADE.FULL, false, 1));
 }
 
 console.log('check-label-cache: all assertions passed');

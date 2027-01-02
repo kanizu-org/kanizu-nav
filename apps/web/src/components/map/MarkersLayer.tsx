@@ -56,6 +56,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
   const station = useApp((s) => s.station);
   const mode = useApp((s) => s.mode);
   const viewMode = useApp((s) => s.viewMode);
+  const stylePreset = useApp((s) => s.stylePreset);
   const activeLevel = useApp((s) => s.activeLevel);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
   const selectedMapPoint = useApp((s) => s.selectedMapPoint);
@@ -150,6 +151,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
     categoryIds,
     hasPosition,
     lang,
+    stylePreset,
   });
   stateRef.current = {
     station,
@@ -163,6 +165,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
     categoryIds,
     hasPosition,
     lang,
+    stylePreset,
   };
 
   useEffect(() => {
@@ -315,7 +318,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
       // A building's name: background context, centred on its point (Rust placed it so).
       if (entry.kind === 'building') {
         if (!cache || !labelCtx) continue;
-        const cacheKey = `building:${s.lang}:${rec.labelId}`;
+        const cacheKey = `building:${s.stylePreset}:${s.lang}:${rec.labelId}`;
         const cached = cache.getEntry(cacheKey);
         if (cached) {
           labelCtx.drawImage(cached.bitmap, rec.x - cached.widthPt * 0.5, rec.y - cached.heightPt * 0.5, cached.widthPt, cached.heightPt);
@@ -330,7 +333,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
         const dprKey = Math.round(dpr * 100);
         let shouldWake = false;
         void labelLogo(gen, entry, (labelId) => knzRuntime.mapCall<LabelLogoReply>('map.label_logo', { label_id: labelId }))
-          .then((logo) => renderBuildingLabelBitmap({ text, logo, station: entry.building_kind === 'station', dpr, dark }))
+          .then((logo) => renderBuildingLabelBitmap({ text, preset: s.stylePreset, logo, station: entry.building_kind === 'station', dpr, dark }))
           .then((rendered) => {
             if (!rendered) return;
             commitRenderedLabel(labelCacheRef.current, gen, themeKey, langKey, dprKey, cacheKey, rendered);
@@ -434,7 +437,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
         let drewCached = false;
         if ((tier === 'label' || tier === 'name') && cache && labelCtx) {
           const labelText = capLabel(markerLabel(poi, s.lang));
-          const cacheKey = placeLabelCacheKey(s.lang, rec.labelId, degrade, selected, stickyTier);
+          const cacheKey = placeLabelCacheKey(s.stylePreset, s.lang, rec.labelId, degrade, selected, stickyTier);
           const cached = cache.getEntry(cacheKey);
           if (cached) {
             const dx =
@@ -464,7 +467,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
             const themeKey = dark ? 'dark' : 'light';
             const langKey = s.lang;
             const dprKey = Math.round(dpr * 100);
-            void renderHaloLabelBitmap({ text: labelText, dpr, selected, tier: stickyTier, dark })
+            void renderHaloLabelBitmap({ text: labelText, preset: s.stylePreset, dpr, selected, tier: stickyTier, dark })
               .then((rendered) => {
                 if (commitRenderedLabel(labelCacheRef.current, gen, themeKey, langKey, dprKey, cacheKey, rendered)) {
                   knzRuntime.wake();
@@ -613,7 +616,7 @@ export function MarkersLayer({ bitmapLabels = true, journey = false }: { bitmapL
   useEffect(() => {
     if (lastSnapRef.current) applyFrame(lastSnapRef.current);
     knzRuntime.wake();
-  }, [mode, viewMode, activeLevel, selectedPoiId, selectedMapPoint, savedSpots, routeTo, mapPick, categoryIds, hasPosition, lang, applyFrame]);
+  }, [mode, viewMode, activeLevel, selectedPoiId, selectedMapPoint, savedSpots, routeTo, mapPick, categoryIds, hasPosition, lang, stylePreset, applyFrame]);
 
   const blockedSet = useMemo(() => new Set(blocked), [blocked]);
 

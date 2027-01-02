@@ -128,8 +128,9 @@ src/
   styles/
     tokens.css   Design tokens as CSS custom properties
     app.css      Component styles, all in terms of tokens
-    fonts.css    Generated: the preloaded core faces (M PLUS 2, Barlow; Noto Sans JP, Roboto)
-    fonts-ext.css  Generated: the faces for every other character, loaded after the first render
+    fonts.css    Generated: Latin, kana and sign-word faces (M PLUS 2, Barlow; Noto Sans JP, Roboto)
+    fonts-kanji.css  Generated: the faces for the app's other kanji, loaded without delaying the first paint
+    fonts-ext.css  Generated: the faces for every character the app itself never shows, loaded the same way
   assets/fonts/  Generated .woff2 files and their licences
 ```
 

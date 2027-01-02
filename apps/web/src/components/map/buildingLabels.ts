@@ -1,5 +1,7 @@
 import type { L10n, Lang } from '../../domain/types.ts';
 import { pickL10n } from '../../i18n/lang.ts';
+import type { StylePreset } from '../../state/store.ts';
+import { labelFontFamily } from './labelCache.ts';
 
 /**
  * Building name labels (`kind: "building"` catalog entries): background context around the
@@ -55,6 +57,7 @@ type Rendered = { bitmap: ImageBitmap; bytes: number; widthPt: number; heightPt:
  */
 export async function renderBuildingLabelBitmap(opts: {
   text: string;
+  preset: StylePreset;
   logo: ImageBitmap | HTMLImageElement | null;
   station: boolean;
   dpr: number;
@@ -63,7 +66,7 @@ export async function renderBuildingLabelBitmap(opts: {
   if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return null;
   const dpr = Math.max(1, Math.min(opts.dpr || 1, 3));
   const fontSize = opts.station ? 12.5 : 11.5;
-  const font = `${opts.station ? 700 : 600} ${fontSize}px "M PLUS 2", "Noto Sans JP", system-ui, -apple-system, sans-serif`;
+  const font = `${opts.station ? 700 : 600} ${fontSize}px ${labelFontFamily(opts.preset)}`;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;

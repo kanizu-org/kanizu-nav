@@ -1,3 +1,5 @@
+import type { StylePreset } from '../../state/store.ts';
+
 /** Bounded offscreen label bitmap cache, strictly capped at 4 MiB. */
 export const MAX_LABEL_CACHE_BYTES = 4 * 1024 * 1024;
 
@@ -15,15 +17,21 @@ export interface RenderedLabelBitmap {
   heightPt: number;
 }
 
-/** Cache key for a place label bitmap, scoped by language so pending renders never collide across switches. */
+/** Canvas text cannot read `--sn-font-sans`, so this names the face each preset sets its interface text in. */
+export function labelFontFamily(preset: StylePreset): string {
+  return `${preset === 'reference' ? '' : '"M PLUS 2", '}"Noto Sans JP", system-ui, -apple-system, sans-serif`;
+}
+
+/** Cache key for a place label bitmap, scoped by preset and language so pending renders never collide across switches. */
 export function placeLabelCacheKey(
+  preset: StylePreset,
   lang: string,
   labelId: number,
   degrade: number,
   selected: boolean,
   stickyTier: number,
 ): string {
-  return `${lang}:${labelId}:${degrade}:${selected ? 1 : 0}:${stickyTier}`;
+  return `${preset}:${lang}:${labelId}:${degrade}:${selected ? 1 : 0}:${stickyTier}`;
 }
 
 /**
@@ -135,6 +143,7 @@ export class LabelBitmapCache {
 
 export interface HaloBitmapOptions {
   text: string;
+  preset: StylePreset;
   dpr: number;
   selected: boolean;
   tier: number;
@@ -153,7 +162,7 @@ export async function renderHaloLabelBitmap(
   const dpr = Math.max(1, Math.min(opts.dpr || 1, 3));
   const fontSize = opts.selected || opts.tier === 0 ? 12 : 11.5;
   const weight = opts.selected || opts.tier === 0 ? 700 : 600;
-  const font = `${weight} ${fontSize}px "M PLUS 2", "Noto Sans JP", system-ui, -apple-system, sans-serif`;
+  const font = `${weight} ${fontSize}px ${labelFontFamily(opts.preset)}`;
 
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
