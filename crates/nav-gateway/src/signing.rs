@@ -47,6 +47,8 @@ pub enum SigningDomain {
     World,
     /// `transit-calibration.v1` and `transit-network.v1`.
     Transit,
+    /// What the gateway remembers of a calibration in `private/`. No client reads it.
+    CalibrationRecord,
 }
 
 impl SigningDomain {
@@ -56,6 +58,7 @@ impl SigningDomain {
             Self::Catalog => b"stanavi.catalog.v1\n",
             Self::World => b"stanavi.world.v1\n",
             Self::Transit => b"stanavi.transit.v1\n",
+            Self::CalibrationRecord => b"stanavi.calibration-record.v1\n",
         }
     }
 
@@ -65,6 +68,7 @@ impl SigningDomain {
             Self::Catalog => "catalog",
             Self::World => "world_index",
             Self::Transit => "transit",
+            Self::CalibrationRecord => "calibration_record",
         }
     }
 }

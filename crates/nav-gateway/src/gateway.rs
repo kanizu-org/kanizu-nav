@@ -18,6 +18,7 @@
 //!   from the gateway's own data, so an operator can take an elevator out of
 //!   service while the upstream is unreachable.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -40,7 +41,7 @@ use crate::model::{
 };
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
-use crate::signing::{canonical_json, verify_catalog, verify_in, CatalogSigner, PublicKeyInfo, SigningDomain};
+use crate::signing::{canonical_json, verify_catalog, verify_in, CatalogSigner, PublicKeyInfo, SigningDomain, VerifyError};
 use crate::store::{Artifact, ArtifactKey, SnapshotStore, StoreError};
 use crate::transit::calibration::{self, CalibrationRecord, CalibrationRefusal, CalibrationSummary, CheckedCalibration};
 use crate::upstream::{HealthStatus, UpstreamError, UpstreamHealth, UpstreamProvider, UpstreamSnapshot};
@@ -48,6 +49,8 @@ use crate::{helmert, sha256_hex};
 
 const MAX_REASON_CHARS: usize = 200;
 const MIN_OVERRIDE_TTL_MS: i64 = 60_000;
+/// Stands for the revision of a withdrawal from before there were any.
+const UNRECORDED_WITHDRAWAL: &str = "withdrawn";
 
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
@@ -156,7 +159,8 @@ struct ReleasedStations {
     entries: BTreeMap<String, CatalogStation>,
     /// Where each station is, with the changes of the repository.
     revisions: Revisions,
-    /// The stations whose entry is the repository's own live publication.
+    /// The stations of which the last change is the repository's own, be it a
+    /// publication or a withdrawal.
     on_record: BTreeSet<String>,
 }
 
@@ -169,17 +173,17 @@ impl ReleasedStations {
     fn apply(&mut self, station_id: &str, entry: Option<CatalogStation>, revision: Option<&StationRevision>) {
         // Rows from before there were revisions have none.
         let id = revision.map(|revision| revision.id.clone()).or_else(|| entry.as_ref().map(CatalogStation::unrecorded_revision));
-        self.revisions.stations.insert(station_id.to_owned(), id.unwrap_or_else(|| "withdrawn".to_owned()));
+        self.revisions.stations.insert(station_id.to_owned(), id.unwrap_or_else(|| UNRECORDED_WITHDRAWAL.to_owned()));
+        self.on_record.insert(station_id.to_owned());
         match entry {
-            Some(entry) => {
-                self.entries.insert(station_id.to_owned(), entry);
-                self.on_record.insert(station_id.to_owned());
-            }
-            None => {
-                self.entries.remove(station_id);
-                self.on_record.remove(station_id);
-            }
+            Some(entry) => drop(self.entries.insert(station_id.to_owned(), entry)),
+            None => drop(self.entries.remove(station_id)),
         }
+    }
+
+    /// The station's entry, if its release left no record of the revision.
+    fn unrecorded(&self, station_id: &str) -> Option<&CatalogStation> {
+        self.entries.get(station_id).filter(|entry| self.revision(station_id) == Some(&*entry.unrecorded_revision()))
     }
 
     fn package_sha256(&self, station_id: &str) -> Option<&str> {
@@ -226,6 +230,11 @@ impl CalibrationPlan {
     fn car_advice(&self, package_sha256: &str) -> Option<bool> {
         self.car_advice.get(package_sha256).copied().unwrap_or(Some(false))
     }
+}
+
+/// Without it there are no ids, of overrides or of revisions.
+fn no_randomness(error: getrandom::Error) -> GatewayError {
+    RepoError::Backend(format!("no randomness for an id: {error}")).into()
 }
 
 /// The repository decides which calibration is the newest; the operator who lost hears so.
@@ -741,7 +750,7 @@ impl Gateway {
         };
 
         let mut id_bytes = [0u8; 6];
-        getrandom::fill(&mut id_bytes).map_err(|e| GatewayError::Repo(RepoError::Backend(format!("no randomness for an override id: {e}"))))?;
+        getrandom::fill(&mut id_bytes).map_err(no_randomness)?;
         let now_ms = self.clock.now_ms();
         let ovr = EmergencyOverride {
             id: format!("ovr-{}", crate::hex(&id_bytes)),
@@ -879,25 +888,36 @@ impl Gateway {
 
     /// The calibration released last for a package, as far as the store shows:
     /// its private record, or else the signed public file. The latter also
-    /// counts when it has a later seq than the record. Whether it was used comes
-    /// with it. Fails when the record is damaged and there is no such file.
-    async fn stored_calibration(&self, package_sha256: &str) -> Result<Option<(SavedCalibration, bool)>> {
+    /// counts when it has a later seq than the record, or another document under
+    /// the same one: clients have that already. The record is then written again,
+    /// as a publication of its own, which comes after `known_ms` and everything
+    /// in the store. Nobody can take it for the earlier one that a repository
+    /// has withdrawn. Fails when the record is damaged and there is no such file.
+    async fn stored_calibration(&self, package_sha256: &str, known_ms: Option<UnixMillis>) -> Result<Option<SavedCalibration>> {
         let (Some(record_key), Some(key)) = (ArtifactKey::calibration_record(package_sha256), ArtifactKey::transit_calibration(package_sha256)) else {
             return Ok(None);
         };
-        let record = self.store.get(&record_key).await?;
-        let recorded = record.as_ref().and_then(|stored| CalibrationRecord::read(&stored.bytes)).filter(|saved| saved.id.package_sha256 == package_sha256);
-        let public = self.store.get(&key).await?.and_then(|stored| verify_in(SigningDomain::Transit, &stored.bytes, &self.signer.trusted_keys()).ok());
+        let trusted = self.signer.trusted_keys();
+        let recorded = match self.store.get(&record_key).await? {
+            Some(stored) => match CalibrationRecord::read(&stored.bytes, package_sha256, &trusted) {
+                // Written under another key, so it says nothing about this gateway's files.
+                Err(VerifyError::UnknownKey) => Ok(None),
+                recorded => recorded.map(Some),
+            },
+            None => Ok(None),
+        };
+        let public = self.store.get(&key).await?.and_then(|stored| verify_in(SigningDomain::Transit, &stored.bytes, &trusted).ok());
         let document = public.and_then(|document| String::from_utf8(canonical_json(&document).ok()?).ok());
         let signed = document.and_then(|document| Some((calibration::parse(document.as_bytes()).ok()?, document)));
         let Some((doc, document)) = signed.filter(|(doc, _)| doc.package_sha256.as_str() == package_sha256) else {
-            return match (record, recorded) {
-                (Some(_), None) => Err(StoreError::Record(record_key.path()).into()),
-                (_, recorded) => Ok(recorded.map(|recorded| (recorded, false))),
-            };
+            return recorded.map_err(|_| StoreError::Record(record_key.path()).into());
         };
-        if let Some(recorded) = recorded.filter(|recorded| recorded.id.calibration_seq >= doc.calibration_seq) {
-            return Ok(Some((recorded, false)));
+        let is_newest = |recorded: &SavedCalibration| match recorded.id.calibration_seq.cmp(&doc.calibration_seq) {
+            Ordering::Equal => recorded.document == document,
+            order => order.is_gt(),
+        };
+        if let Some(recorded) = recorded.ok().flatten().filter(is_newest) {
+            return Ok(Some(recorded));
         }
         let public = SavedCalibration {
             id: CalibrationId { station_id: doc.station_id, package_sha256: package_sha256.to_owned(), calibration_seq: doc.calibration_seq },
@@ -910,9 +930,15 @@ impl Gateway {
             withdrawn_at_ms: None,
             withdrawn_by: None,
         };
-        // The file does not say when it went out.
-        let at_ms = self.stored_release().await?.map_or_else(|| self.clock.now_ms(), |release| release.at_ms);
-        Ok(Some((public.published(at_ms, SELF), true)))
+        // The file does not say when it went out, nor by whom.
+        let public = public.published(self.release_time(known_ms).await?, SELF);
+        tracing::warn!(station_id = %public.id.station_id, calibration_seq = public.id.calibration_seq, "the record of a calibration is taken from its public file");
+        self.store.put(&record_key, self.calibration_record(&public)?).await?;
+        Ok(Some(public))
+    }
+
+    fn calibration_record(&self, calibration: &SavedCalibration) -> Result<Bytes> {
+        CalibrationRecord::write(calibration, &self.signer).map(Bytes::from).map_err(|e| GatewayError::Invalid(e.to_string()))
     }
 
     /// The later of `known`, which the repository has of a package, and what the
@@ -920,12 +946,9 @@ impl Gateway {
     /// backup, or another gateway has one of its own. It is put on record, unless
     /// the repository does not have the station. Callers hold both release locks.
     async fn catch_up(&self, package_sha256: &str, known: Option<SavedCalibration>) -> Result<Option<SavedCalibration>> {
-        let Some((stored, by_file)) = self.stored_calibration(package_sha256).await? else { return Ok(known) };
-        // Of a publication that it knows, the repository can say more than the file.
-        let is_known = |known: &SavedCalibration| {
-            by_file && known.status == CalibrationStatus::Published && (&known.id, &known.document) == (&stored.id, &stored.document)
-        };
-        if known.as_ref().is_some_and(|known| is_known(known) || !known.is_behind(&stored)) {
+        let known_ms = known.as_ref().and_then(SavedCalibration::released).map(|(_, at_ms)| at_ms);
+        let Some(stored) = self.stored_calibration(package_sha256, known_ms).await? else { return Ok(known) };
+        if known.as_ref().is_some_and(|known| !known.is_behind(&stored)) {
             return Ok(known);
         }
         let station_id = &stored.id.station_id;
@@ -943,9 +966,9 @@ impl Gateway {
     async fn settle_calibration(&self, known: &ReleasedCalibrations, package_sha256: &str) -> Result<()> {
         known.check_readable(package_sha256)?;
         let (Some(key), Some(Some(saved))) = (ArtifactKey::calibration_record(package_sha256), known.by_package.get(package_sha256)) else { return Ok(()) };
-        let record = CalibrationRecord::write(saved);
+        let record = self.calibration_record(saved)?;
         if self.store.get(&key).await?.is_none_or(|stored| stored.bytes != record) {
-            self.store.put(&key, record.into()).await?;
+            self.store.put(&key, record).await?;
         }
         Ok(())
     }
@@ -987,9 +1010,9 @@ impl Gateway {
                 continue;
             };
             // First of all, so that whatever was public once is remembered.
-            let record = CalibrationRecord::write(saved);
+            let record = self.calibration_record(saved)?;
             if self.store.get(&record_key).await?.is_none_or(|stored| stored.bytes != record) {
-                plan.files.push((record_key, Some(record.into())));
+                plan.files.push((record_key, Some(record)));
             }
             let stored = self.store.get(&key).await?;
             let document = serde_json::from_str(&saved.document).unwrap_or(Value::Null);
@@ -1260,15 +1283,22 @@ impl Gateway {
             let Some(last) = self.repo.last_publication(&station.id).await? else { continue };
             let station_id = station.id.clone();
             let is_live = last.withdrawn_at_ms.is_none();
+            let revision = last.last_revision().map(|revision| revision.id.as_str());
+            let unrecorded = released.unrecorded(&station_id);
+            // All that there is to go by without a record.
+            let is_alike =
+                unrecorded.is_some_and(|entry| (entry.published_at_ms(), &entry.package.sha256) == (Some(last.published_at_ms), &last.package_sha256));
             let is_ahead = match released.revision(&station_id) {
                 _ if released.stored_ms.is_none() => true,
-                Some(stored) => match last.last_revision() {
-                    Some(last) if last.id != stored => {
-                        let recorded = self.repo.station_revisions(&station_id).await?;
-                        recorded.iter().any(|revision| revision.id == stored || revision.replaces.as_deref() == Some(stored))
-                    }
-                    _ => false,
-                },
+                Some(stored) if revision == Some(stored) => false,
+                // From before there were revisions, when a store had one repository,
+                // whose publications were each later than the last.
+                Some(_) if is_alike => !is_live,
+                Some(_) if last.revision.is_none() && unrecorded.is_some_and(|entry| entry.published_at_ms() < Some(last.published_at_ms)) => true,
+                Some(stored) => {
+                    let recorded = self.repo.station_revisions(&station_id).await?;
+                    recorded.iter().any(|revision| revision.id == stored || revision.replaces.as_deref() == Some(stored))
+                }
                 // The store never had it, or has lost what it knew up to some release.
                 None => last.withdrawn_at_ms.unwrap_or(last.published_at_ms) > released.revisions.complete_after_ms,
             };
@@ -1276,15 +1306,18 @@ impl Gateway {
                 released.ahead = true;
                 let entry = if is_live { catalog::entry(&self.as_published(station, &last).await?, last.published_at_ms) } else { None };
                 released.apply(&station_id, entry, last.last_revision());
-            } else if let Some(entry) = released.entries.get(&station_id).filter(|_| is_live) {
-                let revision = released.revision(&station_id);
-                let is_recorded = last.revision.as_ref().is_some_and(|last| Some(last.id.as_str()) == revision);
-                // All that there is to go by without a record.
-                let is_alike = revision == Some(&*entry.unrecorded_revision())
-                    && (entry.published_at_ms(), &entry.package.sha256) == (Some(last.published_at_ms), &last.package_sha256);
-                if is_recorded || is_alike {
-                    released.on_record.insert(station_id);
-                }
+                continue;
+            }
+            let is_recorded = match released.revision(&station_id) {
+                Some(stored) => is_alike || revision.or((!is_live).then_some(UNRECORDED_WITHDRAWAL)) == Some(stored),
+                None => !is_live,
+            };
+            if is_recorded {
+                released.on_record.insert(station_id);
+            } else if released.revision(&station_id).is_none() {
+                // Somebody took it off the catalog, and the record of that is lost.
+                let lost = format!("lost-{}", released.revisions.complete_after_ms);
+                released.revisions.stations.insert(station_id, lost);
             }
         }
         Ok(released)
@@ -1480,15 +1513,15 @@ impl Gateway {
         Ok(false)
     }
 
-    /// Refuses a package that the station had before the publication clients
-    /// have now, when the repository does not know of that one: it came from a
+    /// Refuses a package that the station had before its last publication or
+    /// withdrawal, when the repository does not know of that one: it came from a
     /// backup, or another gateway made it. Uploading the package again says that
     /// it is meant.
     fn check_package_is_news(&self, station: &Station, stations: &ReleasedStations) -> Result<()> {
-        let (Some(released), Some(package)) = (stations.package_sha256(&station.id), &station.package) else { return Ok(()) };
-        let is_news = package.sha256 == released
-            || stations.on_record.contains(&station.id)
-            || package.replaces.as_deref().is_some_and(|replaces| Some(replaces) == stations.revision(&station.id));
+        let (Some(revision), Some(package)) = (stations.revision(&station.id), &station.package) else { return Ok(()) };
+        let is_news = stations.on_record.contains(&station.id)
+            || stations.package_sha256(&station.id) == Some(&package.sha256)
+            || package.replaces.as_deref() == Some(revision);
         is_news.then_some(()).ok_or_else(|| GatewayError::Overtaken(station.id.clone()))
     }
 
@@ -1544,7 +1577,7 @@ impl Gateway {
             "published_at_ms": at_ms, "actor": actor, "package_sha256": package.sha256,
             "alignment_version": saved.version, "directory_sha256": directory_sha256,
         });
-        let revision = StationRevision::after(stations.revision(station_id), &change);
+        let revision = StationRevision::after(stations.revision(station_id), &change).map_err(no_randomness)?;
         // Its last directory is not missing, but about to be replaced.
         stations.on_record.remove(station_id);
         let mut files = self.missing_directories(&stations).await?;
@@ -1604,12 +1637,12 @@ impl Gateway {
             let live = self.repo.publication(station_id).await?.ok_or_else(not_published)?;
             let mut stations = self.released_stations().await?;
             // The operator means the one on record here, and that one is gone.
-            if stations.entries.contains_key(station_id) && !stations.on_record.contains(station_id) {
+            if !stations.on_record.contains(station_id) {
                 return Err(GatewayError::Overtaken(station_id.to_owned()));
             }
             let at_ms = self.release_time(None).await?;
             let change = json!({ "withdrawn_at_ms": at_ms, "actor": actor, "directory_sha256": live.directory_sha256 });
-            let revision = StationRevision::after(stations.revision(station_id), &change);
+            let revision = StationRevision::after(stations.revision(station_id), &change).map_err(no_randomness)?;
             stations.apply(station_id, None, Some(&revision));
             let entry = self.audit_entry(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": live.package_sha256 }));
             let mut files = self.missing_directories(&stations).await?;

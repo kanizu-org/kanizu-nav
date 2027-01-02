@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::model::{CalibrationStatus, SavedCalibration};
 use crate::package::StationPackage;
-use crate::signing::canonical_json;
+use crate::signing::{canonical_json, verify_in, CatalogSigner, SigningDomain, SigningError, TrustedKeys, VerifyError};
 
 /// The largest integer a browser reads exactly. It has to, to check the signature.
 pub const MAX_SEQ: u64 = (1 << 53) - 1;
@@ -148,7 +148,8 @@ pub fn is_withheld(envelope: &[u8], mode: DataMode) -> bool {
 
 /// The calibration released last for a package, as the snapshot store
 /// remembers it. Either the store or the repository may be the only one that
-/// survives a restart, or be restored from a backup.
+/// survives a restart, or be restored from a backup. Signed, since the gateway
+/// signs the document in it again for clients.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CalibrationRecord {
     #[serde(flatten)]
@@ -157,14 +158,20 @@ pub struct CalibrationRecord {
 }
 
 impl CalibrationRecord {
-    pub fn write(calibration: &SavedCalibration) -> Vec<u8> {
+    pub fn write(calibration: &SavedCalibration, signer: &CatalogSigner) -> Result<Vec<u8>, SigningError> {
         let record = Self { calibration: calibration.clone(), document: calibration.document.clone() };
-        serde_json::to_vec(&record).expect("record serialises")
+        signer.sign_in(SigningDomain::CalibrationRecord, &serde_json::to_value(record).expect("record serialises"))
     }
 
-    /// `None` unless it is a record of a release, and its parts agree.
-    pub fn read(bytes: &[u8]) -> Option<SavedCalibration> {
-        let Self { calibration, document } = serde_json::from_slice(bytes).ok()?;
+    /// Malformed, too, unless it is a record of a release of `package_sha256`
+    /// and its parts agree.
+    pub fn read(bytes: &[u8], package_sha256: &str, trusted: &TrustedKeys) -> Result<SavedCalibration, VerifyError> {
+        let record = verify_in(SigningDomain::CalibrationRecord, bytes, trusted)?;
+        Self::released(record).filter(|saved| saved.id.package_sha256 == package_sha256).ok_or(VerifyError::Malformed)
+    }
+
+    fn released(record: Value) -> Option<SavedCalibration> {
+        let Self { calibration, document } = serde_json::from_value(record).ok()?;
         let doc = parse(document.as_bytes()).ok()?;
         let id = &calibration.id;
         let agrees = (doc.station_id.as_str(), doc.package_sha256.as_str(), doc.calibration_seq) == (&id.station_id, &id.package_sha256, id.calibration_seq);

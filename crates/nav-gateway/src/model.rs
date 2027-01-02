@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
-use crate::sha256_hex;
+use crate::{hex, sha256_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct L10n {
@@ -291,8 +291,9 @@ pub struct Listing {
 }
 
 /// Names one change of what clients get of a station: a publication or its
-/// withdrawal. Ids never repeat and say what they follow, so gateways can tell
-/// which of their changes the snapshot store has without comparing clocks.
+/// withdrawal. Ids never repeat, not even for the same change made by two
+/// gateways in the same millisecond, and say what they follow. So gateways can
+/// tell which of their changes the snapshot store has without comparing clocks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationRevision {
     pub id: String,
@@ -303,8 +304,11 @@ pub struct StationRevision {
 
 impl StationRevision {
     /// The one that `change` leads to from `current`.
-    pub fn after(current: Option<&str>, change: &Value) -> Self {
-        Self { id: sha256_hex(format!("{}\n{change}", current.unwrap_or_default()).as_bytes()), replaces: current.map(str::to_owned) }
+    pub fn after(current: Option<&str>, change: &Value) -> Result<Self, getrandom::Error> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)?;
+        let named = format!("{}\n{}\n{change}", hex(&nonce), current.unwrap_or_default());
+        Ok(Self { id: sha256_hex(named.as_bytes()), replaces: current.map(str::to_owned) })
     }
 }
 
@@ -427,15 +431,16 @@ impl SavedCalibration {
     /// starts from what the store has, so the repository is ahead only by one
     /// change whose release was interrupted: a later seq, or the withdrawal of
     /// the very publication in the store. Times are only compared for equality,
-    /// as two gateways' clocks may differ. Publishing a withdrawn calibration
+    /// as two gateways' clocks may differ, and who published it tells one that
+    /// was read from the public file from the publication that it stands for. Publishing a withdrawn calibration
     /// again cannot be told from never having heard of the withdrawal, which
     /// then stands.
     pub fn is_behind(&self, stored: &Self) -> bool {
         if self.id.calibration_seq != stored.id.calibration_seq {
             return self.id.calibration_seq < stored.id.calibration_seq;
         }
-        let withdraws_it =
-            (self.status, stored.status) == (CalibrationStatus::Withdrawn, CalibrationStatus::Published) && self.published_at_ms == stored.published_at_ms;
+        let withdraws_it = (self.status, stored.status) == (CalibrationStatus::Withdrawn, CalibrationStatus::Published)
+            && (self.published_at_ms, &self.published_by) == (stored.published_at_ms, &stored.published_by);
         self != stored && !withdraws_it
     }
 

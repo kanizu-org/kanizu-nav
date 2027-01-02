@@ -122,10 +122,14 @@ fn new_export() -> Vec<u8> {
     fixture.build()
 }
 
-async fn publish_station(h: &Harness, package: Vec<u8>) {
+async fn upload_station(h: &Harness, package: Vec<u8>) {
     let bearer = format!("Bearer {TOKEN}");
     let path = format!("/api/admin/stations/{SAKURAMACHI_CENTRAL}/package");
     ok(h.request("PUT", &path, &[("authorization", &bearer)], Some(("application/octet-stream", package))).await);
+}
+
+async fn publish_station(h: &Harness, package: Vec<u8>) {
+    upload_station(h, package).await;
     ok(h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
 }
 
@@ -873,7 +877,7 @@ async fn publish_during<T>(h: &Harness, meanwhile: impl std::future::Future<Outp
     h.gateway.set_upstream(SAKURAMACHI_CENTRAL, paused.clone());
     let path = format!("/stations/{SAKURAMACHI_CENTRAL}/publish");
     let other = async {
-        paused.asked.notified().await;
+        tokio::time::timeout(Duration::from_secs(60), paused.asked.notified()).await.expect("the publish gets as far as its upstream");
         let outcome = meanwhile.await;
         paused.answer.notify_one();
         outcome
@@ -1494,6 +1498,10 @@ async fn a_station_that_came_and_went_during_the_fetch_was_changed() {
                 ok(b.admin("POST", &operation("publish"), None).await);
             }
             ok(b.admin("POST", &operation(first), None).await);
+            if !shared {
+                // So that it knows where the station is, and is not refused right away.
+                upload_station(&a, a.station(SAKURAMACHI_CENTRAL).package.clone()).await;
+            }
             let (late, released) = publish_during(&a, async {
                 for next in there_and_back {
                     ok(b.admin("POST", &operation(next), None).await);
@@ -1542,7 +1550,7 @@ async fn a_damaged_record_does_not_undo_a_republication() {
                 assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(h, SAKURAMACHI_CENTRAL).await), (200, true), "{case}");
                 assert_eq!(statuses(h).await, [(1, "published".to_owned())], "{case}");
             }
-            let healed: Value = serde_json::from_slice(&a.store.get(&record).await.unwrap().unwrap().bytes).unwrap();
+            let healed = record_of(&a, &sha256).await.unwrap();
             assert_eq!((&healed["status"], &healed["calibration_seq"]), (&json!("published"), &json!(1)), "{case}");
             // It can be taken back as before.
             ok(change(&a, &sha256, 1, "withdraw").await);
@@ -1634,14 +1642,318 @@ async fn files_from_a_backup_catch_up_with_the_repository() {
 }
 
 #[tokio::test]
-async fn a_record_is_written_again_as_it_was() {
+async fn a_record_taken_from_the_public_file_is_a_publication_of_its_own() {
     let h = Harness::start().await;
     let sha256 = package_sha(&h);
     upload_and_publish(&h, &calibration(&sha256, 1)).await;
-    let record = ArtifactKey::calibration_record(&sha256).unwrap();
-    let before = h.store.get(&record).await.unwrap().unwrap().bytes;
-    h.store.put(&record, "{}".into()).await.unwrap();
+    let before = h.repo.released_calibrations().await.unwrap().remove(0);
+    let released = public_files(&h).await;
+    h.store.put(&ArtifactKey::calibration_record(&sha256).unwrap(), "{}".into()).await.unwrap();
     recover(&h).await;
-    assert_eq!(h.store.get(&record).await.unwrap().unwrap().bytes, before, "with who published it, and when");
-    assert!(h.audit("?action=calibration.restored").await.is_empty());
+    let after = h.repo.released_calibrations().await.unwrap().remove(0);
+    assert!(after.published_at_ms > before.published_at_ms, "nobody can tell when it was");
+    assert_eq!((after.published_by.as_deref(), &after.document), (Some("nav-gateway"), &before.document));
+    assert!(public_files(&h).await == released);
+    assert_eq!(h.audit("?action=calibration.restored").await.len(), 1);
+    assert_eq!(h.audit("?action=calibration.published").await[0]["actor"], before.published_by.unwrap().as_str());
+}
+
+/// A copy of the database as it is now, as a backup makes one.
+fn back_up(disk: &Disk, name: &str) -> TempDb {
+    let copy = TempDb::new(name);
+    rusqlite::Connection::open(&disk.db.0).unwrap().execute("VACUUM INTO ?1", [copy.0.to_str().unwrap()]).unwrap();
+    copy
+}
+
+/// A gateway with the files of `disk` and the database `db`.
+async fn with_database(disk: &Disk, db: &TempDb) -> Harness {
+    Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).unwrap()), ..disk.options() }).await
+}
+
+async fn station_change(h: &Harness, operation: &str) -> Reply {
+    h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/{operation}"), None).await
+}
+
+/// What the record of a calibration says, if this gateway signed it.
+async fn record_of(h: &Harness, sha256: &str) -> Result<Value, VerifyError> {
+    let stored = h.store.get(&ArtifactKey::calibration_record(sha256).unwrap()).await.unwrap().unwrap();
+    verify_in(SigningDomain::CalibrationRecord, &stored.bytes, &h.trusted)
+}
+
+#[tokio::test]
+async fn an_edited_record_puts_no_other_document_under_a_seq() {
+    for (edit, withdrawn) in [("tampered", false), ("tampered", true), ("another document", false), ("another package", false), ("another package", true)] {
+        let case = format!("{edit}, withdrawn: {withdrawn}");
+        let h = Harness::start_with(Options { signer: signer(), ..Options::default() }).await;
+        let sha256 = package_sha(&h);
+        upload_and_publish(&h, &calibration(&sha256, 1)).await;
+        let released = public_files(&h).await;
+        if withdrawn {
+            ok(change(&h, &sha256, 1, "withdraw").await);
+        }
+        let audited = h.audit("?action=calibration.published").await.len();
+        let key = ArtifactKey::calibration_record(&sha256).unwrap();
+        let bytes = h.store.get(&key).await.unwrap().unwrap().bytes;
+        let edited = match edit {
+            "tampered" => {
+                let edited = String::from_utf8(bytes.to_vec()).unwrap().replace(r#"\"nose_s_mm\":80000"#, r#"\"nose_s_mm\":70000"#);
+                assert!(serde_json::from_str::<Value>(&edited).is_ok() && edited.as_bytes() != bytes);
+                edited.into_bytes()
+            }
+            // Signed by this gateway, so only the public file tells.
+            edit => {
+                let mut record = record_of(&h, &sha256).await.unwrap();
+                if edit == "another document" {
+                    record["document"] = json!(record["document"].as_str().unwrap().replace(r#""nose_s_mm":80000"#, r#""nose_s_mm":70000"#));
+                } else {
+                    let other = sha256_hex(&new_export());
+                    record = serde_json::from_str(&record.to_string().replace(&sha256, &other)).unwrap();
+                }
+                signer().sign_in(SigningDomain::CalibrationRecord, &record).unwrap()
+            }
+        };
+        h.store.put(&key, edited.clone().into()).await.unwrap();
+
+        recover(&h).await;
+        if withdrawn {
+            assert_eq!(h.store.get(&key).await.unwrap().unwrap().bytes, edited, "{case}: nothing says what it was");
+            assert_eq!(h.get(&cdn(&sha256)).await.status, 404, "{case}");
+            assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (500, "internal".into()), "{case}");
+            continue;
+        }
+        assert!(public_files(&h).await == released, "{case}");
+        let document: Value = serde_json::from_str(record_of(&h, &sha256).await.unwrap()["document"].as_str().unwrap()).unwrap();
+        assert_eq!(document, calibration(&sha256, 1), "{case}");
+        // A release finds it as well, and not only the refresh.
+        h.store.put(&key, edited.into()).await.unwrap();
+        ok(station_change(&h, "publish").await);
+        assert_eq!(h.get(&cdn(&sha256)).await.body, released[3].1, "{case}");
+        recover(&h).await;
+        assert_eq!(h.audit("?action=calibration.published").await.len(), audited, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_record_under_another_key_says_nothing() {
+    for withdrawn in [false, true] {
+        let store = Arc::new(FaultyStore::default());
+        let repo: Arc<dyn Repository> = Arc::new(MemoryRepository::new());
+        let h = Harness::start_with(Options { repo: repo.clone(), store: store.clone(), ..Options::default() }).await;
+        let sha256 = package_sha(&h);
+        upload_and_publish(&h, &calibration(&sha256, 1)).await;
+        if withdrawn {
+            ok(change(&h, &sha256, 1, "withdraw").await);
+        }
+        drop(h);
+        // The key was replaced. What the repository has goes out under the new one.
+        let h = Harness::start_with(Options { repo, store, signer: signer(), roll_out: false, ..Options::default() }).await;
+        recover(&h).await;
+        assert_eq!(h.get(&cdn(&sha256)).await.status, if withdrawn { 404 } else { 200 });
+        assert_eq!(car_advice(&h, SAKURAMACHI_CENTRAL).await, !withdrawn);
+        assert_eq!(record_of(&h, &sha256).await.unwrap()["status"], if withdrawn { "withdrawn" } else { "published" });
+        ok(change(&h, &sha256, 1, if withdrawn { "publish" } else { "withdraw" }).await);
+    }
+}
+
+#[tokio::test]
+async fn a_replica_that_is_behind_does_not_backdate_a_republication() {
+    for damaged in [true, false] {
+        for order in [["published", "withdrawn", "republished"], ["published", "republished", "withdrawn"], ["withdrawn", "published", "republished"]] {
+            let case = format!("damaged: {damaged}, {order:?}");
+            let name = format!("replicas-{damaged}-{}", order.join("-"));
+            let (disk, elsewhere) = (Disk::new(&name), TempDb::new(&format!("{name}-elsewhere")));
+            let b = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&elsewhere.0).unwrap()), roll_out: true, ..disk.options() }).await;
+            let a = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+            let sha256 = package_sha(&a);
+            upload_and_publish(&a, &calibration(&sha256, 1)).await;
+            let published = back_up(&disk, &format!("{name}-published"));
+            ok(change(&a, &sha256, 1, "withdraw").await);
+            recover(&b).await;
+            ok(change(&b, &sha256, 1, "publish").await);
+            let released = public_files(&b).await;
+            let stale = with_database(&disk, &published).await;
+            assert_eq!((statuses(&stale).await, statuses(&a).await), (vec![(1, "published".to_owned())], vec![(1, "withdrawn".to_owned())]));
+
+            let record = ArtifactKey::calibration_record(&sha256).unwrap();
+            // It happens again, when all of them have heard.
+            for time in 1..=2 {
+                if damaged {
+                    a.store.put(&record, "{}".into()).await.unwrap();
+                } else {
+                    a.store.remove(&record).await.unwrap();
+                }
+                for replica in order.iter().chain(&order) {
+                    let h = match *replica {
+                        "published" => &stale,
+                        "withdrawn" => &a,
+                        _ => &b,
+                    };
+                    recover(h).await;
+                    assert!(public_files(h).await == released, "{case}, {time}: {replica}");
+                    assert!(car_advice(h, SAKURAMACHI_CENTRAL).await, "{case}, {time}: {replica}");
+                    assert_eq!(statuses(h).await, [(1, "published".to_owned())], "{case}, {time}: {replica}");
+                }
+            }
+            // A withdrawal is still one, for all of them.
+            ok(change(&stale, &sha256, 1, "withdraw").await);
+            for h in [&a, &b, &stale] {
+                recover(h).await;
+                assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(h, SAKURAMACHI_CENTRAL).await), (404, false), "{case}");
+                assert_eq!(statuses(h).await, [(1, "withdrawn".to_owned())], "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_was_interrupted_before_there_were_revisions_is_finished() {
+    for operation in ["withdraw", "publish", "publish, withdraw"] {
+        for stuck in ["world/index.json", "catalog.json"] {
+            let case = format!("{operation}, {stuck}");
+            let disk = Disk::new(&format!("legacy-{}-{}", operation.replace(", ", "-"), stuck.replace('/', "-")));
+            let h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+            let sha256 = package_sha(&h);
+            upload_and_publish(&h, &calibration(&sha256, 1)).await;
+            // Released last, so the time of the catalog is not that of the station.
+            ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+            let before = [ArtifactKey::WorldIndex, ArtifactKey::Catalog].map(|key| (disk.data.join(key.path()), key));
+            let before = before.map(|(path, key)| (std::fs::read(&path).unwrap(), path, key));
+            h.clock.advance_ms(60_000);
+            for operation in operation.split(", ") {
+                ok(station_change(&h, operation).await);
+            }
+            drop(h);
+            // Stage 1 wrote the index, then the catalog, kept no record and knew no revisions.
+            for (bytes, path, key) in &before {
+                if key.path() == stuck || *key == ArtifactKey::Catalog {
+                    std::fs::write(path, bytes).unwrap();
+                }
+            }
+            std::fs::remove_file(disk.data.join("private/release.json")).unwrap();
+            let db = rusqlite::Connection::open(&disk.db.0).unwrap();
+            db.execute("UPDATE publications SET report = json_remove(report, '$.revision', '$.withdrawal')", []).unwrap();
+            drop(db);
+
+            let h = Harness::start_with(disk.options()).await;
+            recover(&h).await;
+            let aoba = (AOBA_NORTH.to_owned(), sha256_hex(&h.station(AOBA_NORTH).package));
+            if operation == "publish" {
+                let directory = h.repo.publication(SAKURAMACHI_CENTRAL).await.unwrap().unwrap().directory_sha256;
+                let catalog = verify_catalog(&h.get(CATALOG).await.body, &h.trusted).unwrap();
+                let last = h.repo.publication(SAKURAMACHI_CENTRAL).await.unwrap().unwrap().published_at_ms;
+                let entry = find(&catalog["stations"], "station_id", SAKURAMACHI_CENTRAL);
+                assert_eq!(knz_core::time::parse_rfc3339(entry["published_at"].as_str().unwrap()), Some(last), "{case}");
+                assert_eq!(sha256_hex(&public_files(&h).await[2].1), directory, "{case}");
+                assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await, "{case}");
+                ok(station_change(&h, "withdraw").await);
+            }
+            assert_eq!((listed(&h).await, on_map(&h).await), (vec![aoba], vec![AOBA_NORTH.to_owned()]), "{case}");
+            assert_eq!(refused(&station_change(&h, "withdraw").await), (409, "not_published".into()), "{case}");
+            // It can come back without another upload.
+            ok(station_change(&h, "publish").await);
+            assert_eq!((listed(&h).await.len(), on_map(&h).await.len()), (2, 2), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_backup_from_before_there_were_revisions_takes_nothing_away() {
+    for withdrawn in [false, true] {
+        for package in [None, Some(new_export())] {
+            let name = format!("legacy-backup-{withdrawn}-{}", package.is_some());
+            let disk = Disk::new(&name);
+            let h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+            if withdrawn {
+                ok(station_change(&h, "withdraw").await);
+            }
+            let backup = back_up(&disk, &format!("{name}-copy"));
+            h.clock.advance_ms(60_000);
+            publish_station(&h, package.unwrap_or_else(|| h.station(SAKURAMACHI_CENTRAL).package.clone())).await;
+            let released = public_files(&h).await;
+            drop(h);
+            std::fs::remove_file(disk.data.join("private/release.json")).unwrap();
+            let db = rusqlite::Connection::open(&backup.0).unwrap();
+            db.execute("UPDATE publications SET report = json_remove(report, '$.revision', '$.withdrawal')", []).unwrap();
+            drop(db);
+
+            let h = with_database(&disk, &backup).await;
+            recover(&h).await;
+            assert!(public_files(&h).await == released, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_same_change_by_two_gateways_has_two_revisions() {
+    let store = Arc::new(FaultyStore::default());
+    let options = || Options { store: store.clone(), signer: signer(), roll_out: false, ..Options::default() };
+    let (a, b) = (Harness::start_with(options()).await, Harness::start_with(options()).await);
+    stick(&store, Some("private/release.json"));
+    assert!(demo::roll_out(&a.gateway, a.station(SAKURAMACHI_CENTRAL), common::OPERATOR).await.is_err());
+    assert_eq!(station_change(&a, "withdraw").await.status, 500);
+    stick(&store, None);
+    demo::roll_out(&b.gateway, b.station(SAKURAMACHI_CENTRAL), common::OPERATOR).await.unwrap();
+    let [of_a, of_b] = [a.repo.last_publication(SAKURAMACHI_CENTRAL).await, b.repo.last_publication(SAKURAMACHI_CENTRAL).await].map(|p| p.unwrap().unwrap());
+    assert_eq!((of_a.published_at_ms, &of_a.actor, &of_a.directory_sha256), (of_b.published_at_ms, &of_b.actor, &of_b.directory_sha256));
+    assert_ne!(of_a.revision, of_b.revision);
+    assert!(of_a.withdrawn_at_ms.is_some());
+
+    let released = public_files(&b).await;
+    for h in [&a, &b] {
+        recover(h).await;
+        assert!(public_files(h).await == released, "another gateway's publication stands");
+        assert_eq!(listed(h).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_backup_does_not_publish_what_was_replaced_and_withdrawn() {
+    for has_record in [true, false] {
+        let name = format!("withdrawn-since-{has_record}");
+        let disk = Disk::new(&name);
+        let h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+        let (old, old_sha) = (h.station(SAKURAMACHI_CENTRAL).package.clone(), package_sha(&h));
+        upload_and_publish(&h, &calibration(&old_sha, 1)).await;
+        let backup = back_up(&disk, &format!("{name}-copy"));
+        h.clock.advance_ms(60_000);
+        publish_station(&h, new_export()).await;
+        ok(station_change(&h, "withdraw").await);
+        let released = public_files(&h).await;
+        drop(h);
+        if !has_record {
+            std::fs::remove_file(disk.data.join("private/release.json")).unwrap();
+        }
+
+        let h = with_database(&disk, &backup).await;
+        for _ in 0..2 {
+            // Nor in two steps: this database has nothing that is public.
+            for operation in ["withdraw", "publish"] {
+                assert_eq!(refused(&station_change(&h, operation).await), (409, "publish_overtaken".into()), "{name}: {operation}");
+            }
+            recover(&h).await;
+            assert!(public_files(&h).await == released, "{name}");
+        }
+        // Nor after a release of something else.
+        ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+        assert_eq!(refused(&station_change(&h, "publish").await), (409, "publish_overtaken".into()), "{name}");
+        // Uploaded again, it is meant.
+        publish_station(&h, old).await;
+        assert_eq!(listed(&h).await[1], (SAKURAMACHI_CENTRAL.to_owned(), old_sha), "{name}");
+        // What was withdrawn here comes back without an upload.
+        ok(station_change(&h, "withdraw").await);
+        ok(station_change(&h, "publish").await);
+        assert_eq!(listed(&h).await.len(), 2, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_does_not_publish_what_another_withdrew() {
+    let store = Arc::new(FaultyStore::default());
+    let (a, b) = two_gateways(&store).await;
+    publish_station(&b, new_export()).await;
+    ok(station_change(&b, "withdraw").await);
+    assert_eq!(refused(&station_change(&a, "publish").await), (409, "publish_overtaken".into()));
+    assert_eq!(listed(&a).await.len(), 1);
+    ok(station_change(&b, "publish").await);
+    assert_eq!(listed(&a).await[1].1, sha256_hex(&new_export()));
 }
