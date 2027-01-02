@@ -351,7 +351,7 @@ impl Repository for SqliteRepository {
         self.with(|c| Ok(c.query_row("SELECT MAX(COALESCE(json_extract(report, '$.withdrawn_at_ms'), published_at)) FROM publications", [], |row| row.get(0))?))
     }
 
-    async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()> {
+    async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
         self.with(|c| {
             let tx = c.transaction()?;
             check_newest(publication, tx.query_row("SELECT MAX(published_at) FROM publications WHERE station_id = ?1", [&publication.station_id], |row| row.get(0))?)?;
@@ -368,10 +368,18 @@ impl Repository for SqliteRepository {
                     to_json(publication)?
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO published_directories (station_id, body) VALUES (?1, ?2) ON CONFLICT (station_id) DO UPDATE SET body = ?2",
+                params![publication.station_id, directory],
+            )?;
             append_audit(&tx, entry)?;
             tx.commit()?;
             Ok(())
         })
+    }
+
+    async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>> {
+        self.with(|c| Ok(c.query_row("SELECT body FROM published_directories WHERE station_id = ?1", [station_id], |row| row.get(0)).optional()?))
     }
 
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {

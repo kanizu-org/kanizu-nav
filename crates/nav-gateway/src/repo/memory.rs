@@ -19,6 +19,7 @@ struct State {
     snapshots: BTreeMap<String, UpstreamSnapshot>,
     /// Oldest first, per station.
     publications: BTreeMap<String, Vec<Publication>>,
+    directories: BTreeMap<String, String>,
     last_release_ms: Option<UnixMillis>,
     overlay_stamps: BTreeMap<String, OverlayStamp>,
     audit: Vec<AuditEntry>,
@@ -130,14 +131,19 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms)).max()))
     }
 
-    async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()> {
+    async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
         self.with(|s| {
             let all = s.publications.entry(publication.station_id.clone()).or_default();
             check_newest(publication, all.last().map(|p| p.published_at_ms))?;
             all.push(publication.clone());
+            s.directories.insert(publication.station_id.clone(), directory.to_owned());
             s.append_audit(entry);
             Ok(())
         })
+    }
+
+    async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>> {
+        Ok(self.with(|s| s.directories.get(station_id).cloned()))
     }
 
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {

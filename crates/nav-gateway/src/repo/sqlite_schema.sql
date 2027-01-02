@@ -107,3 +107,8 @@ CREATE TABLE IF NOT EXISTS release_stamp (
     id                INTEGER PRIMARY KEY CHECK (id = 1),
     last_generated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS published_directories (
+    station_id TEXT PRIMARY KEY REFERENCES stations (id) ON DELETE CASCADE,
+    body       TEXT NOT NULL
+);

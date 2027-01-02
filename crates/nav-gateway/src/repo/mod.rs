@@ -79,9 +79,12 @@ pub trait Repository: Send + Sync {
     /// When the last publication or withdrawal on record was released.
     async fn last_release(&self) -> RepoResult<Option<UnixMillis>>;
 
-    /// Stores the publication, which becomes the live one, and its audit entry:
-    /// both or neither. Refuses one that is not newer than the station's last.
-    async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()>;
+    /// Stores the publication, which becomes the live one, the `directory.json`
+    /// it goes with and its audit entry: all or nothing. Refuses one that is
+    /// not newer than the station's last.
+    async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()>;
+    /// The `directory.json` of the station's last publication, byte for byte.
+    async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>>;
     /// The live publication: the most recent one, unless it was withdrawn.
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
     /// Stamps the live publication withdrawn, stores the audit entry — both or
@@ -300,13 +303,15 @@ mod tests {
         let published = || audit("publish.succeeded", Some("aoba-north"));
         let withdrawal = || audit("publish.withdrawn", Some("aoba-north"));
         assert_eq!(repo.last_release().await.unwrap(), None, "a reservation is not a release");
-        repo.record_publication(&publication, published()).await.unwrap();
+        repo.record_publication(&publication, "{ \"v\": 1 }", published()).await.unwrap();
         assert_eq!(repo.last_release().await.unwrap(), Some(50_000));
         assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 50_001, "after the publication");
         assert_eq!(repo.reserve_release_time(1_000).await.unwrap(), 50_002, "after the last reservation");
         publication.published_at_ms = 60_000;
         publication.upstream_stale = true;
-        repo.record_publication(&publication, published()).await.unwrap();
+        assert!(repo.published_directory("sakuramachi-central").await.unwrap().is_none());
+        assert_eq!(repo.published_directory("aoba-north").await.unwrap().as_deref(), Some("{ \"v\": 1 }"));
+        repo.record_publication(&publication, "{ \"v\": 2 }", published()).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
         assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 2);
 
@@ -319,10 +324,11 @@ mod tests {
         // One that could not become the live publication is refused, not lost.
         for published_at_ms in [55_000, 60_000] {
             let late = Publication { published_at_ms, ..publication.clone() };
-            assert!(matches!(repo.record_publication(&late, published()).await, Err(RepoError::PublicationNotNewest { .. })), "{published_at_ms}");
+            assert!(matches!(repo.record_publication(&late, "{}", published()).await, Err(RepoError::PublicationNotNewest { .. })), "{published_at_ms}");
         }
+        assert_eq!(repo.published_directory("aoba-north").await.unwrap().as_deref(), Some("{ \"v\": 2 }"), "a refused one leaves no directory either");
         publication.published_at_ms = 80_000;
-        repo.record_publication(&publication, published()).await.unwrap();
+        repo.record_publication(&publication, "{ \"v\": 3 }", published()).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
         let so_far = repo.audit(&AuditFilter::default()).await.unwrap();
         let actions: Vec<&str> = so_far.iter().map(|entry| entry.action.as_str()).collect();
@@ -479,12 +485,22 @@ mod tests {
     fn sqlite_schema_mirrors_the_postgres_migrations() {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
         let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
         let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
             postgres.keys().collect::<Vec<_>>(),
-            ["audit_log", "emergency_overrides", "helmert_alignments", "overlay_stamps", "publications", "release_stamp", "stations", "upstream_snapshots"]
+            [
+                "audit_log",
+                "emergency_overrides",
+                "helmert_alignments",
+                "overlay_stamps",
+                "publications",
+                "published_directories",
+                "release_stamp",
+                "stations",
+                "upstream_snapshots"
+            ]
         );
         assert_eq!(postgres, sqlite);
         // Both dialects make the audit log append-only in the schema itself.

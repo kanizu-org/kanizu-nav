@@ -109,6 +109,7 @@ pub struct Options {
     pub upstream_timeout: Duration,
     pub repo: Arc<dyn Repository>,
     pub store: Arc<dyn SnapshotStore>,
+    pub signer: CatalogSigner,
     /// Roll both demo stations out before returning.
     pub roll_out: bool,
     pub config: PipelineConfig,
@@ -120,6 +121,7 @@ impl Default for Options {
             upstream_timeout: Duration::from_millis(400),
             repo: Arc::new(MemoryRepository::new()),
             store: Arc::new(MemoryStore::new()),
+            signer: CatalogSigner::ephemeral(),
             roll_out: true,
             config: PipelineConfig::default(),
         }
@@ -178,7 +180,7 @@ impl Harness {
 
         let clock = Arc::new(ManualClock::new(NOW_MS));
         let store = options.store;
-        let signer = CatalogSigner::ephemeral();
+        let signer = options.signer;
         let trusted = signer.trusted_keys();
         let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), options.config));
         let harness_stations: Vec<&DemoStation> = stations.iter().collect();

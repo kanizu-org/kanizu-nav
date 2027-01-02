@@ -139,8 +139,9 @@ package's ground floor, and a difference over 2 m is a publish warning.
   files are staged first, the database commits, and only then can clients read
   them, so nobody sees a release that is not on record. If the process stops or
   the store fails after the commit, the request fails but the change stands: the
-  gateway brings the catalog and the world index up to date at startup and at
-  every refresh. Each release is built from what every station last published,
+  gateway finishes the release at startup and at every refresh, from the
+  directory it recorded with the publication, which goes out before the catalog
+  that lists it. Each release is built from what every station last published,
   never from an upload still waiting for its publish, and is newer than all
   before it even when the clock steps back.
 - **The overlay is `knz-core`'s own format.** `overlay.json` is the document
@@ -182,10 +183,10 @@ package's ground floor, and a difference over 2 m is a publish warning.
 ## Storage
 
 `migrations/*.sql` is the PostgreSQL schema: stations, Helmert alignments,
-emergency overrides, publications, the audit log, and the last overlay stamp
-`(generated_at, overlay_seq)` per station, so a restarted gateway continues the
-overlay sequence even onto an empty snapshot store. The last release timestamp
-is kept for the same reason. The crate ships two
+emergency overrides, publications and their directories, the audit log, and the
+last overlay stamp `(generated_at, overlay_seq)` per station, so a restarted
+gateway continues the overlay sequence even onto an empty snapshot store. The
+last release timestamp is kept for the same reason. The crate ships two
 repositories behind the `Repository` trait, an in-memory one and an embedded
 SQLite one, so it runs with no infrastructure. A unit test keeps the SQLite
 schema and the PostgreSQL migrations column-for-column in step. The migrations

@@ -13,10 +13,13 @@ use nav_gateway::artifacts::world_index::{self, VerifyWorldError};
 use nav_gateway::clock::Clock;
 use nav_gateway::demo;
 use nav_gateway::repo::{MemoryRepository, Repository, SqliteRepository};
-use nav_gateway::signing::verify_catalog;
+use nav_gateway::sha256_hex;
+use nav_gateway::signing::{verify_catalog, CatalogSigner};
+use nav_gateway::upstream::mock::Fault;
 
 const INDEX: &str = "/cdn/world/index.json";
 const CATALOG: &str = "/cdn/catalog.json";
+const DIRECTORY: &str = "/cdn/stations/aoba-north/directory.json";
 
 /// The released station ids and timestamp. Panics unless the catalog, the
 /// world index and the live publications name the same stations.
@@ -35,7 +38,7 @@ async fn released(h: &Harness) -> (Vec<String>, i64) {
 /// Everything a failed release must leave as it was.
 async fn everything(h: &Harness) -> impl PartialEq + std::fmt::Debug {
     let mut files = Vec::new();
-    for path in [CATALOG, INDEX, "/cdn/stations/aoba-north/directory.json"] {
+    for path in [CATALOG, INDEX, DIRECTORY] {
         let reply = h.get(path).await;
         files.push((reply.status, reply.text()));
     }
@@ -78,7 +81,7 @@ async fn a_failed_first_publish_leaves_no_files() {
     let h = Harness::start_with(Options { store: store.clone(), roll_out: false, ..Options::default() }).await;
     *store.unwritable.lock().unwrap() = Some("catalog.json".to_owned());
     assert!(demo::roll_out(&h.gateway, h.station(AOBA_NORTH), OPERATOR).await.is_err());
-    for path in [CATALOG, INDEX, "/cdn/stations/aoba-north/directory.json"] {
+    for path in [CATALOG, INDEX, DIRECTORY] {
         assert_eq!(h.get(path).await.status, 404, "{path}");
     }
 }
@@ -112,7 +115,7 @@ async fn watch(h: &Harness, operation: &str) -> (u16, Vec<(&'static str, Vec<u8>
     let running = change(h, operation);
     tokio::pin!(running);
     loop {
-        for path in ["/cdn/stations/aoba-north/directory.json", INDEX, CATALOG] {
+        for path in [DIRECTORY, INDEX, CATALOG] {
             let read = async {
                 let body = h.get(path).await.body;
                 // Read after the file: what it says must be on record by now.
@@ -137,7 +140,7 @@ async fn nobody_reads_a_release_before_it_is_on_record() {
     let sql = rusqlite::Connection::open(&db.0).unwrap();
     for (operation, live_after) in [("withdraw", false), ("publish", true)] {
         h.clock.advance_ms(60_000);
-        let before = [h.get("/cdn/stations/aoba-north/directory.json").await.body, h.get(INDEX).await.body, h.get(CATALOG).await.body];
+        let before = [h.get(DIRECTORY).await.body, h.get(INDEX).await.body, h.get(CATALOG).await.body];
         sql.execute_batch("CREATE TRIGGER broken BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
         let (status, seen) = watch(&h, operation).await;
         sql.execute_batch("DROP TRIGGER broken").unwrap();
@@ -173,6 +176,59 @@ async fn a_release_interrupted_after_it_was_recorded_is_finished_later() {
             assert_eq!(released(&h).await.1, now);
         }
     }
+}
+
+/// The catalog must not point at a directory that is not there, whether the
+/// interrupted release is finished by the next refresh or overtaken by another
+/// station's publish.
+#[tokio::test]
+async fn an_interrupted_first_publish_gets_its_directory_before_it_is_listed() {
+    let db = TempDb::new("directory");
+    let repos: [Arc<dyn Repository>; 2] = [Arc::new(MemoryRepository::new()), Arc::new(SqliteRepository::open(&db.0).unwrap())];
+    for (repo, overtaken) in repos.into_iter().zip([false, true]) {
+        let store = Arc::new(FaultyStore::default());
+        let h = Harness::start_with(Options { repo, store: store.clone(), roll_out: false, ..Options::default() }).await;
+        *store.stuck.lock().unwrap() = Some("stations/aoba-north/directory.json".to_owned());
+        assert!(demo::roll_out(&h.gateway, h.station(AOBA_NORTH), OPERATOR).await.is_err());
+        h.gateway.refresh_all().await;
+        for path in [CATALOG, INDEX, DIRECTORY] {
+            assert_eq!(h.get(path).await.status, 404, "{path}: not listed while its directory cannot go out");
+        }
+        *store.stuck.lock().unwrap() = None;
+        if overtaken {
+            demo::roll_out(&h.gateway, h.station(SAKURAMACHI_CENTRAL), OPERATOR).await.unwrap();
+            assert_eq!(released(&h).await.0, [AOBA_NORTH, SAKURAMACHI_CENTRAL]);
+        } else {
+            // What the directory was built from is gone.
+            h.mock.set_fault(Fault::Unavailable);
+            h.gateway.refresh_all().await;
+            assert_eq!(released(&h).await.0, [AOBA_NORTH]);
+        }
+        let directory = h.get(DIRECTORY).await;
+        assert_eq!(directory.status, 200);
+        assert_eq!(sha256_hex(&directory.body), h.repo.publication(AOBA_NORTH).await.unwrap().unwrap().directory_sha256);
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_that_lost_its_repository_still_releases_after_both_stored_documents() {
+    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
+    let store = Arc::new(FaultyStore::default());
+    let h = Harness::start_with(Options { store: store.clone(), signer: signer(), ..Options::default() }).await;
+    h.clock.advance_ms(60_000);
+    *store.stuck.lock().unwrap() = Some("catalog.json".to_owned());
+    assert_eq!(change(&h, "withdraw").await, 500);
+    *store.stuck.lock().unwrap() = None;
+    let newest = world_index::verify(&h.get(INDEX).await.body, &h.trusted, None).unwrap().catalog_generated_at;
+    let newest = knz_core::time::parse_rfc3339(&newest).unwrap();
+    assert_eq!(newest, h.clock.now_ms(), "the index is out and the catalog is not");
+
+    // The same store and key, nothing in the repository, and the clock a minute back.
+    let fresh = Harness::start_with(Options { store, signer: signer(), ..Options::default() }).await;
+    assert!(fresh.clock.now_ms() < newest);
+    let (_, now) = released(&fresh).await;
+    assert!(now > newest, "{now} is not after {newest}");
+    assert!(world_index::verify(&fresh.get(INDEX).await.body, &fresh.trusted, Some(newest)).is_ok());
 }
 
 #[tokio::test]

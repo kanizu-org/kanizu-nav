@@ -38,7 +38,7 @@ use crate::model::{
 };
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
-use crate::signing::{verify_catalog, CatalogSigner, PublicKeyInfo};
+use crate::signing::{verify_catalog, verify_in, CatalogSigner, PublicKeyInfo, SigningDomain};
 use crate::store::{ArtifactKey, SnapshotStore, StoreError};
 use crate::upstream::{HealthStatus, UpstreamError, UpstreamHealth, UpstreamProvider, UpstreamSnapshot};
 use crate::{helmert, sha256_hex};
@@ -706,22 +706,49 @@ impl Gateway {
         Ok(station)
     }
 
-    /// `generated_at` of the catalog clients read now.
+    /// The timestamp of the catalog clients read now.
     async fn catalog_time(&self) -> Result<Option<UnixMillis>> {
-        let stored = self.store.get(&ArtifactKey::Catalog).await?;
+        self.signed_time(&ArtifactKey::Catalog, SigningDomain::Catalog, "generated_at").await
+    }
+
+    async fn signed_time(&self, key: &ArtifactKey, domain: SigningDomain, member: &str) -> Result<Option<UnixMillis>> {
+        let stored = self.store.get(key).await?;
         Ok(stored
-            .and_then(|stored| verify_catalog(&stored.bytes, &self.signer.trusted_keys()).ok())
-            .and_then(|catalog| catalog["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339)))
+            .and_then(|stored| verify_in(domain, &stored.bytes, &self.signer.trusted_keys()).ok())
+            .and_then(|document| document[member].as_str().and_then(knz_core::time::parse_rfc3339)))
     }
 
     /// The timestamp of the next release. Clients refuse a catalog or a world
     /// index older than the one they have, so each is later than every one
-    /// before it, even when the clock steps back. The stored catalog counts
-    /// too, for a repository that started empty.
+    /// before it, even when the clock steps back. What is in the store counts
+    /// too, for a repository that started empty: both documents, since an
+    /// interrupted release can have left the index newer than the catalog.
     async fn release_time(&self) -> Result<UnixMillis> {
-        let last_ms = self.catalog_time().await?;
+        let index_ms = self.signed_time(&ArtifactKey::WorldIndex, SigningDomain::World, "catalog_generated_at").await?;
+        let last_ms = self.catalog_time().await?.max(index_ms);
         let now_ms = self.clock.now_ms();
         Ok(self.repo.reserve_release_time(last_ms.map_or(now_ms, |last_ms| now_ms.max(last_ms + 1))).await?)
+    }
+
+    /// The published directories that are not in the store, because the release
+    /// they belong to was interrupted. They go out ahead of any catalog that
+    /// lists their station.
+    async fn missing_directories(&self, published: &[(Station, Publication)]) -> Result<Vec<(ArtifactKey, Bytes)>> {
+        let mut missing = Vec::new();
+        for (station, publication) in published {
+            let is_published = |bytes: &[u8]| sha256_hex(bytes) == publication.directory_sha256;
+            let Some(key) = ArtifactKey::directory(&station.id) else { continue };
+            if self.store.get(&key).await?.is_some_and(|stored| is_published(&stored.bytes)) {
+                continue;
+            }
+            match self.repo.published_directory(&station.id).await?.filter(|body| is_published(body.as_bytes())) {
+                Some(body) => missing.push((key, body.into())),
+                // Published before directories were recorded, and released then:
+                // the file was lost later. No reason to hold up other stations.
+                None => tracing::error!(station_id = %station.id, "directory.json is not the one last published; publish the station again"),
+            }
+        }
+        Ok(missing)
     }
 
     /// The two signed documents that say which stations exist. They are built
@@ -786,18 +813,12 @@ impl Gateway {
             return Ok(false);
         }
         let published = self.published_besides(None).await?;
-        for (station, publication) in &published {
+        for (station, _) in &published {
             // Nor is a catalog of packages that the store has lost any use.
             self.package(station).await?;
-            let directory = match ArtifactKey::directory(&station.id) {
-                Some(key) => self.store.get(&key).await?,
-                None => None,
-            };
-            if directory.is_none_or(|directory| sha256_hex(&directory.bytes) != publication.directory_sha256) {
-                tracing::error!(station_id = %station.id, "directory.json is not the one last published; publish the station again");
-            }
         }
-        let files = self.build_release(self.release_time().await?, &published).await?;
+        let mut files = self.missing_directories(&published).await?;
+        files.extend(self.build_release(self.release_time().await?, &published).await?);
         self.commit(files, async { Ok(()) }).await?;
         Ok(true)
     }
@@ -825,7 +846,7 @@ impl Gateway {
             now_ms,
             config: &self.config,
         });
-        let directory_bytes = serde_json::to_vec(&built.doc).expect("directory serialises");
+        let directory = serde_json::to_string(&built.doc).expect("directory serialises");
         let mut published = self.published_besides(Some(station_id)).await?;
         let at_ms = self.release_time().await?;
         let publication = Publication {
@@ -835,7 +856,7 @@ impl Gateway {
             package_sha256: package.sha256.clone(),
             alignment_version: saved.version,
             alignment_rms_m: report.rms_m,
-            directory_sha256: sha256_hex(&directory_bytes),
+            directory_sha256: sha256_hex(directory.as_bytes()),
             facility_count: built.doc.facilities.len(),
             store_count: built.doc.stores.len(),
             upstream_as_of_ms: snapshot.fetched_at_ms,
@@ -845,10 +866,11 @@ impl Gateway {
             listing: station.package.clone().map(|package| Listing { name: station.name.clone(), package }),
             withdrawn_at_ms: None,
         };
+        let mut files = self.missing_directories(&published).await?;
         published.push((station, publication.clone()));
         // The catalog goes out last: it never points at artifacts that are not there.
         let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
-        let mut files = vec![(directory_key, Bytes::from(directory_bytes))];
+        files.push((directory_key, directory.clone().into()));
         files.extend(self.build_release(at_ms, &published).await?);
 
         let snapped = publication.snap_audit.iter().filter(|row| row.outcome == SnapOutcome::Snapped).count();
@@ -864,7 +886,7 @@ impl Gateway {
         });
         let entry = self.audit_entry(actor, "publish.succeeded", Some(station_id), detail);
         self.write_overlay(station_id, now_ms).await?;
-        self.commit(files, async { Ok(self.repo.record_publication(&publication, entry).await?) }).await?;
+        self.commit(files, async { Ok(self.repo.record_publication(&publication, &directory, entry).await?) }).await?;
         Ok(publication)
     }
 
@@ -880,10 +902,9 @@ impl Gateway {
             let published = self.published_besides(Some(station_id)).await?;
             let at_ms = self.release_time().await?;
             let entry = self.audit_entry(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": live.package_sha256 }));
-            self.commit(self.build_release(at_ms, &published).await?, async {
-                self.repo.withdraw_publication(station_id, at_ms, entry).await?.ok_or_else(not_published)
-            })
-            .await?
+            let mut files = self.missing_directories(&published).await?;
+            files.extend(self.build_release(at_ms, &published).await?);
+            self.commit(files, async { self.repo.withdraw_publication(station_id, at_ms, entry).await?.ok_or_else(not_published) }).await?
         };
         tracing::info!(station_id, "withdrawn");
         Ok(WithdrawReport { publication, catalog: self.catalog_status().await? })
