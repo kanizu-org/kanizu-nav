@@ -18,6 +18,7 @@ demo = ["knz-core/testkit"]
 
 [dependencies]
 knz-core = { path = "../knz-core" }
+knz-transit = { path = "../knz-transit" }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "form"] }
 bytes = "1"

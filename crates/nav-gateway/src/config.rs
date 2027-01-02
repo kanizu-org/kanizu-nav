@@ -10,6 +10,7 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::artifacts::world_index::WorldConfig;
+use crate::transit::{Dataset, FeedEntitlement, HostTier};
 
 /// A value that must never be printed, logged or serialised.
 ///
@@ -101,6 +102,43 @@ pub enum RepoConfig {
     Sqlite(PathBuf),
 }
 
+impl RepoConfig {
+    fn for_deployment(challenge: bool, db: Option<String>, challenge_db: Option<String>) -> Result<Self, ConfigError> {
+        let (variable, value) = if challenge {
+            if db.is_some() {
+                return Err(ConfigError::Invalid("NAV_GATEWAY_DB", "production DB setting refused in Challenge"));
+            }
+            ("NAV_GATEWAY_CHALLENGE_DB", challenge_db.ok_or(ConfigError::Missing("NAV_GATEWAY_CHALLENGE_DB"))?)
+        } else {
+            if challenge_db.is_some() {
+                return Err(ConfigError::Invalid("NAV_GATEWAY_CHALLENGE_DB", "Challenge DB setting refused in production"));
+            }
+            ("NAV_GATEWAY_DB", db.unwrap_or_else(|| "memory".to_owned()))
+        };
+        if value == "memory" {
+            return Ok(Self::Memory);
+        }
+        // Use a file marker inside SQLite, not a filename convention: aliases and copies keep it.
+        // Do not let SQLite reinterpret a URI differently from the path checked here.
+        let path = value
+            .strip_prefix("sqlite:")
+            .filter(|p| !p.is_empty() && !p.starts_with("file:"))
+            .ok_or(ConfigError::Invalid(variable, "expected `memory` or `sqlite:<path>`"))?;
+        let path = PathBuf::from(path);
+        let invalid = ConfigError::Invalid(variable, "database deployment marker is missing, unreadable or for the wrong tier");
+        if challenge || path.try_exists().map_err(|_| invalid.clone())? {
+            const CHALLENGE_ID: i32 = i32::from_be_bytes(*b"KNZC");
+            let id: i32 = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|c| c.query_row("PRAGMA application_id", [], |r| r.get(0)))
+                .map_err(|_| invalid.clone())?;
+            if (id == CHALLENGE_ID) != challenge {
+                return Err(invalid);
+            }
+        }
+        Ok(Self::Sqlite(path))
+    }
+}
+
 /// Tunables of the publish pipeline.
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -130,9 +168,48 @@ impl Default for PipelineConfig {
     }
 }
 
+/// One operator on one host. There are deliberately no pre-approved feeds.
+#[derive(Debug, Clone)]
+pub struct TransitConfig {
+    pub entitlements: Vec<FeedEntitlement>,
+    pub api_key: Option<Secret>,
+    /// Local directory or GTFS zip; not a URL and never sent the ODPT key.
+    pub gtfs_path: PathBuf,
+    /// GTFS service_id → ODPT calendar id, for feeds that don't use the ODPT names.
+    pub calendar_ids: BTreeMap<String, String>,
+    /// Seconds after JST midnight at which the preceding service day ends.
+    pub rollover_s: u32,
+}
+
+impl TransitConfig {
+    pub(crate) fn validate(&self, server: &ServerConfig) -> Result<(), ConfigError> {
+        let denied = ConfigError::Invalid("transit feed", "each dataset needs a matching redistribution review");
+        let first = self.entitlements.first().ok_or(denied.clone())?;
+        if self.entitlements.len() != Dataset::ALL.len()
+            || !Dataset::ALL.iter().all(|d| self.entitlements.iter().any(|e| &e.dataset == d))
+            || !self
+                .entitlements
+                .iter()
+                .all(|e| e.reviewed() && e.tier == first.tier && e.operator == first.operator && e.attribution_id == first.attribution_id)
+        {
+            return Err(denied);
+        }
+        if (first.tier == HostTier::Challenge) != server.challenge || self.rollover_s >= 86_400 || self.gtfs_path.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid("transit feed", "wrong deployment, rollover or GTFS path"));
+        }
+        match (first.tier, &self.api_key) {
+            (HostTier::Public, None) => Ok(()),
+            (HostTier::Registered | HostTier::Challenge, Some(key)) if !key.expose().trim().is_empty() => Ok(()),
+            _ => Err(ConfigError::Invalid("transit feed", "wrong credentials for host tier")),
+        }
+    }
+}
+
 /// Process configuration, read once at startup.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Only set after the separate audience, store and signing key have passed the startup gate.
+    challenge: bool,
     pub bind: SocketAddr,
     /// Where published artifacts are written. `None` keeps them in memory.
     pub data_dir: Option<PathBuf>,
@@ -161,6 +238,8 @@ pub enum ConfigError {
     Missing(&'static str),
 }
 
+// Provisioned out of band. An arbitrary production directory is never initialised as a Challenge store.
+const CHALLENGE_MARKER: &str = ".nav-gateway-challenge-key-id";
 const UPSTREAM_BASE_URL: &str = "NAV_GATEWAY_V0200_BASE_URL";
 const UPSTREAM_USER_ID: &str = "NAV_GATEWAY_V0200_API_USER_ID";
 
@@ -175,9 +254,12 @@ impl ServerConfig {
     /// |---|---|
     /// | `NAV_GATEWAY_BIND` | Listen address; default `127.0.0.1:8787` |
     /// | `NAV_GATEWAY_DATA_DIR` | Directory for published artifacts; unset keeps them in memory |
-    /// | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>` |
+    /// | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>`; forbidden for Challenge |
+    /// | `NAV_GATEWAY_CHALLENGE_DB` | Required only in Challenge: `memory` or `sqlite:<path>` to a separate DB preprovisioned with `PRAGMA application_id = 0x4b4e5a43` (`KNZC`) |
     /// | `NAV_GATEWAY_ADMIN_TOKENS` | `actor=token,actor=token` |
     /// | `NAV_GATEWAY_SIGNING_KEY` | Ed25519 seed, 64 hex digits |
+    /// | `NAV_GATEWAY_TRANSIT_TIER` | `challenge` requires `NAV_GATEWAY_TRANSIT_AUDIENCE=challenge` and dedicated `NAV_GATEWAY_CHALLENGE_DATA_DIR` and `NAV_GATEWAY_CHALLENGE_SIGNING_KEY` instead of the production variables |
+    /// | `NAV_GATEWAY_PRODUCTION_KEY_ID` | In Challenge deployments, the public production signing key id. The dedicated directory must contain `.nav-gateway-challenge-key-id` with a different id matching its own signing key. |
     /// | `NAV_GATEWAY_CORS_ORIGINS` | Comma-separated origins allowed to call the admin API |
     /// | `NAV_GATEWAY_DEMO` | `1` seeds synthetic stations and a mock upstream |
     /// | `NAV_GATEWAY_V0200_BASE_URL`, `NAV_GATEWAY_V0200_API_USER_ID` | Default upstream |
@@ -190,14 +272,6 @@ impl ServerConfig {
 
         let bind = get("NAV_GATEWAY_BIND").unwrap_or_else(|| "127.0.0.1:8787".to_owned());
         let bind = bind.parse().map_err(|_| ConfigError::Invalid("NAV_GATEWAY_BIND", "expected host:port"))?;
-
-        let repo = match get("NAV_GATEWAY_DB").as_deref() {
-            None | Some("memory") => RepoConfig::Memory,
-            Some(other) => match other.strip_prefix("sqlite:") {
-                Some(path) if !path.is_empty() => RepoConfig::Sqlite(PathBuf::from(path)),
-                _ => return Err(ConfigError::Invalid("NAV_GATEWAY_DB", "expected `memory` or `sqlite:<path>`")),
-            },
-        };
 
         let mut admin_tokens = Vec::new();
         for pair in get("NAV_GATEWAY_ADMIN_TOKENS").unwrap_or_default().split(',').filter(|p| !p.trim().is_empty()) {
@@ -212,10 +286,45 @@ impl ServerConfig {
             return Err(ConfigError::Missing("NAV_GATEWAY_ADMIN_TOKENS"));
         }
 
-        let signing_seed = get("NAV_GATEWAY_SIGNING_KEY").map(Secret::new);
-        if signing_seed.is_none() && !demo {
-            return Err(ConfigError::Missing("NAV_GATEWAY_SIGNING_KEY"));
-        }
+        let challenge = match get("NAV_GATEWAY_TRANSIT_TIER").as_deref() {
+            Some("challenge") => true,
+            None | Some("public" | "registered") => false,
+            _ => return Err(ConfigError::Invalid("NAV_GATEWAY_TRANSIT_TIER", "unknown tier")),
+        };
+        let repo = RepoConfig::for_deployment(challenge, get("NAV_GATEWAY_DB"), get("NAV_GATEWAY_CHALLENGE_DB"))?;
+        let (data_dir, signing_seed) = if challenge {
+            // Fail before main opens either resource. Never inherit production defaults, even in demo mode.
+            if get("NAV_GATEWAY_DATA_DIR").is_some()
+                || get("NAV_GATEWAY_SIGNING_KEY").is_some()
+                || get("NAV_GATEWAY_TRANSIT_AUDIENCE").as_deref() != Some("challenge")
+            {
+                return Err(ConfigError::Invalid("NAV_GATEWAY_TRANSIT_TIER", "challenge needs an isolated store, key and audience"));
+            }
+            let path = PathBuf::from(get("NAV_GATEWAY_CHALLENGE_DATA_DIR").ok_or(ConfigError::Missing("NAV_GATEWAY_CHALLENGE_DATA_DIR"))?);
+            let key = Secret::new(get("NAV_GATEWAY_CHALLENGE_SIGNING_KEY").ok_or(ConfigError::Missing("NAV_GATEWAY_CHALLENGE_SIGNING_KEY"))?);
+            let production = get("NAV_GATEWAY_PRODUCTION_KEY_ID").ok_or(ConfigError::Missing("NAV_GATEWAY_PRODUCTION_KEY_ID"))?;
+            let invalid = ConfigError::Invalid("NAV_GATEWAY_TRANSIT_TIER", "unmarked challenge store, shared or mismatched signing key");
+            let signer = crate::signing::CatalogSigner::from_seed_hex(key.expose()).map_err(|_| invalid.clone())?;
+            let id = signer.public_key().key_id;
+            if production.len() != 16
+                || !production.bytes().all(|b| b.is_ascii_hexdigit())
+                || id.eq_ignore_ascii_case(&production)
+                || !std::fs::read_to_string(path.join(CHALLENGE_MARKER)).is_ok_and(|text| text.trim() == id)
+            {
+                return Err(invalid);
+            }
+            (Some(path), Some(key))
+        } else {
+            let seed = get("NAV_GATEWAY_SIGNING_KEY").map(Secret::new);
+            if seed.is_none() && !demo {
+                return Err(ConfigError::Missing("NAV_GATEWAY_SIGNING_KEY"));
+            }
+            let root = get("NAV_GATEWAY_DATA_DIR").map(PathBuf::from);
+            if root.as_ref().is_some_and(|p| p.join(CHALLENGE_MARKER).exists()) {
+                return Err(ConfigError::Invalid("NAV_GATEWAY_DATA_DIR", "challenge store refused in production"));
+            }
+            (root, seed)
+        };
 
         let upstream = |suffix: &str| -> Result<Option<V0200Config>, ConfigError> {
             match (get(&format!("{UPSTREAM_BASE_URL}{suffix}")), get(&format!("{UPSTREAM_USER_ID}{suffix}"))) {
@@ -235,8 +344,9 @@ impl ServerConfig {
         }
 
         Ok(Self {
+            challenge,
             bind,
-            data_dir: get("NAV_GATEWAY_DATA_DIR").map(PathBuf::from),
+            data_dir,
             repo,
             admin_tokens,
             signing_seed,

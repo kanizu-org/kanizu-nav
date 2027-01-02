@@ -1491,6 +1491,7 @@ dependencies = [
  "httpdate",
  "jsonschema",
  "knz-core",
+ "knz-transit",
  "miniz_oxide",
  "reqwest",
  "rusqlite",
