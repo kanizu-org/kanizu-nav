@@ -40,6 +40,8 @@ pub struct FaultyStore {
     inner: Arc<dyn SnapshotStore>,
     /// Nothing can be written, removed or locked.
     pub read_only: Mutex<bool>,
+    /// The same for what is published of a rail feed, but not for `private/`.
+    pub rail_read_only: Mutex<bool>,
     /// The artifact at this path cannot be staged.
     pub unwritable: Mutex<Option<String>>,
     /// The artifact at this path can be staged, and then not promoted.
@@ -56,7 +58,14 @@ impl Default for FaultyStore {
 
 impl FaultyStore {
     pub fn over(inner: Arc<dyn SnapshotStore>) -> Self {
-        Self { inner, read_only: Mutex::default(), unwritable: Mutex::default(), stuck: Mutex::default(), delay: Mutex::default() }
+        Self {
+            inner,
+            read_only: Mutex::default(),
+            rail_read_only: Mutex::default(),
+            unwritable: Mutex::default(),
+            stuck: Mutex::default(),
+            delay: Mutex::default(),
+        }
     }
 
     fn writable(&self) -> Result<(), StoreError> {
@@ -64,6 +73,13 @@ impl FaultyStore {
             return Err(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()));
         }
         Ok(())
+    }
+
+    fn writable_at(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        if key.is_rail_feed() && *self.rail_read_only.lock().unwrap() {
+            return Err(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        self.writable()
     }
 
     fn check(fault: &Mutex<Option<String>>, key: &ArtifactKey) -> Result<(), StoreError> {
@@ -93,7 +109,7 @@ impl Staged for FaultyStaged<'_> {
 #[async_trait::async_trait]
 impl SnapshotStore for FaultyStore {
     async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError> {
-        self.writable()?;
+        self.writable_at(key)?;
         Self::check(&self.unwritable, key)?;
         Ok(Box::new(FaultyStaged { store: self, key: key.clone(), inner: self.inner.stage(key, bytes).await? }))
     }
@@ -103,7 +119,7 @@ impl SnapshotStore for FaultyStore {
     }
 
     async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
-        self.writable()?;
+        self.writable_at(key)?;
         self.inner.remove(key).await
     }
 

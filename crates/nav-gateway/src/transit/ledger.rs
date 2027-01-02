@@ -75,9 +75,42 @@ pub struct RailLedger {
 }
 
 impl RailLedger {
-    /// The later of two copies. Within an epoch the longer list holds the other.
+    /// For a railway whose files say nothing about the feed they came from.
+    pub fn of_unknown_feed() -> Self {
+        let feed = RailFeed { operator: String::new(), tier: HostTier::Public, attribution_id: String::new() };
+        Self { feed, epoch: 0, stations: Vec::new(), valid_until_ms: 0, earlier: Vec::new() }
+    }
+
+    /// The later of two copies, with what only the other one remembers.
     pub fn latest(a: Option<Self>, b: Option<Self>) -> Option<Self> {
-        a.into_iter().chain(b).max_by_key(|ledger| (ledger.epoch, ledger.stations.len()))
+        let (Some(a), Some(b)) = (&a, &b) else { return a.or(b) };
+        let rank = |ledger: &Self| (ledger.epoch, ledger.stations.len());
+        let (mut latest, other) = if rank(a) > rank(b) { (a.clone(), b) } else { (b.clone(), a) };
+        latest.absorb_all(other);
+        Some(latest)
+    }
+
+    fn digests(&self) -> Vec<String> {
+        self.stations.iter().map(|station| digest(&station.id)).collect()
+    }
+
+    /// Remembers that clients may hold a timetable with the stations `digests`
+    /// until `until_ms`. One that agrees with this list needs no entry.
+    pub fn absorb(&mut self, digests: Vec<String>, until_ms: UnixMs) {
+        if self.digests().starts_with(&digests) {
+            self.valid_until_ms = self.valid_until_ms.max(until_ms);
+        } else if let Some(list) = self.earlier.iter_mut().find(|list| list.digests == digests) {
+            list.until_ms = list.until_ms.max(until_ms);
+        } else {
+            self.earlier.push(EarlierList { digests, until_ms });
+        }
+    }
+
+    fn absorb_all(&mut self, other: &Self) {
+        for list in &other.earlier {
+            self.absorb(list.digests.clone(), list.until_ms);
+        }
+        self.absorb(other.digests(), other.valid_until_ms);
     }
 
     /// Puts the stations `feed` lists now in the order published before. A new
@@ -85,10 +118,15 @@ impl RailLedger {
     /// the same feed; another feed's data is not carried over.
     pub fn arrange(&self, feed: &RailFeed, fresh: &mut Vec<NetworkStation>) {
         let mut added = std::mem::take(fresh);
-        for station in &self.stations {
-            match added.iter().position(|new| new.id == station.id) {
+        let mut order = self.digests();
+        if order.is_empty() {
+            // All that is known is what clients hold.
+            order = self.earlier.iter().map(|list| &list.digests).max_by_key(|digests| digests.len()).cloned().unwrap_or_default();
+        }
+        for (i, known) in order.iter().enumerate() {
+            match added.iter().position(|new| &digest(&new.id) == known) {
                 Some(i) => fresh.push(added.remove(i)),
-                None if &self.feed == feed => fresh.push(station.clone()),
+                None if &self.feed == feed => fresh.extend(self.stations.get(i).cloned()),
                 None => {}
             }
         }
@@ -99,12 +137,7 @@ impl RailLedger {
     pub fn next(last: Option<Self>, feed: &RailFeed, epoch: u64, stations: &[NetworkStation], valid_until_ms: UnixMs, now: UnixMs) -> Self {
         let mut next = Self { feed: feed.clone(), epoch, stations: stations.to_vec(), valid_until_ms, earlier: Vec::new() };
         if let Some(last) = last {
-            next.earlier = last.earlier;
-            if &last.feed == feed {
-                next.valid_until_ms = valid_until_ms.max(last.valid_until_ms);
-            } else {
-                next.earlier.push(EarlierList { digests: last.stations.iter().map(|s| digest(&s.id)).collect(), until_ms: last.valid_until_ms });
-            }
+            next.absorb_all(&last);
             next.earlier.retain(|list| list.until_ms > now);
         }
         next
@@ -130,7 +163,64 @@ pub struct RailRecord {
     pub railway: RailwayId,
     /// Of the last live document, whichever feed it came from.
     pub stamp: Option<LiveStamp>,
+    /// Sightings in a live document up to this `live_seq` are not to be used
+    /// again: the feed was switched off or changed hands since. The document
+    /// itself can still be there, if it was not possible to remove it.
+    #[serde(default)]
+    pub cleared_seq: u64,
     pub ledger: Option<RailLedger>,
+}
+
+impl RailRecord {
+    pub fn new(railway: RailwayId) -> Self {
+        Self { railway, stamp: None, cleared_seq: 0, ledger: None }
+    }
+
+    /// Whether `ledger` continues in the same hands.
+    pub fn is_held_by(&self, feed: &RailFeed, epoch: u64) -> bool {
+        self.ledger.as_ref().is_some_and(|held| held.epoch == epoch && &held.feed == feed)
+    }
+
+    /// Whether the document `published` has sightings that `feed` may go on showing.
+    pub fn keeps(&self, published: LiveStamp, feed: &RailFeed, epoch: u64) -> bool {
+        self.is_held_by(feed, epoch) && published.seq > self.cleared_seq
+    }
+
+    /// Passes the railway on to the owner of `ledger`. `published` is the
+    /// document that is there now.
+    pub fn hand_to(&mut self, ledger: RailLedger, published: Option<LiveStamp>) {
+        if !self.is_held_by(&ledger.feed, ledger.epoch) {
+            self.clear(published);
+        }
+        self.ledger = Some(ledger);
+    }
+
+    /// Nothing seen so far is to be used again.
+    pub fn clear(&mut self, published: Option<LiveStamp>) {
+        self.stamp = LiveStamp::latest(self.stamp, published);
+        self.cleared_seq = self.stamp.map_or(0, |stamp| stamp.seq);
+    }
+}
+
+/// What a network document says about positions: its railway, station digests
+/// and expiry. It may be in its signed envelope or not.
+pub fn positions_in(bytes: &[u8]) -> Option<(RailwayId, Vec<String>, UnixMs)> {
+    #[derive(Deserialize)]
+    struct Head {
+        railway: RailwayId,
+        valid_until_unix_ms: UnixMs,
+        stations: Vec<Listed>,
+    }
+    #[derive(Deserialize)]
+    struct Listed {
+        id: StationRef,
+    }
+    let mut document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if let Some(signed) = document.get_mut("transit") {
+        document = signed.take();
+    }
+    let head: Head = serde_json::from_value(document).ok()?;
+    Some((head.railway, head.stations.iter().map(|station| digest(&station.id)).collect(), head.valid_until_unix_ms))
 }
 
 #[cfg(test)]
@@ -187,5 +277,25 @@ mod tests {
         assert_eq!(misread(100), [false; 5], "the last of the old timetables has expired");
         assert!(!serde_json::to_string(&second).unwrap().contains("Paper.R"));
         assert!(RailLedger::next(Some(second), &other, 2, &list, 300, 100).earlier.is_empty());
+    }
+
+    #[test]
+    fn what_either_copy_remembers_counts() {
+        let digests = |names| RailLedger::next(None, &feed("x"), 1, &stations(names), 0, 0).digests();
+        let mut lost = RailLedger::of_unknown_feed();
+        for (names, until) in [("AB", 100), ("AB", 90), ("ABC", 80)] {
+            lost.absorb(digests(names), until);
+        }
+        assert_eq!(lost.earlier.len(), 2);
+        let mut fresh = stations("NBA");
+        lost.arrange(&feed("a"), &mut fresh);
+        assert_eq!(fresh, stations("ABN"));
+
+        let ours = RailLedger::next(None, &feed("a"), 3, &fresh, 200, 0);
+        for (a, b) in [(&ours, &lost), (&lost, &ours)] {
+            let merged = RailLedger::latest(Some(a.clone()), Some(b.clone())).unwrap();
+            assert_eq!((merged.epoch, merged.stations.len(), merged.earlier.len()), (3, 3, 1), "AB agrees with ABN, ABC does not");
+            assert!(merged.is_misread(2, 79) && !merged.is_misread(2, 80) && !merged.is_misread(1, 79));
+        }
     }
 }

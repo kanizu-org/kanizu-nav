@@ -18,7 +18,7 @@ pub use sqlite::SqliteRepository;
 use crate::clock::UnixMillis;
 use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::signing::canonical_json;
-use crate::transit::ledger::{RailFeed, RailLedger, RailOwner};
+use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 use crate::{helmert, sha256_hex};
 
@@ -103,10 +103,11 @@ pub trait Repository: Send + Sync {
     /// clock does. It is on record once this returns, and never handed out twice.
     async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp>;
 
-    /// Makes `feed` the one that may publish trains, by [`RailOwner::next`] on
-    /// what is on record here and on `seen`, the snapshot store's record.
-    async fn take_rail_feed(&self, feed: &RailFeed, seen: Option<&RailOwner>) -> RepoResult<RailOwner>;
+    /// Which feed may publish trains.
     async fn rail_owner(&self) -> RepoResult<Option<RailOwner>>;
+    /// Stores `next` if `last` is still the owner on record. `false` when
+    /// another gateway was faster; then nothing changed.
+    async fn replace_rail_owner(&self, last: Option<&RailOwner>, next: &RailOwner) -> RepoResult<bool>;
     async fn rail_ledger(&self, railway: &str) -> RepoResult<Option<RailLedger>>;
     /// Stores `next` if `last` is still what is on record. `false` when another
     /// gateway was faster; then nothing changed.
@@ -181,7 +182,7 @@ mod tests {
 
     use super::*;
     use crate::model::{ControlPoint, L10n, OutageStatus, OverrideKind, SnapAuditRow, SnapOutcome};
-    use crate::transit::HostTier;
+    use crate::transit::{ledger::RailFeed, HostTier};
     use crate::upstream::UpstreamData;
 
     fn station(id: &str) -> Station {
@@ -371,10 +372,17 @@ mod tests {
         // The rail feed's owner, and its ledger per railway.
         let feed = |operator: &str| RailFeed { operator: operator.into(), tier: HostTier::Public, attribution_id: "paper".into() };
         assert!(repo.rail_owner().await.unwrap().is_none() && repo.rail_ledger(line).await.unwrap().is_none());
-        for (operator, seen, epoch) in [("a", None, 1), ("a", None, 1), ("b", None, 2), ("b", Some(RailOwner { epoch: 7, feed: None }), 8), ("b", None, 8)] {
-            let owner = repo.take_rail_feed(&feed(operator), seen.as_ref()).await.unwrap();
-            assert_eq!(owner, RailOwner { epoch, feed: Some(feed(operator)) });
-            assert_eq!(repo.rail_owner().await.unwrap(), Some(owner));
+        let owner = |epoch, operator: &str| RailOwner { epoch, feed: Some(feed(operator)) };
+        for (last, next, replaced) in [
+            (Some(owner(1, "a")), owner(2, "b"), false),
+            (None, owner(1, "a"), true),
+            (None, owner(2, "b"), false),
+            (Some(owner(1, "b")), owner(2, "b"), false),
+            (Some(owner(1, "a")), owner(2, "b"), true),
+        ] {
+            let before = repo.rail_owner().await.unwrap();
+            assert_eq!(repo.replace_rail_owner(last.as_ref(), &next).await.unwrap(), replaced);
+            assert_eq!(repo.rail_owner().await.unwrap(), if replaced { Some(next) } else { before });
         }
         let ledger = |epoch| RailLedger::next(None, &feed("a"), epoch, &[], 5, 0);
         assert!(!repo.replace_rail_ledger(line, Some(&ledger(1)), &ledger(2)).await.unwrap(), "there is none to replace");

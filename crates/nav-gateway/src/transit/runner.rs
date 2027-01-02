@@ -26,13 +26,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::compile::{compile_live, compile_static, CompileError, NETWORK_TARGET_BYTES};
-use super::ledger::{RailFeed, RailLedger, RailOwner, RailRecord};
+use super::ledger::{positions_in, RailFeed, RailLedger, RailOwner, RailRecord};
 use super::source::{FeedEntitlement, LiveBundle, StaticBundle, TransitSource};
 use crate::gateway::Gateway;
 use crate::model::{is_valid_railway_slug, LiveStamp};
 use crate::repo::RepoError;
 use crate::signing::{verify_in, SigningDomain, SigningError};
-use crate::store::{Artifact, ArtifactKey, SnapshotStore, StoreError};
+use crate::store::{ArtifactKey, SnapshotStore, StoreError};
 use crate::upstream::UpstreamError;
 
 const LIVE_PERIOD: Duration = Duration::from_secs(20);
@@ -58,7 +58,7 @@ pub enum TransitError {
     Compiler,
     #[error("the gateway's own record {0} does not parse")]
     Record(String),
-    #[error("another gateway changed a station list at the same time")]
+    #[error("another gateway changed the rail feed's owner or a station list at the same time")]
     Contended,
     #[error("another feed has taken over the rail files; this gateway publishes no more trains until it is restarted")]
     Superseded,
@@ -99,11 +99,17 @@ struct Line {
     railway: RailwayId,
     networks: Vec<Arc<Network>>,
     ledger: RailLedger,
+    /// The live document in the store is from this feed, since it was last
+    /// switched on. Otherwise it is not served.
+    has_live: bool,
 }
 
 /// What a runner has published.
 #[derive(Default)]
 struct Held {
+    /// The owner in the store and in the repository when the runner started.
+    /// It may take over from that one and from none that came later.
+    seen: Option<[Option<RailOwner>; 2]>,
     /// The [`RailOwner::epoch`] it writes in, once it has taken the rail files over.
     epoch: Option<u64>,
     lines: Vec<Line>,
@@ -157,23 +163,38 @@ async fn write_json(store: &dyn SnapshotStore, key: &ArtifactKey, value: &impl S
     Ok(())
 }
 
-/// Takes down a live document. Its stamp goes on record first, so that the
-/// next one continues from it, whoever wrote it.
+/// The store's record of a railway, or an empty one.
+async fn record_of(store: &dyn SnapshotStore, slug: &str, railway: &RailwayId) -> Result<RailRecord> {
+    let record: Option<RailRecord> = read_json(store, &ArtifactKey::TransitRecord(slug.to_owned())).await?;
+    Ok(record.filter(|record| &record.railway == railway).unwrap_or_else(|| RailRecord::new(railway.clone())))
+}
+
+/// Takes down a live document. That its sightings are over, and its stamp, go
+/// on record first: the next one continues from there, whoever wrote this one
+/// and whether or not it can be removed.
 async fn retire_live(store: &dyn SnapshotStore, slug: &str) -> Result<()> {
     let live = ArtifactKey::TransitLive(slug.to_owned());
     let Some(stored) = store.get(&live).await? else { return Ok(()) };
     if let Some((railway, stamp)) = live_stamp(&stored.bytes) {
-        let key = ArtifactKey::TransitRecord(slug.to_owned());
-        let held: Option<RailRecord> = read_json(store, &key).await?;
-        let mut record = held.clone().unwrap_or(RailRecord { railway: railway.clone(), stamp: None, ledger: None });
-        if record.railway == railway {
-            record.stamp = LiveStamp::latest(record.stamp, Some(stamp));
-        }
-        if held.as_ref() != Some(&record) {
-            write_json(store, &key, &record).await?;
-        }
+        let mut record = record_of(store, slug, &railway).await?;
+        record.clear(Some(stamp));
+        write_json(store, &ArtifactKey::TransitRecord(slug.to_owned()), &record).await?;
     }
     store.remove(&live).await?;
+    Ok(())
+}
+
+/// Puts on record what positions mean to clients that hold this timetable, if
+/// the railway's ledger does not say so already.
+async fn remember_positions(store: &dyn SnapshotStore, slug: &str, date: ServiceDate) -> Result<()> {
+    let Some(stored) = store.get(&ArtifactKey::TransitNetwork(slug.to_owned(), date)).await? else { return Ok(()) };
+    let Some((railway, digests, until)) = positions_in(&stored.bytes) else { return Ok(()) };
+    let held = record_of(store, slug, &railway).await?;
+    let mut record = held.clone();
+    record.ledger.get_or_insert_with(RailLedger::of_unknown_feed).absorb(digests, until);
+    if record != held {
+        write_json(store, &ArtifactKey::TransitRecord(slug.to_owned()), &record).await?;
+    }
     Ok(())
 }
 
@@ -197,6 +218,10 @@ async fn remove_except(store: &dyn SnapshotStore, keep: &HashSet<ArtifactKey>) -
     for key in &gone {
         match key {
             ArtifactKey::TransitLive(slug) => retire_live(store, slug).await?,
+            ArtifactKey::TransitNetwork(slug, date) => {
+                remember_positions(store, slug, *date).await?;
+                store.remove(key).await?;
+            }
             _ => store.remove(key).await?,
         }
     }
@@ -296,6 +321,7 @@ impl TransitRunner {
     /// operator, another feed or another key.
     pub async fn restore(&self) -> Result<()> {
         let mut held = self.held.lock().await;
+        self.look(&mut held).await;
         // A store that cannot be written can still be read.
         let locked = self.store().lock_rail_feed().await;
         if locked.is_ok() {
@@ -303,8 +329,10 @@ impl TransitRunner {
         }
         let stored = self.store().get(&ArtifactKey::TransitIndex).await?;
         let index = stored.and_then(|stored| serde_json::from_slice::<Index>(&stored.bytes).ok());
+        // Without the lock there is no epoch yet. The one there will be tells as
+        // well whether the feed was on all along.
+        let epoch = held.epoch.unwrap_or_else(|| self.next_owner(held.seen.as_ref().unwrap_or(&[None, None])).epoch);
         let mut restored = Vec::new();
-        let mut unrecorded = Vec::new();
         for entry in index.map(|index| index.railways).unwrap_or_default() {
             if slug_of(&entry.railway).as_ref() != Some(&entry.slug) {
                 continue;
@@ -313,16 +341,14 @@ impl TransitRunner {
             for date in entry.service_dates {
                 networks.extend(self.signed_network(&entry.slug, &entry.railway, date).await?);
             }
-            let record = self.record(&entry.slug, &entry.railway).await?;
+            let record = record_of(self.store(), &entry.slug, &entry.railway).await?;
             let recorded = self.gateway.repo().rail_ledger(entry.railway.as_str()).await?;
-            let Some(ledger) = RailLedger::latest(record.ledger.clone(), recorded) else {
-                // Nobody knows which operator these are from, but clients may hold them.
-                unrecorded.extend(self.ledger_of_unknown(&networks).map(|ledger| (entry.slug, RailRecord { ledger: Some(ledger), ..record })));
-                continue;
-            };
+            let Some(ledger) = RailLedger::latest(record.ledger.clone(), recorded) else { continue };
             networks.retain(|n| self.is_ours(&n.doc().source) && ledger.starts_with(&n.doc().stations));
             if ledger.feed == self.feed && !networks.is_empty() {
-                restored.push(Line { slug: entry.slug, railway: entry.railway, networks, ledger });
+                let mut line = Line { slug: entry.slug, railway: entry.railway, networks, ledger, has_live: false };
+                line.has_live = self.published_stamp(&line).await?.is_some_and(|stamp| record.keeps(stamp, &self.feed, epoch));
+                restored.push(line);
             }
         }
         held.lines = restored;
@@ -332,9 +358,6 @@ impl TransitRunner {
         self.gateway.serve_rail_files(files);
 
         let _locked = locked?;
-        for (slug, record) in unrecorded {
-            write_json(self.store(), &ArtifactKey::TransitRecord(slug), &record).await?;
-        }
         if !held.lines.is_empty() {
             self.store().put(&ArtifactKey::TransitIndex, index_of(&held.lines, self.gateway.clock().now_ms())).await?;
         }
@@ -343,39 +366,56 @@ impl TransitRunner {
         Ok(())
     }
 
+    /// Notes who owns the rail files, before anything is waited for.
+    async fn look(&self, held: &mut Held) {
+        if held.seen.is_none() {
+            // An owner that cannot be read counts as none: then the runner takes over from nobody.
+            let stored = read_json(self.store(), &ArtifactKey::TransitOwner).await.unwrap_or_default();
+            held.seen = Some([stored, self.gateway.repo().rail_owner().await.unwrap_or_default()]);
+        }
+    }
+
+    fn next_owner(&self, [stored, recorded]: &[Option<RailOwner>; 2]) -> RailOwner {
+        RailOwner::next(Some(&self.feed), [stored.as_ref(), recorded.as_ref()])
+    }
+
     /// Takes the rail files over the first time, and afterwards makes sure that
     /// no other feed has. Returns the epoch to write in. Callers hold the rail lock.
     async fn own(&self, held: &mut Held) -> Result<u64> {
-        let stored: Option<RailOwner> = read_json(self.store(), &ArtifactKey::TransitOwner).await?;
-        let Some(epoch) = held.epoch else {
-            let owner = self.gateway.repo().take_rail_feed(&self.feed, stored.as_ref()).await?;
-            if stored.as_ref() != Some(&owner) {
-                write_json(self.store(), &ArtifactKey::TransitOwner, &owner).await?;
-            }
-            held.epoch = Some(owner.epoch);
-            return Ok(owner.epoch);
+        let now = [read_json(self.store(), &ArtifactKey::TransitOwner).await?, self.gateway.repo().rail_owner().await?];
+        let next = self.next_owner(&now);
+        let joins = now.iter().flatten().any(|owner| owner == &next);
+        let may_write = match held.epoch {
+            Some(epoch) => now.iter().flatten().all(|owner| owner.epoch == epoch && owner.feed.as_ref() == Some(&self.feed)),
+            None => joins || held.seen.as_ref() == Some(&now),
         };
-        let ours = RailOwner { epoch, feed: Some(self.feed.clone()) };
-        if [stored, self.gateway.repo().rail_owner().await?].into_iter().flatten().all(|owner| owner == ours) {
+        if !may_write {
+            held.lines.clear();
+            self.gateway.serve_rail_files(HashSet::new());
+            return Err(TransitError::Superseded);
+        }
+        if let Some(epoch) = held.epoch {
             return Ok(epoch);
         }
-        held.lines.clear();
-        self.gateway.serve_rail_files(HashSet::new());
-        Err(TransitError::Superseded)
+        if held.seen.as_ref() != Some(&now) {
+            // Others published in between, so what was restored may be out of date.
+            held.lines.clear();
+        }
+        let [stored, recorded] = now;
+        if recorded.as_ref() != Some(&next) && !self.gateway.repo().replace_rail_owner(recorded.as_ref(), &next).await? {
+            return Err(TransitError::Contended);
+        }
+        if stored.as_ref() != Some(&next) {
+            write_json(self.store(), &ArtifactKey::TransitOwner, &next).await?;
+        }
+        held.epoch = Some(next.epoch);
+        Ok(next.epoch)
     }
 
-    /// The store's record of a railway; an empty one when there is none.
-    async fn record(&self, slug: &str, railway: &RailwayId) -> Result<RailRecord> {
-        let record: Option<RailRecord> = read_json(self.store(), &ArtifactKey::TransitRecord(slug.to_owned())).await?;
-        Ok(record.filter(|record| &record.railway == railway).unwrap_or(RailRecord { railway: railway.clone(), stamp: None, ledger: None }))
-    }
-
-    /// Stands in for the lost ledger of `networks`, as from a feed that is not ours.
-    fn ledger_of_unknown(&self, networks: &[Arc<Network>]) -> Option<RailLedger> {
-        let longest = networks.iter().max_by_key(|n| n.doc().stations.len())?;
-        let until = networks.iter().map(|n| n.doc().valid_until_unix_ms).max()?;
-        let feed = RailFeed { operator: String::new(), ..self.feed.clone() };
-        Some(RailLedger::next(None, &feed, 0, &longest.doc().stations, until, self.gateway.clock().now_ms()))
+    /// The stamp of the live document in the store.
+    async fn published_stamp(&self, line: &Line) -> Result<Option<LiveStamp>> {
+        let stored = self.store().get(&line.live_key()).await?;
+        Ok(stored.and_then(|stored| live_stamp(&stored.bytes)).filter(|(railway, _)| railway == &line.railway).map(|(_, stamp)| stamp))
     }
 
     async fn signed_network(&self, slug: &str, railway: &RailwayId, date: ServiceDate) -> Result<Option<Arc<Network>>> {
@@ -398,16 +438,23 @@ impl TransitRunner {
     /// tomorrow's for every railway. On an error nothing that is published changes,
     /// unless the store itself fails between two files.
     pub async fn refresh_static(&self) -> Result<()> {
+        self.look(&mut *self.held.lock().await).await;
         let mut bundle = self.source.fetch_static().await?;
 
         let mut held = self.held.lock().await;
         let _locked = self.store().lock_rail_feed().await?;
         let epoch = self.own(&mut held).await?;
+        for key in self.store().rail_feed_keys().await? {
+            if let ArtifactKey::TransitNetwork(slug, date) = key {
+                // It may be about to be replaced.
+                remember_positions(self.store(), &slug, date).await?;
+            }
+        }
         let mut known = BTreeMap::new();
         for (railway, stations) in &mut bundle.stations {
             let slug = slug_of(railway).ok_or(TransitError::Slug)?;
             let recorded = self.gateway.repo().rail_ledger(railway.as_str()).await?;
-            let last = RailLedger::latest(self.record(&slug, railway).await?.ledger, recorded.clone());
+            let last = RailLedger::latest(record_of(self.store(), &slug, railway).await?.ledger, recorded.clone());
             if let Some(last) = &last {
                 last.arrange(&self.feed, stations);
             }
@@ -424,7 +471,7 @@ impl TransitRunner {
             let (repo_ledger, last) = known.remove(&railway).unwrap_or_default();
             let until = networks.iter().map(|n| n.doc().valid_until_unix_ms).max().unwrap_or(now);
             let ledger = RailLedger::next(last, &self.feed, epoch, &networks[0].doc().stations, until, now);
-            fresh.push(Line { slug, railway, networks, ledger });
+            fresh.push(Line { slug, railway, networks, ledger, has_live: false });
             recorded.push(repo_ledger);
         }
         files.push((ArtifactKey::TransitIndex, index_of(&fresh, now)));
@@ -432,8 +479,8 @@ impl TransitRunner {
         for (key, bytes) in files {
             staged.push(self.store().stage(&key, bytes).await?);
         }
-        for (line, recorded) in fresh.iter().zip(&recorded) {
-            self.claim(line, recorded.as_ref()).await?;
+        for (line, recorded) in fresh.iter_mut().zip(&recorded) {
+            line.has_live = self.claim(line, recorded.as_ref()).await?;
         }
         for file in staged {
             file.promote().await?;
@@ -453,18 +500,23 @@ impl TransitRunner {
         end.map_or(STATIC_PERIOD, |end| Duration::from_millis(end.abs_diff(now))).min(STATIC_PERIOD)
     }
 
-    /// Records the station list of `line` before a file uses it. `recorded` is
-    /// the repository's ledger that it continues. Another feed's trains are
-    /// taken down first, or a failed poll would renew them.
-    async fn claim(&self, line: &Line, recorded: Option<&RailLedger>) -> Result<()> {
-        if self.record(&line.slug, &line.railway).await?.ledger.is_none_or(|ledger| ledger.feed != self.feed) {
+    /// Records the station list of `line` before a file uses it, and tells
+    /// whether the live document in the store may stay. `recorded` is the
+    /// repository's ledger that this one continues. Another feed's trains are
+    /// taken down first.
+    async fn claim(&self, line: &Line, recorded: Option<&RailLedger>) -> Result<bool> {
+        let record = record_of(self.store(), &line.slug, &line.railway).await?;
+        if record.ledger.is_none_or(|ledger| ledger.feed != self.feed) {
             retire_live(self.store(), &line.slug).await?;
         }
         if recorded != Some(&line.ledger) && !self.gateway.repo().replace_rail_ledger(line.railway.as_str(), recorded, &line.ledger).await? {
             return Err(TransitError::Contended);
         }
-        let record = RailRecord { ledger: Some(line.ledger.clone()), ..self.record(&line.slug, &line.railway).await? };
-        write_json(self.store(), &ArtifactKey::TransitRecord(line.slug.clone()), &record).await
+        let published = self.published_stamp(line).await?;
+        let mut record = record_of(self.store(), &line.slug, &line.railway).await?;
+        record.hand_to(line.ledger.clone(), published);
+        write_json(self.store(), &ArtifactKey::TransitRecord(line.slug.clone()), &record).await?;
+        Ok(published.is_some_and(|stamp| record.keeps(stamp, &self.feed, line.ledger.epoch)))
     }
 
     /// Asks the operator once and publishes every railway's live document.
@@ -502,25 +554,26 @@ impl TransitRunner {
                 return wait;
             }
         };
-        for line in &held.lines {
+        for line in &mut held.lines {
             // One railway's trouble does not stop the others.
-            if let Err(error) = self.update_live(line, epoch, outcome.as_ref().ok()).await {
-                tracing::error!(slug = line.slug, %error, "a live document could not be published");
+            match self.update_live(line, epoch, outcome.as_ref().ok()).await {
+                Ok(()) => line.has_live = true,
+                Err(error) => tracing::error!(slug = line.slug, %error, "a live document could not be published"),
             }
         }
+        self.gateway.serve_rail_files(files_of(&held.lines));
         wait
     }
 
     async fn update_live(&self, line: &Line, epoch: u64, bundle: Option<&LiveBundle>) -> Result<()> {
         let now = self.gateway.clock().now_ms();
-        let record = self.record(&line.slug, &line.railway).await?;
-        let stored = self.store().get(&line.live_key()).await?;
+        let record = record_of(self.store(), &line.slug, &line.railway).await?;
         let upstream = match bundle.map(|bundle| compile_live(bundle, line.active(now), 0, now)) {
             Some(Ok(compiled)) => {
                 if compiled.dropped > 0 {
                     tracing::debug!(slug = line.slug, dropped = compiled.dropped, "trains dropped from a live document");
                 }
-                return self.publish_live(line, epoch, record, stored, compiled.doc).await;
+                return self.publish_live(line, epoch, record, compiled.doc).await;
             }
             Some(Err(error)) => {
                 tracing::warn!(slug = line.slug, %error, "keeping the last sightings");
@@ -528,9 +581,10 @@ impl TransitRunner {
             }
             None => UpstreamStatus::Down,
         };
-        // Only sightings of this feed are kept, never those an earlier owner left.
-        let last = stored.as_ref().filter(|_| record.ledger.as_ref().is_some_and(|ledger| self.is_current(ledger, epoch)));
-        let last = last.and_then(|stored| LiveDoc::parse(&stored.bytes).ok()).filter(|doc| doc.railway == line.railway).unwrap_or_else(|| LiveDoc {
+        let stored = self.store().get(&line.live_key()).await?;
+        let last = stored.and_then(|stored| LiveDoc::parse(&stored.bytes).ok()).filter(|doc| doc.railway == line.railway);
+        // Sightings from before the feed was last switched on, or from another one, are not kept.
+        let last = last.filter(|doc| record.keeps(stamp_of(doc), &self.feed, epoch)).unwrap_or_else(|| LiveDoc {
             schema: LiveSchema::V1,
             railway: line.railway.clone(),
             live_seq: 0,
@@ -539,28 +593,25 @@ impl TransitRunner {
             notices: Vec::new(),
             trains: Vec::new(),
         });
-        self.publish_live(line, epoch, record, stored, LiveDoc { upstream, ..last }).await
+        self.publish_live(line, epoch, record, LiveDoc { upstream, ..last }).await
     }
 
-    fn is_current(&self, ledger: &RailLedger, epoch: u64) -> bool {
-        ledger.epoch == epoch && ledger.feed == self.feed
-    }
-
-    /// Publishes `doc` under the next stamp, after `stored`. The stamp is on
-    /// record before the bytes go out: a failed write skips a number and never
-    /// reissues one. Callers hold the rail lock, so no other gateway publishes
-    /// in between.
-    async fn publish_live(&self, line: &Line, epoch: u64, record: RailRecord, stored: Option<Artifact>, mut doc: LiveDoc) -> Result<()> {
+    /// Publishes `doc` under the next stamp. The stamp is on record before the
+    /// bytes go out: a failed write skips a number and never reissues one.
+    /// Callers hold the rail lock, so no other gateway publishes in between.
+    async fn publish_live(&self, line: &Line, epoch: u64, mut record: RailRecord, mut doc: LiveDoc) -> Result<()> {
         let now = self.gateway.clock().now_ms();
-        // Another gateway with this feed may have published a longer list since.
-        let recorded = record.ledger.filter(|ledger| self.is_current(ledger, epoch));
-        let ledger = recorded.unwrap_or_else(|| RailLedger { epoch, ..line.ledger.clone() });
-        doc.trains.retain(|train| ![Some(train.from), train.to].into_iter().flatten().any(|position| ledger.is_misread(position, now)));
-
-        let published = stored.and_then(|stored| live_stamp(&stored.bytes)).filter(|(railway, _)| railway == &line.railway);
-        let last = LiveStamp::latest(record.stamp, published.map(|(_, stamp)| stamp));
+        let published = self.published_stamp(line).await?;
+        if !record.is_held_by(&self.feed, epoch) {
+            record.hand_to(RailLedger { epoch, ..line.ledger.clone() }, published);
+        }
+        // Another gateway with this feed may have published a longer list than `line` has.
+        if let Some(ledger) = &record.ledger {
+            doc.trains.retain(|train| ![Some(train.from), train.to].into_iter().flatten().any(|position| ledger.is_misread(position, now)));
+        }
+        let last = LiveStamp::latest(record.stamp, published);
         let stamp = self.gateway.repo().advance_live_stamp(line.railway.as_str(), last, now).await?;
-        let record = RailRecord { railway: line.railway.clone(), stamp: Some(stamp), ledger: Some(ledger) };
+        record.stamp = Some(stamp);
         write_json(self.store(), &ArtifactKey::TransitRecord(line.slug.clone()), &record).await?;
         doc.live_seq = stamp.seq;
         doc.generated_at_unix_ms = stamp.generated_at_ms;
@@ -569,10 +620,14 @@ impl TransitRunner {
     }
 }
 
+fn stamp_of(doc: &LiveDoc) -> LiveStamp {
+    LiveStamp { generated_at_ms: doc.generated_at_unix_ms, seq: doc.live_seq }
+}
+
 /// Every rail file there should be when `lines` are published.
 fn files_of(lines: &[Line]) -> HashSet<ArtifactKey> {
     let index = (!lines.is_empty()).then_some(ArtifactKey::TransitIndex);
-    lines.iter().flat_map(|line| line.network_keys().chain([line.live_key()])).chain(index).collect()
+    lines.iter().flat_map(|line| line.network_keys().chain(line.has_live.then(|| line.live_key()))).chain(index).collect()
 }
 
 /// The networks of every railway of `bundle`, by identifier and slug, and their files.

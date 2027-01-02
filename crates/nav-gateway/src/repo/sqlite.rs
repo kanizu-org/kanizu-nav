@@ -19,7 +19,7 @@ use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult,
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
 use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, LiveStamp, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
-use crate::transit::ledger::{RailFeed, RailLedger, RailOwner};
+use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 
 const SCHEMA: &str = include_str!("sqlite_schema.sql");
@@ -85,7 +85,7 @@ fn live_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publi
 }
 
 fn rail_owner(c: &Connection) -> RepoResult<Option<RailOwner>> {
-    let owner = |row: &Row<'_>| Ok(RailOwner { epoch: row.get::<_, i64>(0)?.max(0) as u64, feed: Some(json_column(row, 1)?) });
+    let owner = |row: &Row<'_>| Ok(RailOwner { epoch: row.get::<_, i64>(0)?.max(0) as u64, feed: json_column(row, 1)? });
     Ok(c.query_row("SELECT epoch, feed FROM transit_owner", [], owner).optional()?)
 }
 
@@ -451,23 +451,25 @@ impl Repository for SqliteRepository {
         })
     }
 
-    async fn take_rail_feed(&self, feed: &RailFeed, seen: Option<&RailOwner>) -> RepoResult<RailOwner> {
+    async fn rail_owner(&self) -> RepoResult<Option<RailOwner>> {
+        self.with(|c| rail_owner(c))
+    }
+
+    async fn replace_rail_owner(&self, last: Option<&RailOwner>, next: &RailOwner) -> RepoResult<bool> {
+        let epoch = i64::try_from(next.epoch).map_err(|_| RepoError::Backend(format!("epoch {} out of range", next.epoch)))?;
         self.with(|c| {
             // Immediate: no other gateway may write between the read and the write.
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let owner = RailOwner::next(Some(feed), [rail_owner(&tx)?.as_ref(), seen]);
-            let epoch = i64::try_from(owner.epoch).map_err(|_| RepoError::Backend(format!("epoch {} out of range", owner.epoch)))?;
+            if rail_owner(&tx)?.as_ref() != last {
+                return Ok(false);
+            }
             tx.execute(
                 "INSERT INTO transit_owner (id, epoch, feed) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET epoch = ?1, feed = ?2",
-                params![epoch, to_json(feed)?],
+                params![epoch, to_json(&next.feed)?],
             )?;
             tx.commit()?;
-            Ok(owner)
+            Ok(true)
         })
-    }
-
-    async fn rail_owner(&self) -> RepoResult<Option<RailOwner>> {
-        self.with(|c| rail_owner(c))
     }
 
     async fn rail_ledger(&self, railway: &str) -> RepoResult<Option<RailLedger>> {

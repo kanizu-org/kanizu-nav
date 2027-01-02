@@ -178,6 +178,9 @@ at a position that used to mean another station are left out.
 The feed that started last owns the rail files. A gateway still running with
 another one, or with one that was switched off since, notices at its next write,
 writes nothing, and serves no rail files until it is restarted.
+One that could not write when it started takes over later only if no other feed
+did in the meantime. Trains seen before a feed was switched off are not shown
+again when it returns, also when their file could not be removed.
 
 Gateways that share a data directory take turns writing rail files, through a
 lock on `private/transit/.lock`, so none replaces a newer live document with an
