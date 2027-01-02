@@ -1,10 +1,13 @@
 // Run after build-wasm. Use the real Rust world, archive reader, session, search,
 // camera, epochs and frame loop. Only the browser surface and rAF are fakes.
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import type { KnzWasmGlue, WasmBackend } from '../../../crates/knz-ffi/web/knz-web.js';
 import type { Station } from '../src/domain/types.ts';
+import { CatalogClient } from '../src/knznav/catalog.ts';
+import { canonicalJson } from '../src/knznav/signing.ts';
 import { KnzWebRuntime } from '../src/wasm/runtime.ts';
 import { isStationLink, type WorldAssets, type WorldHit } from '../src/wasm/world.ts';
 
@@ -232,10 +235,42 @@ failedBackend = 'all';
 const flat = new KnzWebRuntime({ modules });
 let resolveLate!: (blob: Blob) => void;
 const late = new Promise<Blob>(resolve => { resolveLate = resolve; });
-let requested = false;
-await flat.startWorld({ ...assets, load(id) {
+let requested: AbortSignal | undefined;
+// A cold start can retry a mixed CDN pair. A later stale edge must still provide
+// the real Rust map with the saved, verified station directory.
+const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const pin = Buffer.from(publicKey.export({ format: 'jwk' }).x!, 'base64url');
+const key_id = createHash('sha256').update(pin).digest('hex').slice(0, 16);
+function signed(member: 'catalog' | 'world_index', doc: object) {
+  const prefix = member === 'catalog' ? 'stanavi.catalog.v1\n' : 'stanavi.world.v1\n';
+  const value = sign(null, Buffer.from(prefix + canonicalJson(doc)), privateKey).toString('hex');
+  return JSON.stringify({ [member]: doc, signature: { algorithm: 'ed25519', key_id, value } });
+}
+const catalogUrl = 'https://synthetic.invalid/catalog.json';
+const client = new CatalogClient(catalogUrl, [pin.toString('hex')]);
+const doc = JSON.parse(index);
+const catalog = signed('catalog', { schema_version: 1, generated_at: doc.catalog_generated_at,
+  stations: [a, b].map(station_id => ({ station_id, overlay_url: 'overlay.json',
+    package: { url: `${station_id}.knznav`, sha256: '00'.repeat(32), size_bytes: 10_000_000 } })),
+});
+const stale = signed('world_index', { ...doc, catalog_generated_at: '2029-01-01T00:00:00Z', stations: [] });
+let edge = stale;
+const noNetwork = globalThis.fetch;
+globalThis.fetch = async url => new Response(url === catalogUrl ? catalog : edge);
+await assert.rejects(client.refresh(), /generations differ/);
+edge = signed('world_index', doc);
+await client.refresh();
+edge = stale;
+const recovered = await client.refresh();
+const transitRequests: string[] = [];
+globalThis.fetch = async url => {
+  transitRequests.push(String(url));
+  throw new TypeError('transit offline');
+};
+await flat.startWorld({ ...recovered, load(id, options) {
   if (id !== b) return assets.load(id);
-  requested = true;
+  requested = options?.signal;
+  options?.onProgress?.({ loadedBytes: 5_000_000, totalBytes: 10_000_000, fraction: 0.5 });
   return late;
 } }, host);
 assert.equal(flat.world?.flat, true);
@@ -243,16 +278,22 @@ assert.equal(flat.world?.search('').length, ids.length);
 flat.world!.select(demoB);
 await advance();
 assert.ok(requested);
+assert.equal(flat.world?.state.progress?.fraction, 0.5);
 assert.equal(flat.world?.state.flying, false, 'the camera did not wait for a package');
 flat.world!.select(demoA);
+assert.equal(requested.aborted, true, 'switching targets aborts the old download');
 await advance();
+assert.equal(flat.world?.state.progress, undefined);
 assert.equal(current().meta.id, a, 'flat list still works');
 resolveLate(await assets.load(b));
 await advance(2);
 assert.equal(flat.world?.state.station_id, a, 'superseded result discarded');
 flat.dispose();
+globalThis.fetch = noNetwork;
+assert.deepEqual(transitRequests, ['https://synthetic.invalid/transit/index.json']);
 const sheet = (name: string) => readFileSync(new URL(`../src/components/sheets/${name}.tsx`, import.meta.url), 'utf8');
 for (const key of ['ArrowDown', 'ArrowUp', 'Escape', 'Enter', 'aria-controls', 'aria-label']) assert.ok(sheet('SheetSearchBar').includes(key));
 assert.match(sheet('SearchSheet'), /role="list"/);
 assert.match(sheet('HomeSheet'), /aria-pressed/);
+assert.match(readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'), /onClick=\{startWorld\}>\{t\('worldRetry'\)\}/);
 console.log('check-world: offline start, direct links, all search kinds, pick, epochs, retry, reduced motion, GPU recovery, flat access and keyboard contracts passed');

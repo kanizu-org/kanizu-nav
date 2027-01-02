@@ -38,7 +38,35 @@
     "journeySlack": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"params":[{"name":"n","type":"int"}],"targets":["web"],"ja":"余裕 {n}秒","en":"Margin: {n}s","zh-Hant":"餘裕 {n} 秒","zh-Hans":"余量 {n} 秒","ko":"여유 시간 {n}초"},
     "journeyEnough": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web"],"ja":"間に合います","en":"Enough time","zh-Hant":"時間充足","zh-Hans":"时间充足","ko":"시간 충분"},
     "journeyAge": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"params":[{"name":"n","type":"int"}],"targets":["web"],"ja":"{n}秒前の情報","en":"Updated {n}s ago","zh-Hant":"{n} 秒前更新","zh-Hans":"{n} 秒前更新","ko":"{n}초 전 업데이트"},
-    "journeyScheduled": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web"],"ja":"時刻表","en":"Scheduled","zh-Hant":"依時刻表","zh-Hans":"按时刻表","ko":"시간표 기준"},
+    "journeyScheduled": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web","android","ios"],"ja":"時刻表","en":"Scheduled","zh-Hant":"依時刻表","zh-Hans":"按时刻表","ko":"시간표 기준"},
+    "journeyTimes": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web","android","ios"],"ja":"発車時刻（日本時間）","en":"Departures (JST)","zh-Hant":"發車時間（日本時間）","zh-Hans":"发车时间（日本时间）","ko":"출발 시각(일본 시간)"},
+    "journeyCheckClock": {
+      "targets": ["web", "android", "ios"],
+      "ja": "駅の時計をご確認ください。",
+      "en": "Check the station clock.",
+      "zh-Hant": "請核對車站的時鐘。",
+      "zh-Hans": "请核对车站的时钟。",
+      "ko": "역의 시계를 확인하세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "toeiCredit": {
+      "targets": ["web", "android", "ios"],
+      "ja": "列車情報：東京都交通局・公共交通オープンデータ協議会（CC BY 4.0）のデータを加工して使用しています。本アプリに関するお問い合わせに交通事業者はお答えできません。",
+      "en": "Train information: processed data from 東京都交通局・公共交通オープンデータ協議会 (Toei / ODPT), CC BY 4.0. Transport operators do not answer inquiries about this app.",
+      "zh-Hant": "列車資訊：本應用程式使用經處理的東京都交通局・公共交通オープンデータ協議会資料（CC BY 4.0）。交通營運單位不受理有關本應用程式的查詢。",
+      "zh-Hans": "列车信息：本应用使用经处理的東京都交通局・公共交通オープンデータ協議会数据（CC BY 4.0）。交通运营方不受理有关本应用的咨询。",
+      "ko": "열차 정보: 東京都交通局・公共交通オープンデータ協議会의 데이터(CC BY 4.0)를 가공하여 사용합니다. 운송 사업자는 이 앱에 관한 문의에 답변하지 않습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mlitRailCredit": {
+      "targets": ["web", "android", "ios"],
+      "ja": "鉄道路線：国土交通省の国土数値情報「鉄道データ」（N02-24、CC BY 4.0）を加工して使用しています。",
+      "en": "Rail lines: processed National Land Numerical Information railway data (N02-24) from Japan’s Ministry of Land, Infrastructure, Transport and Tourism (MLIT), CC BY 4.0.",
+      "zh-Hant": "鐵路路線：使用經處理的日本國土交通省國土數值資訊鐵路資料（N02-24，CC BY 4.0）。",
+      "zh-Hans": "铁路线路：使用经处理的日本国土交通省国土数值信息铁路数据（N02-24，CC BY 4.0）。",
+      "ko": "철도 노선: 일본 국토교통성의 국토 수치 정보 철도 데이터(N02-24, CC BY 4.0)를 가공하여 사용합니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "journeyUnconfirmed": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web"],"ja":"エレベーターの運行状況は未確認です","en":"Lift status not confirmed","zh-Hant":"電梯狀態未確認","zh-Hans":"电梯状态未确认","ko":"엘리베이터 상태 미확인"},
     "journeyChange": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web"],"ja":"架空Bのエレベーターが運休中のため、車両を変更しました","en":"Car changed: a lift at Demo B is out of service","zh-Hant":"示範 B 站電梯停用，已更改車廂","zh-Hans":"示例 B 站电梯停用，已更改车厢","ko":"데모 B역 엘리베이터 운행 중단으로 탑승 칸이 변경되었습니다"},
     "journeyCredit": {"_unreviewed":["zh-Hant","zh-Hans","ko"],"targets":["web"],"ja":"Sta.Navi • 架空線・模擬時刻表（日本時間）","en":"Sta.Navi · Demo Line · simulated timetable (JST)","zh-Hant":"Sta.Navi · 示範線 · 模擬時刻表（日本時間）","zh-Hans":"Sta.Navi · 示例线 · 模拟时刻表（日本时间）","ko":"Sta.Navi · 데모 노선 · 모의 시간표(일본 시간)"},
@@ -4187,11 +4215,11 @@
     },
     "licencesIntro": {
       "targets": ["web", "android", "ios"],
-      "ja": "本アプリは以下のオープンソースソフトウェアおよびフォントを使用しています。",
-      "en": "This application incorporates the following open-source software and fonts.",
-      "zh-Hant": "本應用程式包含以下開放原始碼軟體與字型。",
-      "zh-Hans": "本应用包含以下开源软件与字体。",
-      "ko": "본 앱은 다음 오픈소스 소프트웨어 및 글꼴을 사용합니다.",
+      "ja": "本アプリは以下のデータ、オープンソースソフトウェアおよびフォントを使用しています。",
+      "en": "This application uses the following data, open-source software and fonts.",
+      "zh-Hant": "本應用程式使用以下資料、開放原始碼軟體與字型。",
+      "zh-Hans": "本应用使用以下数据、开源软件与字体。",
+      "ko": "본 앱은 다음 데이터, 오픈소스 소프트웨어 및 글꼴을 사용합니다.",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "consentTitle": {

@@ -18,7 +18,7 @@ const headings = {
 
 export function RideSheet({ state, transit }: { state: JourneyState; transit: Transit }) {
   const { t } = useT();
-  const { notice, via, instruction, trains, paused } = useJourney();
+  const { notice, via, instruction, trains, paused, simulated } = useJourney();
   const following = useWorld((s) => s.snapshot?.following_train);
   const { phase, prompt } = state;
   const service = phase.service ?? phase.offer;
@@ -48,7 +48,7 @@ export function RideSheet({ state, transit }: { state: JourneyState; transit: Tr
         {service && (
           <p>
             {service.train_number} · <Car label={label} />{' '}
-            <DataAge train={trains.find((d) => d.train_number === service.train_number)} />
+            <DataAge train={trains.find((d) => d.railway === service.railway && d.train_number === service.train_number)} />
           </p>
         )}
       </div>
@@ -94,7 +94,7 @@ export function RideSheet({ state, transit }: { state: JourneyState; transit: Tr
           </div>
         </>
       )}
-      {phase.kind !== 'done' && (
+      {simulated && phase.kind !== 'done' && (
         <fieldset className="flex flex-wrap gap-2 border-t pt-2">
           <legend className="sn-sub">{t('journeyDemoControls')}</legend>
           <Button size="sm" variant="soft" onClick={() => transit.advance(60000)}>

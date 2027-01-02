@@ -970,6 +970,8 @@ export class KnzWebRuntime {
         categories: categoriesRes,
       });
 
+      // Calibration is optional and its package can close before the request returns.
+      if (opts.source === 'knznav') void this.world?.transit?.stationOpened(station.meta.id, this.pkg).catch(() => {});
       this.levelIdsByIndex = info.levels.map((l) => l.level_id);
       this.levelIdsByFloor = info.floors.map((f) => f.canonical_level_id);
       this.levelAlias = station.levelAlias;
@@ -1118,7 +1120,7 @@ export class KnzWebRuntime {
     (window as unknown as Record<string, unknown>).__knzWeb = {
       backend: this.backend,
       stickyBackend: this.stickyBackend ?? null,
-      ...(this.world?.transit && { demo: this.world.transit, world: this.world }),
+      ...(this.world?.assets.calibration && this.world.transit && { demo: this.world.transit, world: this.world }),
       gpu: this.gpuDesc,
       tried: this.tried,
       timings: this.timings,

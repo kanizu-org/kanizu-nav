@@ -21,6 +21,7 @@ import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
 import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
+import { Button } from './components/ui/Button.tsx';
 import { FixLocationDialog, SnAlertDialog, SnChoiceDialog, SnConfirmDialog } from './components/ui/Dialog.tsx';
 import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
@@ -33,6 +34,7 @@ import { useJourney } from './state/journey.ts';
 import { JourneyPlanSheet, DoorPin } from './components/sheets/JourneyPlanSheet.tsx';
 import { emptyStation } from './wasm/stationAdapter.ts';
 import { bundledWorld, isStationLink, type StationHit, type WorldHost } from './wasm/world.ts';
+import { CatalogClient } from './knznav/catalog.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
 import { useWakeLock } from './lib/useWakeLock.ts';
 import { knzRuntime } from './wasm/runtime.ts';
@@ -139,12 +141,34 @@ const worldHost: WorldHost = {
 
 // Render the bundled directory on the first paint, before even requesting the
 // renderer. Once WASM starts, Rust supplies the view-relative ordering instead.
-const transitDemo = (import.meta.env?.DEV || import.meta.env?.MODE === 'demo') && typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === 'transit';
-const startAssets = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search)) ? bundledWorld(transitDemo) : null;
+const demoRequested = typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === 'transit';
+const transitDemo = (import.meta.env?.DEV || import.meta.env?.MODE === 'demo') && demoRequested;
+const worldStart = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search));
+const catalogUrl = import.meta.env?.VITE_CATALOG_URL?.trim();
+const startAssets = worldStart && (!catalogUrl || demoRequested) ? bundledWorld(transitDemo) : null;
+
+async function startWorld() {
+  useWorld.setState({ flat: false });
+  try {
+    const pins = (import.meta.env?.VITE_CATALOG_PUBLIC_KEYS ?? '').split(',').filter(Boolean);
+    const assets = startAssets ?? await new CatalogClient(catalogUrl, pins).refresh();
+    await knzRuntime.startWorld(assets, worldHost);
+  } catch (error) {
+    console.error('[knz-web] world start failed:', error);
+    useWorld.setState({ flat: true });
+  }
+}
+
 function StationDirectory() {
   const { t } = useT();
   const flat = useWorld(s => s.flat);
-  const stations: StationHit[] = JSON.parse(startAssets!.index).stations;
+  if (!startAssets) return flat ? (
+    <div role="alert" className="flex items-center gap-2 px-4" data-sheet-ignore>
+      {t('loadFailed')}
+      <Button size="sm" onClick={startWorld}>{t('worldRetry')}</Button>
+    </div>
+  ) : <p role="status" className="px-4">{t('loading')}</p>;
+  const stations: StationHit[] = JSON.parse(startAssets.index).stations;
   return (
     <section className="px-4">
       <h2 className="sn-sec__title">{t('worldMap')} · {t('worldDemo')}</h2>
@@ -182,15 +206,16 @@ export function App() {
   const walking = mode === 'route' || mode === 'nav' || pickingEndpoint;
   const simulated = useJourney(s => s.simulated);
   const { from, to } = useStationPair();
-  const journey = simulated && !!from && !!to;
+  const transitEnabled = useJourney(s => s.enabled);
+  const journey = transitEnabled && !!from && !!to;
   useEffect(() => {
-    if (simulated && from && to && !knzRuntime.world?.transit?.active) {
+    if (transitEnabled && from && to && !knzRuntime.world?.transit?.active) {
       void knzRuntime.world?.transit?.plan(from, to, 'step_free');
       setDetent('half');
     }
-  }, [simulated, from, to]);
-  const overview = useWorld(s => !!startAssets && !s.snapshot?.station_id) || journey;
-  const starting = useWorld(s => !!startAssets && !s.snapshot);
+  }, [transitEnabled, from, to]);
+  const overview = useWorld(s => worldStart && !s.snapshot?.station_id) || journey;
+  const starting = useWorld(s => worldStart && !s.snapshot);
   const detent = useApp((s) => s.detent);
   const mapPick = useApp((s) => s.mapPick);
   const setDetent = useApp((s) => s.setDetent);
@@ -249,13 +274,10 @@ export function App() {
     handledStartupSearch = search;
     const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
-    if (startAssets) {
+    if (worldStart) {
       worldHost.station(null);
       applyStartupDeepLinks(params);
-      void knzRuntime.startWorld(startAssets, worldHost).catch(error => {
-        console.error('[knz-web] world start failed:', error);
-        useWorld.setState({ flat: true });
-      });
+      void startWorld();
       return;
     }
 
@@ -411,7 +433,8 @@ export function App() {
 
   const browseMode = !journey && (mode === 'home' || mode === 'search');
   const sheet = journey ? { header: null, body: <JourneyPlanSheet /> }
-    : starting && browseMode ? { header: null, body: <StationDirectory /> } : SHEETS[mode];
+    : starting && browseMode ? (startAssets ? { header: null, body: <StationDirectory /> } : { header: <StationDirectory />, body: null })
+    : SHEETS[mode];
 
 
   return (

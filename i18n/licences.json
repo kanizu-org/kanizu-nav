@@ -2,6 +2,20 @@
   "schema": "kanizu-nav-licences-v1",
   "entries": [
     {
+      "name": "東京都交通局・公共交通オープンデータ協議会 (Toei / ODPT)",
+      "license": "CC BY 4.0",
+      "category": "Transit",
+      "noticeKey": "toeiCredit",
+      "notice": "Train information: processed data from 東京都交通局・公共交通オープンデータ協議会 (Toei / ODPT), CC BY 4.0. Transport operators do not answer inquiries about this app."
+    },
+    {
+      "name": "国土交通省 (MLIT) · N02-24",
+      "license": "CC BY 4.0",
+      "category": "Rail lines",
+      "noticeKey": "mlitRailCredit",
+      "notice": "Rail lines: processed National Land Numerical Information railway data (N02-24) from Japan’s Ministry of Land, Infrastructure, Transport and Tourism (MLIT), CC BY 4.0."
+    },
+    {
       "name": "wgpu",
       "license": "MIT OR Apache-2.0",
       "category": "Core & Rendering",

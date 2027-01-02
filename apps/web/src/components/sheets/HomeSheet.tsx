@@ -1,4 +1,4 @@
-import { ChevronRight, MapPin, Star } from 'lucide-react';
+import { ChevronRight, Download, MapPin, Star } from 'lucide-react';
 import { useMemo } from 'react';
 import { formatWalk } from '../../domain/format.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
@@ -41,11 +41,12 @@ export function HomeHeader() {
   if (!snapshot || !world) return <StationHeader />;
   const id = snapshot.target ?? snapshot.station_id ?? snapshot.wanted_station_id;
   const station = id && world.info(id);
-  const retry = snapshot.retry_station_id && snapshot.retry_station_id === snapshot.wanted_station_id;
+  const wanted = snapshot.wanted_station_id;
+  const retry = snapshot.retry_station_id && snapshot.retry_station_id === wanted;
   return (
     <>
       <div className="px-4 pb-2 flex flex-wrap items-center gap-2" data-sheet-ignore>
-        {!world.transit && <Pill tone="warn">{t('worldDemo')}</Pill>}
+        {!world.transit && !world.assets.stations && <Pill tone="warn">{t('worldDemo')}</Pill>}
         <span role="status" className="sn-row__title">{station ? t(station.name) : t('worldMap')}</span>
         {flat && <p className="sn-sub m-0">{t('worldFlat')}</p>}
         {retry ? (
@@ -53,7 +54,15 @@ export function HomeHeader() {
             <span className="sn-sub">{t('worldUnavailable')}</span>
             <Button size="sm" onClick={() => world.retry()}>{t('worldRetry')}</Button>
           </div>
-        ) : snapshot.request && <span role="status" className="sn-sub">{t('loadingStation')}</span>}
+        ) : snapshot.download_bytes && wanted ? (
+          <Button size="sm" onClick={() => world.downloadWanted(wanted)}>
+            <Download size={16} aria-hidden /> {t('load')} · {Math.ceil(snapshot.download_bytes / 100_000) / 10} MB
+          </Button>
+        ) : snapshot.request && (
+          <span role="status" className="sn-sub">
+            {t('loadingStation')} {snapshot.progress && `${Math.floor(snapshot.progress.fraction * 100)}%`}
+          </span>
+        )}
         {id && station && id === snapshot.station_id && (
           <div role="group" aria-label={t(station.name)} className="flex gap-2">
             <Button size="sm" variant={pair.from === id ? 'primary' : 'soft'} aria-pressed={pair.from === id}

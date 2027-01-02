@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { LABEL_MARKER } from '../../../../../crates/knz-ffi/web/knz-web.js';
 import { formatStr, useT } from '../../i18n/index.ts';
 import { clock } from '../../lib/clock.ts';
+import { trainCredit } from '../../data/aboutContent.ts';
 import { useJourney, type CarLabel, type Train } from '../../state/journey.ts';
 import { useStationPair } from '../../state/world.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
@@ -26,7 +27,7 @@ export function DataAge({ train, scheduled }: { train?: Train; scheduled?: boole
   return (
     <span className="sn-sub">
       {simulated && t('worldDemo')}{' '}
-      {scheduled || !train?.observed_at_unix_ms
+      {scheduled || train?.status === 'timetable_fallback' || !train?.observed_at_unix_ms
         ? t('journeyScheduled')
         : formatStr('journeyAge', lang, { n: Math.max(0, Math.floor((clock.now() - train.observed_at_unix_ms) / 1000)) })}
     </span>
@@ -56,7 +57,8 @@ export function DoorPin() {
 export function JourneyPlanSheet() {
   const { t, lang } = useT();
   const { from, to } = useStationPair();
-  const { state, trains, busy, error } = useJourney();
+  const { state, trains, busy, error, simulated, needsStationClockCheck, attributionId } = useJourney();
+  const credit = trainCredit(lang, simulated, attributionId);
   const world = knzRuntime.world;
   const transit = world?.transit;
   const heading = useRef<HTMLHeadingElement>(null);
@@ -67,6 +69,8 @@ export function JourneyPlanSheet() {
   const offers = state?.offers;
   const planning = state?.phase.kind === 'planning' && state.prompt?.kind !== 'confirm_location';
   const profile = state?.snapshot.plan.profile;
+  const title = simulated ? 'journeyPlan' : 'journeyTimes';
+  const Row = simulated ? 'button' : 'div';
   return (
     <section className="flex flex-col gap-3 p-4" data-sheet-ignore data-phase={state?.phase.kind}>
       <div className="flex items-center justify-between gap-2">
@@ -82,7 +86,7 @@ export function JourneyPlanSheet() {
       {!!state?.unconfirmed_lifts.length && <div role="status">{t('journeyUnconfirmed')}</div>}
       {planning && (
         <>
-          <div role="group" className="flex gap-2" aria-label={t('journeyPlan')}>
+          <div role="group" className="flex gap-2" aria-label={t(title)}>
             {(['step_free', 'fastest'] as const).map((p) => (
               <Button
                 key={p}
@@ -95,15 +99,21 @@ export function JourneyPlanSheet() {
               </Button>
             ))}
           </div>
-          <strong role="status">{t(offers?.offers.length ? 'journeyPlan' : 'journeyEmpty')}</strong>
+          {!simulated && <p className="sn-sub m-0">
+            {t(world.info(from)!.exits[0].name)} → {t(world.info(to)!.exits[0].name)}
+          </p>}
+          {needsStationClockCheck && <strong role="status">{t('journeyCheckClock')}</strong>}
+          <strong role="status">{t(offers?.offers.length || offers?.too_tight.length ? title : 'journeyEmpty')}</strong>
           {[...(offers?.offers ?? []), ...(offers?.too_tight ?? [])].map((o) => (
-            <button
-              type="button"
-              key={o.key.train_number}
+            <Row
+              key={`${o.key.railway}:${o.key.service_date}:${o.key.train_number}`}
               className="sn-row text-left disabled:opacity-70"
               data-service={o.key.train_number}
-              disabled={busy || !o.catch.catchable}
-              onClick={() => transit.event('choose', { service: o.key })}
+              {...(simulated && {
+                type: 'button' as const,
+                disabled: busy || !o.catch.catchable,
+                onClick: () => transit.event('choose', { service: o.key }),
+              })}
             >
               <div className="flex-1">
                 <b>
@@ -117,7 +127,7 @@ export function JourneyPlanSheet() {
                 </b>
                 <div>
                   <DataAge
-                    train={trains.find((d) => d.train_number === o.key.train_number)}
+                    train={trains.find((d) => d.railway === o.key.railway && d.train_number === o.key.train_number)}
                     scheduled={o.live === 'timetable_fallback'}
                   />
                 </div>
@@ -127,12 +137,12 @@ export function JourneyPlanSheet() {
                 <div className="sn-sub">{t(o.catch.catchable ? 'journeyEnough' : 'journeyTight')}</div>
                 <div className="sn-sub">{formatStr('journeySlack', lang, { n: Math.floor(o.catch.slack_ms / 1000) })}</div>
               </div>
-            </button>
+            </Row>
           ))}
         </>
       )}
       {state && !planning && <RideSheet state={state} transit={transit} />}
-      <p className="sn-sub m-0">{t('journeyCredit')}</p>
+      {credit && <p className="sn-sub m-0">{credit}</p>}
     </section>
   );
 }

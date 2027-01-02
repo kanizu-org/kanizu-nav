@@ -71,7 +71,7 @@ export function LegalDocumentModal({
 /** Offline viewer for bundled open-source licence attributions. */
 export function LicencesModal({ onClose }: { onClose: () => void }) {
   const { t, lang } = useT();
-  const entries = useMemo(() => getLicenceEntries(), []);
+  const entries = useMemo(() => getLicenceEntries(lang), [lang]);
 
   return (
     <Dialog.Root
