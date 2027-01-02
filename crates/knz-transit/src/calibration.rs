@@ -88,6 +88,16 @@ impl Formation {
     }
 }
 
+impl Face {
+    /// Whether any part of it is demo data, which only [`DataMode::Demo`] accepts.
+    pub fn is_synthetic(&self) -> bool {
+        self.formations.iter().any(|f| f.stop_evidence == Evidence::Synthetic || f.numbering_evidence == Evidence::Synthetic)
+            || self.railway.is_synthetic()
+            || self.station.is_synthetic()
+            || self.rail_directions.iter().any(RailDirection::is_synthetic)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessPoint {
@@ -274,11 +284,7 @@ pub fn validate(doc: CalibrationDoc, open: OpenPackage<'_>, mode: DataMode) -> R
 }
 
 fn check_face(face: &Face, package: &LoadedPackage, mode: DataMode) -> Result<(Vec<NodeIdx>, Option<ZoneIdx>), FaceFault> {
-    let synthetic = face.formations.iter().any(|f| f.stop_evidence == Evidence::Synthetic || f.numbering_evidence == Evidence::Synthetic)
-        || face.railway.is_synthetic()
-        || face.station.is_synthetic()
-        || face.rail_directions.iter().any(RailDirection::is_synthetic);
-    if synthetic && mode != DataMode::Demo {
+    if face.is_synthetic() && mode != DataMode::Demo {
         return Err(FaceFault::SyntheticEvidence);
     }
     let axis_len = geom::length(&face.axis_mm);

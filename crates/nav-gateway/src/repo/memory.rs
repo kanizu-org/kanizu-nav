@@ -137,10 +137,7 @@ impl Repository for MemoryRepository {
     }
 
     async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
-        Ok(self.with(|s| {
-            let stations = s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms));
-            stations.chain(s.calibrations.iter().filter_map(|c| c.withdrawn_at_ms.or(c.published_at_ms))).max()
-        }))
+        Ok(self.with(|s| s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms)).max()))
     }
 
     async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
@@ -228,6 +225,18 @@ impl Repository for MemoryRepository {
             s.append_audit(entry);
             Some(withdrawn)
         }))
+    }
+
+    async fn restore_calibration(&self, calibration: &SavedCalibration, entry: NewAudit) -> RepoResult<()> {
+        self.with(|s| {
+            s.calibrations.retain(|c| c.id != calibration.id);
+            for earlier in s.calibrations.iter_mut().filter(|c| c.id.same_package(&calibration.id) && c.id.calibration_seq < calibration.id.calibration_seq) {
+                earlier.status = CalibrationStatus::Superseded;
+            }
+            s.calibrations.push(calibration.clone());
+            s.append_audit(entry);
+        });
+        Ok(())
     }
 
     async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()> {

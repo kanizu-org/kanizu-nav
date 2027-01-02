@@ -89,8 +89,7 @@ pub trait Repository: Send + Sync {
     /// publication on record, whatever the clock does. Never handed out twice.
     async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis>;
 
-    /// When the last publication or withdrawal on record was released, of a
-    /// station or of a calibration.
+    /// When the last publication or withdrawal of a station on record was released.
     async fn last_release(&self) -> RepoResult<Option<UnixMillis>>;
 
     /// Stores the publication, which becomes the live one, the `directory.json`
@@ -122,6 +121,11 @@ pub trait Repository: Send + Sync {
     /// Stamps a published calibration withdrawn and stores the audit entry.
     /// `None`, and no entry, when it is not published.
     async fn withdraw_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>>;
+
+    /// Puts a released calibration on record that this repository had lost, in
+    /// place of any it has under that seq, supersedes every one with a lower
+    /// seq, and stores the audit entry: all or nothing.
+    async fn restore_calibration(&self, calibration: &SavedCalibration, entry: NewAudit) -> RepoResult<()>;
 
     /// Records the stamp of the overlay just published. Never moves a stored
     /// stamp backwards: each field keeps the larger of the stored and new value.
@@ -413,12 +417,11 @@ mod tests {
 
         let live = staged(&second).published(85_000, "ken");
         assert_eq!(repo.publish_calibration(&second, 85_000, "ken", entry()).await.unwrap(), Some(live.clone()));
-        assert_eq!(repo.last_release().await.unwrap(), Some(85_000));
+        assert_eq!(repo.last_release().await.unwrap(), Some(80_000), "of a station");
         assert_eq!(repo.released_calibrations().await.unwrap(), std::slice::from_ref(&live));
         let taken_back = live.withdrawn(86_000, "mika");
         assert_eq!(repo.withdraw_calibration(&second, 86_000, "mika", entry()).await.unwrap(), Some(taken_back.clone()));
         assert!(repo.withdraw_calibration(&second, 87_000, "mika", entry()).await.unwrap().is_none(), "already withdrawn");
-        assert_eq!(repo.last_release().await.unwrap(), Some(86_000));
         assert_eq!(repo.released_calibrations().await.unwrap(), std::slice::from_ref(&taken_back));
         // Nothing later was published, so it may come back.
         assert_eq!(repo.publish_calibration(&second, 87_000, "ken", entry()).await.unwrap(), Some(taken_back.published(87_000, "ken")));
@@ -433,6 +436,23 @@ mod tests {
         assert_eq!(released, [(third, CalibrationStatus::Withdrawn), (other, CalibrationStatus::Published)]);
         let so_far = repo.audit(&AuditFilter::default()).await.unwrap();
         assert_eq!(so_far.iter().filter(|e| e.action == "calibration.test").count(), 9, "one entry per change, none for a refusal");
+
+        // One that only the snapshot store remembered takes its place again.
+        let (lost, next) = (id("b", 5), id("b", 6));
+        for id in [&id("b", 2), &lost, &next] {
+            repo.insert_calibration(&staged(id), entry()).await.unwrap();
+        }
+        let found = SavedCalibration { document: "{\"seq\":5,\"found\":true}".into(), ..staged(&lost).published(92_000, "ken").withdrawn(93_000, "ken") };
+        repo.restore_calibration(&found, entry()).await.unwrap();
+        assert_eq!(repo.calibration(&lost).await.unwrap(), Some(found.clone()));
+        assert_eq!(repo.released_calibrations().await.unwrap()[1..], [found]);
+        for (id, status) in [(id("b", 1), CalibrationStatus::Superseded), (id("b", 2), CalibrationStatus::Superseded), (next, CalibrationStatus::Staged)] {
+            assert_eq!(repo.calibration(&id).await.unwrap().unwrap().status, status);
+        }
+        let unseen = staged(&id("c", 3)).published(94_000, "ken");
+        repo.restore_calibration(&unseen, entry()).await.unwrap();
+        assert_eq!(repo.calibration(&unseen.id).await.unwrap(), Some(unseen));
+        let so_far = repo.audit(&AuditFilter::default()).await.unwrap();
 
         // Overlay stamps: per station, and never moved backwards.
         assert!(repo.overlay_stamp("aoba-north").await.unwrap().is_none());
@@ -479,17 +499,17 @@ mod tests {
         let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
         let third = repo.append_audit(audit("override.cleared", Some("sakuramachi-central"))).await.unwrap();
-        assert_eq!((first.seq, second.seq, third.seq), (14, 15, 16));
+        assert_eq!((first.seq, second.seq, third.seq), (19, 20, 21));
         assert_eq!((&first.prev_hash, &second.prev_hash, &third.prev_hash), (&so_far[0].hash, &first.hash, &second.hash));
         assert_eq!(so_far.last().unwrap().prev_hash, GENESIS_HASH);
         let all = repo.audit(&AuditFilter::default()).await.unwrap();
         assert_eq!(all[..3], [third.clone(), second.clone(), first.clone()]);
         assert_eq!(first_broken_link(&all), None);
         let by = |filter: AuditFilter| async move { repo.audit(&filter).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>() };
-        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [16, 15]);
-        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, (1..=15).rev().collect::<Vec<_>>());
-        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [16]);
-        assert_eq!(by(AuditFilter { before_seq: Some(16), limit: Some(1), ..AuditFilter::default() }).await, [15]);
+        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [21, 20]);
+        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, (1..=20).rev().collect::<Vec<_>>());
+        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [21]);
+        assert_eq!(by(AuditFilter { before_seq: Some(21), limit: Some(1), ..AuditFilter::default() }).await, [20]);
         assert_eq!(by(AuditFilter { actor: Some("nobody".into()), ..AuditFilter::default() }).await, [] as [u64; 0]);
     }
 

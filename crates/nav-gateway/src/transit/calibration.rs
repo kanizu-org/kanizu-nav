@@ -9,9 +9,10 @@ use std::collections::BTreeSet;
 use knz_transit::calibration::{validate, CalibrationError, FaceFault, OpenPackage, RejectedFace, ValidFace};
 use knz_transit::ids::{FaceId, FormationId, RailDirection, RailwayId, StationRef};
 use knz_transit::{Calibration, CalibrationDoc, DataMode, Tier};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::model::{CalibrationStatus, SavedCalibration};
 use crate::package::StationPackage;
 use crate::signing::canonical_json;
 
@@ -121,6 +122,55 @@ pub fn parse(bytes: &[u8]) -> Result<CalibrationDoc, CalibrationRefusal> {
         }
     }
     Ok(doc)
+}
+
+/// Refuses demo data outside a demo, which needs no package to tell.
+pub fn admit(doc: CalibrationDoc, mode: DataMode) -> Result<CalibrationDoc, CalibrationRefusal> {
+    let synthetic = doc.faces.iter().filter(|face| mode != DataMode::Demo && face.is_synthetic());
+    let rejected: Vec<_> = synthetic.map(|face| RejectedFace { face_id: face.face_id.clone(), fault: FaceFault::SyntheticEvidence }).collect();
+    if rejected.is_empty() {
+        Ok(doc)
+    } else {
+        Err(CalibrationRefusal::Faces(rejected))
+    }
+}
+
+/// Whether a signed file holds demo data that this gateway must not show. Its
+/// signature does not say: a demo may have shared the key. What does not parse
+/// guides nobody, as clients read it with the same parser.
+pub fn is_withheld(envelope: &[u8], mode: DataMode) -> bool {
+    #[derive(Deserialize)]
+    struct Envelope {
+        transit: CalibrationDoc,
+    }
+    mode != DataMode::Demo && serde_json::from_slice::<Envelope>(envelope).is_ok_and(|signed| admit(signed.transit, mode).is_err())
+}
+
+/// The calibration released last for a package, as the snapshot store
+/// remembers it. Either the store or the repository may be the only one that
+/// survives a restart, or be restored from a backup.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CalibrationRecord {
+    #[serde(flatten)]
+    calibration: SavedCalibration,
+    document: String,
+}
+
+impl CalibrationRecord {
+    pub fn write(calibration: &SavedCalibration) -> Vec<u8> {
+        let record = Self { calibration: calibration.clone(), document: calibration.document.clone() };
+        serde_json::to_vec(&record).expect("record serialises")
+    }
+
+    /// `None` unless it is a record of a release, and its parts agree.
+    pub fn read(bytes: &[u8]) -> Option<SavedCalibration> {
+        let Self { calibration, document } = serde_json::from_slice(bytes).ok()?;
+        let doc = parse(document.as_bytes()).ok()?;
+        let id = &calibration.id;
+        let agrees = (doc.station_id.as_str(), doc.package_sha256.as_str(), doc.calibration_seq) == (&id.station_id, &id.package_sha256, id.calibration_seq);
+        let was_released = matches!(calibration.status, CalibrationStatus::Published | CalibrationStatus::Withdrawn) && calibration.released().is_some();
+        (agrees && was_released).then_some(SavedCalibration { document, ..calibration })
+    }
 }
 
 /// Runs every load-time check against `package`, the one the document names.

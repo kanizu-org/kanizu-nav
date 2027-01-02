@@ -354,7 +354,7 @@ impl CalibrationStatus {
 }
 
 /// An uploaded `transit-calibration.v1` and what became of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedCalibration {
     #[serde(flatten)]
     pub id: CalibrationId,
@@ -372,6 +372,18 @@ pub struct SavedCalibration {
 }
 
 impl SavedCalibration {
+    /// Orders what was released for one package: by seq, and for one seq by the
+    /// release that published it or took it back. `None` if it never was public
+    /// or a later one replaced it.
+    pub fn released(&self) -> Option<(u64, UnixMillis)> {
+        let at_ms = match self.status {
+            CalibrationStatus::Published => self.published_at_ms,
+            CalibrationStatus::Withdrawn => self.withdrawn_at_ms,
+            CalibrationStatus::Staged | CalibrationStatus::Superseded => None,
+        };
+        Some((self.id.calibration_seq, at_ms?))
+    }
+
     /// The same calibration once `by` has published it.
     pub fn published(self, at_ms: UnixMillis, by: &str) -> Self {
         Self {

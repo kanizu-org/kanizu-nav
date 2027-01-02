@@ -18,7 +18,7 @@ use nav_gateway::gateway::Gateway;
 use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository};
 use nav_gateway::signing::{CatalogSigner, TrustedKeys};
-use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, RailLock, SnapshotStore, Staged, StoreError};
+use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, SnapshotStore, Staged, StoreError, StoreLock};
 use nav_gateway::upstream::mock::{self, MockControl};
 use nav_gateway::upstream::v0200::V0200Provider;
 use serde_json::Value;
@@ -128,9 +128,18 @@ impl SnapshotStore for FaultyStore {
         self.inner.rail_feed_keys().await
     }
 
-    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
+    async fn lock_rail_feed(&self) -> Result<StoreLock, StoreError> {
         self.writable()?;
         self.inner.lock_rail_feed().await
+    }
+
+    async fn lock_releases(&self) -> Result<StoreLock, StoreError> {
+        self.writable()?;
+        self.inner.lock_releases().await
+    }
+
+    async fn exists(&self, key: &ArtifactKey) -> Result<bool, StoreError> {
+        self.inner.exists(key).await
     }
 }
 

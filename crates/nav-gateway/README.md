@@ -44,7 +44,7 @@ signing key:
 | Variable | Meaning |
 | --- | --- |
 | `NAV_GATEWAY_BIND` | Listen address; default `127.0.0.1:8787` |
-| `NAV_GATEWAY_DATA_DIR` | Directory for published artifacts (atomic writes); unset keeps them in memory. Do not sync or serve its `private/`, and do not delete it: see [Trains](#trains) |
+| `NAV_GATEWAY_DATA_DIR` | Directory for published artifacts (atomic writes); unset keeps them in memory. Do not sync or serve its `private/`, and do not delete it: see [Trains](#trains) and [Platform calibrations](#platform-calibrations) |
 | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>` |
 | `NAV_GATEWAY_ADMIN_TOKENS` | `actor=token,actor=token`; the actor is what the audit log records |
 | `NAV_GATEWAY_SIGNING_KEY` | Ed25519 seed, 64 hex digits |
@@ -212,13 +212,31 @@ by the SHA-256 of its bytes, so a new export of a station starts without one.
 `calibration_seq` only rises for a package. An upload needs a higher one than
 every upload before it, and once a seq is published the lower ones never can be.
 To go back to an older survey, upload it again under a new seq. A withdrawn
-calibration may be published again until a later one has been. If the database
-is lost, the signed file in the store still holds the line.
+calibration may be published again until a later one has been.
+
+`private/calibration/{package_sha256}.json` in the store records the calibration
+released last for a package, also when it is withdrawn. It is never served. A
+database that is behind it, because it started empty or came from a backup,
+catches up before the next release, upload or refresh, and the audit log says
+`calibration.restored`. So neither loses a seq that clients have seen. If the
+record cannot be read, uploads for that package fail until a release writes it
+again.
+
+Gateways that share a data directory take turns with releases, through a lock on
+`private/calibration/.lock`, and read what is on record only once they have it.
+Startup and every refresh compare the store with the record: a calibration file
+that is missing or not the published one is written again, and a withdrawn one
+is removed, whatever state other stations are in.
+
+Outside demo mode a calibration with synthetic evidence is never served, also
+when a demo published it into the same database and store with the same key. The
+route answers 404 at once, and the first refresh removes the file and clears
+`car_advice`.
 
 | Code | Status | Meaning |
 | --- | --- | --- |
 | `calibration_refused` | 422 | Not the format, another station's, or a face failed a check |
-| `unknown_package` | 422 | The gateway never stored the package for this station |
+| `unknown_package` | 422 | The package is not in the store, or not this station's |
 | `calibration_stale` | 409 | The seq is not newer than the package's last one |
 | `calibration_not_published` | 409 | There is nothing to withdraw |
 | `unknown_calibration` | 404 | No such package and seq on record |
@@ -326,7 +344,7 @@ cargo test -p nav-gateway
 | `public_surface` | Twelve `GET` routes and their cache headers, no upload endpoints, admin auth, CORS |
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `release_consistency` | Failed writes, failed audit entries, interruptions and clock steps never leave the files, publications and audit log apart |
-| `calibration` | Upload, review, signature and `car_advice`; every load-time check, `calibration_seq`, new packages, withdrawal, interrupted releases |
+| `calibration` | Upload, review, signature and `car_advice`; every load-time check, `calibration_seq`, new packages, withdrawal, interrupted releases, two gateways, backups, lost files, a demo's leftovers |
 | `transit` | ODPT rows → network and live documents: calendars, midnight, train numbers, entitlements |
 | `transit_live` | Poll rate and back-off, `live_seq`, two gateways, station lists, refused documents, slow feeds, signatures, half-written and read-only stores, lost records, switching a feed, its tier or its operator |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

@@ -34,6 +34,9 @@ pub enum ArtifactKey {
     /// `transit-calibration.v1`, named by the package it belongs to. That is
     /// not its own hash: a survey can correct it for the same package.
     TransitCalibration(String),
+    /// The calibration released last for a package, or withdrawn last. Never
+    /// served, and kept when the calibration is withdrawn.
+    CalibrationRecord(String),
     /// `transit-network.v1` of one railway, by slug, and service date.
     TransitNetwork(String, ServiceDate),
     /// `transit-live.v1` of one railway, by slug.
@@ -72,6 +75,10 @@ impl ArtifactKey {
         is_sha256_hex(package_sha256).then(|| Self::TransitCalibration(package_sha256.to_owned()))
     }
 
+    pub fn calibration_record(package_sha256: &str) -> Option<Self> {
+        is_sha256_hex(package_sha256).then(|| Self::CalibrationRecord(package_sha256.to_owned()))
+    }
+
     /// `slug` is the railway's short name, never its ODPT identifier; `date` is `YYYY-MM-DD`.
     pub fn transit_network(slug: &str, date: &str) -> Option<Self> {
         let date = ServiceDate::try_from(date.to_owned()).ok()?;
@@ -96,6 +103,7 @@ impl ArtifactKey {
             Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex => None,
             Self::TransitIndex
             | Self::TransitCalibration(_)
+            | Self::CalibrationRecord(_)
             | Self::TransitNetwork(..)
             | Self::TransitLive(_)
             | Self::TransitRecord(_)
@@ -115,6 +123,7 @@ impl ArtifactKey {
             Self::WorldTile(sha256) => format!("world/tiles/{sha256}"),
             Self::TransitIndex => "transit/index.json".to_owned(),
             Self::TransitCalibration(package_sha256) => format!("transit/calibration/{package_sha256}.json"),
+            Self::CalibrationRecord(package_sha256) => format!("private/calibration/{package_sha256}.json"),
             Self::TransitNetwork(slug, date) => format!("transit/network/{slug}/{date}.json"),
             Self::TransitLive(slug) => format!("transit/live/{slug}.json"),
             Self::TransitRecord(slug) => format!("private/transit/{slug}.json"),
@@ -156,7 +165,7 @@ impl ArtifactKey {
             Self::TransitIndex => "public, max-age=300",
             Self::TransitNetwork(..) => "public, max-age=3600",
             Self::TransitLive(_) => "public, max-age=10, must-revalidate",
-            Self::TransitRecord(_) | Self::TransitOwner => "no-store",
+            Self::CalibrationRecord(_) | Self::TransitRecord(_) | Self::TransitOwner => "no-store",
         }
     }
 }
@@ -172,8 +181,10 @@ pub struct Artifact {
 pub enum StoreError {
     #[error("artifact bytes do not hash to their key")]
     HashMismatch,
-    #[error("another gateway has been writing rail files for too long")]
+    #[error("another gateway has been changing the same files for too long")]
     Locked,
+    #[error("the gateway's own record {0} cannot be read")]
+    Record(String),
     #[error("snapshot store I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -194,9 +205,9 @@ fn check(key: &ArtifactKey, bytes: &[u8]) -> Result<(), StoreError> {
     }
 }
 
-/// The right to change rail files. Dropping it gives it up.
+/// The right to change some of the files. Dropping it gives it up.
 #[must_use]
-pub struct RailLock {
+pub struct StoreLock {
     _held: Box<dyn Send + Sync>,
 }
 
@@ -207,6 +218,9 @@ pub trait SnapshotStore: Send + Sync {
     async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError>;
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError>;
+
+    /// Whether there is anything under `key`, without reading it.
+    async fn exists(&self, key: &ArtifactKey) -> Result<bool, StoreError>;
 
     /// Publishes `bytes` under `key` at once. Returns the new entity tag.
     async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
@@ -221,7 +235,10 @@ pub trait SnapshotStore: Send + Sync {
 
     /// Waits for the right to change rail files, which one holder has at a
     /// time among all gateways that share these objects.
-    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError>;
+    async fn lock_rail_feed(&self) -> Result<StoreLock, StoreError>;
+
+    /// The same for releases: the catalog, the world index, directories and calibrations.
+    async fn lock_releases(&self) -> Result<StoreLock, StoreError>;
 }
 
 /// An artifact that is written but not yet published.
@@ -238,6 +255,7 @@ pub trait Staged: Send {
 pub struct MemoryStore {
     objects: Mutex<HashMap<ArtifactKey, Artifact>>,
     rail: Arc<tokio::sync::Mutex<()>>,
+    releases: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemoryStore {
@@ -273,6 +291,10 @@ impl SnapshotStore for MemoryStore {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key).cloned())
     }
 
+    async fn exists(&self, key: &ArtifactKey) -> Result<bool, StoreError> {
+        Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(key))
+    }
+
     async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
         self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(key);
         Ok(())
@@ -282,12 +304,16 @@ impl SnapshotStore for MemoryStore {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().filter(|key| key.is_rail_feed()).cloned().collect())
     }
 
-    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
-        Ok(RailLock { _held: Box::new(self.rail.clone().lock_owned().await) })
+    async fn lock_rail_feed(&self) -> Result<StoreLock, StoreError> {
+        Ok(StoreLock { _held: Box::new(self.rail.clone().lock_owned().await) })
+    }
+
+    async fn lock_releases(&self) -> Result<StoreLock, StoreError> {
+        Ok(StoreLock { _held: Box::new(self.releases.clone().lock_owned().await) })
     }
 }
 
-/// Longer than a gateway takes to compile an operator's timetables.
+/// Longer than a gateway takes to compile an operator's timetables, or to write a release.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCK_RETRY: Duration = Duration::from_millis(20);
 
@@ -317,6 +343,22 @@ impl LocalFsStore {
             names.extend(entry.file_name().into_string());
         }
         Ok(names)
+    }
+
+    /// An advisory lock on a file, which the system releases when its holder dies.
+    async fn lock(&self, path: &str) -> Result<StoreLock, StoreError> {
+        let path = self.root.join(path);
+        tokio::fs::create_dir_all(path.parent().expect("locks have a directory")).await?;
+        let file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await?.into_std().await;
+        let give_up = tokio::time::Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(StoreLock { _held: Box::new(file) }),
+                Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < give_up => tokio::time::sleep(LOCK_RETRY).await,
+                Err(std::fs::TryLockError::WouldBlock) => return Err(StoreError::Locked),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
     }
 }
 
@@ -377,6 +419,10 @@ impl SnapshotStore for LocalFsStore {
         }
     }
 
+    async fn exists(&self, key: &ArtifactKey) -> Result<bool, StoreError> {
+        Ok(tokio::fs::try_exists(self.root.join(key.path())).await?)
+    }
+
     async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
         match tokio::fs::remove_file(self.root.join(key.path())).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
@@ -397,20 +443,12 @@ impl SnapshotStore for LocalFsStore {
         Ok(keys)
     }
 
-    /// An advisory lock on a file, which the system releases when its holder dies.
-    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
-        let dir = self.root.join("private/transit");
-        tokio::fs::create_dir_all(&dir).await?;
-        let file = tokio::fs::OpenOptions::new().create(true).append(true).open(dir.join(".lock")).await?.into_std().await;
-        let give_up = tokio::time::Instant::now() + LOCK_TIMEOUT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(RailLock { _held: Box::new(file) }),
-                Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < give_up => tokio::time::sleep(LOCK_RETRY).await,
-                Err(std::fs::TryLockError::WouldBlock) => return Err(StoreError::Locked),
-                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-            }
-        }
+    async fn lock_rail_feed(&self) -> Result<StoreLock, StoreError> {
+        self.lock("private/transit/.lock").await
+    }
+
+    async fn lock_releases(&self) -> Result<StoreLock, StoreError> {
+        self.lock("private/calibration/.lock").await
     }
 }
 
@@ -443,7 +481,7 @@ mod tests {
         for bad in ["abc", &"g".repeat(64), &"A".repeat(64), &format!("{}/..", "a".repeat(61))] {
             assert!(ArtifactKey::package(bad).is_none(), "{bad}");
             assert!(ArtifactKey::world_base(bad).is_none() && ArtifactKey::world_tile(bad).is_none(), "{bad}");
-            assert!(ArtifactKey::transit_calibration(bad).is_none(), "{bad}");
+            assert!(ArtifactKey::transit_calibration(bad).is_none() && ArtifactKey::calibration_record(bad).is_none(), "{bad}");
         }
     }
 
@@ -487,7 +525,8 @@ mod tests {
         }
 
         // The gateway's own records are not files of the feed: they outlive them.
-        let records = [ArtifactKey::TransitRecord("toei-paper".into()), ArtifactKey::TransitOwner];
+        let records =
+            [ArtifactKey::TransitRecord("toei-paper".into()), ArtifactKey::TransitOwner, ArtifactKey::calibration_record(&sha256_hex(package)).unwrap()];
         for key in &records {
             store.put(key, Bytes::from_static(b"{}")).await.unwrap();
         }
@@ -520,6 +559,13 @@ mod tests {
         drop(held);
         drop(b.lock_rail_feed().await.unwrap());
         let _again = a.lock_rail_feed().await.unwrap();
+        // Trains never hold up a release.
+        let held = a.lock_releases().await.unwrap();
+        for store in [a, b] {
+            assert!(tokio::time::timeout(Duration::from_millis(100), store.lock_releases()).await.is_err(), "one holder at a time");
+        }
+        drop(held);
+        drop(b.lock_releases().await.unwrap());
     }
 
     async fn exercise_content_addressed(store: &dyn SnapshotStore, key: ArtifactKey, package: &'static [u8]) {
@@ -529,6 +575,8 @@ mod tests {
         assert_eq!(store.get(&key).await.unwrap().unwrap().bytes.as_ref(), package);
         assert!(matches!(store.put(&key, Bytes::from_static(b"tampered")).await, Err(StoreError::HashMismatch)));
         assert_eq!(store.get(&key).await.unwrap().unwrap().bytes.as_ref(), package, "a refused write changes nothing");
+        assert!(store.exists(&key).await.unwrap());
+        assert!(!store.exists(&ArtifactKey::package(&"0".repeat(64)).unwrap()).await.unwrap());
     }
 
     #[tokio::test]

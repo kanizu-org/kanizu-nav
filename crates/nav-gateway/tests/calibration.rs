@@ -5,6 +5,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{find, FaultyStore, Harness, Options, Reply, TempDb, AOBA_NORTH, SAKURAMACHI_CENTRAL, SECOND_TOKEN, TOKEN};
 use knz_core::package::{LoadedPackage, OpenOptions};
@@ -16,7 +17,8 @@ use nav_gateway::config::PipelineConfig;
 use nav_gateway::repo::{MemoryRepository, Repository, SqliteRepository};
 use nav_gateway::sha256_hex;
 use nav_gateway::signing::{verify_catalog, verify_in, CatalogSigner, SigningDomain, VerifyError};
-use nav_gateway::store::{ArtifactKey, SnapshotStore};
+use nav_gateway::store::{ArtifactKey, LocalFsStore, SnapshotStore};
+use nav_gateway::upstream::mock::Fault;
 use serde_json::{json, Value};
 
 const INDEX: &str = "/cdn/world/index.json";
@@ -79,6 +81,13 @@ fn refused(reply: &Reply) -> (u16, String) {
 async fn upload_and_publish(h: &Harness, document: &Value) -> Value {
     ok(upload(h, document).await);
     ok(change(h, document["package_sha256"].as_str().unwrap(), document["calibration_seq"].as_u64().unwrap(), "publish").await)
+}
+
+/// Every calibration on record, newest first.
+async fn statuses(h: &Harness) -> Vec<(u64, String)> {
+    let listed = ok(h.admin("GET", &calibrations(SAKURAMACHI_CENTRAL), None).await);
+    let rows = listed["calibrations"].as_array().unwrap();
+    rows.iter().map(|c| (c["calibration_seq"].as_u64().unwrap(), c["status"].as_str().unwrap().to_owned())).collect()
 }
 
 /// Whether the map promises car advice. Panics unless the catalog and the index are one release.
@@ -250,7 +259,6 @@ async fn a_withdrawn_calibration_leaves_no_file_and_no_promise() {
 
 #[tokio::test]
 async fn a_lost_package_does_not_keep_its_calibration_public() {
-    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
     let h = Harness::start_with(Options { signer: signer(), ..Options::default() }).await;
     let sha256 = package_sha(&h);
     upload_and_publish(&h, &calibration(&sha256, 1)).await;
@@ -286,10 +294,7 @@ async fn a_survey_correction_replaces_the_calibration_and_never_goes_back() {
         }
         assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (409, "calibration_stale".into()));
         assert_eq!(served(&h, &package).await.calibration_seq, 2);
-        let statuses =
-            |list: &Value| list["calibrations"].as_array().unwrap().iter().map(|c| (c["calibration_seq"].clone(), c["status"].clone())).collect::<Vec<_>>();
-        let listed = ok(h.admin("GET", &calibrations(SAKURAMACHI_CENTRAL), None).await);
-        assert_eq!(statuses(&listed), [(json!(2), json!("published")), (json!(1), json!("superseded"))]);
+        assert_eq!(statuses(&h).await, [(2, "published".to_owned()), (1, "superseded".to_owned())]);
 
         // Withdrawing the correction does not open the way back either.
         ok(change(&h, &sha256, 2, "withdraw").await);
@@ -302,17 +307,20 @@ async fn a_survey_correction_replaces_the_calibration_and_never_goes_back() {
 
 #[tokio::test]
 async fn a_lost_repository_does_not_take_phones_back() {
-    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
     let h = Harness::start_with(Options { signer: signer(), ..Options::default() }).await;
     let sha256 = package_sha(&h);
     let document = calibration(&sha256, 5);
     upload_and_publish(&h, &document).await;
     let fresh = Harness::start_with(Options { store: h.store.clone(), signer: signer(), ..Options::default() }).await;
-    for behind in [calibration(&sha256, 4), with(document.clone(), &[("/faces/0/formations/0/nose_s_mm", json!(79_000))])] {
+    for behind in [calibration(&sha256, 4), document.clone(), with(document.clone(), &[("/faces/0/formations/0/nose_s_mm", json!(79_000))])] {
         assert_eq!(refused(&upload(&fresh, &behind).await), (409, "calibration_stale".into()));
     }
-    upload_and_publish(&fresh, &document).await;
+    // What was public stays so, and is on record again.
     assert!(car_advice(&fresh, SAKURAMACHI_CENTRAL).await);
+    assert_eq!(statuses(&fresh).await, [(5, "published".to_owned())]);
+    assert_eq!(fresh.audit("?action=calibration.restored").await.len(), 1);
+    ok(change(&fresh, &sha256, 5, "withdraw").await);
+    assert_eq!(fresh.get(&cdn(&sha256)).await.status, 404);
 }
 
 #[tokio::test]
@@ -458,17 +466,35 @@ async fn the_review_says_how_sure_the_advice_is() {
 
 #[tokio::test]
 async fn synthetic_evidence_stays_in_a_demo() {
-    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
     let demo = PipelineConfig { data_mode: DataMode::Demo, ..PipelineConfig::default() };
     let h = Harness::start_with(Options { config: demo, signer: signer(), ..Options::default() }).await;
     let sha256 = package_sha(&h);
     let synthetic = with(calibration(&sha256, 1), &[("/faces/0/formations/0/stop_evidence", json!("synthetic"))]);
     assert_eq!(upload_and_publish(&h, &synthetic).await["car_advice"], true);
 
-    // The same database, store and key in production: nothing vouches for it there.
-    let production = Harness::start_with(Options { repo: h.repo.clone(), store: h.store.clone(), signer: signer(), ..Options::default() }).await;
+    assert_eq!(h.get(&cdn(&sha256)).await.status, 200);
+
+    // The same database, store and key in production: not served for a moment,
+    // and gone from the store and the map at the first look.
+    let options = || Options { repo: h.repo.clone(), store: h.store.clone(), signer: signer(), roll_out: false, ..Options::default() };
+    let production = Harness::start_with(options()).await;
+    assert_eq!(production.get(&cdn(&sha256)).await.status, 404);
+    let etag_free = production.request("GET", &cdn(&sha256), &[("if-none-match", "*")], None).await;
+    assert_eq!(etag_free.status, 404);
+    production.gateway.finish_release().await;
     assert!(!car_advice(&production, SAKURAMACHI_CENTRAL).await);
+    assert!(h.store.get(&ArtifactKey::transit_calibration(&sha256).unwrap()).await.unwrap().is_none(), "a CDN that copies the store has none either");
     assert_eq!(refused(&change(&production, &sha256, 1, "publish").await), (422, "calibration_refused".into()));
+    ok(production.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
+    assert_eq!((production.get(&cdn(&sha256)).await.status, car_advice(&production, SAKURAMACHI_CENTRAL).await), (404, false));
+    // Once seen, it is left alone.
+    let settled = production.get(CATALOG).await.body;
+    production.clock.advance_ms(60_000);
+    production.gateway.refresh_all().await;
+    assert_eq!(production.get(CATALOG).await.body, settled);
+    // A real survey takes its place.
+    upload_and_publish(&production, &calibration(&sha256, 2)).await;
+    assert_eq!((production.get(&cdn(&sha256)).await.status, car_advice(&production, SAKURAMACHI_CENTRAL).await), (200, true));
 }
 
 /// What clients and operators can see of a calibration's release.
@@ -487,7 +513,7 @@ async fn a_failed_write_or_audit_entry_changes_nothing() {
     let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).unwrap()), store: store.clone(), ..Options::default() }).await;
     let sql = rusqlite::Connection::open(&db.0).unwrap();
     let sha256 = package_sha(&h);
-    let file = format!("transit/calibration/{sha256}.json");
+    let (file, record) = (format!("transit/calibration/{sha256}.json"), format!("private/calibration/{sha256}.json"));
 
     let break_audit = || sql.execute_batch("CREATE TRIGGER broken BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
     let mend_audit = || sql.execute_batch("DROP TRIGGER broken").unwrap();
@@ -498,7 +524,9 @@ async fn a_failed_write_or_audit_entry_changes_nothing() {
     assert_eq!(everything(&h).await, before);
     ok(upload(&h, &calibration(&sha256, 1)).await);
 
-    for (operation, files) in [("publish", vec![&*file, "world/index.json", "catalog.json"]), ("withdraw", vec!["world/index.json", "catalog.json"])] {
+    for (operation, files) in
+        [("publish", vec![&*record, &file, "world/index.json", "catalog.json"]), ("withdraw", vec![&*record, "world/index.json", "catalog.json"])]
+    {
         let before = everything(&h).await;
         for broken in files {
             *store.unwritable.lock().unwrap() = Some(broken.to_owned());
@@ -518,11 +546,11 @@ async fn a_failed_write_or_audit_entry_changes_nothing() {
 #[tokio::test]
 async fn a_release_interrupted_after_it_was_recorded_is_finished_later() {
     for overtaken in [false, true] {
-        for stuck in ["calibration", "world/index.json", "catalog.json"] {
+        for stuck in ["private/calibration", "transit/calibration", "world/index.json", "catalog.json"] {
             let store = Arc::new(FaultyStore::default());
             let h = Harness::start_with(Options { store: store.clone(), ..Options::default() }).await;
             let sha256 = package_sha(&h);
-            let path = if stuck == "calibration" { format!("transit/calibration/{sha256}.json") } else { stuck.to_owned() };
+            let path = if stuck.ends_with("calibration") { format!("{stuck}/{sha256}.json") } else { stuck.to_owned() };
             ok(upload(&h, &calibration(&sha256, 1)).await);
             for (operation, status) in [("publish", 200), ("withdraw", 404)] {
                 h.clock.advance_ms(60_000);
@@ -549,7 +577,6 @@ async fn a_release_interrupted_after_it_was_recorded_is_finished_later() {
 #[tokio::test]
 async fn a_restarted_gateway_keeps_its_calibrations() {
     let db = TempDb::new("calibration-restart");
-    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
     let open = || Arc::new(SqliteRepository::open(&db.0).unwrap());
     let h = Harness::start_with(Options { repo: open(), signer: signer(), ..Options::default() }).await;
     let sha256 = package_sha(&h);
@@ -584,4 +611,224 @@ async fn paths_that_name_no_calibration_are_not_found() {
     let listed = ok(h.admin("GET", &base, None).await);
     assert_eq!(find(&listed["calibrations"], "package_sha256", &sha256)["status"], "staged");
     assert_eq!(listed["calibrations"].as_array().unwrap().len(), 1);
+}
+
+fn signer() -> CatalogSigner {
+    CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap()
+}
+
+/// A data directory and a database, both gone when the test is.
+struct Disk {
+    data: std::path::PathBuf,
+    db: TempDb,
+}
+
+impl Disk {
+    fn new(name: &str) -> Self {
+        let data = std::env::temp_dir().join(format!("nav-gateway-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        Self { data, db: TempDb::new(name) }
+    }
+
+    /// As another process would open them.
+    fn options(&self) -> Options {
+        let (repo, store) = (Arc::new(SqliteRepository::open(&self.db.0).unwrap()), Arc::new(LocalFsStore::new(&self.data)));
+        Options { repo, store, signer: signer(), roll_out: false, ..Options::default() }
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+#[tokio::test]
+async fn a_slow_release_does_not_bring_back_what_another_gateway_replaced() {
+    let disk = Disk::new("calibration-two-gateways");
+    let slow = Arc::new(FaultyStore::over(Arc::new(LocalFsStore::new(&disk.data))));
+    let a = Harness::start_with(Options { store: slow.clone(), roll_out: true, upstream_timeout: Duration::from_secs(1), ..disk.options() }).await;
+    let b = Harness::start_with(disk.options()).await;
+    let (sha256, package) = (package_sha(&a), a.station(SAKURAMACHI_CENTRAL).package.clone());
+    upload_and_publish(&a, &calibration(&sha256, 1)).await;
+    let publish_station = format!("/stations/{SAKURAMACHI_CENTRAL}/publish");
+
+    // A waits for its upstream while B corrects the survey. B does not wait for A.
+    ok(upload(&b, &calibration(&sha256, 2)).await);
+    a.mock.set_fault(Fault::Hang);
+    let correct = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let report = ok(change(&b, &sha256, 2, "publish").await);
+        (report, std::time::Instant::now())
+    };
+    let publish = async { (ok(a.admin("POST", &publish_station, None).await), std::time::Instant::now()) };
+    let ((_, published), (_, corrected)) = tokio::join!(publish, correct);
+    assert!(corrected < published, "the correction came in between");
+    a.mock.set_fault(Fault::None);
+    for h in [&a, &b] {
+        assert_eq!(served(h, &package).await.calibration_seq, 2);
+        assert!(car_advice(h, SAKURAMACHI_CENTRAL).await);
+    }
+
+    // A is putting seq 2 back, which was lost, and is slow to write it. Nobody
+    // looks after them: the files have to be right as they are left.
+    ok(upload(&b, &calibration(&sha256, 3)).await);
+    slow.remove(&ArtifactKey::transit_calibration(&sha256).unwrap()).await.unwrap();
+    *slow.delay.lock().unwrap() = Duration::from_millis(150);
+    let correct = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ok(change(&b, &sha256, 3, "publish").await)
+    };
+    let (published, _) = tokio::join!(a.admin("POST", &publish_station, None), correct);
+    ok(published);
+    *slow.delay.lock().unwrap() = Duration::ZERO;
+    for h in [&a, &b] {
+        assert_eq!(served(h, &package).await.calibration_seq, 3);
+        assert!(car_advice(h, SAKURAMACHI_CENTRAL).await);
+    }
+
+    // Nor does one that goes on from a withdrawn calibration.
+    ok(change(&b, &sha256, 3, "withdraw").await);
+    ok(a.admin("POST", &publish_station, None).await);
+    a.gateway.refresh_all().await;
+    assert_eq!((a.get(&cdn(&sha256)).await.status, car_advice(&a, SAKURAMACHI_CENTRAL).await), (404, false));
+}
+
+#[tokio::test]
+async fn a_restored_backup_does_not_take_phones_back() {
+    for withdrawn in [false, true] {
+        let disk = Disk::new(if withdrawn { "calibration-backup-withdrawn" } else { "calibration-backup" });
+        let h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+        let (sha256, package) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
+        upload_and_publish(&h, &calibration(&sha256, 1)).await;
+        let corrected = with(calibration(&sha256, 2), &[("/faces/0/formations/0/nose_s_mm", json!(79_000))]);
+        ok(upload(&h, &corrected).await);
+        if withdrawn {
+            // The backup says it is published, and so it was.
+            ok(change(&h, &sha256, 2, "publish").await);
+        }
+        let backup = TempDb::new(if withdrawn { "calibration-backup-copy-withdrawn" } else { "calibration-backup-copy" });
+        rusqlite::Connection::open(&disk.db.0).unwrap().execute("VACUUM INTO ?1", [backup.0.to_str().unwrap()]).unwrap();
+        ok(change(&h, &sha256, 2, if withdrawn { "withdraw" } else { "publish" }).await);
+        drop(h);
+
+        for first in ["refresh", "station publish", "calibration publish"] {
+            let copy = TempDb::new(&format!("calibration-backup-{withdrawn}-{}", first.replace(' ', "-")));
+            std::fs::copy(&backup.0, &copy.0).unwrap();
+            let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&copy.0).unwrap()), ..disk.options() }).await;
+            match first {
+                "refresh" => h.gateway.refresh_all().await,
+                "station publish" => drop(ok(h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await)),
+                _ => assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (409, "calibration_stale".into())),
+            }
+            let status = if withdrawn { "withdrawn" } else { "published" };
+            assert_eq!(statuses(&h).await, [(2, status.to_owned()), (1, "superseded".to_owned())], "{first}");
+            assert_eq!(h.audit("?action=calibration.restored").await.len(), 1, "{first}");
+            h.gateway.refresh_all().await;
+            assert_eq!(car_advice(&h, SAKURAMACHI_CENTRAL).await, !withdrawn, "{first}");
+            if withdrawn {
+                assert_eq!(h.get(&cdn(&sha256)).await.status, 404, "{first}");
+            } else {
+                assert_eq!(served(&h, &package).await.faces[0].formations[0].nose_s_mm, Some(79_000), "{first}");
+            }
+            assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (409, "calibration_stale".into()), "{first}");
+            assert_eq!(ok(h.admin("GET", "/audit", None).await)["chain_intact"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_seq_is_spent_even_without_a_database() {
+    let disk = Disk::new("calibration-floor");
+    let without_database = || Options { repo: Arc::new(MemoryRepository::new()), roll_out: true, ..disk.options() };
+    let h = Harness::start_with(without_database()).await;
+    let sha256 = package_sha(&h);
+    upload_and_publish(&h, &calibration(&sha256, 7)).await;
+    ok(change(&h, &sha256, 7, "withdraw").await);
+    drop(h);
+
+    let h = Harness::start_with(without_database()).await;
+    for seq in [1, 6, 7] {
+        assert_eq!(refused(&upload(&h, &calibration(&sha256, seq)).await), (409, "calibration_stale".into()), "{seq}");
+    }
+    for seq in [1, 6] {
+        assert_eq!(refused(&change(&h, &sha256, seq, "publish").await), (409, "calibration_stale".into()), "{seq}");
+    }
+    assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(&h, SAKURAMACHI_CENTRAL).await), (404, false));
+    upload_and_publish(&h, &calibration(&sha256, 8)).await;
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+
+    // The record is the gateway's own.
+    let record = ArtifactKey::calibration_record(&sha256).unwrap();
+    assert!(h.store.exists(&record).await.unwrap());
+    for path in [format!("/cdn/{}", record.path()), format!("/cdn/transit/{}", record.path()), format!("/cdn/transit/calibration/..%2F..%2F{}", record.path())]
+    {
+        assert_eq!(h.get(&path).await.status, 404, "{path}");
+    }
+    assert!(h.gateway.public_artifact(&record).await.unwrap().is_none());
+
+    // One that cannot be read leaves no telling which seqs are spent.
+    h.store.put(&record, "{}".into()).await.unwrap();
+    assert_eq!(upload(&h, &calibration(&sha256, 9)).await.status, 500);
+    ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+    ok(upload(&h, &calibration(&sha256, 9)).await);
+}
+
+#[tokio::test]
+async fn a_withdrawal_is_finished_although_another_station_lost_its_package() {
+    for stuck in ["transit/calibration", "world/index.json"] {
+        let db = TempDb::new(&format!("calibration-cleanup-{}", stuck.replace('/', "-")));
+        let store = Arc::new(FaultyStore::default());
+        let options = || Options { repo: Arc::new(SqliteRepository::open(&db.0).unwrap()), store: store.clone(), signer: signer(), ..Options::default() };
+        let h = Harness::start_with(options()).await;
+        let sha256 = package_sha(&h);
+        upload_and_publish(&h, &calibration(&sha256, 1)).await;
+        *store.stuck.lock().unwrap() = Some(if stuck.ends_with("calibration") { format!("{stuck}/{sha256}.json") } else { stuck.to_owned() });
+        assert_eq!(change(&h, &sha256, 1, "withdraw").await.status, 500);
+        *store.stuck.lock().unwrap() = None;
+        store.remove(&ArtifactKey::package(&sha256_hex(&h.station(AOBA_NORTH).package)).unwrap()).await.unwrap();
+
+        let h = Harness::start_with(Options { roll_out: false, ..options() }).await;
+        h.gateway.finish_release().await;
+        assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(&h, SAKURAMACHI_CENTRAL).await), (404, false), "{stuck}");
+        // Finished once, and then left alone.
+        let settled = h.get(CATALOG).await.body;
+        h.clock.advance_ms(60_000);
+        h.gateway.refresh_all().await;
+        assert_eq!(h.get(CATALOG).await.body, settled);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_or_changed_calibration_file_comes_back() {
+    let h = Harness::start().await;
+    let (sha256, package) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
+    upload_and_publish(&h, &calibration(&sha256, 1)).await;
+    let (file, record) = (ArtifactKey::transit_calibration(&sha256).unwrap(), ArtifactKey::calibration_record(&sha256).unwrap());
+    let before = (h.get(&cdn(&sha256)).await.body, h.get(CATALOG).await.body);
+    for lost in [&file, &record] {
+        h.store.remove(lost).await.unwrap();
+        h.gateway.refresh_all().await;
+        assert!(h.store.exists(lost).await.unwrap(), "{lost:?}");
+    }
+    h.store.put(&file, "{}".into()).await.unwrap();
+    h.gateway.refresh_all().await;
+    assert_eq!(served(&h, &package).await.calibration_seq, 1);
+    assert_eq!((h.get(&cdn(&sha256)).await.body, h.get(CATALOG).await.body), before, "the index said so all along");
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+}
+
+#[tokio::test]
+async fn a_package_deleted_from_the_store_is_not_calibrated_from_memory() {
+    let h = Harness::start().await;
+    let (sha256, package) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
+    ok(upload(&h, &calibration(&sha256, 1)).await);
+    let archive = ArtifactKey::package(&sha256).unwrap();
+    h.store.remove(&archive).await.unwrap();
+    // The same gateway, which has had the package open all along.
+    assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (422, "unknown_package".into()));
+    assert_eq!(refused(&upload(&h, &calibration(&sha256, 2)).await), (422, "unknown_package".into()));
+    assert_eq!((h.get(&cdn(&sha256)).await.status, statuses(&h).await), (404, vec![(1, "staged".to_owned())]));
+    h.store.put(&archive, package.into()).await.unwrap();
+    assert_eq!(ok(change(&h, &sha256, 1, "publish").await)["car_advice"], true);
 }
