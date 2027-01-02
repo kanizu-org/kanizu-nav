@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
+use crate::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct L10n {
@@ -82,6 +83,9 @@ pub struct PackageRef {
     pub schema_version: String,
     pub generated_at: Option<String>,
     pub ingested_at_ms: UnixMillis,
+    /// The [`StationRevision`] that clients had when it was uploaded, which it is meant to replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     /// `manifest.anchor` as `[lon, lat, elev_m]`.
     pub anchor: [f64; 3],
     /// `[west, south, east, north]` of the walking graph, degrees.
@@ -286,6 +290,24 @@ pub struct Listing {
     pub package: PackageRef,
 }
 
+/// Names one change of what clients get of a station: a publication or its
+/// withdrawal. Ids never repeat and say what they follow, so gateways can tell
+/// which of their changes the snapshot store has without comparing clocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StationRevision {
+    pub id: String,
+    /// The one that it was made to, as far as the gateway knew. `None` if the
+    /// station had none.
+    pub replaces: Option<String>,
+}
+
+impl StationRevision {
+    /// The one that `change` leads to from `current`.
+    pub fn after(current: Option<&str>, change: &Value) -> Self {
+        Self { id: sha256_hex(format!("{}\n{change}", current.unwrap_or_default()).as_bytes()), replaces: current.map(str::to_owned) }
+    }
+}
+
 /// What the last successful publish of a station produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Publication {
@@ -309,9 +331,25 @@ pub struct Publication {
     /// the package itself has to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<Listing>,
+    /// Absent in rows written before it was recorded, as is the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<StationRevision>,
     /// When an operator took the station off the catalog again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn_at_ms: Option<UnixMillis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal: Option<StationRevision>,
+}
+
+impl Publication {
+    /// The last change: the withdrawal, if it was withdrawn.
+    pub fn last_revision(&self) -> Option<&StationRevision> {
+        if self.withdrawn_at_ms.is_some() {
+            self.withdrawal.as_ref()
+        } else {
+            self.revision.as_ref()
+        }
+    }
 }
 
 /// Which calibration: a survey can correct one for the same package, under a higher seq.
@@ -385,22 +423,20 @@ impl SavedCalibration {
     }
 
     /// Whether `self`, which the repository has as released last for a package,
-    /// has to give way to what the snapshot store has. The repository is ahead
-    /// only when a release was interrupted right after it was recorded. The two
-    /// can come from gateways whose clocks differ, so between two states of one
-    /// seq time decides only when nothing else does.
-    pub fn is_behind(&self, stored: &Self, stored_place: (u64, UnixMillis)) -> bool {
-        let Some(place) = self.released() else { return true };
-        if place.0 != stored_place.0 {
-            return place.0 < stored_place.0;
+    /// has to give way to what the snapshot store has on record. Every change
+    /// starts from what the store has, so the repository is ahead only by one
+    /// change whose release was interrupted: a later seq, or the withdrawal of
+    /// the very publication in the store. Times are only compared for equality,
+    /// as two gateways' clocks may differ. Publishing a withdrawn calibration
+    /// again cannot be told from never having heard of the withdrawal, which
+    /// then stands.
+    pub fn is_behind(&self, stored: &Self) -> bool {
+        if self.id.calibration_seq != stored.id.calibration_seq {
+            return self.id.calibration_seq < stored.id.calibration_seq;
         }
-        // Clients hold the stored document under this seq.
-        if self.document != stored.document {
-            return true;
-        }
-        // Taken back is taken back, until somebody publishes it after that.
-        let was_taken_back = self.status == CalibrationStatus::Published && stored.status == CalibrationStatus::Withdrawn;
-        was_taken_back || place < stored_place
+        let withdraws_it =
+            (self.status, stored.status) == (CalibrationStatus::Withdrawn, CalibrationStatus::Published) && self.published_at_ms == stored.published_at_ms;
+        self != stored && !withdraws_it
     }
 
     /// The same calibration once `by` has published it.

@@ -41,7 +41,7 @@ async fn outage_survives(fault: Fault, expected_error: &str) {
     let requests_before = h.mock.requests();
 
     // ---- the upstream goes down
-    h.mock.set_fault(fault);
+    h.set_fault(fault);
     h.clock.advance_ms(60_000);
     h.gateway.refresh_all().await;
     assert!(h.mock.requests() > requests_before, "the gateway really did ask the broken upstream");
@@ -117,7 +117,7 @@ async fn outage_survives(fault: Fault, expected_error: &str) {
     assert_eq!(h.get("/cdn/stations/sakuramachi-central/overlay.json").await.json()["outages"].as_array().unwrap().len(), 2);
 
     // ---- the upstream comes back
-    h.mock.set_fault(Fault::None);
+    h.set_fault(Fault::None);
     h.clock.advance_ms(60_000);
     h.gateway.refresh_all().await;
     assert_eq!(h.get("/healthz").await.json()["upstream"], "ok");
@@ -181,7 +181,7 @@ async fn a_first_publish_during_an_outage_is_refused() {
     let saved = h.admin("PUT", "/stations/aoba-north/alignment", Some(json!({ "control_points": station.control_points }))).await;
     assert_eq!(saved.status, 200, "{}", saved.text());
 
-    h.mock.set_fault(Fault::Unavailable);
+    h.set_fault(Fault::Unavailable);
     let refused = h.admin("POST", "/stations/aoba-north/publish", None).await;
     assert_eq!((refused.status, refused.error_code().as_str()), (503, "no_upstream_data"), "{}", refused.text());
     assert_eq!(h.get("/cdn/stations/aoba-north/directory.json").await.status, 404);
@@ -200,7 +200,7 @@ async fn a_first_publish_during_an_outage_is_refused() {
     assert_eq!(created.status, 200, "{}", created.text());
     assert_eq!(h.get("/cdn/stations/aoba-north/overlay.json").await.json()["outages"][0]["asset_id"], "shaft-0");
 
-    h.mock.set_fault(Fault::None);
+    h.set_fault(Fault::None);
     let published = h.admin("POST", "/stations/aoba-north/publish", None).await;
     assert_eq!(published.status, 200, "{}", published.text());
     assert_eq!(verify_catalog(&h.get("/cdn/catalog.json").await.body, &h.trusted).unwrap()["stations"].as_array().unwrap().len(), 1);

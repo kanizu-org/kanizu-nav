@@ -19,7 +19,7 @@ use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository};
 use nav_gateway::signing::{CatalogSigner, TrustedKeys};
 use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, SnapshotStore, Staged, StoreError, StoreLock};
-use nav_gateway::upstream::mock::{self, MockControl};
+use nav_gateway::upstream::mock::{self, Fault, MockControl};
 use nav_gateway::upstream::v0200::V0200Provider;
 use serde_json::Value;
 
@@ -34,6 +34,9 @@ pub const OPERATOR: &str = "mika";
 pub const TOKEN: &str = "test-token-for-mika-0001";
 pub const SECOND_OPERATOR: &str = "ken";
 pub const SECOND_TOKEN: &str = "test-token-for-ken-00002";
+
+/// How long the gateway waits for an upstream that is going to answer.
+pub const PATIENT: Duration = Duration::from_secs(15);
 
 /// A store whose writes can be made to fail or to take their time.
 pub struct FaultyStore {
@@ -171,7 +174,6 @@ impl Drop for TempDb {
 }
 
 pub struct Options {
-    pub upstream_timeout: Duration,
     pub repo: Arc<dyn Repository>,
     pub store: Arc<dyn SnapshotStore>,
     pub signer: CatalogSigner,
@@ -183,7 +185,6 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            upstream_timeout: Duration::from_millis(400),
             repo: Arc::new(MemoryRepository::new()),
             store: Arc::new(MemoryStore::new()),
             signer: CatalogSigner::ephemeral(),
@@ -250,7 +251,7 @@ impl Harness {
         let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), options.config));
         let harness_stations: Vec<&DemoStation> = stations.iter().collect();
         for station in &harness_stations {
-            gateway.set_upstream(station.id, Arc::new(provider(mock_address, station.id, SENTINEL_API_USER_ID, options.upstream_timeout)));
+            gateway.set_upstream(station.id, Arc::new(provider(mock_address, station.id, SENTINEL_API_USER_ID, PATIENT)));
         }
 
         let tokens = [(OPERATOR.to_owned(), Secret::new(TOKEN)), (SECOND_OPERATOR.to_owned(), Secret::new(SECOND_TOKEN))];
@@ -280,6 +281,16 @@ impl Harness {
 
     pub fn station(&self, id: &str) -> &DemoStation {
         self.stations.iter().find(|station| station.id == id).expect("a demo station")
+    }
+
+    /// Makes the upstream fail, or work again. Only one that hangs is given up
+    /// soon: a busy machine must not look like an outage.
+    pub fn set_fault(&self, fault: Fault) {
+        let timeout = if fault == Fault::Hang { Duration::from_millis(400) } else { PATIENT };
+        for station in &self.stations {
+            self.gateway.set_upstream(station.id, Arc::new(provider(self.mock_address, station.id, SENTINEL_API_USER_ID, timeout)));
+        }
+        self.mock.set_fault(fault);
     }
 
     /// Sends one request to the gateway. `body` is `(content type, bytes)`.

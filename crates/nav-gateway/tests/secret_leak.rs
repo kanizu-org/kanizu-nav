@@ -128,15 +128,15 @@ async fn the_caller_id_and_base_url_never_leave_runtime_configuration() {
 
     // ---- every way the upstream can fail
     // 503 with an error page that quotes the caller id back.
-    h.mock.set_fault(Fault::Unavailable);
+    h.set_fault(Fault::Unavailable);
     h.gateway.refresh_all().await;
     drive(&h, &stations).await;
     h.admin("PUT", "/demo/upstream", Some(json!({ "fault": "unavailable" }))).await;
     // Accepts the request, never answers.
-    h.mock.set_fault(Fault::Hang);
+    h.set_fault(Fault::Hang);
     h.gateway.refresh_all().await;
     drive(&h, &stations).await;
-    h.mock.set_fault(Fault::None);
+    h.set_fault(Fault::None);
     // A caller id the upstream rejects; its 403 body names the id.
     let rejected = common::provider(h.mock_address, SAKURAMACHI_CENTRAL, REJECTED_API_USER_ID, Duration::from_millis(400));
     assert_eq!(rejected.fetch().await.unwrap_err(), UpstreamError::Rejected(403));

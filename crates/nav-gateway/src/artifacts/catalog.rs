@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{rfc3339, UnixMillis};
 use crate::model::{L10n, Station};
+use crate::sha256_hex;
 use crate::store::ArtifactKey;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -51,15 +52,14 @@ pub struct Catalog {
     pub stations: Vec<CatalogStation>,
 }
 
-/// The stations that were taken off the catalog. The catalog cannot say so
-/// itself, and a repository that still has such a station as published must
-/// know whether that is a later publication, or one that was taken back.
+/// The [`StationRevision`](crate::model::StationRevision) that each station is
+/// at, which the public catalog does not say.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Withdrawals {
+pub struct Revisions {
     /// A station that left the catalog up to this release may not be in `stations`.
     pub complete_after_ms: UnixMillis,
-    /// By id, the release that last took it off.
-    pub stations: BTreeMap<String, UnixMillis>,
+    /// By station id. One that is not in the catalog was withdrawn.
+    pub stations: BTreeMap<String, String>,
 }
 
 /// The catalog as the gateway keeps it for itself, in `private/release.json`.
@@ -67,7 +67,7 @@ pub struct Withdrawals {
 pub struct ReleaseRecord {
     #[serde(flatten)]
     pub catalog: Catalog,
-    pub withdrawals: Withdrawals,
+    pub revisions: Revisions,
 }
 
 fn e7(degrees: f64) -> i64 {
@@ -98,6 +98,11 @@ pub fn entry(station: &Station, published_at_ms: UnixMillis) -> Option<CatalogSt
 }
 
 impl CatalogStation {
+    /// Stands for the revision of a station whose release left no record.
+    pub fn unrecorded_revision(&self) -> String {
+        sha256_hex(&serde_json::to_vec(self).expect("catalog serialises"))
+    }
+
     /// When the publication it describes was released.
     pub fn published_at_ms(&self) -> Option<UnixMillis> {
         parse_rfc3339(&self.published_at)

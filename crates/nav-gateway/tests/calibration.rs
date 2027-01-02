@@ -7,20 +7,23 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{find, FaultyStore, Harness, Options, Reply, TempDb, AOBA_NORTH, SAKURAMACHI_CENTRAL, SECOND_TOKEN, TOKEN};
+use common::{
+    find, provider, FaultyStore, Harness, Options, Reply, TempDb, AOBA_NORTH, PATIENT, SAKURAMACHI_CENTRAL, SECOND_TOKEN, SENTINEL_API_USER_ID, TOKEN,
+};
 use knz_core::package::{LoadedPackage, OpenOptions};
 use knz_core::testkit::{demo_station, DemoOptions};
 use knz_transit::calibration::{validate, OpenPackage};
 use knz_transit::{CalibrationDoc, DataMode};
-use nav_gateway::artifacts::world_index;
+use nav_gateway::artifacts::world_index::{self, WorldConfig};
 use nav_gateway::config::PipelineConfig;
 use nav_gateway::demo;
 use nav_gateway::repo::{MemoryRepository, Repository, SqliteRepository};
 use nav_gateway::sha256_hex;
 use nav_gateway::signing::{verify_catalog, verify_in, CatalogSigner, SigningDomain, VerifyError};
 use nav_gateway::store::{ArtifactKey, LocalFsStore, SnapshotStore};
-use nav_gateway::upstream::mock::Fault;
+use nav_gateway::upstream::{UpstreamData, UpstreamError, UpstreamOperation, UpstreamProvider};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 const INDEX: &str = "/cdn/world/index.json";
 const CATALOG: &str = "/cdn/catalog.json";
@@ -648,7 +651,7 @@ impl Drop for Disk {
 async fn a_slow_release_does_not_bring_back_what_another_gateway_replaced() {
     let disk = Disk::new("calibration-two-gateways");
     let slow = Arc::new(FaultyStore::over(Arc::new(LocalFsStore::new(&disk.data))));
-    let a = Harness::start_with(Options { store: slow.clone(), roll_out: true, upstream_timeout: Duration::from_secs(1), ..disk.options() }).await;
+    let a = Harness::start_with(Options { store: slow.clone(), roll_out: true, ..disk.options() }).await;
     let b = Harness::start_with(disk.options()).await;
     let (sha256, package) = (package_sha(&a), a.station(SAKURAMACHI_CENTRAL).package.clone());
     upload_and_publish(&a, &calibration(&sha256, 1)).await;
@@ -656,16 +659,9 @@ async fn a_slow_release_does_not_bring_back_what_another_gateway_replaced() {
 
     // A waits for its upstream while B corrects the survey. B does not wait for A.
     ok(upload(&b, &calibration(&sha256, 2)).await);
-    a.mock.set_fault(Fault::Hang);
-    let correct = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let report = ok(change(&b, &sha256, 2, "publish").await);
-        (report, std::time::Instant::now())
-    };
-    let publish = async { (ok(a.admin("POST", &publish_station, None).await), std::time::Instant::now()) };
-    let ((_, published), (_, corrected)) = tokio::join!(publish, correct);
-    assert!(corrected < published, "the correction came in between");
-    a.mock.set_fault(Fault::None);
+    let (late, corrected) = publish_during(&a, change(&b, &sha256, 2, "publish")).await;
+    ok(corrected);
+    ok(late);
     for h in [&a, &b] {
         assert_eq!(served(h, &package).await.calibration_seq, 2);
         assert!(car_advice(h, SAKURAMACHI_CENTRAL).await);
@@ -847,6 +843,46 @@ async fn public_files(h: &Harness) -> Vec<(u16, Vec<u8>)> {
     files
 }
 
+/// An upstream that answers, with a failure, only when it is told to.
+#[derive(Default)]
+struct Paused {
+    asked: Notify,
+    answer: Notify,
+}
+
+#[async_trait::async_trait]
+impl UpstreamProvider for Paused {
+    fn kind(&self) -> &'static str {
+        "paused"
+    }
+
+    async fn fetch(&self) -> Result<UpstreamData, UpstreamError> {
+        self.asked.notify_one();
+        self.answer.notified().await;
+        Err(UpstreamError::Timeout)
+    }
+
+    async fn fetch_operations(&self) -> Result<Vec<UpstreamOperation>, UpstreamError> {
+        Err(UpstreamError::Timeout)
+    }
+}
+
+/// Publishes Sakuramachi, and runs `meanwhile` exactly while the upstream is being fetched.
+async fn publish_during<T>(h: &Harness, meanwhile: impl std::future::Future<Output = T>) -> (Reply, T) {
+    let paused = Arc::new(Paused::default());
+    h.gateway.set_upstream(SAKURAMACHI_CENTRAL, paused.clone());
+    let path = format!("/stations/{SAKURAMACHI_CENTRAL}/publish");
+    let other = async {
+        paused.asked.notified().await;
+        let outcome = meanwhile.await;
+        paused.answer.notify_one();
+        outcome
+    };
+    let outcome = tokio::join!(h.admin("POST", &path, None), other);
+    h.gateway.set_upstream(SAKURAMACHI_CENTRAL, Arc::new(provider(h.mock_address, SAKURAMACHI_CENTRAL, SENTINEL_API_USER_ID, PATIENT)));
+    outcome
+}
+
 /// Startup and two refreshes, of which the last may change nothing.
 async fn recover(h: &Harness) {
     h.gateway.finish_release().await;
@@ -860,7 +896,7 @@ async fn recover(h: &Harness) {
 #[tokio::test]
 async fn a_station_publish_that_was_overtaken_is_refused() {
     let disk = Disk::new("station-overtaken");
-    let a = Harness::start_with(Options { roll_out: true, upstream_timeout: Duration::from_secs(1), ..disk.options() }).await;
+    let a = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
     let b = Harness::start_with(disk.options()).await;
     let (old_sha, new_sha) = (package_sha(&a), sha256_hex(&new_export()));
     upload_and_publish(&a, &calibration(&old_sha, 1)).await;
@@ -870,9 +906,7 @@ async fn a_station_publish_that_was_overtaken_is_refused() {
     for meanwhile in ["new package", "withdrawal", "upload", "alignment"] {
         let uploaded = Some(("application/octet-stream", a.station(SAKURAMACHI_CENTRAL).package.clone()));
         let before = listed(&a).await;
-        a.mock.set_fault(Fault::Hang);
         let other = async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
             match meanwhile {
                 "new package" => publish_station(&b, new_export()).await,
                 "withdrawal" => drop(ok(b.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/withdraw"), None).await)),
@@ -887,8 +921,7 @@ async fn a_station_publish_that_was_overtaken_is_refused() {
             }
             public_files(&b).await
         };
-        let (late, released) = tokio::join!(a.admin("POST", &publish, None), other);
-        a.mock.set_fault(Fault::None);
+        let (late, released) = publish_during(&a, other).await;
         assert_eq!(refused(&late), (409, "publish_overtaken".into()), "{meanwhile}");
         assert_eq!(a.audit("?action=publish.refused").await[0]["detail"]["code"], "publish_overtaken");
         recover(&a).await;
@@ -913,20 +946,19 @@ async fn a_station_publish_that_was_overtaken_is_refused() {
 async fn a_station_publish_is_overtaken_by_a_gateway_with_its_own_repository() {
     let store: Arc<dyn SnapshotStore> = Arc::new(FaultyStore::default());
     let options = || Options { store: store.clone(), signer: signer(), ..Options::default() };
-    let a = Harness::start_with(Options { upstream_timeout: Duration::from_secs(1), ..options() }).await;
+    let a = Harness::start_with(Options { ..options() }).await;
     let b = Harness::start_with(options()).await;
     let old_sha = package_sha(&a);
     upload_and_publish(&a, &calibration(&old_sha, 1)).await;
+    // An upload replaces what there was at that time, and not what comes later.
+    publish_station(&a, a.station(SAKURAMACHI_CENTRAL).package.clone()).await;
     let publish = format!("/stations/{SAKURAMACHI_CENTRAL}/publish");
 
-    a.mock.set_fault(Fault::Hang);
     let other = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
         publish_station(&b, new_export()).await;
         public_files(&b).await
     };
-    let (late, released) = tokio::join!(a.admin("POST", &publish, None), other);
-    a.mock.set_fault(Fault::None);
+    let (late, released) = publish_during(&a, other).await;
     // Nor when asked again: this repository never heard of the new package.
     for reply in [late, a.admin("POST", &publish, None).await] {
         assert_eq!(refused(&reply), (409, "publish_overtaken".into()));
@@ -1140,7 +1172,7 @@ async fn a_half_released_or_missing_catalog_or_index_is_repaired() {
 /// Two gateways on one store, each with a repository of its own. The first has
 /// published every station last, so it knows what is in the catalog.
 async fn two_gateways(store: &Arc<FaultyStore>) -> (Harness, Harness) {
-    let options = || Options { store: store.clone(), signer: signer(), upstream_timeout: Duration::from_secs(1), ..Options::default() };
+    let options = || Options { store: store.clone(), signer: signer(), ..Options::default() };
     let other = Harness::start_with(options()).await;
     (Harness::start_with(options()).await, other)
 }
@@ -1258,11 +1290,11 @@ async fn a_recorded_calibration_withdrawal_is_finished_after_other_releases() {
 }
 
 #[tokio::test]
-async fn a_recorded_station_change_is_finished_after_an_unrelated_release() {
-    for stuck in ["private/release.json", "catalog.json"] {
+async fn a_recorded_station_change_is_finished_unless_the_station_was_released_since() {
+    for (a_ahead_ms, b_ahead_ms) in [(0, 60_000), (0, 0), (60_000, 0)] {
         for operation in ["withdraw", "publish"] {
             for meanwhile in ["nothing", "unrelated", "withdrawn", "published"] {
-                let case = format!("{operation}, {stuck}, {meanwhile}");
+                let case = format!("{operation}, {meanwhile}, {a_ahead_ms} and {b_ahead_ms} ms ahead");
                 let store = Arc::new(FaultyStore::default());
                 let (a, b) = two_gateways(&store).await;
                 let (old_sha, new_sha) = (package_sha(&a), sha256_hex(&new_export()));
@@ -1272,11 +1304,12 @@ async fn a_recorded_station_change_is_finished_after_an_unrelated_release() {
                     let bearer = format!("Bearer {TOKEN}");
                     ok(a.request("PUT", &path, &[("authorization", &bearer)], Some(("application/octet-stream", new_export()))).await);
                 }
-                stick(&store, Some(stuck));
+                a.clock.advance_ms(a_ahead_ms);
+                stick(&store, Some("private/release.json"));
                 assert_eq!(a.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/{operation}"), None).await.status, 500, "{case}");
                 stick(&store, None);
 
-                b.clock.advance_ms(60_000);
+                b.clock.advance_ms(b_ahead_ms);
                 let aoba = (AOBA_NORTH.to_owned(), sha256_hex(&a.station(AOBA_NORTH).package));
                 let sakuramachi = |sha256: &str| (SAKURAMACHI_CENTRAL.to_owned(), sha256.to_owned());
                 let mut expected = if operation == "withdraw" { vec![aoba.clone()] } else { vec![aoba.clone(), sakuramachi(&new_sha)] };
@@ -1294,8 +1327,12 @@ async fn a_recorded_station_change_is_finished_after_an_unrelated_release() {
                         expected = vec![aoba.clone()];
                     }
                 }
+                let released = public_files(&b).await;
                 for h in [&a, &b] {
                     recover(h).await;
+                    if matches!(meanwhile, "published" | "withdrawn") {
+                        assert!(public_files(h).await == released, "{case}: what was released since stands");
+                    }
                     assert_eq!(listed(h).await, expected, "{case}");
                     assert_eq!(on_map(h).await, expected.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), "{case}");
                 }
@@ -1344,19 +1381,12 @@ fn damage_archive(disk: &Disk, sha256: &str, bytes: Option<&[u8]>) {
 #[tokio::test]
 async fn a_package_that_is_lost_during_the_fetch_is_not_published() {
     let disk = Disk::new("lost-archive");
-    let h = Harness::start_with(Options { roll_out: true, upstream_timeout: Duration::from_secs(1), ..disk.options() }).await;
+    let h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
     let (sha256, archive) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
     upload_and_publish(&h, &calibration(&sha256, 1)).await;
-    let publish = format!("/stations/{SAKURAMACHI_CENTRAL}/publish");
     for (bytes, code) in [(None, "unknown_package"), (Some(b"PK".to_vec()), "package_refused"), (Some(new_export()), "package_refused")] {
         let (released, stations) = (public_files(&h).await, listed(&h).await);
-        h.mock.set_fault(Fault::Hang);
-        let lose = async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            damage_archive(&disk, &sha256, bytes.as_deref());
-        };
-        let (reply, ()) = tokio::join!(h.admin("POST", &publish, None), lose);
-        h.mock.set_fault(Fault::None);
+        let (reply, ()) = publish_during(&h, async { damage_archive(&disk, &sha256, bytes.as_deref()) }).await;
         assert_eq!(refused(&reply), (422, code.into()));
         assert_eq!(h.audit("?action=publish.refused").await[0]["detail"]["code"], code);
         recover(&h).await;
@@ -1397,4 +1427,221 @@ async fn a_station_is_back_on_the_map_once_its_archive_is() {
             assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
         }
     }
+}
+
+#[tokio::test]
+async fn two_changes_that_were_not_released_are_both_finished() {
+    let store = Arc::new(FaultyStore::default());
+    let (a, b) = two_gateways(&store).await;
+    // They follow a release that is not its own.
+    publish_station(&b, b.station(SAKURAMACHI_CENTRAL).package.clone()).await;
+    stick(&store, Some("private/release.json"));
+    for operation in ["publish", "withdraw"] {
+        assert_eq!(a.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/{operation}"), None).await.status, 500);
+    }
+    stick(&store, None);
+    ok(b.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+    assert_eq!(on_map(&b).await.len(), 2);
+    recover(&a).await;
+    assert_eq!((listed(&a).await.len(), on_map(&a).await), (1, vec![AOBA_NORTH.to_owned()]));
+}
+
+#[tokio::test]
+async fn a_publication_of_the_same_moment_is_not_mistaken_for_another() {
+    for same_package in [false, true] {
+        let store = Arc::new(FaultyStore::default());
+        let (a, b) = two_gateways(&store).await;
+        let old = a.station(SAKURAMACHI_CENTRAL).package.clone();
+        let path = format!("/api/admin/stations/{SAKURAMACHI_CENTRAL}/package");
+        let uploaded = Some(("application/octet-stream", if same_package { old.clone() } else { new_export() }));
+        ok(a.request("PUT", &path, &[("authorization", &format!("Bearer {TOKEN}"))], uploaded).await);
+        stick(&store, Some("private/release.json"));
+        assert_eq!(a.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await.status, 500);
+        stick(&store, None);
+        // By somebody else, at the same millisecond.
+        ok(b.admin_as(SECOND_TOKEN, "POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
+        let times = [&a, &b].map(|h| h.repo.last_publication(SAKURAMACHI_CENTRAL));
+        let [of_a, of_b] = times;
+        assert_eq!(of_a.await.unwrap().unwrap().published_at_ms, of_b.await.unwrap().unwrap().published_at_ms);
+
+        let released = public_files(&b).await;
+        for _ in 0..2 {
+            let withdrawal = a.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/withdraw"), None).await;
+            assert_eq!(refused(&withdrawal), (409, "publish_overtaken".into()), "{same_package}");
+            assert!(a.audit("?action=publish.withdrawn").await.is_empty());
+            recover(&a).await;
+            assert!(public_files(&a).await == released, "{same_package}: with its own directory too");
+        }
+        assert_eq!(listed(&a).await[1].1, sha256_hex(&old));
+        ok(b.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/withdraw"), None).await);
+    }
+}
+
+#[tokio::test]
+async fn a_station_that_came_and_went_during_the_fetch_was_changed() {
+    for shared in [true, false] {
+        for first in ["withdraw", "publish"] {
+            let case = format!("{first}, shared: {shared}");
+            let disk = Disk::new(&format!("aba-{first}-{shared}"));
+            let b = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+            let repo: Arc<dyn Repository> = if shared { disk.options().repo } else { Arc::new(MemoryRepository::new()) };
+            let a = Harness::start_with(Options { repo, roll_out: !shared, ..disk.options() }).await;
+            upload_and_publish(&a, &calibration(&package_sha(&a), 1)).await;
+            let operation = |h: &'static str| format!("/stations/{SAKURAMACHI_CENTRAL}/{h}");
+            // The station is as it was before, for anyone who did not watch.
+            let there_and_back = if first == "withdraw" { ["publish", "withdraw"] } else { ["withdraw", "publish"] };
+            if !shared {
+                ok(b.admin("POST", &operation("publish"), None).await);
+            }
+            ok(b.admin("POST", &operation(first), None).await);
+            let (late, released) = publish_during(&a, async {
+                for next in there_and_back {
+                    ok(b.admin("POST", &operation(next), None).await);
+                }
+                public_files(&b).await
+            })
+            .await;
+            assert_eq!(refused(&late), (409, "publish_overtaken".into()), "{case}");
+            recover(&a).await;
+            assert!(public_files(&a).await == released, "{case}");
+            assert_eq!(on_map(&a).await.len(), if first == "withdraw" { 1 } else { 2 }, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_record_does_not_undo_a_republication() {
+    for damaged in [true, false] {
+        for restored in [false, true] {
+            let case = format!("damaged: {damaged}, from a backup: {restored}");
+            let name = format!("republished-{damaged}-{restored}");
+            let (disk, backup, other) = (Disk::new(&name), TempDb::new(&format!("{name}-copy")), TempDb::new(&format!("{name}-other")));
+            let b = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&other.0).unwrap()), roll_out: true, ..disk.options() }).await;
+            let mut a = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+            let sha256 = package_sha(&a);
+            upload_and_publish(&a, &calibration(&sha256, 1)).await;
+            ok(change(&a, &sha256, 1, "withdraw").await);
+            rusqlite::Connection::open(&disk.db.0).unwrap().execute("VACUUM INTO ?1", [backup.0.to_str().unwrap()]).unwrap();
+            recover(&b).await;
+            ok(change(&b, &sha256, 1, "publish").await);
+            let released = public_files(&b).await;
+
+            let record = ArtifactKey::calibration_record(&sha256).unwrap();
+            if damaged {
+                a.store.put(&record, "{}".into()).await.unwrap();
+            } else {
+                a.store.remove(&record).await.unwrap();
+            }
+            if restored {
+                a = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&backup.0).unwrap()), ..disk.options() }).await;
+            }
+            assert_eq!(statuses(&a).await, [(1, "withdrawn".to_owned())], "{case}: it has not heard");
+            for h in [&a, &b] {
+                recover(h).await;
+                assert!(public_files(h).await == released, "{case}");
+                assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(h, SAKURAMACHI_CENTRAL).await), (200, true), "{case}");
+                assert_eq!(statuses(h).await, [(1, "published".to_owned())], "{case}");
+            }
+            let healed: Value = serde_json::from_slice(&a.store.get(&record).await.unwrap().unwrap().bytes).unwrap();
+            assert_eq!((&healed["status"], &healed["calibration_seq"]), (&json!("published"), &json!(1)), "{case}");
+            // It can be taken back as before.
+            ok(change(&a, &sha256, 1, "withdraw").await);
+            recover(&b).await;
+            assert_eq!((b.get(&cdn(&sha256)).await.status, car_advice(&b, SAKURAMACHI_CENTRAL).await), (404, false), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_calibration_changes_again_only_once_the_last_change_is_on_record() {
+    let store = Arc::new(FaultyStore::default());
+    let (a, b) = two_gateways(&store).await;
+    let sha256 = package_sha(&a);
+    upload_and_publish(&a, &calibration(&sha256, 1)).await;
+    stick(&store, Some(&format!("private/calibration/{sha256}.json")));
+    // Were both taken, nobody could tell afterwards that the second follows the first.
+    for _ in 0..2 {
+        assert_eq!(change(&a, &sha256, 1, "withdraw").await.status, 500);
+        assert_eq!(statuses(&a).await, [(1, "withdrawn".to_owned())]);
+        assert_eq!(change(&a, &sha256, 1, "publish").await.status, 500);
+        assert_eq!(statuses(&a).await, [(1, "withdrawn".to_owned())], "refused, and not recorded");
+    }
+    stick(&store, None);
+    // Published again elsewhere, whatever the clock of the withdrawal said.
+    b.clock.advance_ms(-60_000);
+    ok(change(&b, &sha256, 1, "publish").await);
+    recover(&a).await;
+    assert_eq!((a.get(&cdn(&sha256)).await.status, car_advice(&a, SAKURAMACHI_CENTRAL).await), (200, true));
+    assert_eq!(statuses(&a).await, [(1, "published".to_owned())]);
+}
+
+/// Whether Sakuramachi can be entered from the map, and whether it has an outline there.
+async fn drawn(h: &Harness) -> (bool, bool) {
+    let index = world_index::verify(&h.get(INDEX).await.body, &h.trusted, None).unwrap();
+    let station = index.stations.into_iter().find(|station| station.station_id == SAKURAMACHI_CENTRAL).unwrap();
+    (station.indoor, !station.footprint_e7.is_empty())
+}
+
+#[tokio::test]
+async fn a_dot_is_a_station_again_once_its_archive_is_back() {
+    for restarted in [false, true] {
+        let world = WorldConfig::parse(
+            &serde_json::to_vec(&json!({
+                "lines": [], "stations": [{ "station_id": SAKURAMACHI_CENTRAL, "dot": { "name": { "ja": "桜町中央" }, "center_e7": [100_100_000, 450_000_000] } }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = PipelineConfig { world, ..PipelineConfig::default() };
+        let options = || Options { config: config.clone(), signer: signer(), ..Options::default() };
+        let mut h = Harness::start_with(options()).await;
+        let key = ArtifactKey::package(&package_sha(&h)).unwrap();
+        let whole = drawn(&h).await;
+        assert_eq!(whole, (true, true));
+        h.store.remove(&key).await.unwrap();
+        ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+        assert_eq!(drawn(&h).await, (false, false));
+        recover(&h).await;
+        assert_eq!(drawn(&h).await, (false, false), "still gone, and no reason for a release");
+        if restarted {
+            h = Harness::start_with(Options { repo: Arc::new(MemoryRepository::new()), store: h.store.clone(), roll_out: false, ..options() }).await;
+        }
+        h.store.put(&key, h.station(SAKURAMACHI_CENTRAL).package.clone().into()).await.unwrap();
+        recover(&h).await;
+        assert_eq!(drawn(&h).await, whole, "restarted: {restarted}");
+        assert_eq!(listed(&h).await.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn files_from_a_backup_catch_up_with_the_repository() {
+    let store = Arc::new(FaultyStore::default());
+    let (a, b) = two_gateways(&store).await;
+    let mut backup = Vec::new();
+    for key in [ArtifactKey::ReleaseRecord, ArtifactKey::WorldIndex, ArtifactKey::Catalog] {
+        backup.push((key.clone(), store.get(&key).await.unwrap().unwrap().bytes));
+    }
+    // Between the release in the backup and the last one is another gateway's.
+    publish_station(&b, b.station(SAKURAMACHI_CENTRAL).package.clone()).await;
+    publish_station(&a, new_export()).await;
+    let stations = listed(&a).await;
+    for (key, bytes) in backup {
+        store.put(&key, bytes).await.unwrap();
+    }
+    assert_ne!(listed(&a).await, stations);
+    recover(&a).await;
+    assert_eq!(listed(&a).await, stations);
+}
+
+#[tokio::test]
+async fn a_record_is_written_again_as_it_was() {
+    let h = Harness::start().await;
+    let sha256 = package_sha(&h);
+    upload_and_publish(&h, &calibration(&sha256, 1)).await;
+    let record = ArtifactKey::calibration_record(&sha256).unwrap();
+    let before = h.store.get(&record).await.unwrap().unwrap().bytes;
+    h.store.put(&record, "{}".into()).await.unwrap();
+    recover(&h).await;
+    assert_eq!(h.store.get(&record).await.unwrap().unwrap().bytes, before, "with who published it, and when");
+    assert!(h.audit("?action=calibration.restored").await.is_empty());
 }

@@ -222,13 +222,15 @@ catches up before the next release, upload or refresh, and the audit log says
 the store has as withdrawn stays withdrawn, whatever a database says and whatever
 the clocks of two gateways say, until somebody publishes it again. For the same
 reason, such a publish has to be repeated if it is interrupted before it gets
-to the record.
+to the record. A calibration can be published or withdrawn only once the last
+change to its package is on that record.
 
-If the record cannot be read, the gateway goes by the signed public file and
-writes the record again. Without such a file there is no telling which seqs are spent, as
-after a withdrawal: the files of that package are then left as they are, and its
-uploads, publishes and withdrawals fail with 500 until somebody restores the
-record, or deletes it to start over. Other packages are not held up.
+If the record cannot be read or is gone, the signed public file counts: what it
+says is published, also if a database has that seq as withdrawn, and the record
+is written again. A damaged record without such a file leaves no telling which
+seqs are spent, as after a withdrawal: the files of that package are then left as
+they are, and its uploads, publishes and withdrawals fail with 500 until somebody
+restores the record, or deletes it to start over. Other packages are not held up.
 
 Gateways that share a data directory take turns with releases, through a lock on
 `private/calibration/.lock`, and read what is on record only once they have it.
@@ -282,27 +284,32 @@ route answers 404 at once, and the first refresh removes the file and clears
   goes out before the catalog that lists it. Each release is built from what
   every station last published, never from an upload still waiting for its
   publish, and is newer than all before it even when the clock steps back.
-- **The newest signed release in the store counts.** The database only adds the
-  changes to a station that are newer than what the release says about that
-  station. So a database from a backup, an empty one or another gateway's cannot
-  bring back an older package or drop a station, and a change that was recorded
-  and then interrupted is finished even if another gateway made a release in
-  between. `private/release.json` is the signed catalog together with when each
-  station was last taken off it. It goes out first and is never served; from it
-  a gateway with an empty database can finish a release that was interrupted.
-  Startup and every refresh also repair a catalog or world index that is missing
-  or belongs to another release, with any number of published stations, and put
-  a station back on the map once its lost archive is there again. Only releases
-  signed with the gateway's own key count.
+- **The newest signed release in the store counts.** The database only adds a
+  change to a station that follows what the store has of it. Each publication
+  and withdrawal has a revision, a hash over the one before it, and the database
+  keeps them all. So no clocks are compared. A database from a
+  backup, an empty one or another gateway's cannot bring back an older package
+  or drop a station. A change that was recorded and then interrupted is finished
+  even if another gateway made a release in between, but not once that gateway
+  has published or withdrawn the same station. `private/release.json` is the
+  signed catalog together with the revision of every station. It goes out first
+  and is never served; from it a gateway with an empty database can finish a
+  release that was interrupted. Should it be lost, a station that is not in the
+  catalog counts as withdrawn up to the time of that catalog.
+- **Startup and every refresh repair the catalog and the world index** if one is
+  missing or they belong to different releases, with any number of published
+  stations. A station whose archive was lost is off the map, or only its
+  configured dot, until the archive is there again. Only releases signed with the
+  gateway's own key count.
 - **A publish never undoes a newer one.** If the station was published,
-  withdrawn, uploaded or aligned again while the upstream was being fetched, the
-  publish is refused with 409 `publish_overtaken` and no file changes. So is
-  a publish of a package from before the current release when the database does
-  not know that release, as after a backup. Upload the package again if it is
-  meant. A withdrawal is refused in the same way if the catalog has another
-  publication than the database: publish the station from there first. Until
-  then, the admin API of such a database shows its own older publication; the
-  catalog is right.
+  withdrawn, uploaded or aligned again while the upstream was being fetched, even
+  if it then looks as it did before, the publish is refused with 409
+  `publish_overtaken` and no file changes. So is a publish of a package that was
+  uploaded before the current release, when the database does not know that
+  release, as after a backup. Upload the package again if it is meant. A
+  withdrawal is refused in the same way if the catalog has another publication
+  than the database: publish the station from there first. Until then, the admin
+  API of such a database shows its own older publication; the catalog is right.
 - **Only a package that clients can download is published.** The archive is read
   and hashed once more after the upstream fetch. If it is gone the publish is
   refused with 422 `unknown_package`, if it is damaged with `package_refused`,

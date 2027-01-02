@@ -10,7 +10,7 @@ use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult,
 use crate::clock::UnixMillis;
 use crate::model::{
     AuditEntry, AuditFilter, CalibrationId, CalibrationStatus, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment,
-    SavedCalibration, Station,
+    SavedCalibration, Station, StationRevision,
 };
 use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
@@ -155,10 +155,15 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| s.publications.get(station_id)?.last().cloned()))
     }
 
-    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
+    async fn station_revisions(&self, station_id: &str) -> RepoResult<Vec<StationRevision>> {
+        Ok(self.with(|s| s.publications.get(station_id).into_iter().flatten().flat_map(|p| [&p.revision, &p.withdrawal]).flatten().cloned().collect()))
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, revision: StationRevision, entry: NewAudit) -> RepoResult<Option<Publication>> {
         Ok(self.with(|s| {
             let live = s.publications.get_mut(station_id)?.last_mut().filter(|p| p.withdrawn_at_ms.is_none())?;
             live.withdrawn_at_ms = Some(at_ms);
+            live.withdrawal = Some(revision);
             let withdrawn = live.clone();
             s.append_audit(entry);
             Some(withdrawn)

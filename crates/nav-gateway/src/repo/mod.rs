@@ -18,6 +18,7 @@ pub use sqlite::SqliteRepository;
 use crate::clock::UnixMillis;
 use crate::model::{
     AuditEntry, AuditFilter, CalibrationId, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, SavedCalibration, Station,
+    StationRevision,
 };
 use crate::signing::canonical_json;
 use crate::transit::ledger::{RailLedger, RailOwner};
@@ -101,10 +102,12 @@ pub trait Repository: Send + Sync {
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
         Ok(self.last_publication(station_id).await?.filter(|publication| publication.withdrawn_at_ms.is_none()))
     }
+    /// Every change of the station on record, in no particular order.
+    async fn station_revisions(&self, station_id: &str) -> RepoResult<Vec<StationRevision>>;
     /// Stamps the live publication withdrawn, stores the audit entry — both or
     /// neither — and returns the publication. `None`, and no entry, when the
     /// station has none. An older publication does not come back to life.
-    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>>;
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, revision: StationRevision, entry: NewAudit) -> RepoResult<Option<Publication>>;
 
     /// Stores a staged calibration and its audit entry: both or neither. Refuses
     /// one whose seq is not above every other of the same package.
@@ -322,6 +325,7 @@ mod tests {
         assert_eq!(repo.upstream_snapshot("aoba-north").await.unwrap().unwrap(), snapshot);
 
         // Publications.
+        let revision = |id: &str| StationRevision { id: id.into(), replaces: Some(format!("before {id}")) };
         assert!(repo.publication("aoba-north").await.unwrap().is_none());
         let mut publication = Publication {
             station_id: "aoba-north".into(),
@@ -348,7 +352,9 @@ mod tests {
             }],
             warnings: vec![],
             listing: None,
+            revision: Some(revision("1")),
             withdrawn_at_ms: None,
+            withdrawal: None,
         };
         // Release times only ever go up, and start after what is on record.
         assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 45_000);
@@ -359,6 +365,7 @@ mod tests {
         assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 50_001, "after the publication");
         assert_eq!(repo.reserve_release_time(1_000).await.unwrap(), 50_002, "after the last reservation");
         publication.published_at_ms = 60_000;
+        publication.revision = None;
         publication.upstream_stale = true;
         assert!(repo.published_directory("sakuramachi-central").await.unwrap().is_none());
         assert_eq!(repo.published_directory("aoba-north").await.unwrap().as_deref(), Some("{ \"v\": 1 }"));
@@ -366,12 +373,16 @@ mod tests {
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
         assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 2);
 
-        let withdrawn = repo.withdraw_publication("aoba-north", 70_000, withdrawal()).await.unwrap().unwrap();
+        let withdrawn = repo.withdraw_publication("aoba-north", 70_000, revision("2"), withdrawal()).await.unwrap().unwrap();
         assert_eq!(repo.last_publication("aoba-north").await.unwrap(), Some(withdrawn.clone()));
-        assert_eq!(withdrawn, Publication { withdrawn_at_ms: Some(70_000), ..publication.clone() });
+        assert_eq!(withdrawn, Publication { withdrawn_at_ms: Some(70_000), withdrawal: Some(revision("2")), ..publication.clone() });
+        let mut revisions = repo.station_revisions("aoba-north").await.unwrap();
+        revisions.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(revisions, [revision("1"), revision("2")], "also of publications that were replaced");
+        assert!(repo.station_revisions("sakuramachi-central").await.unwrap().is_empty());
         assert!(repo.publication("aoba-north").await.unwrap().is_none(), "the older publication stays superseded");
-        assert!(repo.withdraw_publication("aoba-north", 71_000, withdrawal()).await.unwrap().is_none());
-        assert!(repo.withdraw_publication("no-such-station", 71_000, withdrawal()).await.unwrap().is_none());
+        assert!(repo.withdraw_publication("aoba-north", 71_000, revision("3"), withdrawal()).await.unwrap().is_none());
+        assert!(repo.withdraw_publication("no-such-station", 71_000, revision("3"), withdrawal()).await.unwrap().is_none());
         // One that could not become the live publication is refused, not lost.
         for published_at_ms in [55_000, 60_000] {
             let late = Publication { published_at_ms, ..publication.clone() };

@@ -20,7 +20,7 @@ use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
 use crate::model::{
     AuditEntry, AuditFilter, CalibrationId, CalibrationStatus, EmergencyOverride, L10n, LiveStamp, NewAudit, OverlayStamp, OverrideKind, Publication,
-    SavedAlignment, SavedCalibration, Station,
+    SavedAlignment, SavedCalibration, Station, StationRevision,
 };
 use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
@@ -475,11 +475,22 @@ impl Repository for SqliteRepository {
         self.with(|c| last_publication(c, station_id))
     }
 
-    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
+    async fn station_revisions(&self, station_id: &str) -> RepoResult<Vec<StationRevision>> {
+        self.with(|c| {
+            let of = |member: &str| format!("SELECT json_extract(report, '$.{member}') AS revision FROM publications WHERE station_id = ?1");
+            let sql = format!("SELECT revision FROM ({} UNION ALL {}) WHERE revision IS NOT NULL", of("revision"), of("withdrawal"));
+            let mut statement = c.prepare(&sql)?;
+            let rows = statement.query_map([station_id], |row| json_column(row, 0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, revision: StationRevision, entry: NewAudit) -> RepoResult<Option<Publication>> {
         self.with(|c| {
             let tx = c.transaction()?;
             let Some(mut live) = last_publication(&tx, station_id)?.filter(|last| last.withdrawn_at_ms.is_none()) else { return Ok(None) };
             live.withdrawn_at_ms = Some(at_ms);
+            live.withdrawal = Some(revision);
             tx.execute(
                 "UPDATE publications SET report = ?3 WHERE station_id = ?1 AND published_at = ?2",
                 params![station_id, live.published_at_ms, to_json(&live)?],

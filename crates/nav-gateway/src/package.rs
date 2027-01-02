@@ -138,6 +138,7 @@ impl StationPackage {
             schema_version: format!("{}.{}", manifest.schema_version.major, manifest.schema_version.minor),
             generated_at: manifest.generated_at.clone(),
             ingested_at_ms,
+            replaces: None,
             anchor: [manifest.anchor.lon, manifest.anchor.lat, manifest.anchor.elev_m],
             bounds,
         }

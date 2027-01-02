@@ -331,6 +331,16 @@ pub fn indoor_station(
     Ok((entry, warnings))
 }
 
+/// Whether `indexed`, a station of a signed index, says what `entry` does about
+/// everything that comes from the package. What the configuration adds goes
+/// out with the next release; on its own it is no reason for one, or two
+/// gateways that are configured differently would never stop.
+pub fn is_same_indoors(indexed: &Value, entry: &WorldStation) -> bool {
+    let entry = serde_json::to_value(entry).expect("world index types serialise");
+    let configured = |member: &str| matches!(member, "aliases" | "line_ids" | "station_codes");
+    entry.as_object().is_some_and(|entry| entry.iter().all(|(member, value)| configured(member) || indexed[member] == *value))
+}
+
 /// The index of `indoor` stations and every configured dot that is not among them.
 pub fn build(catalog_generated_at: String, indoor: Vec<WorldStation>, config: &WorldConfig) -> WorldIndexDoc {
     let published: HashSet<String> = indoor.iter().map(|station| station.station_id.clone()).collect();
