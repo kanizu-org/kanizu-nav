@@ -89,17 +89,18 @@ pub trait Repository: Send + Sync {
     /// publication on record, whatever the clock does. Never handed out twice.
     async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis>;
 
-    /// When the last publication or withdrawal of a station on record was released.
-    async fn last_release(&self) -> RepoResult<Option<UnixMillis>>;
-
     /// Stores the publication, which becomes the live one, the `directory.json`
     /// it goes with and its audit entry: all or nothing. Refuses one that is
     /// not newer than the station's last.
     async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()>;
     /// The `directory.json` of the station's last publication, byte for byte.
     async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>>;
+    /// The station's most recent publication, which may have been withdrawn.
+    async fn last_publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
     /// The live publication: the most recent one, unless it was withdrawn.
-    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
+    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+        Ok(self.last_publication(station_id).await?.filter(|publication| publication.withdrawn_at_ms.is_none()))
+    }
     /// Stamps the live publication withdrawn, stores the audit entry — both or
     /// neither — and returns the publication. `None`, and no entry, when the
     /// station has none. An older publication does not come back to life.
@@ -353,9 +354,8 @@ mod tests {
         assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 45_000);
         let published = || audit("publish.succeeded", Some("aoba-north"));
         let withdrawal = || audit("publish.withdrawn", Some("aoba-north"));
-        assert_eq!(repo.last_release().await.unwrap(), None, "a reservation is not a release");
+        assert!(repo.last_publication("aoba-north").await.unwrap().is_none(), "a reservation is not a release");
         repo.record_publication(&publication, "{ \"v\": 1 }", published()).await.unwrap();
-        assert_eq!(repo.last_release().await.unwrap(), Some(50_000));
         assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 50_001, "after the publication");
         assert_eq!(repo.reserve_release_time(1_000).await.unwrap(), 50_002, "after the last reservation");
         publication.published_at_ms = 60_000;
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 2);
 
         let withdrawn = repo.withdraw_publication("aoba-north", 70_000, withdrawal()).await.unwrap().unwrap();
-        assert_eq!(repo.last_release().await.unwrap(), Some(70_000));
+        assert_eq!(repo.last_publication("aoba-north").await.unwrap(), Some(withdrawn.clone()));
         assert_eq!(withdrawn, Publication { withdrawn_at_ms: Some(70_000), ..publication.clone() });
         assert!(repo.publication("aoba-north").await.unwrap().is_none(), "the older publication stays superseded");
         assert!(repo.withdraw_publication("aoba-north", 71_000, withdrawal()).await.unwrap().is_none());
@@ -417,7 +417,6 @@ mod tests {
 
         let live = staged(&second).published(85_000, "ken");
         assert_eq!(repo.publish_calibration(&second, 85_000, "ken", entry()).await.unwrap(), Some(live.clone()));
-        assert_eq!(repo.last_release().await.unwrap(), Some(80_000), "of a station");
         assert_eq!(repo.released_calibrations().await.unwrap(), std::slice::from_ref(&live));
         let taken_back = live.withdrawn(86_000, "mika");
         assert_eq!(repo.withdraw_calibration(&second, 86_000, "mika", entry()).await.unwrap(), Some(taken_back.clone()));

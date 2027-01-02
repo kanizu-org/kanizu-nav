@@ -5,7 +5,7 @@
 //! request can name a path outside it, and each key knows its own
 //! `Cache-Control`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,10 @@ pub enum ArtifactKey {
     /// The calibration released last for a package, or withdrawn last. Never
     /// served, and kept when the calibration is withdrawn.
     CalibrationRecord(String),
+    /// The catalog of the last release, the same bytes. It goes out before
+    /// anything of a release that clients act on, so a release that stopped half
+    /// way can be finished from the store alone. Never served.
+    ReleaseRecord,
     /// `transit-network.v1` of one railway, by slug, and service date.
     TransitNetwork(String, ServiceDate),
     /// `transit-live.v1` of one railway, by slug.
@@ -100,7 +104,7 @@ impl ArtifactKey {
     fn content_sha256(&self) -> Option<&str> {
         match self {
             Self::Package(sha256) | Self::WorldBase(sha256) | Self::WorldTile(sha256) => Some(sha256),
-            Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex => None,
+            Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex | Self::ReleaseRecord => None,
             Self::TransitIndex
             | Self::TransitCalibration(_)
             | Self::CalibrationRecord(_)
@@ -119,6 +123,7 @@ impl ArtifactKey {
             Self::Overlay(station) => format!("stations/{station}/overlay.json"),
             Self::Package(sha256) => format!("packages/{sha256}.knznav"),
             Self::WorldIndex => "world/index.json".to_owned(),
+            Self::ReleaseRecord => "private/release.json".to_owned(),
             Self::WorldBase(sha256) => format!("world/base/{sha256}"),
             Self::WorldTile(sha256) => format!("world/tiles/{sha256}"),
             Self::TransitIndex => "transit/index.json".to_owned(),
@@ -165,7 +170,7 @@ impl ArtifactKey {
             Self::TransitIndex => "public, max-age=300",
             Self::TransitNetwork(..) => "public, max-age=3600",
             Self::TransitLive(_) => "public, max-age=10, must-revalidate",
-            Self::CalibrationRecord(_) | Self::TransitRecord(_) | Self::TransitOwner => "no-store",
+            Self::ReleaseRecord | Self::CalibrationRecord(_) | Self::TransitRecord(_) | Self::TransitOwner => "no-store",
         }
     }
 }
@@ -232,6 +237,10 @@ pub trait SnapshotStore: Send + Sync {
 
     /// Every published artifact that [`is_rail_feed`](ArtifactKey::is_rail_feed).
     async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError>;
+
+    /// The SHA-256 of every package that has a calibration file, public or
+    /// private. A repository may not know of them.
+    async fn calibrated_packages(&self) -> Result<BTreeSet<String>, StoreError>;
 
     /// Waits for the right to change rail files, which one holder has at a
     /// time among all gateways that share these objects.
@@ -302,6 +311,15 @@ impl SnapshotStore for MemoryStore {
 
     async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().filter(|key| key.is_rail_feed()).cloned().collect())
+    }
+
+    async fn calibrated_packages(&self) -> Result<BTreeSet<String>, StoreError> {
+        let objects = self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let package = |key: &ArtifactKey| match key {
+            ArtifactKey::TransitCalibration(sha256) | ArtifactKey::CalibrationRecord(sha256) => Some(sha256.clone()),
+            _ => None,
+        };
+        Ok(objects.keys().filter_map(package).collect())
     }
 
     async fn lock_rail_feed(&self) -> Result<StoreLock, StoreError> {
@@ -443,6 +461,12 @@ impl SnapshotStore for LocalFsStore {
         Ok(keys)
     }
 
+    async fn calibrated_packages(&self) -> Result<BTreeSet<String>, StoreError> {
+        let mut names = self.names("transit/calibration").await?;
+        names.extend(self.names("private/calibration").await?);
+        Ok(names.iter().filter_map(|name| name.strip_suffix(".json")).filter(|sha256| is_sha256_hex(sha256)).map(str::to_owned).collect())
+    }
+
     async fn lock_rail_feed(&self) -> Result<StoreLock, StoreError> {
         self.lock("private/transit/.lock").await
     }
@@ -525,8 +549,16 @@ mod tests {
         }
 
         // The gateway's own records are not files of the feed: they outlive them.
-        let records =
-            [ArtifactKey::TransitRecord("toei-paper".into()), ArtifactKey::TransitOwner, ArtifactKey::calibration_record(&sha256_hex(package)).unwrap()];
+        assert_eq!(store.calibrated_packages().await.unwrap(), BTreeSet::from([sha256_hex(package)]));
+        let only_recorded = ArtifactKey::calibration_record(&sha256_hex(b"withdrawn")).unwrap();
+        store.put(&only_recorded, Bytes::from_static(b"{}")).await.unwrap();
+        assert_eq!(store.calibrated_packages().await.unwrap(), BTreeSet::from([sha256_hex(package), sha256_hex(b"withdrawn")]));
+        let records = [
+            ArtifactKey::ReleaseRecord,
+            ArtifactKey::TransitRecord("toei-paper".into()),
+            ArtifactKey::TransitOwner,
+            ArtifactKey::calibration_record(&sha256_hex(package)).unwrap(),
+        ];
         for key in &records {
             store.put(key, Bytes::from_static(b"{}")).await.unwrap();
         }

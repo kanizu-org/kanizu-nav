@@ -136,10 +136,6 @@ impl Repository for MemoryRepository {
         }))
     }
 
-    async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
-        Ok(self.with(|s| s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms)).max()))
-    }
-
     async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
         self.with(|s| {
             let all = s.publications.entry(publication.station_id.clone()).or_default();
@@ -155,8 +151,8 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| s.directories.get(station_id).cloned()))
     }
 
-    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
-        Ok(self.with(|s| s.publications.get(station_id)?.last().filter(|p| p.withdrawn_at_ms.is_none()).cloned()))
+    async fn last_publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+        Ok(self.with(|s| s.publications.get(station_id)?.last().cloned()))
     }
 
     async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {

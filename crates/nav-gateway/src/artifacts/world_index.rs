@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::footprint::{self, Vertex};
 use crate::clock::UnixMillis;
-use crate::model::Station;
+use crate::model::L10n;
 use crate::package::StationPackage;
 use crate::signing::{canonical_json, verify_in, CatalogSigner, SigningDomain, SigningError, TrustedKeys, VerifyError};
 
@@ -260,15 +260,16 @@ fn footprint(package: &StationPackage, bounds: [f64; 4], max_vertices: usize) ->
 /// should know about it. Refused when it cannot be cut to
 /// [`MAX_INDOOR_BYTES`].
 pub fn indoor_station(
-    station: &Station,
+    station_id: &str,
+    name: &L10n,
     package: &StationPackage,
     car_advice: bool,
     config: &WorldConfig,
 ) -> Result<(WorldStation, Vec<String>), WorldIndexError> {
     let world = &package.world;
     let anchor = package.frame.anchor();
-    let bounds = station.package.as_ref().map_or([anchor.lon, anchor.lat, anchor.lon, anchor.lat], |reference| reference.bounds);
-    let configured = config.station(&station.id).cloned().unwrap_or_default();
+    let bounds = package.package_ref(0).bounds;
+    let configured = config.station(station_id).cloned().unwrap_or_default();
     let mut warnings = world.warnings.clone();
     if let Some(terrain_m) = configured.terrain_elev_m {
         let gap_m = world.ground_elev_m - terrain_m;
@@ -287,8 +288,8 @@ pub fn indoor_station(
     };
     let (footprint_e7, shell) = with_footprint(max_vertices);
     let mut entry = WorldStation {
-        station_id: station.id.clone(),
-        name: WorldName::new(&station.name.ja, &station.name.en).unwrap_or_else(|| WorldName { ja: station.id.clone(), en: None }),
+        station_id: station_id.to_owned(),
+        name: WorldName::new(&name.ja, &name.en).unwrap_or_else(|| WorldName { ja: station_id.to_owned(), en: None }),
         aliases: configured.aliases,
         center_e7: [e7(anchor.lon), e7(anchor.lat)],
         line_ids: configured.line_ids,
@@ -317,7 +318,7 @@ pub fn indoor_station(
         } else if facilities.pop().is_some() {
             entry.facilities.pop();
         } else {
-            return Err(WorldIndexError::StationTooLarge { station_id: station.id.clone(), bytes, limit: MAX_INDOOR_BYTES });
+            return Err(WorldIndexError::StationTooLarge { station_id: station_id.to_owned(), bytes, limit: MAX_INDOOR_BYTES });
         }
     }
     let wanted = world.facilities.len().min(MAX_FACILITIES);

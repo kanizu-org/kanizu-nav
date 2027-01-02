@@ -80,11 +80,9 @@ impl SqliteRepository {
     }
 }
 
-fn live_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publication>> {
-    let newest: Option<Publication> = c
-        .query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
-        .optional()?;
-    Ok(newest.filter(|publication| publication.withdrawn_at_ms.is_none()))
+fn last_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publication>> {
+    Ok(c.query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
+        .optional()?)
 }
 
 /// SQLite integers are signed. A seq that does not fit is on no row, and neither is -1.
@@ -442,10 +440,6 @@ impl Repository for SqliteRepository {
         })
     }
 
-    async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
-        self.with(|c| Ok(c.query_row("SELECT MAX(COALESCE(json_extract(report, '$.withdrawn_at_ms'), published_at)) FROM publications", [], |row| row.get(0))?))
-    }
-
     async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
         self.with(|c| {
             let tx = c.transaction()?;
@@ -477,14 +471,14 @@ impl Repository for SqliteRepository {
         self.with(|c| Ok(c.query_row("SELECT body FROM published_directories WHERE station_id = ?1", [station_id], |row| row.get(0)).optional()?))
     }
 
-    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
-        self.with(|c| live_publication(c, station_id))
+    async fn last_publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+        self.with(|c| last_publication(c, station_id))
     }
 
     async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
         self.with(|c| {
             let tx = c.transaction()?;
-            let Some(mut live) = live_publication(&tx, station_id)? else { return Ok(None) };
+            let Some(mut live) = last_publication(&tx, station_id)?.filter(|last| last.withdrawn_at_ms.is_none()) else { return Ok(None) };
             live.withdrawn_at_ms = Some(at_ms);
             tx.execute(
                 "UPDATE publications SET report = ?3 WHERE station_id = ?1 AND published_at = ?2",

@@ -133,6 +133,10 @@ impl SnapshotStore for FaultyStore {
         self.inner.lock_rail_feed().await
     }
 
+    async fn calibrated_packages(&self) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        self.inner.calibrated_packages().await
+    }
+
     async fn lock_releases(&self) -> Result<StoreLock, StoreError> {
         self.writable()?;
         self.inner.lock_releases().await

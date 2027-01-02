@@ -219,14 +219,18 @@ released last for a package, also when it is withdrawn. It is never served. A
 database that is behind it, because it started empty or came from a backup,
 catches up before the next release, upload or refresh, and the audit log says
 `calibration.restored`. So neither loses a seq that clients have seen. If the
-record cannot be read, uploads for that package fail until a release writes it
-again.
+record cannot be read, the gateway goes by the signed public file and writes the
+record again. Without such a file there is no telling which seqs are spent, as
+after a withdrawal: the files of that package are then left as they are, and its
+uploads, publishes and withdrawals fail with 500 until somebody restores the
+record, or deletes it to start over. Other packages are not held up.
 
 Gateways that share a data directory take turns with releases, through a lock on
 `private/calibration/.lock`, and read what is on record only once they have it.
 Startup and every refresh compare the store with the record: a calibration file
 that is missing or not the published one is written again, and a withdrawn one
-is removed, whatever state other stations are in.
+is removed, whatever state other stations are in. The packages to compare come
+from the store as well as the database, so an empty database does this too.
 
 Outside demo mode a calibration with synthetic evidence is never served, also
 when a demo published it into the same database and store with the same key. The
@@ -273,6 +277,21 @@ route answers 404 at once, and the first refresh removes the file and clears
   goes out before the catalog that lists it. Each release is built from what
   every station last published, never from an upload still waiting for its
   publish, and is newer than all before it even when the clock steps back.
+- **The newest signed release in the store counts.** The database only adds the
+  changes it recorded after that release. So a database from a backup, an empty
+  one or another gateway's cannot bring back an older package or drop a station.
+  `private/release.json` is a copy of the signed catalog that goes out first and
+  is never served; from it a gateway with an empty database can finish a release
+  that was interrupted. Startup and every refresh also repair a catalog or world
+  index that is missing or belongs to another release, with any number of
+  published stations. Only releases signed with the gateway's own key count.
+- **A publish never undoes a newer one.** If the station was published,
+  withdrawn, uploaded or aligned again while the upstream was being fetched, the
+  publish is refused with 409 `publish_overtaken` and no file changes. So is
+  a publish of a package from before the current release when the database does
+  not know that release, as after a backup. Upload the package again if it is
+  meant. Until the station is published again, the admin API of such a database
+  shows its own older publication; the catalog is right.
 - **The overlay is `knz-core`'s own format.** `overlay.json` is the document
   `knz_core::routing::overlay` parses: outages by `asset_id`, escalator
   direction flips, crowd multipliers, train-operation banners, `generated_at`
@@ -344,7 +363,7 @@ cargo test -p nav-gateway
 | `public_surface` | Twelve `GET` routes and their cache headers, no upload endpoints, admin auth, CORS |
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `release_consistency` | Failed writes, failed audit entries, interruptions and clock steps never leave the files, publications and audit log apart |
-| `calibration` | Upload, review, signature and `car_advice`; every load-time check, `calibration_seq`, new packages, withdrawal, interrupted releases, two gateways, backups, lost files, a demo's leftovers |
+| `calibration` | Upload, review, signature and `car_advice`; every load-time check, `calibration_seq`, new packages, withdrawal, interrupted releases, two gateways, overtaken publishes, backups, empty databases, damaged records, lost files, a demo's leftovers |
 | `transit` | ODPT rows → network and live documents: calendars, midnight, train numbers, entitlements |
 | `transit_live` | Poll rate and back-off, `live_seq`, two gateways, station lists, refused documents, slow feeds, signatures, half-written and read-only stores, lost records, switching a feed, its tier or its operator |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

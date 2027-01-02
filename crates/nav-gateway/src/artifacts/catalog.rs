@@ -4,10 +4,11 @@
 //! reproducible (see [`crate::signing`]): coordinates are integer `e7`
 //! degrees — about a centimetre, far finer than a bounding box needs.
 
+use knz_core::time::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{rfc3339, UnixMillis};
-use crate::model::{L10n, Publication, Station};
+use crate::model::{L10n, Station};
 use crate::store::ArtifactKey;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -52,32 +53,38 @@ fn e7(degrees: f64) -> i64 {
     (degrees * 1e7).round() as i64
 }
 
-/// Lists every station that has both a package and a publication, by id.
-pub fn build(now_ms: UnixMillis, published: &[(Station, Publication)]) -> Catalog {
-    let mut stations: Vec<CatalogStation> = published
-        .iter()
-        .filter_map(|(station, publication)| {
-            let package = station.package.as_ref()?;
-            let key = ArtifactKey::package(&package.sha256)?;
-            Some(CatalogStation {
-                station_id: station.id.clone(),
-                name: station.name.clone(),
-                package: CatalogPackage {
-                    url: key.path(),
-                    sha256: package.sha256.clone(),
-                    content_hash: package.content_hash.clone(),
-                    size_bytes: package.size_bytes,
-                    schema_version: package.schema_version.clone(),
-                    generated_at: package.generated_at.clone(),
-                },
-                anchor_e7: [e7(package.anchor[0]), e7(package.anchor[1])],
-                bounds_e7: package.bounds.map(e7),
-                directory_url: ArtifactKey::directory(&station.id)?.path(),
-                overlay_url: ArtifactKey::overlay(&station.id)?.path(),
-                published_at: rfc3339(publication.published_at_ms),
-            })
-        })
-        .collect();
+/// What the catalog says about a station. `station` has the name and the
+/// package it was published with.
+pub fn entry(station: &Station, published_at_ms: UnixMillis) -> Option<CatalogStation> {
+    let package = station.package.as_ref()?;
+    Some(CatalogStation {
+        station_id: station.id.clone(),
+        name: station.name.clone(),
+        package: CatalogPackage {
+            url: ArtifactKey::package(&package.sha256)?.path(),
+            sha256: package.sha256.clone(),
+            content_hash: package.content_hash.clone(),
+            size_bytes: package.size_bytes,
+            schema_version: package.schema_version.clone(),
+            generated_at: package.generated_at.clone(),
+        },
+        anchor_e7: [e7(package.anchor[0]), e7(package.anchor[1])],
+        bounds_e7: package.bounds.map(e7),
+        directory_url: ArtifactKey::directory(&station.id)?.path(),
+        overlay_url: ArtifactKey::overlay(&station.id)?.path(),
+        published_at: rfc3339(published_at_ms),
+    })
+}
+
+impl CatalogStation {
+    /// When the publication it describes was released.
+    pub fn published_at_ms(&self) -> Option<UnixMillis> {
+        parse_rfc3339(&self.published_at)
+    }
+}
+
+/// Lists `stations` by id.
+pub fn build(now_ms: UnixMillis, mut stations: Vec<CatalogStation>) -> Catalog {
     stations.sort_by(|a, b| a.station_id.cmp(&b.station_id));
     Catalog { schema_version: SCHEMA_VERSION, generated_at: rfc3339(now_ms), stations }
 }

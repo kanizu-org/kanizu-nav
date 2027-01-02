@@ -65,6 +65,7 @@ impl From<GatewayError> for ApiError {
             GatewayError::NoPackage(_)
             | GatewayError::NoAlignment(_)
             | GatewayError::NotPublished(_)
+            | GatewayError::Overtaken(_)
             | GatewayError::StaleCalibration(_)
             | GatewayError::CalibrationNotPublished => StatusCode::CONFLICT,
             GatewayError::NoUpstreamData(_) => StatusCode::SERVICE_UNAVAILABLE,
