@@ -41,9 +41,9 @@ fn rail_feed(config: &mut ServerConfig, gateway: &Arc<Gateway>) -> Result<Option
         tracing::warn!("the rail feed is switched off: not every dataset may be redistributed");
         return Ok(None);
     }
-    let (tier, attribution_id) = (feed.entitlements[0].tier, feed.entitlements[0].attribution_id.clone());
+    let entitlement = feed.entitlements[0].clone();
     let source = OdptSource::new(config, feed, Arc::new(SystemClock))?;
-    Ok(Some(Arc::new(TransitRunner::new(gateway.clone(), Arc::new(source), tier, attribution_id))))
+    Ok(Some(Arc::new(TransitRunner::new(gateway.clone(), Arc::new(source), &entitlement))))
 }
 
 async fn run() -> Result<(), Failure> {
@@ -114,12 +114,14 @@ async fn run() -> Result<(), Failure> {
     });
 
     match rail {
-        Some(rail) => rail.start().await,
-        // Indoor guidance does not depend on it, so the gateway starts all the same.
+        Some(rail) => rail.start(),
+        // None of them is served in any case, so nothing waits for this.
         None => {
-            if let Err(error) = withdraw_rail_feed(gateway.store().as_ref()).await {
-                tracing::error!(%error, "files of a rail feed that is switched off could not be removed");
-            }
+            tokio::spawn(async move {
+                if let Err(error) = withdraw_rail_feed(gateway.store().as_ref()).await {
+                    tracing::error!(%error, "files of a rail feed that is switched off could not be removed");
+                }
+            });
         }
     }
 

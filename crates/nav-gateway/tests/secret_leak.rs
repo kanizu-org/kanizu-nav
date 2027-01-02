@@ -256,8 +256,9 @@ async fn the_odpt_key_never_leaves_runtime_configuration() {
         let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).expect("sqlite")), ..Options::default() }).await;
         let feed = rail::config(tier, Some(ODPT_KEY));
         tracing::trace!(?feed, ?server, "configuration");
+        let entitlement = feed.entitlements[0].clone();
         let source = Rail::new(&server, feed, h.clock.clone());
-        let runner = TransitRunner::new(h.gateway.clone(), source.clone(), tier, rail::ATTRIBUTION);
+        let runner = TransitRunner::new(h.gateway.clone(), source.clone(), &entitlement);
         runner.restore().await.unwrap();
         runner.refresh_static().await.unwrap();
         runner.poll_live().await;
@@ -280,6 +281,8 @@ async fn the_odpt_key_never_leaves_runtime_configuration() {
         }
         assert_eq!(h.get(rail::PAPER_LIVE).await.json()["trains"].as_array().unwrap().len(), 1, "the last good sighting");
         h.get("/cdn/transit/live/no-such-line.json").await;
+        let ledger = h.store.get(&nav_gateway::store::ArtifactKey::TransitLedger("toei-paper".into())).await.unwrap().expect("a ledger");
+        assert_clean("a railway's ledger", &ledger.bytes, &needles);
         drive(&h, &[SAKURAMACHI_CENTRAL]).await;
         for (request, raw) in h.transcript.lock().unwrap().iter() {
             assert_clean(&format!("the response to `{request}`"), raw, &needles);

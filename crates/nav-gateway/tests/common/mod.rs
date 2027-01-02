@@ -18,7 +18,7 @@ use nav_gateway::gateway::Gateway;
 use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository};
 use nav_gateway::signing::{CatalogSigner, TrustedKeys};
-use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, SnapshotStore, Staged, StoreError};
+use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, RailLock, SnapshotStore, Staged, StoreError};
 use nav_gateway::upstream::mock::{self, MockControl};
 use nav_gateway::upstream::v0200::V0200Provider;
 use serde_json::Value;
@@ -35,10 +35,11 @@ pub const TOKEN: &str = "test-token-for-mika-0001";
 pub const SECOND_OPERATOR: &str = "ken";
 pub const SECOND_TOKEN: &str = "test-token-for-ken-00002";
 
-/// A store in memory whose writes can be made to fail or to take their time.
-#[derive(Default)]
+/// A store whose writes can be made to fail or to take their time.
 pub struct FaultyStore {
-    inner: MemoryStore,
+    inner: Arc<dyn SnapshotStore>,
+    /// Nothing can be written, removed or locked.
+    pub read_only: Mutex<bool>,
     /// The artifact at this path cannot be staged.
     pub unwritable: Mutex<Option<String>>,
     /// The artifact at this path can be staged, and then not promoted.
@@ -47,7 +48,24 @@ pub struct FaultyStore {
     pub delay: Mutex<Duration>,
 }
 
+impl Default for FaultyStore {
+    fn default() -> Self {
+        Self::over(Arc::new(MemoryStore::new()))
+    }
+}
+
 impl FaultyStore {
+    pub fn over(inner: Arc<dyn SnapshotStore>) -> Self {
+        Self { inner, read_only: Mutex::default(), unwritable: Mutex::default(), stuck: Mutex::default(), delay: Mutex::default() }
+    }
+
+    fn writable(&self) -> Result<(), StoreError> {
+        if *self.read_only.lock().unwrap() {
+            return Err(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        Ok(())
+    }
+
     fn check(fault: &Mutex<Option<String>>, key: &ArtifactKey) -> Result<(), StoreError> {
         if fault.lock().unwrap().as_ref() == Some(&key.path()) {
             return Err(StoreError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into()));
@@ -75,6 +93,7 @@ impl Staged for FaultyStaged<'_> {
 #[async_trait::async_trait]
 impl SnapshotStore for FaultyStore {
     async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError> {
+        self.writable()?;
         Self::check(&self.unwritable, key)?;
         Ok(Box::new(FaultyStaged { store: self, key: key.clone(), inner: self.inner.stage(key, bytes).await? }))
     }
@@ -84,11 +103,17 @@ impl SnapshotStore for FaultyStore {
     }
 
     async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        self.writable()?;
         self.inner.remove(key).await
     }
 
     async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
         self.inner.rail_feed_keys().await
+    }
+
+    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
+        self.writable()?;
+        self.inner.lock_rail_feed().await
     }
 }
 

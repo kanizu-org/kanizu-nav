@@ -148,5 +148,5 @@ impl TransitSource for Rail {
 
 /// A runner for a public feed. Nothing runs until the test says so.
 pub fn runner(gateway: &Arc<Gateway>, rail: &Arc<Rail>) -> Arc<TransitRunner> {
-    Arc::new(TransitRunner::new(gateway.clone(), rail.clone(), HostTier::Public, ATTRIBUTION))
+    Arc::new(TransitRunner::new(gateway.clone(), rail.clone(), &config(HostTier::Public, None).entitlements[0]))
 }

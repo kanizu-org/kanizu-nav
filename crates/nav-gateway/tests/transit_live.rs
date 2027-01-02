@@ -3,11 +3,12 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::rail::{runner, Rail, ATTRIBUTION, INDEX, INK, PAPER, PAPER_LIVE};
+use common::rail::{self, runner, Rail, ATTRIBUTION, INDEX, INK, PAPER, PAPER_LIVE};
 use common::{FaultyStore, Harness, Options, TempDb, AOBA_NORTH, SAKURAMACHI_CENTRAL};
 use knz_core::testkit::NOW_MS;
 use knz_transit::live::UpstreamStatus;
@@ -19,7 +20,7 @@ use nav_gateway::gateway::Gateway;
 use nav_gateway::repo::{MemoryRepository, Repository, SqliteRepository};
 use nav_gateway::signing::{verify_in, CatalogSigner, SigningDomain, VerifyError};
 use nav_gateway::store::{ArtifactKey, LocalFsStore, MemoryStore, SnapshotStore};
-use nav_gateway::transit::{withdraw_rail_feed, TransitRunner};
+use nav_gateway::transit::{withdraw_rail_feed, FeedEntitlement, HostTier, TransitRunner};
 use nav_gateway::upstream::UpstreamError;
 use serde_json::{json, Value};
 
@@ -40,6 +41,49 @@ async fn running(options: Options) -> (Harness, Arc<Rail>, Arc<TransitRunner>) {
     runner.refresh_static().await.unwrap();
     runner.poll_live().await;
     (h, rail, runner)
+}
+
+fn entitlement() -> FeedEntitlement {
+    rail::config(HostTier::Public, None).entitlements.remove(0)
+}
+
+/// A directory that is gone when the test is.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = Self(std::env::temp_dir().join(format!("nav-gateway-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        dir
+    }
+
+    fn store(&self) -> Arc<dyn SnapshotStore> {
+        Arc::new(LocalFsStore::new(&self.0))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The published network documents of Paper, by path.
+async fn paper_networks(h: &Harness) -> BTreeMap<String, NetworkDoc> {
+    let mut networks = BTreeMap::new();
+    for key in h.store.rail_feed_keys().await.unwrap() {
+        if matches!(&key, ArtifactKey::TransitNetwork(slug, _) if slug == "toei-paper") {
+            let bytes = h.store.get(&key).await.unwrap().unwrap().bytes;
+            let document = verify_in(SigningDomain::Transit, &bytes, &h.trusted).unwrap();
+            networks.insert(key.path(), serde_json::from_value(document).unwrap());
+        }
+    }
+    networks
+}
+
+/// Where a client that holds `network` puts the first train of `doc`.
+fn seen_at<'a>(network: &'a NetworkDoc, doc: &LiveDoc) -> Option<&'a str> {
+    Some(network.stations.get(usize::from(doc.trains[0].from))?.id.as_str())
 }
 
 fn no_stations() -> Options {
@@ -63,7 +107,7 @@ async fn poll_rate_ignores_client_count() {
     for clients in [1, 1_000] {
         let h = &Harness::start_with(no_stations()).await;
         let rail = Rail::public(h.clock.clone());
-        runner(&h.gateway, &rail).start().await;
+        runner(&h.gateway, &rail).start();
         until("the first live document", async || h.get(PAPER_LIVE).await.status == 200).await;
         for _ in 0..clients / 50 {
             let replies = futures_util::future::join_all((0..50).map(|_| h.get(PAPER_LIVE))).await;
@@ -84,7 +128,7 @@ async fn polls_keep_their_pace_and_back_off() {
     let gateway =
         Gateway::new(Arc::new(MemoryRepository::new()), Arc::new(MemoryStore::new()), CatalogSigner::ephemeral(), clock.clone(), PipelineConfig::default());
     let rail = Rail::public(clock);
-    runner(&Arc::new(gateway), &rail).start().await;
+    runner(&Arc::new(gateway), &rail).start();
     let gaps = || -> Vec<u64> { rail.polls.lock().unwrap().windows(2).map(|pair| (pair[1] - pair[0]).as_secs_f64().round() as u64).collect() };
 
     tokio::time::sleep(Duration::from_secs(600)).await;
@@ -219,7 +263,7 @@ async fn slow_rail_feed_does_not_delay_overlay() {
 
     // Timetables hang, then live trains do.
     let closed = rail.gate.write().await;
-    runner(&h.gateway, &rail).start().await;
+    runner(&h.gateway, &rail).start();
     until("the timetable request", async || rail.static_fetches.load(Ordering::SeqCst) == 1).await;
     let before = overlay_seq().await;
     refresh().await;
@@ -312,13 +356,6 @@ async fn a_new_day_replaces_the_old_files() {
     h.clock.advance_ms(86_400_000);
     assert!(runner.refresh_static().await.is_err());
     assert_eq!(dates().await[..2], first[1..]);
-
-    // With a station inserted ahead of it, "station 0" is another place.
-    rail.set_lines(&[PAPER], &["New", "A"]);
-    runner.refresh_static().await.unwrap();
-    assert!(live(&h).await.trains.is_empty());
-    runner.poll_live().await;
-    assert_eq!(live(&h).await.trains[0].from, 1);
 }
 
 #[tokio::test]
@@ -333,21 +370,22 @@ async fn a_restart_during_an_outage_keeps_the_timetables_and_sightings() {
     rail.fail_static(UpstreamError::Unreachable);
     rail.fail_live(UpstreamError::Unreachable);
     let restarted = runner(&h.gateway, &rail);
-    let index = h.get(INDEX).await.text();
+    assert_eq!(h.get(INDEX).await.status, 404, "nobody has vouched for it yet");
+    let index = store.get(&ArtifactKey::TransitIndex).await.unwrap().unwrap().bytes;
     restarted.restore().await.unwrap();
     assert!(restarted.refresh_static().await.is_err());
     restarted.poll_live().await;
     let down = live(&h).await;
     assert_eq!((down.upstream, &down.trains, down.live_seq), (UpstreamStatus::Down, &good.trains, good.live_seq + 1));
-    assert_eq!(h.get(INDEX).await.text(), index);
+    assert_eq!(h.get(INDEX).await.body, index);
     // The feed's live half comes back first.
     rail.set_trains(vec![rail.train(PAPER, "P1")]).unwrap();
     restarted.poll_live().await;
     assert_eq!(live(&h).await.upstream, UpstreamStatus::Ok);
 
     // Another feed, or another signing key, inherits nothing.
-    let other_feed = TransitRunner::new(h.gateway.clone(), rail.clone(), nav_gateway::transit::HostTier::Public, "another-operator");
-    other_feed.restore().await.unwrap();
+    let credit = FeedEntitlement { attribution_id: "another-credit".into(), ..entitlement() };
+    TransitRunner::new(h.gateway.clone(), rail.clone(), &credit).restore().await.unwrap();
     assert!(store.rail_feed_keys().await.unwrap().is_empty());
     running(options()).await;
     let rekeyed = Harness::start_with(Options { signer: CatalogSigner::ephemeral(), ..options() }).await;
@@ -384,6 +422,229 @@ async fn switching_the_feed_off_leaves_indoor_guidance_alone() {
     assert!(read().await == before);
     h.gateway.refresh_all().await;
     assert_eq!(h.get(PAPER_LIVE).await.status, 404);
+}
+
+/// Off and on again, each time in a new process without a database: clients
+/// that were there all along must accept the first document after it.
+#[tokio::test]
+async fn a_feed_that_returns_continues_its_live_seq() {
+    let dir = TempDir::new("returning-feed");
+    let options = || Options { store: dir.store(), signer: CatalogSigner::from_seed_hex(SEED).unwrap(), ..no_stations() };
+    let mut last = (0, 0);
+    for _ in 0..3 {
+        let (h, _, runner) = running(options()).await;
+        for _ in 0..4 {
+            let doc = live(&h).await;
+            assert!(doc.live_seq > last.0 && doc.generated_at_unix_ms > last.1, "{} after {}", doc.live_seq, last.0);
+            last = (doc.live_seq, doc.generated_at_unix_ms);
+            runner.poll_live().await;
+        }
+        last = (live(&h).await.live_seq, live(&h).await.generated_at_unix_ms);
+
+        let off = Harness::start_with(options()).await;
+        withdraw_rail_feed(off.store.as_ref()).await.unwrap();
+        assert!(off.store.rail_feed_keys().await.unwrap().is_empty());
+        assert_eq!(off.get(PAPER_LIVE).await.status, 404);
+    }
+    assert_eq!(last.0, 15, "no number was given out twice, and none was lost");
+}
+
+/// Two gateways on one database and one directory. The first takes its
+/// number and is then held up on its way to publishing the document.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_gateways_never_serve_an_older_live_document() {
+    let (db, dir) = (TempDb::new("two-gateways"), TempDir::new("two-gateways"));
+    let slow = Arc::new(FaultyStore::over(dir.store()));
+    let options = |store: Arc<dyn SnapshotStore>| Options {
+        repo: Arc::new(SqliteRepository::open(&db.0).unwrap()),
+        store,
+        signer: CatalogSigner::from_seed_hex(SEED).unwrap(),
+        ..no_stations()
+    };
+    let (_first, _, delayed) = running(options(slow.clone())).await;
+    let (h, _, prompt) = running(options(dir.store())).await;
+    *slow.delay.lock().unwrap() = Duration::from_millis(60);
+
+    let mut last = live(&h).await.live_seq;
+    let before = last;
+    for _ in 0..3 {
+        let held_up = {
+            let delayed = delayed.clone();
+            tokio::spawn(async move { delayed.poll_live().await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let others = {
+            let prompt = prompt.clone();
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    prompt.poll_live().await;
+                }
+            })
+        };
+        while !(held_up.is_finished() && others.is_finished()) {
+            let seq = live(&h).await.live_seq;
+            assert!(seq >= last, "{seq} was served after {last}");
+            last = seq;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    assert_eq!(live(&h).await.live_seq, before + 9, "every poll was published");
+}
+
+/// A network may be cached until its service day is over, and live trains
+/// name stations by position, so a position may never change its meaning.
+#[tokio::test]
+async fn a_new_station_list_keeps_every_published_position() {
+    let (h, rail, runner) = running(no_stations()).await;
+    let cached = paper_networks(&h).await;
+    let station = |name: &str| format!("odpt.Station:Toei.Paper.{name}");
+
+    // In front of A, then without B, then off for a while and back with another order.
+    for (day, stops) in [(0, ["New", "A"]), (1, ["New", "A"]), (1, ["C", "A"])] {
+        h.clock.advance_ms(day * 86_400_000);
+        rail.set_lines(&[PAPER], &stops);
+        rail.set_trains(vec![rail.train(PAPER, "P1")]).unwrap();
+        if stops[0] == "C" {
+            withdraw_rail_feed(h.store.as_ref()).await.unwrap();
+        }
+        runner.refresh_static().await.unwrap();
+        runner.poll_live().await;
+        let doc = live(&h).await;
+        assert_eq!((doc.upstream, doc.trains.len()), (UpstreamStatus::Ok, 1));
+        for network in cached.values().chain(paper_networks(&h).await.values()) {
+            assert_eq!(seen_at(network, &doc), Some(station("A").as_str()), "{}", network.service_date);
+        }
+    }
+    let ids: Vec<String> = paper_networks(&h).await.values().next_back().unwrap().stations.iter().map(|s| s.id.to_string()).collect();
+    assert_eq!(ids, ["A", "B", "New", "C"].map(station));
+
+    // A client with an old list finds nobody at a station it does not know.
+    let mut train = rail.train(PAPER, "P1");
+    train["odpt:fromStation"] = json!(station("C"));
+    rail.set_trains(vec![train]).unwrap();
+    runner.poll_live().await;
+    let doc = live(&h).await;
+    assert!(cached.values().all(|network| seen_at(network, &doc).is_none()));
+    assert!(paper_networks(&h).await.values().all(|network| seen_at(network, &doc) == Some(station("C").as_str())));
+}
+
+/// The store fails between two files: some networks are new, the index and
+/// the runner's own copy are not.
+#[tokio::test]
+async fn a_half_published_timetable_never_moves_a_train() {
+    for stuck in ["transit/index.json".to_owned(), String::new()] {
+        let store = Arc::new(FaultyStore::default());
+        let (h, rail, runner) = running(Options { store: store.clone(), ..no_stations() }).await;
+        let before = paper_networks(&h).await;
+        let index = h.get(INDEX).await.body;
+        let stuck = if stuck.is_empty() { before.keys().nth(1).unwrap().clone() } else { stuck };
+        *store.stuck.lock().unwrap() = Some(stuck.clone());
+        rail.set_lines(&[PAPER, INK], &["New", "A", "B"]);
+        runner.refresh_static().await.unwrap_err();
+        let after = paper_networks(&h).await;
+        assert!(before != after, "{stuck}: some files were replaced");
+
+        let agree = async |stage: &str| {
+            let doc = live(&h).await;
+            assert_eq!((doc.upstream, doc.trains.len()), (UpstreamStatus::Ok, 1));
+            for network in before.values().chain(paper_networks(&h).await.values()) {
+                assert_eq!(seen_at(network, &doc), Some("odpt.Station:Toei.Paper.A"), "{stuck}, {stage}");
+            }
+        };
+        runner.poll_live().await;
+        agree("after the failure").await;
+        assert_eq!(h.get(INDEX).await.body, index);
+
+        // A restart finds the same mixture, and its own index does not get through either.
+        let _ = runner.restore().await;
+        runner.poll_live().await;
+        agree("after a restart").await;
+
+        *store.stuck.lock().unwrap() = None;
+        runner.refresh_static().await.unwrap();
+        runner.poll_live().await;
+        agree("repaired").await;
+    }
+}
+
+/// Paths of everything in the store that belongs to a rail feed.
+async fn rail_paths(store: &dyn SnapshotStore) -> Vec<String> {
+    store.rail_feed_keys().await.unwrap().iter().map(|key| format!("/cdn/{}", key.path())).collect()
+}
+
+/// The files of a feed that is off cannot be removed. They are not served all the same.
+#[tokio::test]
+async fn a_disabled_feed_is_not_served_from_a_read_only_store() {
+    let store = Arc::new(FaultyStore::default());
+    let options = || Options { store: store.clone(), signer: CatalogSigner::from_seed_hex(SEED).unwrap(), ..Options::default() };
+    let (on, _, _) = running(options()).await;
+    let calibration = ArtifactKey::transit_calibration(&"ab".repeat(32)).unwrap();
+    store.put(&calibration, "{}".into()).await.unwrap();
+    let files = rail_paths(store.as_ref()).await;
+    for path in &files {
+        assert_eq!(on.get(path).await.status, 200, "{path}");
+    }
+
+    *store.read_only.lock().unwrap() = true;
+    let off = Harness::start_with(Options { roll_out: false, ..options() }).await;
+    withdraw_rail_feed(off.store.as_ref()).await.unwrap_err();
+    assert_eq!(rail_paths(store.as_ref()).await.len(), files.len(), "every file is still there");
+    for path in &files {
+        let reply = off.request("GET", path, &[("if-none-match", "*")], None).await;
+        assert_eq!((reply.status, reply.error_code().as_str()), (404, "not_found"), "{path}");
+    }
+    let indoor = ["/cdn/catalog.json", "/cdn/world/index.json", "/cdn/stations/aoba-north/directory.json", "/cdn/stations/aoba-north/overlay.json"];
+    for path in indoor.into_iter().chain([format!("/cdn/{}", calibration.path()).as_str()]) {
+        assert_eq!(off.get(path).await.status, 200, "{path}");
+    }
+
+    // With the feed on, a store that cannot be written is still good for reading.
+    let on = Harness::start_with(Options { roll_out: false, ..options() }).await;
+    runner(&on.gateway, &Rail::public(on.clock.clone())).restore().await.unwrap_err();
+    assert_eq!(on.get(PAPER_LIVE).await.status, 200);
+}
+
+/// Same host, same credit, another operator: the signature and the source of
+/// the old files still look right.
+#[tokio::test]
+async fn another_operator_inherits_nothing() {
+    for read_only in [false, true] {
+        let store = Arc::new(FaultyStore::default());
+        let options = || Options { store: store.clone(), signer: CatalogSigner::from_seed_hex(SEED).unwrap(), ..no_stations() };
+        running(options()).await;
+        let files = rail_paths(store.as_ref()).await;
+        *store.read_only.lock().unwrap() = read_only;
+
+        let h = Harness::start_with(options()).await;
+        let rail = Rail::public(h.clock.clone());
+        rail.fail_static(UpstreamError::Unreachable);
+        let other = FeedEntitlement { operator: "odpt.Operator:Other".into(), ..entitlement() };
+        let other = TransitRunner::new(h.gateway.clone(), rail.clone(), &other);
+        assert_eq!(other.restore().await.is_err(), read_only);
+        other.refresh_static().await.unwrap_err();
+        other.poll_live().await;
+        for path in &files {
+            assert_eq!(h.get(path).await.status, 404, "{path}");
+        }
+        assert_eq!(rail_paths(store.as_ref()).await.len(), if read_only { files.len() } else { 0 });
+    }
+}
+
+/// The same railway from another feed: its old sightings are not carried over, its numbers are.
+#[tokio::test]
+async fn another_feed_takes_a_railway_over_without_its_trains() {
+    let store: Arc<dyn SnapshotStore> = Arc::new(MemoryStore::new());
+    let options = || Options { store: store.clone(), ..no_stations() };
+    let (h, rail, _) = running(options()).await;
+    let old = live(&h).await;
+    let credit = FeedEntitlement { attribution_id: "another-credit".into(), ..entitlement() };
+    let other = TransitRunner::new(h.gateway.clone(), rail.clone(), &credit);
+    other.refresh_static().await.unwrap();
+    assert_eq!(h.get(PAPER_LIVE).await.status, 404);
+    rail.fail_live(BUSY);
+    other.poll_live().await;
+    let doc = live(&h).await;
+    assert_eq!((doc.trains.len(), doc.live_seq), (0, old.live_seq + 1));
 }
 
 #[test]

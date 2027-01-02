@@ -5,12 +5,12 @@ use async_trait::async_trait;
 use knz_transit::ids::{RailwayId, ServiceDate};
 use knz_transit::live::{Notice, UpstreamStatus};
 use knz_transit::network::{NetworkStation, Source};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::odpt::{Timetable, Train};
 use crate::upstream::UpstreamError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostTier {
     Public,

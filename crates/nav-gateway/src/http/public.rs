@@ -61,7 +61,7 @@ fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
 }
 
 async fn serve(state: &AppState, key: Option<ArtifactKey>, headers: &HeaderMap) -> Response {
-    let Some(key) = key else {
+    let Some(key) = key.filter(|key| state.gateway.serves(key)) else {
         return ApiError::not_found("no such artifact").into_response();
     };
     let artifact = match state.gateway.store().get(&key).await {

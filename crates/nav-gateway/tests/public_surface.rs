@@ -247,6 +247,9 @@ async fn artifact_paths_cannot_name_anything_but_an_artifact() {
         format!("/cdn/transit/calibration/{sha}"),
         format!("/cdn/transit/calibration/{}.json", sha256_hex(WORLD_FILE).to_uppercase()),
         "/cdn/transit/calibration/abc.json".to_owned(),
+        // The gateway's own record of a railway, which is in the same store.
+        "/cdn/private/transit/toei-paper.json".to_owned(),
+        "/cdn/transit/live/..%2F..%2Fprivate%2Ftransit%2Ftoei-paper.json".to_owned(),
         "/cdn/".to_owned(),
     ] {
         let reply = h.get(&path).await;

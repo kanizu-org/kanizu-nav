@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -37,6 +38,10 @@ pub enum ArtifactKey {
     TransitNetwork(String, ServiceDate),
     /// `transit-live.v1` of one railway, by slug.
     TransitLive(String),
+    /// What the gateway must remember about one railway, by slug, for as long
+    /// as clients may hold its files. Never served, and kept when the feed is
+    /// switched off.
+    TransitLedger(String),
 }
 
 impl ArtifactKey {
@@ -87,7 +92,7 @@ impl ArtifactKey {
         match self {
             Self::Package(sha256) | Self::WorldBase(sha256) | Self::WorldTile(sha256) => Some(sha256),
             Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex => None,
-            Self::TransitIndex | Self::TransitCalibration(_) | Self::TransitNetwork(..) | Self::TransitLive(_) => None,
+            Self::TransitIndex | Self::TransitCalibration(_) | Self::TransitNetwork(..) | Self::TransitLive(_) | Self::TransitLedger(_) => None,
         }
     }
 
@@ -105,6 +110,7 @@ impl ArtifactKey {
             Self::TransitCalibration(package_sha256) => format!("transit/calibration/{package_sha256}.json"),
             Self::TransitNetwork(slug, date) => format!("transit/network/{slug}/{date}.json"),
             Self::TransitLive(slug) => format!("transit/live/{slug}.json"),
+            Self::TransitLedger(slug) => format!("private/transit/{slug}.json"),
         }
     }
 
@@ -142,6 +148,7 @@ impl ArtifactKey {
             Self::TransitIndex => "public, max-age=300",
             Self::TransitNetwork(..) => "public, max-age=3600",
             Self::TransitLive(_) => "public, max-age=10, must-revalidate",
+            Self::TransitLedger(_) => "no-store",
         }
     }
 }
@@ -157,6 +164,8 @@ pub struct Artifact {
 pub enum StoreError {
     #[error("artifact bytes do not hash to their key")]
     HashMismatch,
+    #[error("another gateway has been writing rail files for too long")]
+    Locked,
     #[error("snapshot store I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -177,6 +186,12 @@ fn check(key: &ArtifactKey, bytes: &[u8]) -> Result<(), StoreError> {
     }
 }
 
+/// The right to change rail files. Dropping it gives it up.
+#[must_use]
+pub struct RailLock {
+    _held: Box<dyn Send + Sync>,
+}
+
 #[async_trait]
 pub trait SnapshotStore: Send + Sync {
     /// Does everything that can go wrong in writing `bytes` under `key`, short
@@ -195,6 +210,10 @@ pub trait SnapshotStore: Send + Sync {
 
     /// Every published artifact that [`is_rail_feed`](ArtifactKey::is_rail_feed).
     async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError>;
+
+    /// Waits for the right to change rail files, which one holder has at a
+    /// time among all gateways that share these objects.
+    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError>;
 }
 
 /// An artifact that is written but not yet published.
@@ -210,6 +229,7 @@ pub trait Staged: Send {
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     objects: Mutex<HashMap<ArtifactKey, Artifact>>,
+    rail: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemoryStore {
@@ -253,10 +273,19 @@ impl SnapshotStore for MemoryStore {
     async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().filter(|key| key.is_rail_feed()).cloned().collect())
     }
+
+    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
+        Ok(RailLock { _held: Box::new(self.rail.clone().lock_owned().await) })
+    }
 }
 
+/// Longer than a gateway takes to compile an operator's timetables.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
 /// Writes artifacts under a directory laid out exactly like the CDN, so the
-/// directory can be synced to object storage or served as-is.
+/// directory can be synced to object storage or served as-is, except for
+/// `private/`, which is the gateway's own.
 #[derive(Debug)]
 pub struct LocalFsStore {
     root: PathBuf,
@@ -359,6 +388,22 @@ impl SnapshotStore for LocalFsStore {
         }
         Ok(keys)
     }
+
+    /// An advisory lock on a file, which the system releases when its holder dies.
+    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
+        let dir = self.root.join("private/transit");
+        tokio::fs::create_dir_all(&dir).await?;
+        let file = tokio::fs::OpenOptions::new().create(true).append(true).open(dir.join(".lock")).await?.into_std().await;
+        let give_up = tokio::time::Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(RailLock { _held: Box::new(file) }),
+                Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < give_up => tokio::time::sleep(LOCK_RETRY).await,
+                Err(std::fs::TryLockError::WouldBlock) => return Err(StoreError::Locked),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +478,10 @@ mod tests {
             assert_eq!(store.put(&calibration, Bytes::from_static(body)).await.unwrap(), format!("\"{}\"", sha256_hex(body)));
         }
 
+        // A ledger is not a file of the feed: it outlives them.
+        let ledger = ArtifactKey::TransitLedger("toei-paper".into());
+        store.put(&ledger, Bytes::from_static(b"{}")).await.unwrap();
+
         // The files of a rail feed can be listed and removed. Nothing else is listed.
         assert!(store.rail_feed_keys().await.unwrap().is_empty());
         let network = |date| ArtifactKey::transit_network("toei-paper", date).unwrap();
@@ -447,7 +496,20 @@ mod tests {
             assert!(store.get(key).await.unwrap().is_none());
         }
         assert!(store.rail_feed_keys().await.unwrap().is_empty());
-        assert!(store.get(&calibration).await.unwrap().is_some() && store.get(&ArtifactKey::Catalog).await.unwrap().is_some());
+        for kept in [&calibration, &ledger, &ArtifactKey::Catalog] {
+            assert!(store.get(kept).await.unwrap().is_some(), "{kept:?}");
+        }
+    }
+
+    /// `a` and `b` are two gateways' views of the same objects.
+    async fn exercise_lock(a: &dyn SnapshotStore, b: &dyn SnapshotStore) {
+        let held = a.lock_rail_feed().await.unwrap();
+        for store in [a, b] {
+            assert!(tokio::time::timeout(Duration::from_millis(100), store.lock_rail_feed()).await.is_err(), "one holder at a time");
+        }
+        drop(held);
+        drop(b.lock_rail_feed().await.unwrap());
+        let _again = a.lock_rail_feed().await.unwrap();
     }
 
     async fn exercise_content_addressed(store: &dyn SnapshotStore, key: ArtifactKey, package: &'static [u8]) {
@@ -461,7 +523,9 @@ mod tests {
 
     #[tokio::test]
     async fn memory_store_contract() {
-        exercise(&MemoryStore::new()).await;
+        let store = MemoryStore::new();
+        exercise(&store).await;
+        exercise_lock(&store, &store).await;
     }
 
     #[tokio::test]
@@ -470,6 +534,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let store = LocalFsStore::new(&root);
         exercise(&store).await;
+        exercise_lock(&store, &LocalFsStore::new(&root)).await;
         store.put(&ArtifactKey::overlay("aoba-north").unwrap(), Bytes::from_static(b"{}")).await.unwrap();
         assert!(root.join("stations/aoba-north/overlay.json").is_file());
         // No temporary survives a completed or a discarded write.

@@ -17,7 +17,7 @@
 //!   from the gateway's own data, so an operator can take an elevator out of
 //!   service while the upstream is unreachable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -208,6 +208,9 @@ pub struct Gateway {
     /// the later of the repository's stamp and the stored `overlay.json`, so
     /// the order survives a restart even onto an empty snapshot store.
     overlay_stamps: Mutex<HashMap<String, OverlayStamp>>,
+    /// The rail files that come from the feed enabled now. The store can hold
+    /// others it was not possible to remove.
+    rail_files: Mutex<HashSet<ArtifactKey>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -233,11 +236,25 @@ impl Gateway {
             packages: Mutex::default(),
             publish_lock: tokio::sync::Mutex::new(()),
             overlay_stamps: Mutex::default(),
+            rail_files: Mutex::default(),
         }
     }
 
     pub fn store(&self) -> &Arc<dyn SnapshotStore> {
         &self.store
+    }
+
+    /// Whether the public may read `key`. Rail files are refused until a
+    /// [`TransitRunner`](crate::transit::TransitRunner) has vouched for them.
+    pub fn serves(&self, key: &ArtifactKey) -> bool {
+        match key {
+            ArtifactKey::TransitLedger(_) => false,
+            _ => !key.is_rail_feed() || lock(&self.rail_files).contains(key),
+        }
+    }
+
+    pub(crate) fn serve_rail_files(&self, keys: HashSet<ArtifactKey>) {
+        *lock(&self.rail_files) = keys;
     }
 
     pub(crate) fn repo(&self) -> &Arc<dyn Repository> {

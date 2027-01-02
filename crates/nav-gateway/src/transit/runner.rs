@@ -7,6 +7,11 @@
 //! A live document that cannot be renewed keeps its trains with the times they
 //! were observed, and says so in `upstream`. Only its `live_seq` and
 //! `generated_at` move on.
+//!
+//! Live trains name stations by position, and a client reads them with
+//! whichever network document it holds. So a railway's station list only ever
+//! grows at the end: [`Ledger`] remembers it, along with the last stamp, for
+//! longer than any of the published files.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -22,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::compile::{compile_live, compile_static, CompileError, NETWORK_TARGET_BYTES};
-use super::source::{HostTier, LiveBundle, StaticBundle, TransitSource};
+use super::source::{FeedEntitlement, HostTier, LiveBundle, StaticBundle, TransitSource};
 use crate::gateway::Gateway;
 use crate::model::{is_valid_railway_slug, LiveStamp};
 use crate::repo::RepoError;
@@ -51,6 +56,8 @@ pub enum TransitError {
     Slug,
     #[error("the timetable compiler stopped")]
     Compiler,
+    #[error("the ledger of {0} does not parse")]
+    Ledger(String),
     #[error(transparent)]
     Signing(#[from] SigningError),
     #[error(transparent)]
@@ -81,6 +88,39 @@ struct IndexedLine {
 
 const INDEX_SCHEMA: &str = "transit-index.v1";
 
+/// Whose data a railway's files hold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Feed {
+    operator: String,
+    tier: HostTier,
+    attribution_id: String,
+}
+
+/// What outlives a railway's files. Written before them, so it is never behind.
+#[derive(Serialize, Deserialize)]
+struct Ledger {
+    railway: RailwayId,
+    feed: Feed,
+    /// Of the last live document.
+    stamp: Option<LiveStamp>,
+    /// Every station ever published, in the order of the first time. The list
+    /// of any network document handed out is the start of this one.
+    stations: Vec<NetworkStation>,
+}
+
+/// Puts `fresh` in the order of `published`. A station the feed no longer
+/// lists keeps its place, and a new one goes to the end.
+fn keep_positions(published: &[NetworkStation], fresh: &mut Vec<NetworkStation>) {
+    let mut added = std::mem::take(fresh);
+    for station in published {
+        fresh.push(match added.iter().position(|new| new.id == station.id) {
+            Some(i) => added.remove(i),
+            None => station.clone(),
+        });
+    }
+    fresh.append(&mut added);
+}
+
 /// One railway and its published timetables, at least one, in date order.
 struct Line {
     slug: String,
@@ -103,7 +143,6 @@ impl Line {
         active_day(&self.networks, &self.railway, now).first().copied().unwrap_or(&self.networks[self.networks.len() - 1])
     }
 
-    /// Live trains name stations by their position in this list.
     fn stations(&self) -> &[NetworkStation] {
         &self.networks[0].doc().stations
     }
@@ -132,7 +171,7 @@ fn slug_of(railway: &RailwayId) -> Option<String> {
 }
 
 /// Unpublishes every rail feed file that is not in `keep`, the index first so
-/// that nobody is sent to a file that is gone.
+/// that nobody is sent to a file that is gone. Callers hold the rail lock.
 async fn remove_except(store: &dyn SnapshotStore, keep: &HashSet<ArtifactKey>) -> std::result::Result<usize, StoreError> {
     let mut gone: Vec<ArtifactKey> = store.rail_feed_keys().await?.into_iter().filter(|key| !keep.contains(key)).collect();
     gone.sort_by_key(|key| *key != ArtifactKey::TransitIndex);
@@ -143,12 +182,15 @@ async fn remove_except(store: &dyn SnapshotStore, keep: &HashSet<ArtifactKey>) -
 }
 
 /// For a gateway without a rail feed: takes down what an earlier run with one
-/// published. Station artifacts, calibrations included, stay as they are.
+/// published. Station artifacts, calibrations included, stay as they are, and
+/// so do the ledgers: the feed may return while clients hold its files.
 pub async fn withdraw_rail_feed(store: &dyn SnapshotStore) -> std::result::Result<(), StoreError> {
-    let removed = remove_except(store, &HashSet::new()).await?;
-    if removed > 0 {
-        tracing::warn!(removed, "no rail feed is enabled: removed the files of the last one");
+    if store.rail_feed_keys().await?.is_empty() {
+        return Ok(());
     }
+    let _locked = store.lock_rail_feed().await?;
+    let removed = remove_except(store, &HashSet::new()).await?;
+    tracing::warn!(removed, "no rail feed is enabled: removed the files of the last one");
     Ok(())
 }
 
@@ -168,33 +210,34 @@ fn jittered(wait: Duration) -> Duration {
 pub struct TransitRunner {
     gateway: Arc<Gateway>,
     source: Arc<dyn TransitSource>,
-    tier: HostTier,
-    attribution_id: String,
+    feed: Feed,
     /// What is published now. Held while rail files are written, and never
-    /// while waiting for the operator.
+    /// while waiting for the operator. Taken before the store's rail lock.
     lines: Mutex<Vec<Line>>,
     /// Failed live polls in a row. Held for a whole poll: there is never more than one.
     live_failures: Mutex<u32>,
 }
 
 impl TransitRunner {
-    /// `tier` and `attribution_id` are those of the entitlement behind `source`.
-    pub fn new(gateway: Arc<Gateway>, source: Arc<dyn TransitSource>, tier: HostTier, attribution_id: impl Into<String>) -> Self {
-        Self { gateway, source, tier, attribution_id: attribution_id.into(), lines: Mutex::default(), live_failures: Mutex::default() }
+    /// `entitlement` is one of those behind `source`, which share operator, host and credit.
+    pub fn new(gateway: Arc<Gateway>, source: Arc<dyn TransitSource>, entitlement: &FeedEntitlement) -> Self {
+        let feed = Feed { operator: entitlement.operator.clone(), tier: entitlement.tier, attribution_id: entitlement.attribution_id.clone() };
+        Self { gateway, source, feed, lines: Mutex::default(), live_failures: Mutex::default() }
     }
 
     fn store(&self) -> &dyn SnapshotStore {
         self.gateway.store().as_ref()
     }
 
-    /// Restores what an earlier run published, then starts both jobs. They run
-    /// for the life of the process. Needs a Tokio runtime.
-    pub async fn start(self: Arc<Self>) {
-        if let Err(error) = self.restore().await {
-            tracing::error!(%error, "published timetables could not be restored");
-        }
+    /// Starts both jobs, which run for the life of the process, and returns at
+    /// once: another gateway can hold the rail lock. What an earlier run
+    /// published is restored first. Needs a Tokio runtime.
+    pub fn start(self: Arc<Self>) {
         let timetables = self.clone();
         tokio::spawn(async move {
+            if let Err(error) = timetables.restore().await {
+                tracing::error!(%error, "published timetables could not be restored");
+            }
             let mut failures = 0;
             loop {
                 let wait = match timetables.refresh_static().await {
@@ -222,9 +265,12 @@ impl TransitRunner {
 
     /// Takes over the timetables an earlier run published, so that live trains
     /// go on when the operator is unreachable at startup. Files this gateway
-    /// would not publish today are removed: of another feed, or another key.
+    /// would not publish today are neither served nor kept: of another
+    /// operator, another feed or another key.
     pub async fn restore(&self) -> Result<()> {
         let mut lines = self.lines.lock().await;
+        // A store that cannot be written can still be read.
+        let locked = self.store().lock_rail_feed().await;
         let stored = self.store().get(&ArtifactKey::TransitIndex).await?;
         let index = stored.and_then(|stored| serde_json::from_slice::<Index>(&stored.bytes).ok());
         let mut restored = Vec::new();
@@ -232,20 +278,44 @@ impl TransitRunner {
             if slug_of(&entry.railway).as_ref() != Some(&entry.slug) {
                 continue;
             }
+            let Some(ledger) = self.ledger(&entry.slug, &entry.railway).await?.filter(|ledger| ledger.feed == self.feed) else { continue };
             let mut networks = Vec::new();
             for date in entry.service_dates {
-                networks.extend(self.stored_network(&entry.slug, &entry.railway, date).await?);
+                let stored = self.stored_network(&entry.slug, &entry.railway, date).await?;
+                networks.extend(stored.filter(|n| {
+                    let stations = &n.doc().stations;
+                    stations.len() <= ledger.stations.len() && stations.iter().zip(&ledger.stations).all(|(a, b)| a.id == b.id)
+                }));
             }
-            let same_stations = networks.windows(2).all(|pair| pair[0].doc().stations == pair[1].doc().stations);
-            if !networks.is_empty() && same_stations {
+            if !networks.is_empty() {
                 restored.push(Line { slug: entry.slug, railway: entry.railway, networks });
             }
         }
-        if !restored.is_empty() {
-            self.store().put(&ArtifactKey::TransitIndex, index_of(&restored, self.gateway.clock().now_ms())).await?;
-        }
-        self.remove_others(&restored).await?;
         *lines = restored;
+        let mut files = files_of(&lines);
+        // The stored index can list what was not restored.
+        files.remove(&ArtifactKey::TransitIndex);
+        self.gateway.serve_rail_files(files);
+
+        let _locked = locked?;
+        if !lines.is_empty() {
+            self.store().put(&ArtifactKey::TransitIndex, index_of(&lines, self.gateway.clock().now_ms())).await?;
+        }
+        self.gateway.serve_rail_files(files_of(&lines));
+        remove_except(self.store(), &files_of(&lines)).await?;
+        Ok(())
+    }
+
+    async fn ledger(&self, slug: &str, railway: &RailwayId) -> Result<Option<Ledger>> {
+        let Some(stored) = self.store().get(&ArtifactKey::TransitLedger(slug.to_owned())).await? else { return Ok(None) };
+        let ledger: Ledger = serde_json::from_slice(&stored.bytes).map_err(|_| TransitError::Ledger(slug.to_owned()))?;
+        Ok(Some(ledger).filter(|ledger| &ledger.railway == railway))
+    }
+
+    async fn write_ledger(&self, line: &Line, stamp: Option<LiveStamp>, stations: Vec<NetworkStation>) -> Result<()> {
+        let ledger = Ledger { railway: line.railway.clone(), feed: self.feed.clone(), stamp, stations };
+        let bytes = serde_json::to_vec(&ledger).expect("ledger serialises");
+        self.store().put(&ArtifactKey::TransitLedger(line.slug.clone()), bytes.into()).await?;
         Ok(())
     }
 
@@ -262,44 +332,41 @@ impl TransitRunner {
     }
 
     fn is_ours(&self, source: &Source) -> bool {
-        source.host_tier == self.tier.into() && source.attribution_id == self.attribution_id
-    }
-
-    async fn remove_others(&self, lines: &[Line]) -> Result<()> {
-        let mut keep: HashSet<ArtifactKey> = lines.iter().flat_map(|line| line.network_keys().chain([line.live_key()])).collect();
-        if !lines.is_empty() {
-            keep.insert(ArtifactKey::TransitIndex);
-        }
-        remove_except(self.store(), &keep).await?;
-        Ok(())
+        source.host_tier == self.feed.tier.into() && source.attribution_id == self.feed.attribution_id
     }
 
     /// Fetches the timetables and publishes yesterday's, today's and
     /// tomorrow's for every railway. On an error nothing that is published changes,
     /// unless the store itself fails between two files.
     pub async fn refresh_static(&self) -> Result<()> {
-        let bundle = self.source.fetch_static().await?;
+        let mut bundle = self.source.fetch_static().await?;
+
+        let mut lines = self.lines.lock().await;
+        let _locked = self.store().lock_rail_feed().await?;
+        for (railway, stations) in &mut bundle.stations {
+            let slug = slug_of(railway).ok_or(TransitError::Slug)?;
+            if let Some(ledger) = self.ledger(&slug, railway).await? {
+                keep_positions(&ledger.stations, stations);
+            }
+        }
         let gateway = self.gateway.clone();
         // Seconds of work for a whole operator, so not on a thread that serves requests.
         let (fresh, files) = tokio::task::spawn_blocking(move || compile_lines(&gateway, &bundle)).await.map_err(|_| TransitError::Compiler)??;
 
-        let mut lines = self.lines.lock().await;
         let mut staged = Vec::new();
         for (key, bytes) in files {
             staged.push(self.store().stage(&key, bytes).await?);
         }
         for line in &fresh {
-            let held = lines.iter().find(|held| held.railway == line.railway);
-            if held.is_none_or(|held| held.stations() != line.stations()) {
-                self.forget_trains(line).await?;
-            }
+            self.claim(line).await?;
         }
         for file in staged {
             file.promote().await?;
         }
-        self.remove_others(&fresh).await?;
         tracing::info!(railways = fresh.len(), "timetables published");
         *lines = fresh;
+        self.gateway.serve_rail_files(files_of(&lines));
+        remove_except(self.store(), &files_of(&lines)).await?;
         Ok(())
     }
 
@@ -311,13 +378,16 @@ impl TransitRunner {
         end.map_or(STATIC_PERIOD, |end| Duration::from_millis(end.abs_diff(now))).min(STATIC_PERIOD)
     }
 
-    /// Published sightings that count stations in another list would put
-    /// trains at the wrong ones. The next poll brings them back.
-    async fn forget_trains(&self, line: &Line) -> Result<()> {
-        match self.published_live(line).await? {
-            Some(held) if !held.trains.is_empty() => self.publish_live(line, LiveDoc { trains: Vec::new(), ..held }).await,
-            _ => Ok(()),
+    /// Records the station list of `line` before a file uses it. Trains from
+    /// another feed are taken down first, or a failed poll would renew them.
+    async fn claim(&self, line: &Line) -> Result<()> {
+        let ledger = self.ledger(&line.slug, &line.railway).await?;
+        let mut stamp = ledger.as_ref().and_then(|ledger| ledger.stamp);
+        if ledger.is_none_or(|ledger| ledger.feed != self.feed) {
+            stamp = LiveStamp::latest(stamp, self.published_live(line).await?.as_ref().map(stamp_of));
+            self.store().remove(&line.live_key()).await?;
         }
+        self.write_ledger(line, stamp, line.stations().to_vec()).await
     }
 
     /// Asks the operator once and publishes every railway's live document.
@@ -339,13 +409,22 @@ impl TransitRunner {
                 tracing::warn!(%error, failures = *failures, "live trains could not be fetched; keeping the last sightings");
             }
         }
-        for line in self.lines.lock().await.iter() {
+        let wait = jittered(backoff(LIVE_PERIOD, *failures, LIVE_MAX_BACKOFF)).min(LIVE_MAX_BACKOFF);
+        let lines = self.lines.lock().await;
+        let _locked = match self.store().lock_rail_feed().await {
+            Ok(locked) => locked,
+            Err(error) => {
+                tracing::error!(%error, "no live document could be published");
+                return wait;
+            }
+        };
+        for line in lines.iter() {
             // One railway's trouble does not stop the others.
             if let Err(error) = self.update_live(line, outcome.as_ref().ok()).await {
                 tracing::error!(slug = line.slug, %error, "a live document could not be published");
             }
         }
-        jittered(backoff(LIVE_PERIOD, *failures, LIVE_MAX_BACKOFF)).min(LIVE_MAX_BACKOFF)
+        wait
     }
 
     async fn update_live(&self, line: &Line, bundle: Option<&LiveBundle>) -> Result<()> {
@@ -382,14 +461,29 @@ impl TransitRunner {
 
     /// Publishes `doc` under the next stamp. The stamp is on record before the
     /// bytes go out: a failed write skips a number and never reissues one.
+    /// Callers hold the rail lock, so no other gateway publishes in between.
     async fn publish_live(&self, line: &Line, mut doc: LiveDoc) -> Result<()> {
-        let published = self.published_live(line).await?.map(|doc| LiveStamp { generated_at_ms: doc.generated_at_unix_ms, seq: doc.live_seq });
-        let stamp = self.gateway.repo().advance_live_stamp(line.railway.as_str(), published, self.gateway.clock().now_ms()).await?;
+        let ledger = self.ledger(&line.slug, &line.railway).await?;
+        let last = LiveStamp::latest(ledger.as_ref().and_then(|ledger| ledger.stamp), self.published_live(line).await?.as_ref().map(stamp_of));
+        let stamp = self.gateway.repo().advance_live_stamp(line.railway.as_str(), last, self.gateway.clock().now_ms()).await?;
+        // Another gateway may have published a longer list since.
+        let stations = ledger.map_or_else(|| line.stations().to_vec(), |ledger| ledger.stations);
+        self.write_ledger(line, Some(stamp), stations).await?;
         doc.live_seq = stamp.seq;
         doc.generated_at_unix_ms = stamp.generated_at_ms;
         self.store().put(&line.live_key(), serde_json::to_vec(&doc).expect("live document serialises").into()).await?;
         Ok(())
     }
+}
+
+fn stamp_of(doc: &LiveDoc) -> LiveStamp {
+    LiveStamp { generated_at_ms: doc.generated_at_unix_ms, seq: doc.live_seq }
+}
+
+/// Every rail file there should be when `lines` are published.
+fn files_of(lines: &[Line]) -> HashSet<ArtifactKey> {
+    let index = (!lines.is_empty()).then_some(ArtifactKey::TransitIndex);
+    lines.iter().flat_map(|line| line.network_keys().chain([line.live_key()])).chain(index).collect()
 }
 
 /// Every railway of `bundle`, and its files: the index last.

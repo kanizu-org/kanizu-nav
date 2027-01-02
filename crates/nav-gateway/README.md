@@ -44,7 +44,7 @@ signing key:
 | Variable | Meaning |
 | --- | --- |
 | `NAV_GATEWAY_BIND` | Listen address; default `127.0.0.1:8787` |
-| `NAV_GATEWAY_DATA_DIR` | Directory for published artifacts (atomic writes); unset keeps them in memory |
+| `NAV_GATEWAY_DATA_DIR` | Directory for published artifacts (atomic writes); unset keeps them in memory. Do not sync or serve its `private/`, and do not delete it: see [Trains](#trains) |
 | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>` |
 | `NAV_GATEWAY_ADMIN_TOKENS` | `actor=token,actor=token`; the actor is what the audit log records |
 | `NAV_GATEWAY_SIGNING_KEY` | Ed25519 seed, 64 hex digits |
@@ -135,6 +135,10 @@ redistributed, the feed is off: the gateway starts without trains and removes
 the rail files of an earlier run. Station files and calibrations stay. An
 unreadable file, or a key that does not fit the tier, stops the start.
 
+The index, timetables and live trains are served only when they come from the
+operator, host and credit configured now. Anything else is a 404, also when its
+file could not be removed.
+
 Two jobs run on their own timers, apart from the overlay refresh:
 
 - **Timetables**, at startup and when a service day ends. One
@@ -154,7 +158,19 @@ A [`transit-live.v1`](../../schemas/transit-live.v1.schema.json) document is not
 signed. When it cannot be renewed it keeps its trains and their `observed_at`:
 with `upstream: "down"` after a failed poll, and `"degraded"` when more than half
 of the railway's trains were unusable. `live_seq` and `generated_at_unix_ms`
-always rise, also across restarts.
+always rise, also across restarts and while a feed is off. Only a gateway that
+keeps neither a database nor a data directory starts again from 1.
+
+Trains name stations by position, and a client may hold a timetable for as long
+as its service day lasts. So a railway's station list only grows at the end: a
+station the operator removes keeps its place, and one it adds goes last.
+`private/transit/{railway}.json` in the store records that list and the last
+`live_seq`. It is written before the files that depend on it, never served, and
+kept when the feed is off.
+
+Gateways that share a data directory take turns writing rail files, through a
+lock on `private/transit/.lock`, so none replaces a newer live document with an
+older one. The file system must support `flock` between them.
 
 ## What the gateway guarantees
 
@@ -256,5 +272,5 @@ cargo test -p nav-gateway
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `release_consistency` | Failed writes, failed audit entries, interruptions and clock steps never leave the files, publications and audit log apart |
 | `transit` | ODPT rows → network and live documents: calendars, midnight, train numbers, entitlements |
-| `transit_live` | Poll rate and back-off, `live_seq`, refused documents, slow feeds, signatures, switching a feed off |
+| `transit_live` | Poll rate and back-off, `live_seq`, two gateways, station lists, refused documents, slow feeds, signatures, half-written and read-only stores, switching a feed or its operator |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |
