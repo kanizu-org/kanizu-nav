@@ -1,5 +1,7 @@
 import type { KnzMap, KnzWasmGlue } from '../../../../crates/knz-ffi/web/knz-web.js';
 import type { L10n, Station } from '../domain/types.ts';
+import { connectionInfo, unmetered, type DownloadOptions, type Progress } from '../knznav/cache.ts';
+import type { CatalogStation } from '../knznav/catalog.ts';
 import { Transit } from './transit.ts';
 import type { KnzWebRuntime } from './runtime.ts';
 
@@ -29,6 +31,8 @@ export interface WorldState {
   target: string | null;
   wanted_station_id: string | null;
   retry_station_id: string | null;
+  download_bytes?: number | null;
+  progress?: Progress;
   request: Request | null;
   center: [number, number];
   level: number;
@@ -39,9 +43,10 @@ export interface WorldState {
 }
 export interface WorldAssets {
   index: string;
-  base: Uint8Array;
+  base?: Uint8Array;
   tiles: { x: number; y: number; read(): Uint8Array }[];
-  load(id: string): Promise<Blob>;
+  stations?: Map<string, CatalogStation>;
+  load(id: string, options?: DownloadOptions): Promise<Blob>;
   calibration?(id: string): string;
 }
 export interface WorldHost {
@@ -127,9 +132,14 @@ export class WorldMap {
     this.stations = new Map(index.stations.map((s: { station_id: string }) => [s.station_id, s]));
     this.map = glue.KnzMap.world(assets.index);
     try {
-      this.map.worldBase(assets.base);
-      for (const s of index.stations) {
-        if (s.indoor) this.call('set_package', { station_id: s.station_id, cached: true, size_bytes: 0 });
+      if (assets.base) this.map.worldBase(assets.base);
+      if (assets.stations) {
+        this.setPackages();
+        connectionInfo()?.addEventListener?.('change', this.connectionChanged);
+      } else {
+        for (const s of index.stations) {
+          if (s.indoor) this.call('set_package', { station_id: s.station_id, cached: true, size_bytes: 0 });
+        }
       }
       this.state = JSON.parse(this.map.worldState());
     } catch (error) {
@@ -137,6 +147,21 @@ export class WorldMap {
       throw error;
     }
   }
+
+  // Rust decides when a station is wanted, including the zoom dwell and size threshold.
+  private setPackages() {
+    for (const station of this.assets.stations!.values()) {
+      if (station.indoor) this.call('set_package', {
+        station_id: station.stationId, cached: station.cached, size_bytes: station.sizeBytes, unmetered: unmetered(),
+      });
+    }
+  }
+
+  private connectionChanged = () => {
+    this.setPackages();
+    this.sync();
+    this.runtime.wake();
+  };
 
   private call(method: string, payload: unknown = {}) {
     return JSON.parse(this.map.call(`world.${method}`, JSON.stringify(payload)));
@@ -198,6 +223,13 @@ export class WorldMap {
     return true;
   }
 
+  downloadWanted(id: string) {
+    if (id !== this.state.wanted_station_id || !this.state.download_bytes) return;
+    this.call('fly_to', { station_id: id });
+    this.sync();
+    this.runtime.wake();
+  }
+
   retry() {
     this.call('retry');
     this.sync();
@@ -213,6 +245,7 @@ export class WorldMap {
   }
 
   dispose() {
+    if (this.assets.stations) connectionInfo()?.removeEventListener?.('change', this.connectionChanged);
     this.transit?.dispose();
     this.work?.abort();
     this.map.onGpuLost(null);
@@ -228,7 +261,7 @@ export class WorldMap {
     if (next.request?.epoch !== this.state.request?.epoch) {
       this.work?.abort();
       this.work = null;
-    }
+    } else if (this.state.progress) next.progress = this.state.progress;
     this.state = next;
     if (this.fetched?.id !== next.request?.station_id) this.fetched = null;
     if (!next.station_id && this.station && !this.walking) {
@@ -286,14 +319,21 @@ export class WorldMap {
         this.runtime.wake();
         return;
       }
-      const blob = this.fetched?.blob ?? await this.assets.load(station_id);
+      const blob = this.fetched?.blob ?? await this.assets.load(station_id, {
+        signal, cachedOnly: request.phase === 'opening',
+        onProgress: progress => {
+          if (signal.aborted) return;
+          this.state = { ...this.state, progress };
+          this.host.state(this.state, this.flat);
+        },
+      });
       if (signal.aborted) return;
       if (request.phase === 'fetching') {
         if (this.call('fetched', { epoch }).accepted) this.fetched = { id: station_id, blob };
       } else {
         this.fetched = null;
         const result = await this.runtime.openBlob(blob, {
-          source: 'synthetic', worldEpoch: epoch, signal, deferMount: true, positionAvailable: false,
+          source: this.assets.stations ? 'knznav' : 'synthetic', worldEpoch: epoch, signal, deferMount: true, positionAvailable: false,
         });
         if (signal.aborted) return;
         if (!result) this.call('failed', { epoch });

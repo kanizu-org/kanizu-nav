@@ -232,10 +232,15 @@ failedBackend = 'all';
 const flat = new KnzWebRuntime({ modules });
 let resolveLate!: (blob: Blob) => void;
 const late = new Promise<Blob>(resolve => { resolveLate = resolve; });
-let requested = false;
-await flat.startWorld({ ...assets, load(id) {
+let requested: AbortSignal | undefined;
+// Exercise the catalog path (no bundled tiles/base), including the fetching → opening epoch change.
+await flat.startWorld({ index, tiles: [], stations: new Map(ids.map((id: string) => [id, {
+  stationId: id, indoor: true, cached: false, sizeBytes: 10_000_000,
+  packageUrl: `https://synthetic.invalid/${id}`, sha256: '00'.repeat(32), overlayUrl: '',
+}])), load(id, options) {
   if (id !== b) return assets.load(id);
-  requested = true;
+  requested = options?.signal;
+  options?.onProgress?.({ loadedBytes: 5_000_000, totalBytes: 10_000_000, fraction: 0.5 });
   return late;
 } }, host);
 assert.equal(flat.world?.flat, true);
@@ -243,9 +248,12 @@ assert.equal(flat.world?.search('').length, ids.length);
 flat.world!.select(demoB);
 await advance();
 assert.ok(requested);
+assert.equal(flat.world?.state.progress?.fraction, 0.5);
 assert.equal(flat.world?.state.flying, false, 'the camera did not wait for a package');
 flat.world!.select(demoA);
+assert.equal(requested.aborted, true, 'switching targets aborts the old download');
 await advance();
+assert.equal(flat.world?.state.progress, undefined);
 assert.equal(current().meta.id, a, 'flat list still works');
 resolveLate(await assets.load(b));
 await advance(2);

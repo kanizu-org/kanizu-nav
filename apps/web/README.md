@@ -38,6 +38,20 @@ Rust sources have changed.
 `?poi=<uuid>` opens a place. `?gps=off` starts without a position fix. `?dev=1`
 turns on the ops demo and the other developer tools in a production build.
 
+### Signed remote catalog (optional)
+
+Set `VITE_CATALOG_URL` to the gateway's `/cdn/catalog.json` URL and
+`VITE_CATALOG_PUBLIC_KEYS` to comma-separated **public** Ed25519 keys (64 hex
+characters each) at build time. Obtain the pins separately from the CDN. Serve
+through HTTPS or localhost with WebCrypto Ed25519 support. With no URL the
+bundled world still starts offline; the explicit transit demo stays bundled.
+
+The client pairs the catalog with `world/index.json` from the same generation.
+A network failure can use the last verified pair from IndexedDB, not an unsigned
+replacement. Only the index and its station packages come from this catalog;
+regional base geometry and tiles are separate assets. Tapping a station loads
+its package; zoom downloads under 10 MB automatically on unmetered connections.
+
 ## What to try
 
 1. **Search in the thumb zone & drag the sheet.** On a phone the top of the

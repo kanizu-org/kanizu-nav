@@ -20,7 +20,7 @@
     "test:route-sync": "node --experimental-strip-types --test src/state/routeSync.test.ts",
     "test:building-labels": "node --experimental-strip-types --test src/components/map/buildingLabels.test.ts",
     "test:station-adapter": "node --experimental-strip-types --test src/wasm/stationAdapter.test.ts",
-    "test:runtime": "node --experimental-strip-types --test src/wasm/runtime.test.ts",
+    "test:runtime": "node --experimental-strip-types --test src/wasm/runtime.test.ts src/knznav/catalog.test.ts",
     "test:recovery": "node --experimental-strip-types scripts/check-recovery.ts",
     "test:arrival": "node --experimental-strip-types scripts/check-arrival-experience.ts",
     "test:about": "node --experimental-strip-types scripts/check-onboarding-about.ts",

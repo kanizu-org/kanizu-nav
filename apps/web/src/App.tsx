@@ -33,6 +33,7 @@ import { useJourney } from './state/journey.ts';
 import { JourneyPlanSheet, DoorPin } from './components/sheets/JourneyPlanSheet.tsx';
 import { emptyStation } from './wasm/stationAdapter.ts';
 import { bundledWorld, isStationLink, type StationHit, type WorldHost } from './wasm/world.ts';
+import { CatalogClient } from './knznav/catalog.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
 import { useWakeLock } from './lib/useWakeLock.ts';
 import { knzRuntime } from './wasm/runtime.ts';
@@ -140,11 +141,21 @@ const worldHost: WorldHost = {
 // Render the bundled directory on the first paint, before even requesting the
 // renderer. Once WASM starts, Rust supplies the view-relative ordering instead.
 const transitDemo = (import.meta.env?.DEV || import.meta.env?.MODE === 'demo') && typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === 'transit';
-const startAssets = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search)) ? bundledWorld(transitDemo) : null;
+const worldStart = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search));
+const catalogUrl = import.meta.env?.VITE_CATALOG_URL?.trim();
+const startAssets = worldStart && (!catalogUrl || transitDemo) ? bundledWorld(transitDemo) : null;
+
+async function startWorld() {
+  const pins = (import.meta.env?.VITE_CATALOG_PUBLIC_KEYS ?? '').split(',').filter(Boolean);
+  const assets = startAssets ?? await new CatalogClient(catalogUrl, pins).refresh();
+  await knzRuntime.startWorld(assets, worldHost);
+}
+
 function StationDirectory() {
   const { t } = useT();
   const flat = useWorld(s => s.flat);
-  const stations: StationHit[] = JSON.parse(startAssets!.index).stations;
+  if (!startAssets) return <p role="status" className="px-4">{t(flat ? 'loadFailed' : 'loading')}</p>;
+  const stations: StationHit[] = JSON.parse(startAssets.index).stations;
   return (
     <section className="px-4">
       <h2 className="sn-sec__title">{t('worldMap')} · {t('worldDemo')}</h2>
@@ -189,8 +200,8 @@ export function App() {
       setDetent('half');
     }
   }, [simulated, from, to]);
-  const overview = useWorld(s => !!startAssets && !s.snapshot?.station_id) || journey;
-  const starting = useWorld(s => !!startAssets && !s.snapshot);
+  const overview = useWorld(s => worldStart && !s.snapshot?.station_id) || journey;
+  const starting = useWorld(s => worldStart && !s.snapshot);
   const detent = useApp((s) => s.detent);
   const mapPick = useApp((s) => s.mapPick);
   const setDetent = useApp((s) => s.setDetent);
@@ -249,10 +260,10 @@ export function App() {
     handledStartupSearch = search;
     const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
-    if (startAssets) {
+    if (worldStart) {
       worldHost.station(null);
       applyStartupDeepLinks(params);
-      void knzRuntime.startWorld(startAssets, worldHost).catch(error => {
+      void startWorld().catch(error => {
         console.error('[knz-web] world start failed:', error);
         useWorld.setState({ flat: true });
       });
