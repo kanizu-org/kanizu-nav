@@ -158,15 +158,26 @@ A [`transit-live.v1`](../../schemas/transit-live.v1.schema.json) document is not
 signed. When it cannot be renewed it keeps its trains and their `observed_at`:
 with `upstream: "down"` after a failed poll, and `"degraded"` when more than half
 of the railway's trains were unusable. `live_seq` and `generated_at_unix_ms`
-always rise, also across restarts and while a feed is off. Only a gateway that
-keeps neither a database nor a data directory starts again from 1.
+always rise, also across restarts and while a feed is off. Only a
+demo gateway without a database or a data directory starts again from 1.
 
 Trains name stations by position, and a client may hold a timetable for as long
 as its service day lasts. So a railway's station list only grows at the end: a
 station the operator removes keeps its place, and one it adds goes last.
 `private/transit/{railway}.json` in the store records that list and the last
 `live_seq`. It is written before the files that depend on it, never served, and
-kept when the feed is off.
+kept when the feed is off. The database holds the same list, so either one is
+enough after a restart. Outside demo mode the gateway refuses to start with a
+rail feed and neither of them.
+
+A feed is one operator, host tier and credit. Another feed continues the
+`live_seq` of a railway and takes over none of its data. The list then starts
+again with the new feed's stations, and until the old timetables expire, trains
+at a position that used to mean another station are left out.
+
+The feed that started last owns the rail files. A gateway still running with
+another one, or with one that was switched off since, notices at its next write,
+writes nothing, and serves no rail files until it is restarted.
 
 Gateways that share a data directory take turns writing rail files, through a
 lock on `private/transit/.lock`, so none replaces a newer live document with an
@@ -272,5 +283,5 @@ cargo test -p nav-gateway
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `release_consistency` | Failed writes, failed audit entries, interruptions and clock steps never leave the files, publications and audit log apart |
 | `transit` | ODPT rows → network and live documents: calendars, midnight, train numbers, entitlements |
-| `transit_live` | Poll rate and back-off, `live_seq`, two gateways, station lists, refused documents, slow feeds, signatures, half-written and read-only stores, switching a feed or its operator |
+| `transit_live` | Poll rate and back-off, `live_seq`, two gateways, station lists, refused documents, slow feeds, signatures, half-written and read-only stores, lost records, switching a feed, its tier or its operator |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

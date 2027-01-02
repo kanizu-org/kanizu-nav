@@ -248,7 +248,7 @@ impl Gateway {
     /// [`TransitRunner`](crate::transit::TransitRunner) has vouched for them.
     pub fn serves(&self, key: &ArtifactKey) -> bool {
         match key {
-            ArtifactKey::TransitLedger(_) => false,
+            ArtifactKey::TransitRecord(_) | ArtifactKey::TransitOwner => false,
             _ => !key.is_rail_feed() || lock(&self.rail_files).contains(key),
         }
     }

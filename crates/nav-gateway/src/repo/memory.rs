@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use super::{check_gate, check_newest, seal, NewAlignment, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::transit::ledger::{RailFeed, RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 
 #[derive(Debug, Default)]
@@ -23,6 +24,8 @@ struct State {
     last_release_ms: Option<UnixMillis>,
     overlay_stamps: BTreeMap<String, OverlayStamp>,
     live_stamps: BTreeMap<String, LiveStamp>,
+    rail_owner: Option<RailOwner>,
+    rail_ledgers: BTreeMap<String, RailLedger>,
     audit: Vec<AuditEntry>,
 }
 
@@ -178,6 +181,28 @@ impl Repository for MemoryRepository {
             let next = LiveStamp::next(LiveStamp::latest(s.live_stamps.get(railway).copied(), published), now_ms);
             s.live_stamps.insert(railway.to_owned(), next);
             next
+        }))
+    }
+
+    async fn take_rail_feed(&self, feed: &RailFeed, seen: Option<&RailOwner>) -> RepoResult<RailOwner> {
+        Ok(self.with(|s| s.rail_owner.insert(RailOwner::next(Some(feed), [s.rail_owner.as_ref(), seen])).clone()))
+    }
+
+    async fn rail_owner(&self) -> RepoResult<Option<RailOwner>> {
+        Ok(self.with(|s| s.rail_owner.clone()))
+    }
+
+    async fn rail_ledger(&self, railway: &str) -> RepoResult<Option<RailLedger>> {
+        Ok(self.with(|s| s.rail_ledgers.get(railway).cloned()))
+    }
+
+    async fn replace_rail_ledger(&self, railway: &str, last: Option<&RailLedger>, next: &RailLedger) -> RepoResult<bool> {
+        Ok(self.with(|s| {
+            let current = s.rail_ledgers.get(railway) == last;
+            if current {
+                s.rail_ledgers.insert(railway.to_owned(), next.clone());
+            }
+            current
         }))
     }
 

@@ -1,6 +1,7 @@
 //! Operator feeds, their pure per-railway compilation, and the [`runner`] that publishes the result.
 
 pub mod compile;
+pub mod ledger;
 pub mod odpt;
 pub mod runner;
 pub mod source;

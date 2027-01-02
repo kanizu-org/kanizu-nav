@@ -281,7 +281,7 @@ async fn the_odpt_key_never_leaves_runtime_configuration() {
         }
         assert_eq!(h.get(rail::PAPER_LIVE).await.json()["trains"].as_array().unwrap().len(), 1, "the last good sighting");
         h.get("/cdn/transit/live/no-such-line.json").await;
-        let ledger = h.store.get(&nav_gateway::store::ArtifactKey::TransitLedger("toei-paper".into())).await.unwrap().expect("a ledger");
+        let ledger = h.store.get(&nav_gateway::store::ArtifactKey::TransitRecord("toei-paper".into())).await.unwrap().expect("a ledger");
         assert_clean("a railway's ledger", &ledger.bytes, &needles);
         drive(&h, &[SAKURAMACHI_CENTRAL]).await;
         for (request, raw) in h.transcript.lock().unwrap().iter() {

@@ -118,3 +118,14 @@ CREATE TABLE IF NOT EXISTS transit_stamps (
     last_live_seq     INTEGER NOT NULL CHECK (last_live_seq >= 1),
     last_generated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS transit_owner (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    feed  TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transit_ledgers (
+    railway TEXT PRIMARY KEY,
+    ledger  TEXT NOT NULL
+);

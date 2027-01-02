@@ -41,6 +41,9 @@ fn rail_feed(config: &mut ServerConfig, gateway: &Arc<Gateway>) -> Result<Option
         tracing::warn!("the rail feed is switched off: not every dataset may be redistributed");
         return Ok(None);
     }
+    if !config.demo && !config.is_persistent() {
+        return Err("a rail feed needs NAV_GATEWAY_DATA_DIR or NAV_GATEWAY_DB: clients would refuse its trains after a restart".into());
+    }
     let entitlement = feed.entitlements[0].clone();
     let source = OdptSource::new(config, feed, Arc::new(SystemClock))?;
     Ok(Some(Arc::new(TransitRunner::new(gateway.clone(), Arc::new(source), &entitlement))))

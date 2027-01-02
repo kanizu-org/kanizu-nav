@@ -270,6 +270,12 @@ const UPSTREAM_BASE_URL: &str = "NAV_GATEWAY_V0200_BASE_URL";
 const UPSTREAM_USER_ID: &str = "NAV_GATEWAY_V0200_API_USER_ID";
 
 impl ServerConfig {
+    /// Whether anything outlives the process. Trains need it: clients refuse a
+    /// `live_seq` that starts over, and misread a station list that does.
+    pub fn is_persistent(&self) -> bool {
+        self.data_dir.is_some() || matches!(&self.repo, RepoConfig::Sqlite(path) if path.as_os_str() != ":memory:")
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }

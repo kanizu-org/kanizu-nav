@@ -41,7 +41,9 @@ pub enum ArtifactKey {
     /// What the gateway must remember about one railway, by slug, for as long
     /// as clients may hold its files. Never served, and kept when the feed is
     /// switched off.
-    TransitLedger(String),
+    TransitRecord(String),
+    /// Which feed may write rail files. Never served either.
+    TransitOwner,
 }
 
 impl ArtifactKey {
@@ -92,7 +94,12 @@ impl ArtifactKey {
         match self {
             Self::Package(sha256) | Self::WorldBase(sha256) | Self::WorldTile(sha256) => Some(sha256),
             Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex => None,
-            Self::TransitIndex | Self::TransitCalibration(_) | Self::TransitNetwork(..) | Self::TransitLive(_) | Self::TransitLedger(_) => None,
+            Self::TransitIndex
+            | Self::TransitCalibration(_)
+            | Self::TransitNetwork(..)
+            | Self::TransitLive(_)
+            | Self::TransitRecord(_)
+            | Self::TransitOwner => None,
         }
     }
 
@@ -110,7 +117,8 @@ impl ArtifactKey {
             Self::TransitCalibration(package_sha256) => format!("transit/calibration/{package_sha256}.json"),
             Self::TransitNetwork(slug, date) => format!("transit/network/{slug}/{date}.json"),
             Self::TransitLive(slug) => format!("transit/live/{slug}.json"),
-            Self::TransitLedger(slug) => format!("private/transit/{slug}.json"),
+            Self::TransitRecord(slug) => format!("private/transit/{slug}.json"),
+            Self::TransitOwner => "private/transit-owner.json".to_owned(),
         }
     }
 
@@ -148,7 +156,7 @@ impl ArtifactKey {
             Self::TransitIndex => "public, max-age=300",
             Self::TransitNetwork(..) => "public, max-age=3600",
             Self::TransitLive(_) => "public, max-age=10, must-revalidate",
-            Self::TransitLedger(_) => "no-store",
+            Self::TransitRecord(_) | Self::TransitOwner => "no-store",
         }
     }
 }
@@ -478,9 +486,11 @@ mod tests {
             assert_eq!(store.put(&calibration, Bytes::from_static(body)).await.unwrap(), format!("\"{}\"", sha256_hex(body)));
         }
 
-        // A ledger is not a file of the feed: it outlives them.
-        let ledger = ArtifactKey::TransitLedger("toei-paper".into());
-        store.put(&ledger, Bytes::from_static(b"{}")).await.unwrap();
+        // The gateway's own records are not files of the feed: they outlive them.
+        let records = [ArtifactKey::TransitRecord("toei-paper".into()), ArtifactKey::TransitOwner];
+        for key in &records {
+            store.put(key, Bytes::from_static(b"{}")).await.unwrap();
+        }
 
         // The files of a rail feed can be listed and removed. Nothing else is listed.
         assert!(store.rail_feed_keys().await.unwrap().is_empty());
@@ -496,7 +506,7 @@ mod tests {
             assert!(store.get(key).await.unwrap().is_none());
         }
         assert!(store.rail_feed_keys().await.unwrap().is_empty());
-        for kept in [&calibration, &ledger, &ArtifactKey::Catalog] {
+        for kept in records.iter().chain([&calibration, &ArtifactKey::Catalog]) {
             assert!(store.get(kept).await.unwrap().is_some(), "{kept:?}");
         }
     }
