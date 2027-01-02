@@ -1,5 +1,6 @@
 [package]
 name = "nav-gateway"
+default-run = "nav-gateway"
 description = "Sta.Navi strangler gateway: v0200 ingestion, Helmert alignment, signed CDN snapshot publisher, ops admin API (ADR-04)."
 version.workspace = true
 edition.workspace = true
@@ -23,6 +24,7 @@ bytes = "1"
 ed25519-dalek = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.3"
+httpdate = "1"
 miniz_oxide = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
