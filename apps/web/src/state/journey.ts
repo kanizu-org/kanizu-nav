@@ -38,6 +38,7 @@ export interface JourneyState {
   snapshot: Snapshot;
 }
 export interface Train {
+  railway: string;
   train_number: string;
   status: string;
   observed_at_unix_ms?: number;
@@ -46,7 +47,10 @@ export interface Train {
   lat_e7: number;
 }
 interface Mirror {
+  enabled: boolean;
   simulated: boolean;
+  needsStationClockCheck: boolean;
+  attributionId?: string;
   state: JourneyState | null;
   notice?: Message;
   trains: Train[];
@@ -57,7 +61,9 @@ interface Mirror {
   busy: boolean;
 }
 export const useJourney = create<Mirror>(() => ({
+  enabled: false,
   simulated: false,
+  needsStationClockCheck: false,
   state: null,
   trains: [],
   via: [],

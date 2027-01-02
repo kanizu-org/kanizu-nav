@@ -87,7 +87,8 @@ class Store {
 }
 
 const packageKey = (p: StationPackage) => JSON.stringify(['package', p.stationId, p.sha256]);
-type TransitKey = { stationId: string; sha256: string } | { railway: string; serviceDate: string };
+export interface TransitLine { slug: string; railway: string; service_dates: string[]; attribution_id: string }
+export type TransitKey = { stationId: string; sha256: string } | { railway: string; serviceDate: string };
 function transitKey(key: TransitKey) {
   return JSON.stringify('stationId' in key ? ['calibration', key.stationId, key.sha256] : ['network', key.railway, key.serviceDate]);
 }
@@ -127,7 +128,7 @@ export class CatalogCache {
     }
     // An eviction after discovery must not turn an automatic open into an unapproved download.
     if (cachedOnly) throw new Error('Station package no longer cached');
-    const response = await fetch(pkg.packageUrl, { signal, cache: 'no-store' });
+    const response = await fetch(pkg.packageUrl, { signal, cache: 'no-store', redirect: 'error' });
     if (!response.ok || !response.body) throw new Error(`Package unavailable (${response.status})`);
     const totalBytes = pkg.sizeBytes;
     const bytes = new Uint8Array(totalBytes);
@@ -160,6 +161,13 @@ export class CatalogCache {
     await this.store.write(key, blob, undefined, signal);
     signal?.throwIfAborted();
     return blob;
+  }
+
+  /** Discovery hints for an offline restart, never a source of trusted train data. */
+  async transitIndex(base: string, lines?: TransitLine[]) {
+    const id = JSON.stringify(['transit-index', base]);
+    if (lines) await this.store.write(id, lines);
+    return this.store.read<TransitLine[]>(id);
   }
 
   /** Supply a signed sidecar to populate the cache, omit it to read offline. No live key exists. */

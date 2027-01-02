@@ -3,6 +3,7 @@ import type { L10n, Station } from '../domain/types.ts';
 import { connectionInfo, unmetered, type DownloadOptions, type Progress } from '../knznav/cache.ts';
 import type { CatalogStation } from '../knznav/catalog.ts';
 import { Transit } from './transit.ts';
+import type { TransitGateway } from './transitFeed.ts';
 import type { KnzWebRuntime } from './runtime.ts';
 
 export type WorldHit = { name: L10n; distance_m: number } & (
@@ -48,6 +49,7 @@ export interface WorldAssets {
   stations?: Map<string, CatalogStation>;
   load(id: string, options?: DownloadOptions): Promise<Blob>;
   calibration?(id: string): string;
+  transitGateway?: TransitGateway;
 }
 export interface WorldHost {
   state(state: WorldState, flat: boolean): void;
@@ -92,7 +94,7 @@ export class WorldMap {
   readonly host: WorldHost;
   private readonly runtime: KnzWebRuntime;
   private readonly lineIds: string[];
-  private readonly stations: Map<string, { name: L10n; station_codes: string[]; center_e7: [number,number] }>;
+  private readonly stations: Map<string, { name: L10n; station_codes: string[]; center_e7: [number,number]; exits: { node_id: number; name: L10n }[] }>;
   private pending: { hit: WorldHit; inside?: string } | null = null;
   private work: AbortController | null = null;
   private fetched: { id: string; blob: Blob } | null = null;
@@ -107,6 +109,8 @@ export class WorldMap {
   startTransit(glue: KnzWasmGlue) {
     if (this.assets.calibration && glue.KnzTransit?.newDemo) {
       this.transit = new Transit(glue, glue.KnzTransit.newDemo(), this, () => this.runtime.wake());
+    } else if (this.assets.transitGateway && glue.KnzTransit) {
+      this.transit = new Transit(glue, new glue.KnzTransit(), this, () => this.runtime.wake());
     }
   }
 

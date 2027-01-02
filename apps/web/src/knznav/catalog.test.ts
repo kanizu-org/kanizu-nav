@@ -66,6 +66,22 @@ function world(catalog_generated_at: string, ids = ['beta', 'alpha', 'dot']) {
   return signed('world_index', { schema: 'world-index.v1', catalog_generated_at, lines: [], stations });
 }
 
+test('catalog and world-index each provide independent gateway Date samples', async t => {
+  const now = Date.parse(earlier);
+  t.mock.method(Date, 'now', () => now - 89_500);
+  t.after(() => clock.live());
+  let sampleCatalog = true;
+  t.mock.method(globalThis, 'fetch', async (input: string) => new Response(input === url ? catalog(earlier) : world(earlier), {
+    headers: (input === url) === sampleCatalog ? { Date: new Date(now).toUTCString() } : {},
+  }));
+  for (sampleCatalog of [true, false]) {
+    clock.live();
+    await new CatalogClient(url, pins).refresh();
+    assert.equal(clock.time().clock_offset_ms, 90_000);
+    assert.equal(clock.time().clock_uncertainty_ms, 500);
+  }
+});
+
 test('first startup reports a mixed edge response without caching it, then succeeds on retry', async t => {
   const client = new CatalogClient(url, pins);
   const directory = catalog(later);

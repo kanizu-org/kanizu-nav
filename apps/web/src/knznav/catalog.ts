@@ -1,4 +1,5 @@
 import type { WorldAssets } from '../wasm/world.ts';
+import { gatewayText } from '../lib/clock.ts';
 import { CatalogCache, type DownloadOptions, type Release, type StationPackage } from './cache.ts';
 import { verifyEnvelope } from './signing.ts';
 
@@ -23,10 +24,13 @@ function stationId(value: unknown, seen: Map<string, unknown>) {
   return value;
 }
 
-async function fetchText(url: string, signal?: AbortSignal) {
-  const response = await fetch(url, { signal, cache: 'no-store' });
-  if (!response.ok) throw new Error(`Catalog unavailable (${response.status})`);
-  return new TextDecoder('utf-8', { fatal: true }).decode(await response.arrayBuffer());
+function gatewayUrl(path: string, base?: string) {
+  const url = new URL(path, base);
+  if (/(^|\.)odpt\.org\.?$/i.test(url.hostname) || (url.protocol !== 'https:' &&
+    !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
+    throw new Error('Expected a secure gateway URL');
+  }
+  return url.href;
 }
 
 /** One release is a matched, signed pair. A CDN update in progress cannot mix generations. */
@@ -37,7 +41,7 @@ export class CatalogClient {
   private generation?: number;
 
   constructor(url: string, pins: readonly string[]) {
-    this.url = new URL(url, globalThis.location?.href).href;
+    this.url = gatewayUrl(url, globalThis.location?.href);
     this.pins = pins;
     this.cache = new CatalogCache(pins);
   }
@@ -45,7 +49,7 @@ export class CatalogClient {
   async refresh(signal?: AbortSignal): Promise<CatalogWorld> {
     try {
       const [catalog, world] = await Promise.all([
-        fetchText(this.url, signal), fetchText(new URL('world/index.json', this.url).href, signal),
+        gatewayText(this.url, signal), gatewayText(new URL('world/index.json', this.url).href, signal),
       ]);
       return await this.open(catalog, world, signal);
     } catch (error) {
@@ -76,7 +80,7 @@ export class CatalogClient {
       }
       packages.set(station, {
         stationId: station, sha256: pkg.sha256, sizeBytes: pkg.size_bytes,
-        packageUrl: new URL(pkg.url, this.url).href, overlayUrl: new URL(entry.overlay_url, this.url).href,
+        packageUrl: gatewayUrl(pkg.url, this.url), overlayUrl: gatewayUrl(entry.overlay_url, this.url),
       });
     }
     const stations = new Map<string, CatalogStation>();
@@ -105,6 +109,7 @@ export class CatalogClient {
     this.generation = generatedMs;
     return {
       index: JSON.stringify(index), tiles: [], stations,
+      transitGateway: { base: new URL('transit/', this.url).href, cache: this.cache },
       withdrawn: new Set(previous.filter(id => !stations.get(id)?.indoor)),
       load: async (id: string, options?: DownloadOptions) => {
         const station = stations.get(id);

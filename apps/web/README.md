@@ -30,7 +30,7 @@ Rust sources have changed.
 | `npm run build:wasm` | Builds the two wasm map modules and the synthetic station into `public/wasm/` |
 | `npm run build` | `tsc --noEmit`, then a production build into `dist/` |
 | `npm run typecheck` | `tsc --noEmit` only |
-| `npm test` | Strings, state, cue, sheet and adapter checks; no wasm needed (Node ≥ 22.6) |
+| `npm test` | Strings, state, cue, sheet and adapter checks; with stamped WASM assets also runs real transit integration tests (Node ≥ 22.6) |
 | `npm run test:routing` | Checks the compiled wasm modules on the synthetic station: search, routing and its safety contract, the map |
 | `npm run preview` | Serves the production build |
 
@@ -51,6 +51,15 @@ A network failure can use the last verified pair from IndexedDB, not an unsigned
 replacement. Only the index and its station packages come from this catalog;
 regional base geometry and tiles are separate assets. Tapping a station loads
 its package; zoom downloads under 10 MB automatically on unmetered connections.
+
+The same configuration enables transit. Serve `transit/index.json` next to the
+catalog, with `{ "schema": "transit-index.v1", "railways": [{ "slug": "paper",
+"railway": "Paper.Line", "service_dates": ["2030-01-01"], "attribution_id":
+"toei" }] }`. Paths use the slug; signed networks identify the railway itself.
+Cross-origin gateways should expose `Date` and `Age` via CORS. Live snapshots
+are polled every 10 seconds and never stored. The remote train list previews
+travel between the displayed indexed entrances; simulated walking, outages
+and boarding controls are only available in the bundled demo.
 
 ## What to try
 

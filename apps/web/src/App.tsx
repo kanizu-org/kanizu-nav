@@ -141,10 +141,11 @@ const worldHost: WorldHost = {
 
 // Render the bundled directory on the first paint, before even requesting the
 // renderer. Once WASM starts, Rust supplies the view-relative ordering instead.
-const transitDemo = (import.meta.env?.DEV || import.meta.env?.MODE === 'demo') && typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === 'transit';
+const demoRequested = typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === 'transit';
+const transitDemo = (import.meta.env?.DEV || import.meta.env?.MODE === 'demo') && demoRequested;
 const worldStart = typeof location !== 'undefined' && !isStationLink(new URLSearchParams(location.search));
 const catalogUrl = import.meta.env?.VITE_CATALOG_URL?.trim();
-const startAssets = worldStart && (!catalogUrl || transitDemo) ? bundledWorld(transitDemo) : null;
+const startAssets = worldStart && (!catalogUrl || demoRequested) ? bundledWorld(transitDemo) : null;
 
 async function startWorld() {
   useWorld.setState({ flat: false });
@@ -205,13 +206,14 @@ export function App() {
   const walking = mode === 'route' || mode === 'nav' || pickingEndpoint;
   const simulated = useJourney(s => s.simulated);
   const { from, to } = useStationPair();
-  const journey = simulated && !!from && !!to;
+  const transitEnabled = useJourney(s => s.enabled);
+  const journey = transitEnabled && !!from && !!to;
   useEffect(() => {
-    if (simulated && from && to && !knzRuntime.world?.transit?.active) {
+    if (transitEnabled && from && to && !knzRuntime.world?.transit?.active) {
       void knzRuntime.world?.transit?.plan(from, to, 'step_free');
       setDetent('half');
     }
-  }, [simulated, from, to]);
+  }, [transitEnabled, from, to]);
   const overview = useWorld(s => worldStart && !s.snapshot?.station_id) || journey;
   const starting = useWorld(s => worldStart && !s.snapshot);
   const detent = useApp((s) => s.detent);

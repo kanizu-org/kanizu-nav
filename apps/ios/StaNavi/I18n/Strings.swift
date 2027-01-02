@@ -5,6 +5,11 @@
 /// across Web, Android, and iOS). Every key ships in `ja`, `en`, `zh-Hant`, `zh-Hans`, and `ko`.
 enum Str {
     static let appName = L10n("ステナビ", "Sta.Navi", zhHant: "Sta.Navi", zhHans: "Sta.Navi", ko: "Sta.Navi")
+    static let journeyScheduled = L10n("時刻表", "Scheduled", zhHant: "依時刻表", zhHans: "按时刻表", ko: "시간표 기준")
+    static let journeyTimes = L10n("発車時刻（日本時間）", "Departures (JST)", zhHant: "發車時間（日本時間）", zhHans: "发车时间（日本时间）", ko: "출발 시각(일본 시간)")
+    static let journeyCheckClock = L10n("駅の時計をご確認ください。", "Check the station clock.", zhHant: "請核對車站的時鐘。", zhHans: "请核对车站的时钟。", ko: "역의 시계를 확인하세요.")
+    static let toeiCredit = L10n("列車情報：東京都交通局・公共交通オープンデータ協議会（CC BY 4.0）のデータを加工して使用しています。本アプリに関するお問い合わせに交通事業者はお答えできません。", "Train information: processed data from 東京都交通局・公共交通オープンデータ協議会 (Toei / ODPT), CC BY 4.0. Transport operators do not answer inquiries about this app.", zhHant: "列車資訊：本應用程式使用經處理的東京都交通局・公共交通オープンデータ協議会資料（CC BY 4.0）。交通營運單位不受理有關本應用程式的查詢。", zhHans: "列车信息：本应用使用经处理的東京都交通局・公共交通オープンデータ協議会数据（CC BY 4.0）。交通运营方不受理有关本应用的咨询。", ko: "열차 정보: 東京都交通局・公共交通オープンデータ協議会의 데이터(CC BY 4.0)를 가공하여 사용합니다. 운송 사업자는 이 앱에 관한 문의에 답변하지 않습니다.")
+    static let mlitRailCredit = L10n("鉄道路線：国土交通省の国土数値情報「鉄道データ」（N02-24、CC BY 4.0）を加工して使用しています。", "Rail lines: processed National Land Numerical Information railway data (N02-24) from Japan’s Ministry of Land, Infrastructure, Transport and Tourism (MLIT), CC BY 4.0.", zhHant: "鐵路路線：使用經處理的日本國土交通省國土數值資訊鐵路資料（N02-24，CC BY 4.0）。", zhHans: "铁路线路：使用经处理的日本国土交通省国土数值信息铁路数据（N02-24，CC BY 4.0）。", ko: "철도 노선: 일본 국토교통성의 국토 수치 정보 철도 데이터(N02-24, CC BY 4.0)를 가공하여 사용합니다.")
     static let searchPlaceholder = L10n("店・設備・のりばを検索", "Search this station", zhHant: "搜尋商店、設施、月台", zhHans: "搜索商店、设施、站台", ko: "매장·시설·승강장 검색")
     static let back = L10n("戻る", "Back", zhHant: "返回", zhHans: "返回", ko: "뒤로")
     static let cancel = L10n("キャンセル", "Cancel", zhHant: "取消", zhHans: "取消", ko: "취소")
@@ -190,7 +195,7 @@ enum Str {
     static let termsPlaceholderBody = L10n("本画面はオフライン確認用の利用規約プレースホルダーです。正式リリース前に法務確認済みの規約本文へ差し替えられます。\n\n1. 本アプリは駅構内などの屋内移動を支援する案内情報を提供します。実際の標識・係員の指示および周囲の安全を優先してください。\n2. 表示されるフロア情報・設備の稼働状況・所要時間は参考値であり、現場の状況と異なる場合があります。\n3. 規約の最終版・改定手続きおよび準拠法に関する条項は、公開前の法務審査にて確定されます。", "This document is an offline placeholder for the Terms of Use and is pending legal review before public release.\n\n1. This app provides indoor wayfinding guidance for reference only. Always follow physical signage, staff instructions, and prioritize personal safety.\n2. Floor layouts, facility availability, and estimated walking times are indicative and may differ from on-site conditions.\n3. Final legal terms, update procedures, and governing law clauses will replace this placeholder prior to launch.", zhHant: "本文件為離線預覽用之使用條款暫定內容，正式發布前將經法務審核並替換為正式條文。\n\n1. 本應用程式提供室內導引參考資訊，移動時請優先遵循現場標示、工作人員指示並注意周遭安全。\n2. 樓層配置、設施運作狀態與預估步行時間僅供參考，可能與現場實際情況有所差異。\n3. 正式條款、修訂程序與準據法等規定將於上線前完成法務審核後更新。", zhHans: "本文件为离线预览用的使用条款占位内容，正式发布前将经法务审核并替换为正式条文。\n\n1. 本应用提供室内导航参考信息，通行时请优先遵循现场标识、工作人员指示并注意周围安全。\n2. 楼层布局、设施运行状态与预估步行时间仅供参考，可能与现场实际情况存在差异。\n3. 正式条款、修订流程及适用法律等规定将在上线前完成法务审核后更新。", ko: "이 문서는 오프라인 확인용 이용약관 임시 본문이며, 정식 출시 전 법무 검토를 거쳐 확정본으로 교체됩니다.\n\n1. 본 앱은 실내 길안내 참고 정보를 제공합니다. 이동 시에는 항상 현장 표지판과 안내 직원의 지시 및 주변 안전을 우선해 주세요.\n2. 층별 안내, 시설 운행 상태, 예상 소요 시간은 참고용이며 실제 현장 상황과 다를 수 있습니다.\n3. 최종 약관, 개정 절차 및 준거법 조항은 출시 전 법무 검토를 통해 확정됩니다.")
     static let privacyPlaceholderBody = L10n("本画面はオフライン確認用のプライバシーポリシープレースホルダーです。正式リリース前に法務確認済みの本文へ差し替えられます。\n\n1. 端末内処理：ルート検索・現在地推定・設定の保存は原則として端末内（オフライン）で完結します。\n2. センサー利用：歩数・気圧・位置情報センサーは屋内測位機能の補助にのみ使用され、明示的な操作なしに外部へ送信されません。\n3. データ取り扱いおよびお問い合わせ窓口の詳細は、公開前の法務審査にて確定されます。", "This document is an offline placeholder for the Privacy Policy and is pending legal review before public release.\n\n1. On-device processing: Route planning, indoor positioning, and preferences such as language and consent state are stored locally on your device.\n2. Sensor usage: Motion, barometric, and location sensors are used solely to assist indoor positioning and are not transmitted externally without explicit action.\n3. Final data-handling disclosures and privacy contact details will replace this placeholder prior to launch.", zhHant: "本文件為離線預覽用之隱私權政策暫定內容，正式發布前將經法務審核並替換為正式條文。\n\n1. 裝置端處理：路線規劃、室內定位與語言、同意狀態等偏好設定皆於裝置本機離線處理與保存。\n2. 感測器使用：動作、氣壓與定位感測器僅用於輔助室內定位，未經明確操作不會對外傳送。\n3. 正式資料處理說明與隱私聯絡資訊將於上線前完成法務審核後更新。", zhHans: "本文件为离线预览用的隐私政策占位内容，正式发布前将经法务审核并替换为正式条文。\n\n1. 设备端处理：路线规划、室内定位以及语言和同意状态等偏好设置均在设备本地离线处理和保存。\n2. 传感器使用：运动、气压和定位传感器仅用于辅助室内定位，未经明确操作不会向外传输。\n3. 正式数据处理说明及隐私联系信息将在上线前完成法务审核后更新。", ko: "이 문서는 오프라인 확인용 개인정보 처리방침 임시 본문이며, 정식 출시 전 법무 검토를 거쳐 확정본으로 교체됩니다.\n\n1. 기기 내 처리: 경로 탐색, 실내 위치 추정 및 언어·동의 설정은 기본적으로 기기 내부에서 오프라인으로 처리·저장됩니다.\n2. 센서 사용: 모션, 기압 및 위치 센서는 실내 측위 보조 목적에만 사용되며 명시적 동작 없이 외부로 전송되지 않습니다.\n3. 최종 개인정보 처리 항목 및 문의처 안내는 출시 전 법무 검토를 통해 확정됩니다.")
     static let contactPlaceholderBody = L10n("お問い合わせ・フィードバック窓口の案内（プレースホルダー）\n\n正式リリース時には、サポートフォームおよび不具合報告窓口がこちらに表示されます。\n\n現在この画面はオフラインで動作しており、入力内容や端末情報の外部送信は行われません。ご意見・改善提案はプロジェクトのテスト担当窓口まで共有してください。", "Support & feedback information (placeholder)\n\nBefore public release, the official support channel and issue-reporting details will be listed here.\n\nThis screen works completely offline and does not transmit any personal or device data. Please share feedback through the project's designated testing channel.", zhHant: "支援與意見回饋說明（暫定內容）\n\n正式發布前，官方支援管道與問題回報方式將顯示於此處。\n\n本畫面完全離線運作，不會傳送任何個人或裝置資料。歡迎透過專案指定的測試管道提供意見與建議。", zhHans: "支持与反馈说明（占位内容）\n\n正式发布前，官方支持渠道与问题反馈方式将显示在此处。\n\n本页面完全离线运行，不会传输任何个人或设备数据。请通过项目指定的测试渠道提交您的意见与建议。", ko: "문의 및 피드백 안내 (임시 문서)\n\n정식 출시 전 공식 지원 채널 및 오류 제보 안내가 이곳에 표시됩니다.\n\n이 화면은 완전히 오프라인으로 동작하며 개인정보나 기기 정보를 외부로 전송하지 않습니다. 의견은 프로젝트의 지정된 테스트 채널로 전달해 주세요.")
-    static let licencesIntro = L10n("本アプリは以下のオープンソースソフトウェアおよびフォントを使用しています。", "This application incorporates the following open-source software and fonts.", zhHant: "本應用程式包含以下開放原始碼軟體與字型。", zhHans: "本应用包含以下开源软件与字体。", ko: "본 앱은 다음 오픈소스 소프트웨어 및 글꼴을 사용합니다.")
+    static let licencesIntro = L10n("本アプリは以下のデータ、オープンソースソフトウェアおよびフォントを使用しています。", "This application uses the following data, open-source software and fonts.", zhHant: "本應用程式使用以下資料、開放原始碼軟體與字型。", zhHans: "本应用使用以下数据、开源软件与字体。", ko: "본 앱은 다음 데이터, 오픈소스 소프트웨어 및 글꼴을 사용합니다.")
     static let consentTitle = L10n("ご利用にあたって", "Before You Start", zhHant: "開始使用前", zhHans: "开始使用前", ko: "시작하기 전에")
     static let consentBody = L10n("利用規約とプライバシーポリシーをご確認のうえ、同意してご利用を開始してください。駅構内では実際の標識と周囲の安全を優先してください。", "Please review the Terms of Use and Privacy Policy before continuing. Always follow physical station signage and prioritize safety while walking.", zhHant: "繼續前請先審閱使用條款與隱私權政策。步行時請優先遵循現場標示並注意安全。", zhHans: "继续前请先阅读使用条款与隐私政策。步行时请优先遵循现场标识并注意安全。", ko: "계속하기 전에 이용약관과 개인정보 처리방침을 확인해 주세요. 이동 시에는 항상 현장 표지판과 안전을 우선해 주세요.")
     static let agreeAndContinue = L10n("同意して続ける", "Agree & Continue", zhHant: "同意並繼續", zhHans: "同意并继续", ko: "동의하고 계속하기")
@@ -265,6 +270,11 @@ enum Str {
     /// All static keys of `Str`, for the completeness and parity tests.
     static let allStrings: [(String, L10n)] = [
         ("appName", appName),
+        ("journeyScheduled", journeyScheduled),
+        ("journeyTimes", journeyTimes),
+        ("journeyCheckClock", journeyCheckClock),
+        ("toeiCredit", toeiCredit),
+        ("mlitRailCredit", mlitRailCredit),
         ("searchPlaceholder", searchPlaceholder),
         ("back", back),
         ("cancel", cancel),
@@ -510,6 +520,11 @@ enum Str {
     /// not yet reviewed by native speakers. Empty in release builds; never render in release UI.
     static let unreviewedStringKeys: [String: [Lang]] = [
         "appName": [.zhHant, .zhHans, .ko],
+        "journeyScheduled": [.zhHant, .zhHans, .ko],
+        "journeyTimes": [.zhHant, .zhHans, .ko],
+        "journeyCheckClock": [.zhHant, .zhHans, .ko],
+        "toeiCredit": [.zhHant, .zhHans, .ko],
+        "mlitRailCredit": [.zhHant, .zhHans, .ko],
         "searchPlaceholder": [.zhHant, .zhHans, .ko],
         "back": [.zhHant, .zhHans, .ko],
         "cancel": [.zhHant, .zhHans, .ko],

@@ -262,7 +262,11 @@ edge = signed('world_index', doc);
 await client.refresh();
 edge = stale;
 const recovered = await client.refresh();
-globalThis.fetch = noNetwork;
+const transitRequests: string[] = [];
+globalThis.fetch = async url => {
+  transitRequests.push(String(url));
+  throw new TypeError('transit offline');
+};
 await flat.startWorld({ ...recovered, load(id, options) {
   if (id !== b) return assets.load(id);
   requested = options?.signal;
@@ -285,6 +289,8 @@ resolveLate(await assets.load(b));
 await advance(2);
 assert.equal(flat.world?.state.station_id, a, 'superseded result discarded');
 flat.dispose();
+globalThis.fetch = noNetwork;
+assert.deepEqual(transitRequests, ['https://synthetic.invalid/transit/index.json']);
 const sheet = (name: string) => readFileSync(new URL(`../src/components/sheets/${name}.tsx`, import.meta.url), 'utf8');
 for (const key of ['ArrowDown', 'ArrowUp', 'Escape', 'Enter', 'aria-controls', 'aria-label']) assert.ok(sheet('SheetSearchBar').includes(key));
 assert.match(sheet('SearchSheet'), /role="list"/);
