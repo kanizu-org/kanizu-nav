@@ -18,7 +18,10 @@ use serde_json::Value;
 use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, LiveStamp, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
+use crate::model::{
+    AuditEntry, AuditFilter, CalibrationId, CalibrationStatus, EmergencyOverride, L10n, LiveStamp, NewAudit, OverlayStamp, OverrideKind, Publication,
+    SavedAlignment, SavedCalibration, Station,
+};
 use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 
@@ -82,6 +85,39 @@ fn live_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publi
         .query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
         .optional()?;
     Ok(newest.filter(|publication| publication.withdrawn_at_ms.is_none()))
+}
+
+/// SQLite integers are signed. A seq that does not fit is on no row, and neither is -1.
+fn stored_seq(id: &CalibrationId) -> i64 {
+    i64::try_from(id.calibration_seq).unwrap_or(-1)
+}
+
+fn calibration(c: &Connection, id: &CalibrationId) -> RepoResult<Option<SavedCalibration>> {
+    Ok(c.query_row(
+        &format!("SELECT {CALIBRATION_COLUMNS} FROM transit_calibrations WHERE station_id = ?1 AND package_sha256 = ?2 AND calibration_seq = ?3"),
+        params![id.station_id, id.package_sha256, stored_seq(id)],
+        calibration_of,
+    )
+    .optional()?)
+}
+
+/// Stores the status and the release stamps of `calibration`.
+fn update_calibration(c: &Connection, calibration: &SavedCalibration) -> RepoResult<()> {
+    c.execute(
+        "UPDATE transit_calibrations SET status = ?4, published_at = ?5, published_by = ?6, withdrawn_at = ?7, withdrawn_by = ?8
+         WHERE station_id = ?1 AND package_sha256 = ?2 AND calibration_seq = ?3",
+        params![
+            calibration.id.station_id,
+            calibration.id.package_sha256,
+            stored_seq(&calibration.id),
+            calibration.status.as_str(),
+            calibration.published_at_ms,
+            calibration.published_by,
+            calibration.withdrawn_at_ms,
+            calibration.withdrawn_by
+        ],
+    )?;
+    Ok(())
 }
 
 fn rail_owner(c: &Connection) -> RepoResult<Option<RailOwner>> {
@@ -168,6 +204,23 @@ fn override_of(row: &Row<'_>) -> rusqlite::Result<EmergencyOverride> {
     })
 }
 
+fn calibration_of(row: &Row<'_>) -> rusqlite::Result<SavedCalibration> {
+    let status: String = row.get(3)?;
+    let status = serde_json::from_value(Value::String(status))
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(error)))?;
+    Ok(SavedCalibration {
+        id: CalibrationId { station_id: row.get(0)?, package_sha256: row.get(1)?, calibration_seq: row.get::<_, i64>(2)?.max(0) as u64 },
+        status,
+        document: row.get(4)?,
+        uploaded_at_ms: row.get(5)?,
+        uploaded_by: row.get(6)?,
+        published_at_ms: row.get(7)?,
+        published_by: row.get(8)?,
+        withdrawn_at_ms: row.get(9)?,
+        withdrawn_by: row.get(10)?,
+    })
+}
+
 fn audit_of(row: &Row<'_>) -> rusqlite::Result<AuditEntry> {
     Ok(AuditEntry {
         // SQLite integers are signed; `seq` starts at 1 and only grows.
@@ -183,6 +236,8 @@ fn audit_of(row: &Row<'_>) -> rusqlite::Result<AuditEntry> {
 }
 
 const OVERRIDE_COLUMNS: &str = "id, station_id, kind, target_id, payload, reason, actor, created_at, expires_at, cleared_at, cleared_by";
+const CALIBRATION_COLUMNS: &str =
+    "station_id, package_sha256, calibration_seq, status, document, uploaded_at, uploaded_by, published_at, published_by, withdrawn_at, withdrawn_by";
 const AUDIT_COLUMNS: &str = "seq, at, actor, action, station_id, detail, prev_hash, hash";
 
 #[async_trait]
@@ -358,7 +413,14 @@ impl Repository for SqliteRepository {
     }
 
     async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
-        self.with(|c| Ok(c.query_row("SELECT MAX(COALESCE(json_extract(report, '$.withdrawn_at_ms'), published_at)) FROM publications", [], |row| row.get(0))?))
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT MAX(at) FROM (SELECT COALESCE(json_extract(report, '$.withdrawn_at_ms'), published_at) AS at FROM publications
+                                      UNION ALL SELECT COALESCE(withdrawn_at, published_at) FROM transit_calibrations)",
+                [],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
@@ -408,6 +470,96 @@ impl Repository for SqliteRepository {
             append_audit(&tx, entry)?;
             tx.commit()?;
             Ok(Some(live))
+        })
+    }
+
+    async fn insert_calibration(&self, calibration: &SavedCalibration, entry: NewAudit) -> RepoResult<()> {
+        let id = &calibration.id;
+        self.with(|c| {
+            // Immediate: no other gateway may write between the read and the write.
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let last_seq: Option<i64> = tx.query_row(
+                "SELECT MAX(calibration_seq) FROM transit_calibrations WHERE station_id = ?1 AND package_sha256 = ?2",
+                [&id.station_id, &id.package_sha256],
+                |row| row.get(0),
+            )?;
+            if last_seq.is_some_and(|last_seq| stored_seq(id) <= last_seq) {
+                return Err(RepoError::calibration_not_newest(id));
+            }
+            tx.execute(
+                &format!("INSERT INTO transit_calibrations ({CALIBRATION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+                params![
+                    id.station_id,
+                    id.package_sha256,
+                    stored_seq(id),
+                    calibration.status.as_str(),
+                    calibration.document,
+                    calibration.uploaded_at_ms,
+                    calibration.uploaded_by,
+                    calibration.published_at_ms,
+                    calibration.published_by,
+                    calibration.withdrawn_at_ms,
+                    calibration.withdrawn_by
+                ],
+            )?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    async fn calibration(&self, id: &CalibrationId) -> RepoResult<Option<SavedCalibration>> {
+        self.with(|c| calibration(c, id))
+    }
+
+    async fn calibrations(&self, station_id: &str) -> RepoResult<Vec<SavedCalibration>> {
+        self.with(|c| {
+            let mut statement = c.prepare(&format!(
+                "SELECT {CALIBRATION_COLUMNS} FROM transit_calibrations WHERE station_id = ?1 ORDER BY uploaded_at DESC, calibration_seq DESC"
+            ))?;
+            let rows = statement.query_map([station_id], calibration_of)?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+
+    async fn released_calibrations(&self) -> RepoResult<Vec<SavedCalibration>> {
+        self.with(|c| {
+            let mut statement = c.prepare(&format!(
+                "SELECT {CALIBRATION_COLUMNS} FROM transit_calibrations WHERE status IN ('published', 'withdrawn') ORDER BY station_id, package_sha256"
+            ))?;
+            let rows = statement.query_map([], calibration_of)?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+
+    async fn publish_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>> {
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(found) = calibration(&tx, id)? else { return Ok(None) };
+            if found.status == CalibrationStatus::Superseded {
+                return Err(RepoError::calibration_not_newest(id));
+            }
+            tx.execute(
+                "UPDATE transit_calibrations SET status = 'superseded' WHERE station_id = ?1 AND package_sha256 = ?2 AND calibration_seq < ?3",
+                params![id.station_id, id.package_sha256, stored_seq(id)],
+            )?;
+            let published = found.published(at_ms, by);
+            update_calibration(&tx, &published)?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
+            Ok(Some(published))
+        })
+    }
+
+    async fn withdraw_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>> {
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(live) = calibration(&tx, id)?.filter(|found| found.status == CalibrationStatus::Published) else { return Ok(None) };
+            let withdrawn = live.withdrawn(at_ms, by);
+            update_calibration(&tx, &withdrawn)?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
+            Ok(Some(withdrawn))
         })
     }
 

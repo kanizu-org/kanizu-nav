@@ -14,6 +14,7 @@
 //! | `stations/<id>/overlay.json` | very short TTL | [`artifacts::overlay`] |
 //! | `transit/index.json`, `transit/network/<railway>/<date>.json` (Ed25519-signed) | short TTL | [`transit::runner`] + [`signing`] |
 //! | `transit/live/<railway>.json` | very short TTL | [`transit::runner`] |
+//! | `transit/calibration/<package sha256>.json` (Ed25519-signed) | short TTL | [`transit::calibration`] + [`signing`] |
 //!
 //! | Module | Role |
 //! |---|---|

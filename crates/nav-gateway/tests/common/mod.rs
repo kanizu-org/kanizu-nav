@@ -44,7 +44,7 @@ pub struct FaultyStore {
     pub rail_read_only: Mutex<bool>,
     /// The artifact at this path cannot be staged.
     pub unwritable: Mutex<Option<String>>,
-    /// The artifact at this path can be staged, and then not promoted.
+    /// The artifact at this path can be staged, and then not promoted. Nor can it be removed.
     pub stuck: Mutex<Option<String>>,
     /// How long every promotion takes.
     pub delay: Mutex<Duration>,
@@ -120,6 +120,7 @@ impl SnapshotStore for FaultyStore {
 
     async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
         self.writable_at(key)?;
+        Self::check(&self.stuck, key)?;
         self.inner.remove(key).await
     }
 

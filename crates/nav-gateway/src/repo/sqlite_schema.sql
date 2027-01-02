@@ -129,3 +129,24 @@ CREATE TABLE IF NOT EXISTS transit_ledgers (
     railway TEXT PRIMARY KEY,
     ledger  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS transit_calibrations (
+    station_id      TEXT    NOT NULL REFERENCES stations (id) ON DELETE CASCADE,
+    package_sha256  TEXT    NOT NULL,
+    calibration_seq INTEGER NOT NULL CHECK (calibration_seq BETWEEN 0 AND 9007199254740991),
+    status          TEXT    NOT NULL CHECK (status IN ('staged', 'published', 'withdrawn', 'superseded')),
+    document        TEXT    NOT NULL,
+    uploaded_at     INTEGER NOT NULL,
+    uploaded_by     TEXT    NOT NULL,
+    published_at    INTEGER,
+    published_by    TEXT,
+    withdrawn_at    INTEGER,
+    withdrawn_by    TEXT,
+    PRIMARY KEY (station_id, package_sha256, calibration_seq),
+    CHECK ((published_at IS NULL) = (published_by IS NULL)),
+    CHECK ((withdrawn_at IS NULL) = (withdrawn_by IS NULL)),
+    CHECK (status NOT IN ('published', 'withdrawn') OR published_at IS NOT NULL),
+    CHECK ((status <> 'published' OR withdrawn_at IS NULL) AND (status <> 'withdrawn' OR withdrawn_at IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS transit_calibrations_one_published ON transit_calibrations (station_id, package_sha256) WHERE status = 'published';

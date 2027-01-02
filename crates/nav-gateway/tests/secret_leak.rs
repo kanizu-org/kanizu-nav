@@ -73,9 +73,13 @@ async fn drive(h: &Harness, station_ids: &[&str]) {
         for path in [format!("/cdn/stations/{id}/directory.json"), format!("/cdn/stations/{id}/overlay.json")] {
             h.get(&path).await;
         }
-        for path in [format!("/stations/{id}"), format!("/stations/{id}/alignment"), format!("/stations/{id}/overrides")] {
+        for path in
+            [format!("/stations/{id}"), format!("/stations/{id}/alignment"), format!("/stations/{id}/overrides"), format!("/stations/{id}/calibrations")]
+        {
             h.admin("GET", &path, None).await;
         }
+        h.admin("POST", &format!("/stations/{id}/calibrations"), Some(json!({ "schema": "transit-calibration.v1" }))).await;
+        h.admin("POST", &format!("/stations/{id}/calibrations/00/1/publish"), None).await;
         h.admin("POST", &format!("/stations/{id}/publish"), None).await;
     }
 }

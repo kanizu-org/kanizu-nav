@@ -1,0 +1,587 @@
+//! A platform calibration from upload to phone: checked against the package it
+//! names, reviewed, signed, promised by the world index, corrected and taken
+//! back. The package is the testkit's; the railway and its trains are invented.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{find, FaultyStore, Harness, Options, Reply, TempDb, AOBA_NORTH, SAKURAMACHI_CENTRAL, SECOND_TOKEN, TOKEN};
+use knz_core::package::{LoadedPackage, OpenOptions};
+use knz_core::testkit::{demo_station, DemoOptions};
+use knz_transit::calibration::{validate, OpenPackage};
+use knz_transit::{CalibrationDoc, DataMode};
+use nav_gateway::artifacts::world_index;
+use nav_gateway::config::PipelineConfig;
+use nav_gateway::repo::{MemoryRepository, Repository, SqliteRepository};
+use nav_gateway::sha256_hex;
+use nav_gateway::signing::{verify_catalog, verify_in, CatalogSigner, SigningDomain, VerifyError};
+use nav_gateway::store::{ArtifactKey, SnapshotStore};
+use serde_json::{json, Value};
+
+const INDEX: &str = "/cdn/world/index.json";
+const CATALOG: &str = "/cdn/catalog.json";
+
+fn package_sha(h: &Harness) -> String {
+    sha256_hex(&h.station(SAKURAMACHI_CENTRAL).package)
+}
+
+fn cdn(package_sha256: &str) -> String {
+    format!("/cdn/transit/calibration/{package_sha256}.json")
+}
+
+/// Four 20 m cars along the 80 m concourse of 2F, whose nodes 200 to 204 stand every 20 m.
+fn calibration(package_sha256: &str, seq: u64) -> Value {
+    json!({
+        "schema": "transit-calibration.v1", "station_id": SAKURAMACHI_CENTRAL, "package_sha256": package_sha256, "calibration_seq": seq,
+        "faces": [{
+            "face_id": "2f-1", "level_id": "level-2f", "platform_number": "1",
+            "railway": "odpt.Railway:Toei.Paper", "station": "odpt.Station:Toei.Paper.A", "rail_directions": ["odpt.RailDirection:Toei.Sunward"],
+            "axis_mm": [[0, 0, 5000], [80000, 0, 5000]], "track_mm": [[-20000, 3000, 5000], [100000, 3000, 5000]],
+            "formations": [{
+                "formation_id": "paper-4", "cars": 4, "car_pitch_mm": 20000, "nose_s_mm": 80000, "travel_sign": 1,
+                "numbers_front_to_back": [4, 3, 2, 1], "wheelchair_k": [1], "stop_evidence": "field_survey", "numbering_evidence": "operator_diagram" }],
+            "access": [
+                { "node_id": 201, "s_mm": 20000, "clear_mm": [0, 40000] },
+                { "node_id": 203, "s_mm": 60000, "clear_mm": [40000, 80000] }]
+        }]
+    })
+}
+
+fn with(mut document: Value, changes: &[(&str, Value)]) -> Value {
+    for (path, value) in changes {
+        *document.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = value.clone();
+    }
+    document
+}
+
+fn calibrations(station_id: &str) -> String {
+    format!("/stations/{station_id}/calibrations")
+}
+
+async fn upload(h: &Harness, document: &Value) -> Reply {
+    h.admin("POST", &calibrations(SAKURAMACHI_CENTRAL), Some(document.clone())).await
+}
+
+async fn change(h: &Harness, package_sha256: &str, seq: u64, operation: &str) -> Reply {
+    h.admin("POST", &format!("{}/{package_sha256}/{seq}/{operation}", calibrations(SAKURAMACHI_CENTRAL)), None).await
+}
+
+fn ok(reply: Reply) -> Value {
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()
+}
+
+fn refused(reply: &Reply) -> (u16, String) {
+    (reply.status, reply.error_code())
+}
+
+async fn upload_and_publish(h: &Harness, document: &Value) -> Value {
+    ok(upload(h, document).await);
+    ok(change(h, document["package_sha256"].as_str().unwrap(), document["calibration_seq"].as_u64().unwrap(), "publish").await)
+}
+
+/// Whether the map promises car advice. Panics unless the catalog and the index are one release.
+async fn car_advice(h: &Harness, station_id: &str) -> bool {
+    let index = world_index::verify(&h.get(INDEX).await.body, &h.trusted, None).unwrap();
+    let catalog = verify_catalog(&h.get(CATALOG).await.body, &h.trusted).unwrap();
+    assert_eq!(catalog["generated_at"], index.catalog_generated_at.as_str());
+    index.stations.iter().find(|station| station.station_id == station_id).expect("on the map").car_advice
+}
+
+/// The served document, checked as a phone with `package` open does.
+async fn served(h: &Harness, package: &[u8]) -> CalibrationDoc {
+    let sha256 = sha256_hex(package);
+    let reply = h.get(&cdn(&sha256)).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let document = serde_json::to_vec(&verify_in(SigningDomain::Transit, &reply.body, &h.trusted).unwrap()).unwrap();
+    let doc = CalibrationDoc::parse(&document).unwrap();
+    let package = LoadedPackage::from_slice(package, &OpenOptions::default()).unwrap();
+    let valid = validate(doc.clone(), OpenPackage { package: &package, sha256: &sha256 }, DataMode::Production).unwrap();
+    assert!(valid.rejected.is_empty() && !valid.faces.is_empty(), "{:?}", valid.rejected);
+    doc
+}
+
+/// Another export of the same station.
+fn new_export() -> Vec<u8> {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.manifest["station_id"] = json!(SAKURAMACHI_CENTRAL);
+    fixture.build()
+}
+
+async fn publish_station(h: &Harness, package: Vec<u8>) {
+    let bearer = format!("Bearer {TOKEN}");
+    let path = format!("/api/admin/stations/{SAKURAMACHI_CENTRAL}/package");
+    ok(h.request("PUT", &path, &[("authorization", &bearer)], Some(("application/octet-stream", package))).await);
+    ok(h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
+}
+
+#[tokio::test]
+async fn a_calibration_goes_from_upload_through_review_to_phones() {
+    let h = Harness::start().await;
+    let sha256 = package_sha(&h);
+    let document = calibration(&sha256, 1);
+    assert_eq!(h.get(&cdn(&sha256)).await.status, 404);
+    let index_before = h.get(INDEX).await.body;
+
+    let staged = ok(upload(&h, &document).await);
+    assert_eq!((&staged["calibration"]["status"], &staged["calibration"]["uploaded_by"]), (&json!("staged"), &json!("mika")));
+    assert_eq!(
+        (&staged["summary"]["tier"], &staged["summary"]["car_advice"], &staged["summary"]["warnings"]),
+        (&json!("calibrated_fused"), &json!(true), &json!([]))
+    );
+    let formation = json!({ "formation_id": "paper-4", "cars": 4, "tier": "calibrated_fused", "reachable_cars": 4 });
+    assert_eq!((&staged["summary"]["faces"][0]["face_id"], &staged["summary"]["faces"][0]["formations"]), (&json!("2f-1"), &json!([formation])));
+
+    // Nothing is public before the review.
+    assert_eq!((h.get(&cdn(&sha256)).await.status, h.get(INDEX).await.body), (404, index_before));
+    let listed = ok(h.admin("GET", &calibrations(SAKURAMACHI_CENTRAL), None).await);
+    assert_eq!(listed["calibrations"], json!([staged["calibration"]]));
+    let review = ok(h.admin_as(SECOND_TOKEN, "GET", &format!("{}/{sha256}/1", calibrations(SAKURAMACHI_CENTRAL)), None).await);
+    assert_eq!(review, staged);
+    assert_eq!(review["document"], document);
+
+    h.clock.advance_ms(60_000);
+    let publish = format!("{}/{sha256}/1/publish", calibrations(SAKURAMACHI_CENTRAL));
+    let report = ok(h.admin_as(SECOND_TOKEN, "POST", &publish, None).await);
+    assert_eq!((&report["calibration"]["status"], &report["calibration"]["published_by"]), (&json!("published"), &json!("ken")));
+    assert_eq!((&report["car_advice"], &report["catalog"]["signature_valid"]), (&json!(true), &json!(true)));
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await && !car_advice(&h, AOBA_NORTH).await);
+
+    let reply = h.get(&cdn(&sha256)).await;
+    assert_eq!((reply.status, reply.header("cache-control")), (200, "public, max-age=300, must-revalidate"));
+    assert_eq!((reply.header("etag"), reply.header("content-type")), (&*format!("\"{}\"", sha256_hex(&reply.body)), "application/json; charset=utf-8"));
+    assert_eq!(h.request("GET", &cdn(&sha256), &[("if-none-match", reply.header("etag"))], None).await.status, 304);
+    assert_eq!(reply.json().as_object().unwrap().keys().collect::<Vec<_>>(), ["signature", "transit"]);
+    let signed = verify_in(SigningDomain::Transit, &reply.body, &h.trusted).unwrap();
+    assert_eq!(signed, document);
+    let schema: Value = serde_json::from_str(include_str!("../../../schemas/transit-calibration.v1.schema.json")).unwrap();
+    assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&signed));
+    assert_eq!(served(&h, &h.station(SAKURAMACHI_CENTRAL).package).await.calibration_seq, 1);
+
+    // Good in its own domain only, and only as it was signed.
+    assert_eq!(verify_in(SigningDomain::World, &reply.body, &h.trusted), Err(VerifyError::Malformed));
+    let moved = with(reply.json(), &[("/transit/faces/0/formations/0/nose_s_mm", json!(79_999))]);
+    assert_eq!(verify_in(SigningDomain::Transit, &serde_json::to_vec(&moved).unwrap(), &h.trusted), Err(VerifyError::BadSignature));
+
+    let trail = h.audit("?action=calibration").await;
+    assert_eq!(
+        trail.iter().map(|e| (e["action"].as_str().unwrap(), e["actor"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("calibration.published", "ken"), ("calibration.uploaded", "mika")]
+    );
+    assert_eq!(trail[0]["detail"], json!({ "package_sha256": sha256, "calibration_seq": 1, "tier": "calibrated_fused", "car_advice": true }));
+    assert_eq!(trail[0]["station_id"], SAKURAMACHI_CENTRAL);
+    assert_eq!(ok(h.admin("GET", "/audit", None).await)["chain_intact"], true);
+
+    // Another station's releases keep the promise.
+    ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/withdraw"), None).await);
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+}
+
+#[tokio::test]
+async fn a_new_package_has_no_car_advice_until_it_is_calibrated_itself() {
+    let h = Harness::start().await;
+    let (old, new) = (h.station(SAKURAMACHI_CENTRAL).package.clone(), new_export());
+    let (old_sha, new_sha) = (sha256_hex(&old), sha256_hex(&new));
+    upload_and_publish(&h, &calibration(&old_sha, 7)).await;
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+
+    publish_station(&h, new.clone()).await;
+    assert!(!car_advice(&h, SAKURAMACHI_CENTRAL).await, "the calibration is for other bytes");
+    assert_eq!(served(&h, &old).await.calibration_seq, 7, "phones that still have the old package open keep it");
+    assert_eq!(h.get(&cdn(&new_sha)).await.status, 404);
+
+    // Its own calibration counts from wherever it likes.
+    assert_eq!(upload_and_publish(&h, &calibration(&new_sha, 1)).await["car_advice"], true);
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+    // The old package's can be taken back without touching that.
+    assert_eq!(ok(change(&h, &old_sha, 7, "withdraw").await)["car_advice"], true);
+    assert_eq!((h.get(&cdn(&old_sha)).await.status, h.get(&cdn(&new_sha)).await.status), (404, 200));
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+
+    // Back to the old export, whose calibration is gone.
+    publish_station(&h, old).await;
+    assert!(!car_advice(&h, SAKURAMACHI_CENTRAL).await);
+}
+
+#[tokio::test]
+async fn a_calibration_published_ahead_of_its_package_waits_for_it() {
+    let h = Harness::start().await;
+    let (new, bearer) = (new_export(), format!("Bearer {TOKEN}"));
+    let path = format!("/api/admin/stations/{SAKURAMACHI_CENTRAL}/package");
+    ok(h.request("PUT", &path, &[("authorization", &bearer)], Some(("application/octet-stream", new.clone()))).await);
+    let report = upload_and_publish(&h, &calibration(&sha256_hex(&new), 1)).await;
+    assert_eq!(report["car_advice"], false);
+    assert!(!car_advice(&h, SAKURAMACHI_CENTRAL).await, "clients still open the package without one");
+    assert_eq!(served(&h, &new).await.calibration_seq, 1);
+    ok(h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+}
+
+#[tokio::test]
+async fn a_withdrawn_calibration_leaves_no_file_and_no_promise() {
+    let db = TempDb::new("calibration-withdrawn");
+    let repos: [Arc<dyn Repository>; 2] = [Arc::new(MemoryRepository::new()), Arc::new(SqliteRepository::open(&db.0).unwrap())];
+    for repo in repos {
+        let h = Harness::start_with(Options { repo, ..Options::default() }).await;
+        let sha256 = package_sha(&h);
+        ok(upload(&h, &calibration(&sha256, 1)).await);
+        assert_eq!(refused(&change(&h, &sha256, 1, "withdraw").await), (409, "calibration_not_published".into()), "only staged");
+        ok(change(&h, &sha256, 1, "publish").await);
+
+        h.clock.advance_ms(60_000);
+        let report = ok(change(&h, &sha256, 1, "withdraw").await);
+        assert_eq!(
+            (&report["calibration"]["status"], &report["calibration"]["withdrawn_by"], &report["car_advice"]),
+            (&json!("withdrawn"), &json!("mika"), &json!(false))
+        );
+        assert_eq!(h.get(&cdn(&sha256)).await.status, 404);
+        assert!(!car_advice(&h, SAKURAMACHI_CENTRAL).await);
+        assert_eq!(h.audit("?action=calibration.withdrawn").await.len(), 1);
+        assert_eq!(refused(&change(&h, &sha256, 1, "withdraw").await), (409, "calibration_not_published".into()));
+        // No later release brings it back.
+        ok(h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
+        assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(&h, SAKURAMACHI_CENTRAL).await), (404, false));
+        // Taken back by mistake: the same document may return.
+        ok(change(&h, &sha256, 1, "publish").await);
+        assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(&h, SAKURAMACHI_CENTRAL).await), (200, true));
+    }
+}
+
+#[tokio::test]
+async fn a_lost_package_does_not_keep_its_calibration_public() {
+    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
+    let h = Harness::start_with(Options { signer: signer(), ..Options::default() }).await;
+    let sha256 = package_sha(&h);
+    upload_and_publish(&h, &calibration(&sha256, 1)).await;
+    h.store.remove(&ArtifactKey::package(&sha256).unwrap()).await.unwrap();
+    // A restart, so the package is not open either.
+    let h = Harness::start_with(Options { repo: h.repo.clone(), store: h.store.clone(), signer: signer(), roll_out: false, ..Options::default() }).await;
+    assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (422, "unknown_package".into()));
+    assert_eq!(ok(change(&h, &sha256, 1, "withdraw").await)["car_advice"], false);
+    assert_eq!(h.get(&cdn(&sha256)).await.status, 404);
+}
+
+#[tokio::test]
+async fn a_survey_correction_replaces_the_calibration_and_never_goes_back() {
+    let db = TempDb::new("calibration-seq");
+    let repos: [Arc<dyn Repository>; 2] = [Arc::new(MemoryRepository::new()), Arc::new(SqliteRepository::open(&db.0).unwrap())];
+    for repo in repos {
+        let h = Harness::start_with(Options { repo, ..Options::default() }).await;
+        let (sha256, package) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
+        upload_and_publish(&h, &calibration(&sha256, 1)).await;
+        let first = h.get(&cdn(&sha256)).await;
+
+        let corrected = with(calibration(&sha256, 2), &[("/faces/0/formations/0/nose_s_mm", json!(79_000))]);
+        ok(upload(&h, &corrected).await);
+        assert_eq!(served(&h, &package).await.calibration_seq, 1, "until the correction is reviewed");
+        ok(change(&h, &sha256, 2, "publish").await);
+        let now = served(&h, &package).await;
+        assert_eq!((now.calibration_seq, now.faces[0].formations[0].nose_s_mm), (2, Some(79_000)));
+        assert_ne!(h.get(&cdn(&sha256)).await.header("etag"), first.header("etag"));
+        assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+
+        for seq in [0, 1, 2] {
+            assert_eq!(refused(&upload(&h, &calibration(&sha256, seq)).await), (409, "calibration_stale".into()), "{seq}");
+        }
+        assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (409, "calibration_stale".into()));
+        assert_eq!(served(&h, &package).await.calibration_seq, 2);
+        let statuses =
+            |list: &Value| list["calibrations"].as_array().unwrap().iter().map(|c| (c["calibration_seq"].clone(), c["status"].clone())).collect::<Vec<_>>();
+        let listed = ok(h.admin("GET", &calibrations(SAKURAMACHI_CENTRAL), None).await);
+        assert_eq!(statuses(&listed), [(json!(2), json!("published")), (json!(1), json!("superseded"))]);
+
+        // Withdrawing the correction does not open the way back either.
+        ok(change(&h, &sha256, 2, "withdraw").await);
+        assert_eq!(refused(&change(&h, &sha256, 1, "publish").await), (409, "calibration_stale".into()));
+        assert_eq!(h.audit("?action=calibration.refused").await[0]["detail"], json!({ "operation": "publish", "code": "calibration_stale" }));
+        upload_and_publish(&h, &calibration(&sha256, 3)).await;
+        assert_eq!(served(&h, &package).await.calibration_seq, 3);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_repository_does_not_take_phones_back() {
+    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
+    let h = Harness::start_with(Options { signer: signer(), ..Options::default() }).await;
+    let sha256 = package_sha(&h);
+    let document = calibration(&sha256, 5);
+    upload_and_publish(&h, &document).await;
+    let fresh = Harness::start_with(Options { store: h.store.clone(), signer: signer(), ..Options::default() }).await;
+    for behind in [calibration(&sha256, 4), with(document.clone(), &[("/faces/0/formations/0/nose_s_mm", json!(79_000))])] {
+        assert_eq!(refused(&upload(&fresh, &behind).await), (409, "calibration_stale".into()));
+    }
+    upload_and_publish(&fresh, &document).await;
+    assert!(car_advice(&fresh, SAKURAMACHI_CENTRAL).await);
+}
+
+#[tokio::test]
+async fn every_load_time_check_refuses_the_upload() {
+    let h = Harness::start().await;
+    let sha256 = package_sha(&h);
+    let good = || calibration(&sha256, 1);
+    let before = (h.get(INDEX).await.body, h.get(CATALOG).await.body);
+    const AXIS: &str = "/faces/0/axis_mm";
+    const NODE: &str = "/faces/0/access/0/node_id";
+    const S: &str = "/faces/0/access/0/s_mm";
+    const NUMBERS: &str = "/faces/0/formations/0/numbers_front_to_back";
+    const WHEELCHAIR: &str = "/faces/0/formations/0/wheelchair_k";
+    const NOSE: &str = "/faces/0/formations/0/nose_s_mm";
+
+    // 1: the package and the station.
+    let aoba = sha256_hex(&h.station(AOBA_NORTH).package);
+    for (document, code) in [
+        (calibration(&"ab".repeat(32), 1), "unknown_package"),
+        (calibration(&aoba, 1), "calibration_refused"),
+        (with(good(), &[("/station_id", json!(AOBA_NORTH))]), "calibration_refused"),
+        (with(good(), &[("/station_id", json!(AOBA_NORTH)), ("/package_sha256", json!(aoba))]), "calibration_refused"),
+    ] {
+        assert_eq!(refused(&upload(&h, &document).await), (422, code.into()), "{document}");
+    }
+    assert_eq!(refused(&h.admin("POST", &calibrations("no-such-station"), Some(good())).await), (404, "unknown_station".into()));
+
+    // 2 to 6, and synthetic evidence in production: the face and the fault are named.
+    let node = |id: u32| json!(id);
+    for (changes, fault, at) in [
+        (vec![(NODE, node(99_999))], "missing_node", json!({ "node_id": 99_999 })),
+        (vec![(NODE, node(101))], "wrong_level", json!({ "node_id": 101 })),
+        (vec![("/faces/0/level_id", json!("level-9f"))], "unknown_level", json!({})),
+        (vec![(S, json!(23_001))], "off_axis", json!({ "node_id": 201 })),
+        (vec![(NODE, node(211))], "unsafe_waiting_node", json!({ "node_id": 211 })),
+        (vec![(NODE, node(240))], "unsafe_waiting_node", json!({ "node_id": 240 })),
+        (vec![(NODE, node(220))], "unsafe_waiting_node", json!({ "node_id": 220 })),
+        // Around the corner and through the gate, from the free concourse to the paid platform.
+        (
+            vec![
+                (AXIS, json!([[0, 0, 5000], [40000, 0, 5000], [40000, -20000, 5000], [80000, -20000, 5000]])),
+                ("/faces/0/access/1", json!({ "node_id": 241, "s_mm": 60000, "clear_mm": [40000, 80000] })),
+            ],
+            "mixed_fare_zones",
+            json!({}),
+        ),
+        (vec![(NUMBERS, json!([4, 3, 2, 2]))], "bad_numbers", json!({ "formation_id": "paper-4" })),
+        (vec![(NUMBERS, json!([3, 2, 1]))], "bad_numbers", json!({ "formation_id": "paper-4" })),
+        (vec![(WHEELCHAIR, json!([4]))], "bad_wheelchair_cars", json!({ "formation_id": "paper-4" })),
+        (vec![(NOSE, json!(90_001))], "car_off_axis", json!({ "formation_id": "paper-4", "k": 0 })),
+        (vec![(NOSE, json!(69_999))], "car_off_axis", json!({ "formation_id": "paper-4", "k": 3 })),
+        (vec![("/faces/0/formations/0/stop_evidence", json!("synthetic"))], "synthetic_evidence", json!({})),
+        (vec![("/faces/0/formations/0/numbering_evidence", json!("synthetic"))], "synthetic_evidence", json!({})),
+        (vec![("/faces/0/railway", json!("odpt.Railway:Synthetic.Demo"))], "synthetic_evidence", json!({})),
+    ] {
+        let reply = upload(&h, &with(good(), &changes)).await;
+        assert_eq!(refused(&reply), (422, "calibration_refused".into()), "{changes:?}");
+        let mut expected = at;
+        expected["face_id"] = json!("2f-1");
+        expected["fault"] = json!(fault);
+        assert_eq!(reply.json()["error"]["detail"]["rejected"], json!([expected]), "{changes:?}");
+    }
+    // One bad face among good ones is enough.
+    let mut twice = good();
+    let face = twice["faces"][0].clone();
+    twice["faces"].as_array_mut().unwrap().push(face);
+    assert_eq!(upload(&h, &twice).await.json()["error"]["detail"]["rejected"][0]["fault"], "duplicate_face");
+
+    // The format: integers only, every field, no other field, and no number a browser would round.
+    for (path, bad) in [
+        (S, json!(20_000.5)),
+        (S, json!(20_000.0)),
+        ("/calibration_seq", json!(1.0)),
+        ("/calibration_seq", json!(-1)),
+        ("/calibration_seq", json!(9_007_199_254_740_992_u64)),
+        ("/schema", json!("transit-calibration.v2")),
+        ("/package_sha256", json!(sha256.to_uppercase())),
+        ("/faces/0/platform_number", json!("")),
+        ("/faces/0/rail_directions", json!(["odpt.RailDirection:Toei.Sunward", "odpt.RailDirection:Toei.Sunward"])),
+        ("/faces/0/formations/0", json!({ "formation_id": "paper-4" })),
+    ] {
+        assert_eq!(refused(&upload(&h, &with(good(), &[(path, bad.clone())])).await), (422, "calibration_refused".into()), "{path}: {bad}");
+    }
+    let mut extra = good();
+    extra["note"] = json!("hello");
+    assert_eq!(refused(&upload(&h, &extra).await), (422, "calibration_refused".into()));
+    let bearer = format!("Bearer {TOKEN}");
+    let text = good().to_string();
+    for raw in [text.replace("\"s_mm\":20000", "\"s_mm\":2e4"), text.replacen('{', "{\"calibration_seq\":9,", 1), format!("{text}{text}"), String::new()] {
+        let path = format!("/api/admin{}", calibrations(SAKURAMACHI_CENTRAL));
+        let reply = h.request("POST", &path, &[("authorization", &bearer)], Some(("application/json", raw.clone().into_bytes()))).await;
+        assert_eq!(refused(&reply), (422, "calibration_refused".into()), "{raw}");
+    }
+
+    // None of it was kept or shown, and each refusal is on record.
+    assert_eq!(ok(h.admin("GET", &calibrations(SAKURAMACHI_CENTRAL), None).await)["calibrations"], json!([]));
+    assert_eq!((h.get(INDEX).await.body, h.get(CATALOG).await.body), before);
+    assert_eq!(h.audit("?action=calibration.uploaded").await.len(), 0);
+    assert_eq!(h.audit("?action=calibration.refused").await.len(), 4 + 16 + 1 + 10 + 1 + 4);
+    // Right at every limit it is accepted.
+    let edge = with(good(), &[(S, json!(23_000)), (NOSE, json!(90_000)), (WHEELCHAIR, json!([3])), ("/calibration_seq", json!(9_007_199_254_740_991_u64))]);
+    ok(upload(&h, &edge).await);
+}
+
+#[tokio::test]
+async fn the_review_says_how_sure_the_advice_is() {
+    let h = Harness::start().await;
+    let sha256 = package_sha(&h);
+    const FORMATION: &str = "/faces/0/formations/0";
+    let at = |field: &str| format!("{FORMATION}/{field}");
+    let (nose, numbers, stop, numbering, wheelchair) =
+        (at("nose_s_mm"), at("numbers_front_to_back"), at("stop_evidence"), at("numbering_evidence"), at("wheelchair_k"));
+    for (seq, (changes, tier, warning)) in (1..).zip([
+        (vec![(&*numbers, json!(null)), (&*numbering, json!("unknown"))], "geometric_only", "counted from the front"),
+        (vec![(&*stop, json!("geometry_only"))], "geometric_only", "counted from the front"),
+        (vec![(&*wheelchair, json!(null))], "calibrated_fused", "wheelchair spaces are not known"),
+        (vec![("/faces/0/access/0/clear_mm", json!([20_000, 20_000]))], "calibrated_fused", "reach 2 of 4 cars"),
+        (vec![(&*nose, json!(null)), (&*stop, json!("unknown"))], "uncalibrated", "stop position is not known"),
+        (vec![("/faces/0/access", json!([]))], "uncalibrated", "no access point reaches any car"),
+        (vec![("/faces/0/rail_directions", json!([]))], "uncalibrated", "no rail direction"),
+        (vec![("/faces/0/formations", json!([]))], "uncalibrated", "no formation"),
+        (vec![("/faces", json!([]))], "uncalibrated", "no faces"),
+    ]) {
+        let document = with(calibration(&sha256, seq), &changes);
+        let summary = ok(upload(&h, &document).await)["summary"].clone();
+        let advice = tier != "uncalibrated";
+        assert_eq!((&summary["tier"], &summary["car_advice"]), (&json!(tier), &json!(advice)), "{changes:?}");
+        assert!(summary["warnings"].to_string().contains(warning), "{summary}");
+        // The world index promises as much as the review did, and no more.
+        assert_eq!(ok(change(&h, &sha256, seq, "publish").await)["car_advice"], advice, "{changes:?}");
+        assert_eq!(car_advice(&h, SAKURAMACHI_CENTRAL).await, advice, "{changes:?}");
+    }
+
+    // Two faces that claim the same trains leave clients without either.
+    let mut both = calibration(&sha256, 20);
+    let mut other = both["faces"][0].clone();
+    other["face_id"] = json!("2f-2");
+    both["faces"].as_array_mut().unwrap().push(other);
+    let summary = ok(upload(&h, &both).await)["summary"].clone();
+    assert_eq!((&summary["tier"], &summary["car_advice"]), (&json!("uncalibrated"), &json!(false)), "{summary}");
+    assert!(summary["warnings"].to_string().contains("another face serves"), "{summary}");
+}
+
+#[tokio::test]
+async fn synthetic_evidence_stays_in_a_demo() {
+    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
+    let demo = PipelineConfig { data_mode: DataMode::Demo, ..PipelineConfig::default() };
+    let h = Harness::start_with(Options { config: demo, signer: signer(), ..Options::default() }).await;
+    let sha256 = package_sha(&h);
+    let synthetic = with(calibration(&sha256, 1), &[("/faces/0/formations/0/stop_evidence", json!("synthetic"))]);
+    assert_eq!(upload_and_publish(&h, &synthetic).await["car_advice"], true);
+
+    // The same database, store and key in production: nothing vouches for it there.
+    let production = Harness::start_with(Options { repo: h.repo.clone(), store: h.store.clone(), signer: signer(), ..Options::default() }).await;
+    assert!(!car_advice(&production, SAKURAMACHI_CENTRAL).await);
+    assert_eq!(refused(&change(&production, &sha256, 1, "publish").await), (422, "calibration_refused".into()));
+}
+
+/// What clients and operators can see of a calibration's release.
+async fn everything(h: &Harness) -> impl PartialEq + std::fmt::Debug {
+    let mut files = Vec::new();
+    for path in [CATALOG, INDEX, &cdn(&package_sha(h))] {
+        let reply = h.get(path).await;
+        files.push((reply.status, reply.text()));
+    }
+    (files, h.repo.calibrations(SAKURAMACHI_CENTRAL).await.unwrap(), h.audit("").await)
+}
+
+#[tokio::test]
+async fn a_failed_write_or_audit_entry_changes_nothing() {
+    let (db, store) = (TempDb::new("calibration-atomic"), Arc::new(FaultyStore::default()));
+    let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).unwrap()), store: store.clone(), ..Options::default() }).await;
+    let sql = rusqlite::Connection::open(&db.0).unwrap();
+    let sha256 = package_sha(&h);
+    let file = format!("transit/calibration/{sha256}.json");
+
+    let break_audit = || sql.execute_batch("CREATE TRIGGER broken BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    let mend_audit = || sql.execute_batch("DROP TRIGGER broken").unwrap();
+    let before = everything(&h).await;
+    break_audit();
+    assert_eq!(upload(&h, &calibration(&sha256, 1)).await.status, 500);
+    mend_audit();
+    assert_eq!(everything(&h).await, before);
+    ok(upload(&h, &calibration(&sha256, 1)).await);
+
+    for (operation, files) in [("publish", vec![&*file, "world/index.json", "catalog.json"]), ("withdraw", vec!["world/index.json", "catalog.json"])] {
+        let before = everything(&h).await;
+        for broken in files {
+            *store.unwritable.lock().unwrap() = Some(broken.to_owned());
+            assert_eq!(change(&h, &sha256, 1, operation).await.status, 500, "{operation}, {broken}");
+            *store.unwritable.lock().unwrap() = None;
+            assert_eq!(everything(&h).await, before, "{operation}, {broken}");
+        }
+        break_audit();
+        assert_eq!(change(&h, &sha256, 1, operation).await.status, 500, "{operation}");
+        mend_audit();
+        assert_eq!(everything(&h).await, before, "{operation}: no audit entry, no change");
+        ok(change(&h, &sha256, 1, operation).await);
+        assert_eq!(car_advice(&h, SAKURAMACHI_CENTRAL).await, operation == "publish");
+    }
+}
+
+#[tokio::test]
+async fn a_release_interrupted_after_it_was_recorded_is_finished_later() {
+    for overtaken in [false, true] {
+        for stuck in ["calibration", "world/index.json", "catalog.json"] {
+            let store = Arc::new(FaultyStore::default());
+            let h = Harness::start_with(Options { store: store.clone(), ..Options::default() }).await;
+            let sha256 = package_sha(&h);
+            let path = if stuck == "calibration" { format!("transit/calibration/{sha256}.json") } else { stuck.to_owned() };
+            ok(upload(&h, &calibration(&sha256, 1)).await);
+            for (operation, status) in [("publish", 200), ("withdraw", 404)] {
+                h.clock.advance_ms(60_000);
+                *store.stuck.lock().unwrap() = Some(path.clone());
+                assert_eq!(change(&h, &sha256, 1, operation).await.status, 500, "{operation}, {stuck}");
+                *store.stuck.lock().unwrap() = None;
+                if overtaken {
+                    ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+                } else {
+                    h.gateway.refresh_all().await;
+                }
+                assert_eq!(h.get(&cdn(&sha256)).await.status, status, "{operation}, {stuck}");
+                assert_eq!(car_advice(&h, SAKURAMACHI_CENTRAL).await, operation == "publish", "{operation}, {stuck}");
+                // Finished once, and then left alone.
+                let settled = h.get(CATALOG).await.body;
+                h.clock.advance_ms(60_000);
+                h.gateway.refresh_all().await;
+                assert_eq!(h.get(CATALOG).await.body, settled);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_gateway_keeps_its_calibrations() {
+    let db = TempDb::new("calibration-restart");
+    let signer = || CatalogSigner::from_seed_hex(&"5a".repeat(32)).unwrap();
+    let open = || Arc::new(SqliteRepository::open(&db.0).unwrap());
+    let h = Harness::start_with(Options { repo: open(), signer: signer(), ..Options::default() }).await;
+    let sha256 = package_sha(&h);
+    upload_and_publish(&h, &calibration(&sha256, 1)).await;
+    let store: Arc<dyn SnapshotStore> = h.store.clone();
+    drop(h);
+    let h = Harness::start_with(Options { repo: open(), store, signer: signer(), roll_out: false, ..Options::default() }).await;
+    assert_eq!(refused(&upload(&h, &calibration(&sha256, 1)).await), (409, "calibration_stale".into()));
+    ok(h.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/publish"), None).await);
+    assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+    assert_eq!(served(&h, &h.station(SAKURAMACHI_CENTRAL).package).await.calibration_seq, 1);
+}
+
+#[tokio::test]
+async fn paths_that_name_no_calibration_are_not_found() {
+    let h = Harness::start().await;
+    let sha256 = package_sha(&h);
+    ok(upload(&h, &calibration(&sha256, 1)).await);
+    let base = calibrations(SAKURAMACHI_CENTRAL);
+    for path in [format!("{base}/{sha256}/2"), format!("{base}/{}/1", "ab".repeat(32)), format!("{base}/abc/1"), format!("{base}/{sha256}/{}", u64::MAX)] {
+        assert_eq!(refused(&h.admin("GET", &path, None).await), (404, "unknown_calibration".into()), "{path}");
+        assert_eq!(refused(&h.admin("POST", &format!("{path}/publish"), None).await), (404, "unknown_calibration".into()), "{path}");
+    }
+    assert_eq!(refused(&h.admin("GET", &format!("{}/{sha256}/1", calibrations(AOBA_NORTH)), None).await), (404, "unknown_calibration".into()));
+    assert_eq!(refused(&h.admin("GET", &calibrations("no-such-station"), None).await), (404, "unknown_station".into()));
+    assert_eq!(refused(&h.admin("GET", &format!("{base}/{sha256}/one"), None).await), (400, "invalid_request".into()));
+    // Without a token nothing is even looked up.
+    for (method, path) in [("POST", base.clone()), ("POST", format!("{base}/{sha256}/1/publish")), ("POST", format!("{base}/{sha256}/1/withdraw"))] {
+        let reply = h.request(method, &format!("/api/admin{path}"), &[], Some(("application/json", calibration(&sha256, 2).to_string().into_bytes()))).await;
+        assert_eq!(refused(&reply), (401, "unauthorized".into()), "{path}");
+    }
+    let listed = ok(h.admin("GET", &base, None).await);
+    assert_eq!(find(&listed["calibrations"], "package_sha256", &sha256)["status"], "staged");
+    assert_eq!(listed["calibrations"].as_array().unwrap().len(), 1);
+}

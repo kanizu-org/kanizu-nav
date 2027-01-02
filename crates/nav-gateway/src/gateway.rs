@@ -5,7 +5,8 @@
 //!                                                 ├─▶ directory.json ─┐
 //!   package ──▶ Helmert alignment (RMS gate) ─────┘                   ├─▶ SnapshotStore ──▶ CDN
 //!   emergency overrides ──────────────────────────▶ overlay.json ─────┤
-//!   publications ──▶ catalog.json, world/index.json ──▶ Ed25519 ──────┘
+//!   publications ──▶ catalog.json, world/index.json ──▶ Ed25519 ──────┤
+//!   reviewed calibrations ──▶ transit/calibration/ ──▶ Ed25519 ───────┘
 //! ```
 //!
 //! Two properties hold everywhere in this module:
@@ -33,13 +34,14 @@ use crate::artifacts::{catalog, directory, overlay, world_index};
 use crate::clock::{Clock, UnixMillis};
 use crate::config::PipelineConfig;
 use crate::model::{
-    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, Listing, NewAudit, OverlayStamp, OverrideKind, Publication,
-    SavedAlignment, SnapOutcome, Station,
+    is_valid_station_id, AuditEntry, AuditFilter, CalibrationId, CalibrationStatus, ControlPoint, EmergencyOverride, L10n, Listing, NewAudit, OverlayStamp,
+    OverrideKind, Publication, SavedAlignment, SavedCalibration, SnapOutcome, Station,
 };
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
 use crate::signing::{verify_catalog, verify_in, CatalogSigner, PublicKeyInfo, SigningDomain};
 use crate::store::{ArtifactKey, SnapshotStore, StoreError};
+use crate::transit::calibration::{self, CalibrationRefusal, CalibrationSummary, CheckedCalibration};
 use crate::upstream::{HealthStatus, UpstreamError, UpstreamHealth, UpstreamProvider, UpstreamSnapshot};
 use crate::{helmert, sha256_hex};
 
@@ -65,6 +67,17 @@ pub enum GatewayError {
     AlignmentGate(Box<AlignmentReport>),
     #[error("station `{0}` is not published")]
     NotPublished(String),
+    #[error("the gateway has no package {0}")]
+    UnknownPackage(String),
+    #[error("the station has no such calibration")]
+    UnknownCalibration,
+    #[error(transparent)]
+    Calibration(#[from] CalibrationRefusal),
+    /// Clients must never be given a lower `calibration_seq` than they had.
+    #[error("calibration_seq {0} is not newer than the package's last one")]
+    StaleCalibration(u64),
+    #[error("the calibration is not published")]
+    CalibrationNotPublished,
     #[error(transparent)]
     WorldIndex(#[from] WorldIndexError),
     #[error("no upstream data to publish: {0}, and no earlier snapshot exists")]
@@ -87,6 +100,11 @@ impl GatewayError {
             Self::NoAlignment(_) => "no_alignment",
             Self::AlignmentGate(_) => "alignment_gate_failed",
             Self::NotPublished(_) => "not_published",
+            Self::UnknownPackage(_) => "unknown_package",
+            Self::UnknownCalibration => "unknown_calibration",
+            Self::Calibration(_) => "calibration_refused",
+            Self::StaleCalibration(_) => "calibration_stale",
+            Self::CalibrationNotPublished => "calibration_not_published",
             Self::WorldIndex(_) => "world_index_refused",
             Self::NoUpstreamData(_) => "no_upstream_data",
             Self::Repo(_) | Self::Store(_) => "internal",
@@ -101,6 +119,17 @@ impl From<AlignmentError> for GatewayError {
 }
 
 type Result<T> = std::result::Result<T, GatewayError>;
+
+/// A file of a release, and its bytes. Without any, the file is taken away.
+type ReleaseFile = (ArtifactKey, Option<Bytes>);
+
+/// The repository decides which calibration is the newest; the operator who lost hears so.
+fn stale_calibration(error: RepoError) -> GatewayError {
+    match error {
+        RepoError::CalibrationNotNewest { calibration_seq, .. } => GatewayError::StaleCalibration(calibration_seq),
+        error => error.into(),
+    }
+}
 
 /// An override as an operator requests it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -167,6 +196,25 @@ pub struct WithdrawReport {
 pub struct PublishReport {
     pub publication: Publication,
     pub upstream: UpstreamHealth,
+    pub catalog: CatalogStatus,
+}
+
+/// A calibration as its reviewer sees it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CalibrationReview {
+    pub calibration: SavedCalibration,
+    /// Checked again now, against the package it names.
+    pub summary: CalibrationSummary,
+    pub document: Value,
+}
+
+/// What publishing or withdrawing a calibration did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CalibrationReport {
+    pub calibration: SavedCalibration,
+    /// What the world index says of the station now. False until the station is
+    /// published with the calibration's package.
+    pub car_advice: bool,
     pub catalog: CatalogStatus,
 }
 
@@ -684,6 +732,231 @@ impl Gateway {
         self.finish_release().await;
     }
 
+    // -------------------------------------------------------- calibrations
+
+    /// The package a calibration names, whichever one the station has now.
+    async fn calibrated_package(&self, id: &CalibrationId) -> Result<Arc<StationPackage>> {
+        self.open_package(&id.station_id, &id.package_sha256).await.map_err(|error| match error {
+            GatewayError::NoPackage(_) => GatewayError::UnknownPackage(id.package_sha256.clone()),
+            error => error,
+        })
+    }
+
+    async fn check_again(&self, saved: &SavedCalibration) -> Result<CheckedCalibration> {
+        let doc = calibration::parse(saved.document.as_bytes())?;
+        Ok(calibration::check(doc, &*self.calibrated_package(&saved.id).await?, self.config.data_mode)?)
+    }
+
+    /// Whether clients can name a car at a station published with `package`.
+    fn car_advice(&self, station_id: &str, package: &StationPackage, calibrations: &[SavedCalibration]) -> bool {
+        let published =
+            calibrations.iter().find(|c| c.status == CalibrationStatus::Published && c.id.station_id == station_id && c.id.package_sha256 == package.sha256);
+        let checked = published.map(|saved| {
+            calibration::parse(saved.document.as_bytes()).and_then(|doc| calibration::check(doc, package, self.config.data_mode)).map(|c| c.summary.car_advice)
+        });
+        match checked {
+            Some(Ok(car_advice)) => car_advice,
+            Some(Err(error)) => {
+                tracing::error!(station_id, %error, "the published calibration no longer passes its checks");
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The calibration files in the store that are not what is on record: the
+    /// ones this release changes, and any that an interrupted one left behind.
+    async fn changed_calibrations(&self, calibrations: &[SavedCalibration]) -> Result<Vec<ReleaseFile>> {
+        let mut changed = Vec::new();
+        for saved in calibrations {
+            let Some(key) = ArtifactKey::transit_calibration(&saved.id.package_sha256) else { continue };
+            let stored = self.store.get(&key).await?;
+            let mut wanted = None;
+            if saved.status == CalibrationStatus::Published {
+                let document = serde_json::from_str(&saved.document).unwrap_or(Value::Null);
+                if stored.as_ref().is_some_and(|stored| verify_in(SigningDomain::Transit, &stored.bytes, &self.signer.trusted_keys()).as_ref() == Ok(&document))
+                {
+                    continue;
+                }
+                // Checked before it is signed, always: the record may come from a demo.
+                match self.check_again(saved).await {
+                    Ok(_) => wanted = Some(self.signer.sign_in(SigningDomain::Transit, &document).map_err(|e| GatewayError::Invalid(e.to_string()))?.into()),
+                    Err(error @ GatewayError::Store(_)) => return Err(error),
+                    Err(error) => tracing::error!(station_id = %saved.id.station_id, %error, "a published calibration is no longer served"),
+                }
+            }
+            if wanted.is_some() || stored.is_some() {
+                changed.push((key, wanted));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Refuses a calibration that would take clients back from the one in the
+    /// store, for a repository that started empty.
+    async fn check_not_behind_store(&self, id: &CalibrationId, document: &str) -> Result<()> {
+        let Some(key) = ArtifactKey::transit_calibration(&id.package_sha256) else { return Ok(()) };
+        let Some(stored) = self.store.get(&key).await? else { return Ok(()) };
+        let Ok(stored) = verify_in(SigningDomain::Transit, &stored.bytes, &self.signer.trusted_keys()) else { return Ok(()) };
+        let same = serde_json::from_str::<Value>(document).is_ok_and(|document| document == stored);
+        if !same && stored["calibration_seq"].as_u64().is_some_and(|seq| seq >= id.calibration_seq) {
+            return Err(GatewayError::StaleCalibration(id.calibration_seq));
+        }
+        Ok(())
+    }
+
+    /// Audits a refusal that says something about the calibration, and not
+    /// about the gateway or a mistyped path.
+    async fn audit_refused_calibration<T>(&self, outcome: Result<T>, operation: &str, station_id: &str, actor: &str) -> Result<T> {
+        if let Err(error) = &outcome {
+            if !matches!(error, GatewayError::UnknownStation(_) | GatewayError::UnknownCalibration | GatewayError::Repo(_) | GatewayError::Store(_)) {
+                self.audit(actor, "calibration.refused", Some(station_id), json!({ "operation": operation, "code": error.code() })).await?;
+            }
+        }
+        outcome
+    }
+
+    /// Checks a `transit-calibration.v1` against the package it names and keeps
+    /// it for review. Clients see nothing of it until it is published.
+    pub async fn upload_calibration(&self, station_id: &str, bytes: &[u8], actor: &str) -> Result<CalibrationReview> {
+        let outcome = self.stage_calibration(station_id, bytes, actor).await;
+        self.audit_refused_calibration(outcome, "upload", station_id, actor).await
+    }
+
+    async fn stage_calibration(&self, station_id: &str, bytes: &[u8], actor: &str) -> Result<CalibrationReview> {
+        self.require_station(station_id).await?;
+        let doc = calibration::parse(bytes)?;
+        if doc.station_id != station_id {
+            return Err(CalibrationRefusal::WrongStation.into());
+        }
+        let id =
+            CalibrationId { station_id: station_id.to_owned(), package_sha256: doc.package_sha256.as_str().to_owned(), calibration_seq: doc.calibration_seq };
+        let CheckedCalibration { document, summary } = calibration::check(doc, &*self.calibrated_package(&id).await?, self.config.data_mode)?;
+        self.check_not_behind_store(&id, &document).await?;
+        let calibration = SavedCalibration {
+            id,
+            status: CalibrationStatus::Staged,
+            document,
+            uploaded_at_ms: self.clock.now_ms(),
+            uploaded_by: actor.to_owned(),
+            published_at_ms: None,
+            published_by: None,
+            withdrawn_at_ms: None,
+            withdrawn_by: None,
+        };
+        let detail = json!({
+            "package_sha256": calibration.id.package_sha256,
+            "calibration_seq": calibration.id.calibration_seq,
+            "document_sha256": sha256_hex(calibration.document.as_bytes()),
+            "tier": summary.tier,
+            "faces": summary.faces.len(),
+        });
+        self.repo
+            .insert_calibration(&calibration, self.audit_entry(actor, "calibration.uploaded", Some(station_id), detail))
+            .await
+            .map_err(stale_calibration)?;
+        Ok(Self::review(calibration, summary))
+    }
+
+    fn review(calibration: SavedCalibration, summary: CalibrationSummary) -> CalibrationReview {
+        let document = serde_json::from_str(&calibration.document).expect("a checked document is JSON");
+        CalibrationReview { calibration, summary, document }
+    }
+
+    pub async fn calibrations(&self, station_id: &str) -> Result<Vec<SavedCalibration>> {
+        self.require_station(station_id).await?;
+        Ok(self.repo.calibrations(station_id).await?)
+    }
+
+    async fn require_calibration(&self, id: &CalibrationId) -> Result<SavedCalibration> {
+        self.require_station(&id.station_id).await?;
+        self.repo.calibration(id).await?.ok_or(GatewayError::UnknownCalibration)
+    }
+
+    pub async fn calibration_review(&self, id: &CalibrationId) -> Result<CalibrationReview> {
+        let calibration = self.require_calibration(id).await?;
+        let summary = self.check_again(&calibration).await?.summary;
+        Ok(Self::review(calibration, summary))
+    }
+
+    /// Signs a reviewed calibration, puts it where clients of its package look
+    /// for it, and releases a world index that promises car advice if the
+    /// station is published with that package.
+    pub async fn publish_calibration(&self, id: &CalibrationId, actor: &str) -> Result<CalibrationReport> {
+        let outcome = {
+            let _guard = self.publish_lock.lock().await;
+            self.publish_calibration_locked(id, actor).await
+        };
+        let (calibration, car_advice) = self.audit_refused_calibration(outcome, "publish", &id.station_id, actor).await?;
+        tracing::info!(station_id = %id.station_id, calibration_seq = id.calibration_seq, car_advice, "calibration published");
+        Ok(CalibrationReport { calibration, car_advice, catalog: self.catalog_status().await? })
+    }
+
+    async fn publish_calibration_locked(&self, id: &CalibrationId, actor: &str) -> Result<(SavedCalibration, bool)> {
+        let staged = self.require_calibration(id).await?;
+        if staged.status == CalibrationStatus::Superseded {
+            return Err(GatewayError::StaleCalibration(id.calibration_seq));
+        }
+        // Checked again rather than trusting the row, like an alignment.
+        let tier = self.check_again(&staged).await?.summary.tier;
+        self.check_not_behind_store(id, &staged.document).await?;
+        let at_ms = self.release_time().await?;
+        let (files, car_advice) = self.calibration_release(at_ms, staged.published(at_ms, actor)).await?;
+        let detail = json!({ "package_sha256": id.package_sha256, "calibration_seq": id.calibration_seq, "tier": tier, "car_advice": car_advice });
+        let entry = self.audit_entry(actor, "calibration.published", Some(&id.station_id), detail);
+        let record = async { self.repo.publish_calibration(id, at_ms, actor, entry).await.map_err(stale_calibration)?.ok_or(GatewayError::UnknownCalibration) };
+        Ok((self.commit(files, record).await?, car_advice))
+    }
+
+    /// Takes a published calibration away from clients. Its package stays as
+    /// it is, without car advice.
+    pub async fn withdraw_calibration(&self, id: &CalibrationId, actor: &str) -> Result<CalibrationReport> {
+        let (calibration, car_advice) = {
+            let _guard = self.publish_lock.lock().await;
+            let live = self.require_calibration(id).await?;
+            if live.status != CalibrationStatus::Published {
+                return Err(GatewayError::CalibrationNotPublished);
+            }
+            let at_ms = self.release_time().await?;
+            let (files, car_advice) = self.calibration_release(at_ms, live.withdrawn(at_ms, actor)).await?;
+            let detail = json!({ "package_sha256": id.package_sha256, "calibration_seq": id.calibration_seq });
+            let entry = self.audit_entry(actor, "calibration.withdrawn", Some(&id.station_id), detail);
+            let record = async { self.repo.withdraw_calibration(id, at_ms, actor, entry).await?.ok_or(GatewayError::CalibrationNotPublished) };
+            (self.commit(files, record).await?, car_advice)
+        };
+        tracing::info!(station_id = %id.station_id, calibration_seq = id.calibration_seq, "calibration withdrawn");
+        Ok(CalibrationReport { calibration, car_advice, catalog: self.catalog_status().await? })
+    }
+
+    /// The files of the release in which `changed` takes its package's place on
+    /// record, and whether its station then has car advice.
+    async fn calibration_release(&self, at_ms: UnixMillis, changed: SavedCalibration) -> Result<(Vec<ReleaseFile>, bool)> {
+        let (station_id, publishing) = (changed.id.station_id.clone(), changed.status == CalibrationStatus::Published);
+        let mut calibrations = self.repo.released_calibrations().await?;
+        calibrations.retain(|c| !c.id.same_package(&changed.id));
+        calibrations.push(changed);
+        let published = self.published_besides(None).await?;
+        let mut car_advice = false;
+        if let Some((station, _)) = published.iter().find(|(station, _)| station.id == station_id) {
+            match self.package(station).await {
+                Ok(package) => {
+                    car_advice = self.car_advice(&station_id, &package, &calibrations);
+                    // The release leaves out a station whose entry does not fit.
+                    // Advice is not worth that; taking it back is.
+                    if publishing {
+                        world_index::indoor_station(station, &package, car_advice, &self.config.world)?;
+                    }
+                }
+                Err(error @ GatewayError::Store(_)) => return Err(error),
+                // The release leaves this station out too, and reports it.
+                Err(_) => {}
+            }
+        }
+        let mut files = self.missing_directories(&published).await?;
+        files.extend(self.build_release(at_ms, &published, &calibrations).await?);
+        Ok((files, car_advice))
+    }
+
     // ------------------------------------------------------------- publish
 
     /// Fetches the station's upstream data, falling back to the
@@ -763,7 +1036,7 @@ impl Gateway {
     /// The published directories that are not in the store, because the release
     /// they belong to was interrupted. They go out ahead of any catalog that
     /// lists their station.
-    async fn missing_directories(&self, published: &[(Station, Publication)]) -> Result<Vec<(ArtifactKey, Bytes)>> {
+    async fn missing_directories(&self, published: &[(Station, Publication)]) -> Result<Vec<ReleaseFile>> {
         let mut missing = Vec::new();
         for (station, publication) in published {
             let is_published = |bytes: &[u8]| sha256_hex(bytes) == publication.directory_sha256;
@@ -772,7 +1045,7 @@ impl Gateway {
                 continue;
             }
             match self.repo.published_directory(&station.id).await?.filter(|body| is_published(body.as_bytes())) {
-                Some(body) => missing.push((key, body.into())),
+                Some(body) => missing.push((key, Some(body.into()))),
                 // Published before directories were recorded, and released then:
                 // the file was lost later. No reason to hold up other stations.
                 None => tracing::error!(station_id = %station.id, "directory.json is not the one last published; publish the station again"),
@@ -781,14 +1054,19 @@ impl Gateway {
         Ok(missing)
     }
 
-    /// The two signed documents that say which stations exist. They are built
-    /// together, so they always agree, and before anything is written.
-    async fn build_release(&self, at_ms: UnixMillis, published: &[(Station, Publication)]) -> Result<Vec<(ArtifactKey, Bytes)>> {
+    /// The two signed documents that say which stations exist, after the
+    /// `calibrations` the index depends on. They are built together, so they
+    /// always agree, and before anything is written.
+    async fn build_release(&self, at_ms: UnixMillis, published: &[(Station, Publication)], calibrations: &[SavedCalibration]) -> Result<Vec<ReleaseFile>> {
+        let mut files = self.changed_calibrations(calibrations).await?;
         let catalog = catalog::build(at_ms, published);
         let mut indoor = Vec::new();
         for (station, _) in published {
             let entry = match self.package(station).await {
-                Ok(package) => world_index::indoor_station(station, &package, &self.config.world).map_err(GatewayError::from),
+                Ok(package) => {
+                    let car_advice = self.car_advice(&station.id, &package, calibrations);
+                    world_index::indoor_station(station, &package, car_advice, &self.config.world).map_err(GatewayError::from)
+                }
                 Err(error) => Err(error),
             };
             match entry {
@@ -802,7 +1080,8 @@ impl Gateway {
         }
         let world_index = world_index::sign(&world_index::build(catalog.generated_at.clone(), indoor, &self.config.world), &self.signer)?;
         let catalog = self.signer.sign(&serde_json::to_value(catalog).expect("catalog serialises")).map_err(|e| GatewayError::Invalid(e.to_string()))?;
-        Ok(vec![(ArtifactKey::WorldIndex, world_index.into()), (ArtifactKey::Catalog, catalog.into())])
+        files.extend([(ArtifactKey::WorldIndex, Some(world_index.into())), (ArtifactKey::Catalog, Some(catalog.into()))]);
+        Ok(files)
     }
 
     /// Stages `files`, runs `record`, which puts the change in the repository,
@@ -811,14 +1090,21 @@ impl Gateway {
     /// nothing has changed. Once it is on record it stands: should a file fail
     /// to go out after that, [`finish_release`](Self::finish_release) follows
     /// up. Callers hold `publish_lock`.
-    async fn commit<T>(&self, files: Vec<(ArtifactKey, Bytes)>, record: impl Future<Output = Result<T>> + Send) -> Result<T> {
+    async fn commit<T>(&self, files: Vec<ReleaseFile>, record: impl Future<Output = Result<T>> + Send) -> Result<T> {
         let mut staged = Vec::new();
         for (key, bytes) in files {
-            staged.push(self.store.stage(&key, bytes).await?);
+            let file = match bytes {
+                Some(bytes) => Some(self.store.stage(&key, bytes).await?),
+                None => None,
+            };
+            staged.push((key, file));
         }
         let recorded = record.await?;
-        for file in staged {
-            file.promote().await?;
+        for (key, file) in staged {
+            match file {
+                Some(file) => drop(file.promote().await?),
+                None => self.store.remove(&key).await?,
+            }
         }
         Ok(recorded)
     }
@@ -848,7 +1134,8 @@ impl Gateway {
             self.package(station).await?;
         }
         let mut files = self.missing_directories(&published).await?;
-        files.extend(self.build_release(self.release_time().await?, &published).await?);
+        let calibrations = self.repo.released_calibrations().await?;
+        files.extend(self.build_release(self.release_time().await?, &published, &calibrations).await?);
         self.commit(files, async { Ok(()) }).await?;
         Ok(true)
     }
@@ -863,7 +1150,9 @@ impl Gateway {
         if !report.passes_gate {
             return Err(GatewayError::AlignmentGate(Box::new(report)));
         }
-        let (_, world_warnings) = world_index::indoor_station(&station, &package, &self.config.world)?;
+        let calibrations = self.repo.released_calibrations().await?;
+        let car_advice = self.car_advice(station_id, &package, &calibrations);
+        let (_, world_warnings) = world_index::indoor_station(&station, &package, car_advice, &self.config.world)?;
 
         let now_ms = self.clock.now_ms();
         let (snapshot, upstream_stale) = self.ingest(station_id, now_ms).await?;
@@ -900,8 +1189,8 @@ impl Gateway {
         published.push((station, publication.clone()));
         // The catalog goes out last: it never points at artifacts that are not there.
         let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
-        files.push((directory_key, directory.clone().into()));
-        files.extend(self.build_release(at_ms, &published).await?);
+        files.push((directory_key, Some(directory.clone().into())));
+        files.extend(self.build_release(at_ms, &published, &calibrations).await?);
 
         let snapped = publication.snap_audit.iter().filter(|row| row.outcome == SnapOutcome::Snapped).count();
         let detail = json!({
@@ -933,7 +1222,8 @@ impl Gateway {
             let at_ms = self.release_time().await?;
             let entry = self.audit_entry(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": live.package_sha256 }));
             let mut files = self.missing_directories(&published).await?;
-            files.extend(self.build_release(at_ms, &published).await?);
+            let calibrations = self.repo.released_calibrations().await?;
+            files.extend(self.build_release(at_ms, &published, &calibrations).await?);
             self.commit(files, async { self.repo.withdraw_publication(station_id, at_ms, entry).await?.ok_or_else(not_published) }).await?
         };
         tracing::info!(station_id, "withdrawn");

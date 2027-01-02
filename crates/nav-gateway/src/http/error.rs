@@ -3,7 +3,7 @@
 //! Messages are written by this crate. Nothing an upstream said, and no
 //! storage-backend detail, is ever copied into a response.
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,7 +16,7 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
-    /// Structured context: the alignment report behind a gate refusal.
+    /// Structured context: the alignment report behind a gate refusal, or the faces a calibration was refused for.
     detail: Option<Value>,
 }
 
@@ -55,11 +55,18 @@ impl IntoResponse for ApiError {
 impl From<GatewayError> for ApiError {
     fn from(error: GatewayError) -> Self {
         let status = match &error {
-            GatewayError::UnknownStation(_) | GatewayError::UnknownOverride(_) => StatusCode::NOT_FOUND,
-            GatewayError::Invalid(_) | GatewayError::Package(_) | GatewayError::AlignmentGate(_) | GatewayError::WorldIndex(_) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
-            GatewayError::NoPackage(_) | GatewayError::NoAlignment(_) | GatewayError::NotPublished(_) => StatusCode::CONFLICT,
+            GatewayError::UnknownStation(_) | GatewayError::UnknownOverride(_) | GatewayError::UnknownCalibration => StatusCode::NOT_FOUND,
+            GatewayError::Invalid(_)
+            | GatewayError::Package(_)
+            | GatewayError::AlignmentGate(_)
+            | GatewayError::WorldIndex(_)
+            | GatewayError::UnknownPackage(_)
+            | GatewayError::Calibration(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            GatewayError::NoPackage(_)
+            | GatewayError::NoAlignment(_)
+            | GatewayError::NotPublished(_)
+            | GatewayError::StaleCalibration(_)
+            | GatewayError::CalibrationNotPublished => StatusCode::CONFLICT,
             GatewayError::NoUpstreamData(_) => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::Repo(_) | GatewayError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -72,6 +79,7 @@ impl From<GatewayError> for ApiError {
         let message = error.to_string();
         let detail = match error {
             GatewayError::AlignmentGate(report) => serde_json::to_value(report).ok().map(|report| json!({ "report": report })),
+            GatewayError::Calibration(refusal) => refusal.detail(),
             _ => None,
         };
         Self { status, code, message, detail }
@@ -80,6 +88,12 @@ impl From<GatewayError> for ApiError {
 
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
+        Self::new(rejection.status(), "invalid_request", rejection.body_text())
+    }
+}
+
+impl From<PathRejection> for ApiError {
+    fn from(rejection: PathRejection) -> Self {
         Self::new(rejection.status(), "invalid_request", rejection.body_text())
     }
 }

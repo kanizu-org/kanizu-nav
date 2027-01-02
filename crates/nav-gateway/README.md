@@ -97,7 +97,7 @@ is the client-side check, and refuses an index older than the newest accepted.
 | `exits` | Exit POIs, or the graph's entrance nodes when the package names no exit |
 | `facilities` | At most 80 POIs: lifts, toilets, information and ticket offices first |
 | `lines`, `aliases`, `line_ids`, `station_codes` | `NAV_GATEWAY_WORLD_CONFIG` |
-| `car_advice` | Always `false` until calibrations are published |
+| `car_advice` | `true` while the published package has a published calibration that lets a client name a car; see [Platform calibrations](#platform-calibrations) |
 
 An entry over 4,000 compressed bytes loses its least important facilities, then
 outline detail down to 16 points, and only then lifts, toilets, information and
@@ -186,6 +186,43 @@ Gateways that share a data directory take turns writing rail files, through a
 lock on `private/transit/.lock`, so none replaces a newer live document with an
 older one. The file system must support `flock` between them.
 
+## Platform calibrations
+
+A [`transit-calibration.v1`](../../schemas/transit-calibration.v1.schema.json)
+document says where the trains stop along a platform. It belongs to one package,
+by the SHA-256 of its bytes, so a new export of a station starts without one.
+
+1. **Upload.** `POST /api/admin/stations/{id}/calibrations` takes the document
+   and runs the load-time checks of `knz-transit` against the stored package it
+   names, which need not be published yet. One bad face refuses the upload, and
+   `detail.rejected` names the face and the fault. So do a fraction, an unknown
+   field, and, outside demo mode, synthetic evidence. Nothing is public yet.
+2. **Review.** `GET …/calibrations/{package_sha256}/{calibration_seq}` returns
+   the document, the tier of each face and formation, and what clients will not
+   be able to say. The reviewer may be the operator who uploaded it; the audit
+   log names both.
+3. **Publish.** `POST …/publish` checks it again, signs `{ "transit": …,
+   "signature": … }` in the domain `"stanavi.transit.v1\n"`, and writes
+   `transit/calibration/{package_sha256}.json`. The same release sets
+   `car_advice` in the world index, if the station is published with that package.
+   A calibration whose trains all stop at unknown positions is published without it.
+4. **Withdraw.** `POST …/withdraw` removes the file and clears `car_advice`.
+   A client that already holds the file keeps it for up to 5 minutes.
+
+`calibration_seq` only rises for a package. An upload needs a higher one than
+every upload before it, and once a seq is published the lower ones never can be.
+To go back to an older survey, upload it again under a new seq. A withdrawn
+calibration may be published again until a later one has been. If the database
+is lost, the signed file in the store still holds the line.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `calibration_refused` | 422 | Not the format, another station's, or a face failed a check |
+| `unknown_package` | 422 | The gateway never stored the package for this station |
+| `calibration_stale` | 409 | The seq is not newer than the package's last one |
+| `calibration_not_published` | 409 | There is nothing to withdraw |
+| `unknown_calibration` | 404 | No such package and seq on record |
+
 ## What the gateway guarantees
 
 - **The upstream stays behind the gateway.** `apiUserId` and the base URL come
@@ -203,21 +240,21 @@ older one. The file system must support `flock` between them.
   objects, package `level_id`s, structured hours and spelled-out fare areas.
   The provider is one implementation of `UpstreamProvider`; a `vNext` upstream
   is another, with no change to the artifacts.
-- **The catalog and the world index are signed.** Ed25519 over a
-  domain-separated canonical JSON of the document, so a signature for one never
-  passes for the other. `signing::verify_catalog` is the client-side check; a
-  changed byte, a swapped package hash, an unknown key or a missing signature
-  fails.
-- **A release happens whole or not at all.** A publish or a withdrawal changes
-  the catalog, the world index, the publication and the audit log together. The
-  files are staged first, the database commits, and only then can clients read
-  them, so nobody sees a release that is not on record. If the process stops or
-  the store fails after the commit, the request fails but the change stands: the
-  gateway finishes the release at startup and at every refresh, from the
-  directory it recorded with the publication, which goes out before the catalog
-  that lists it. Each release is built from what every station last published,
-  never from an upload still waiting for its publish, and is newer than all
-  before it even when the clock steps back.
+- **The catalog, the world index, timetables and calibrations are signed.**
+  Ed25519 over a domain-separated canonical JSON of the document, so a signature
+  for the catalog never passes for the index or for a rail document.
+  `signing::verify_catalog` is the client-side check; a changed byte, a swapped
+  package hash, an unknown key or a missing signature fails.
+- **A release happens whole or not at all.** A publish or a withdrawal, of a
+  station or of a calibration, changes the signed files, the record of it and
+  the audit log together. The files are staged first, the database commits, and
+  only then can clients read them, so nobody sees a release that is not on
+  record. If the process stops or the store fails after the commit, the request
+  fails but the change stands: the gateway finishes the release at startup and
+  at every refresh, from the directory it recorded with the publication, which
+  goes out before the catalog that lists it. Each release is built from what
+  every station last published, never from an upload still waiting for its
+  publish, and is newer than all before it even when the clock steps back.
 - **The overlay is `knz-core`'s own format.** `overlay.json` is the document
   `knz_core::routing::overlay` parses: outages by `asset_id`, escalator
   direction flips, crowd multipliers, train-operation banners, `generated_at`
@@ -227,13 +264,13 @@ older one. The file system must support `flock` between them.
   marks the upstream degraded and the gateway keeps publishing from its
   last-known-good snapshot. Emergency overrides belong to the gateway, so they
   keep working throughout. A station with no good snapshot yet is not published.
-- **Every change is on the record.** Publishes, alignments and overrides go to
-  an append-only audit log in which each entry hashes the one before it. The
-  database enforces it too: triggers on `audit_log` reject `UPDATE` and
-  `DELETE` (and `TRUNCATE` on PostgreSQL, `INSERT OR REPLACE` on SQLite), so a
-  bug elsewhere in the gateway cannot rewrite history. Someone with direct
-  write access to the database can drop a trigger; the hash chain is what
-  shows that they did.
+- **Every change is on the record.** Publishes, alignments, calibrations and
+  overrides go to an append-only audit log in which each entry hashes the one
+  before it. The database enforces it too: triggers on `audit_log` reject
+  `UPDATE` and `DELETE` (and `TRUNCATE` on PostgreSQL, `INSERT OR REPLACE` on
+  SQLite), so a bug elsewhere in the gateway cannot rewrite history. Someone
+  with direct write access to the database can drop a trigger; the hash chain is
+  what shows that they did.
 
 ## Admin API
 
@@ -252,21 +289,25 @@ older one. The file system must support `flock` between them.
 | `DELETE /stations/{id}/overrides/{override_id}` | Clear one |
 | `POST /stations/{id}/publish` | Publish |
 | `POST /stations/{id}/withdraw` | Take the station off the catalog and the world map |
+| `GET`, `POST /stations/{id}/calibrations` | Every calibration and its status; upload one for review |
+| `GET /stations/{id}/calibrations/{package_sha256}/{calibration_seq}` | Review one: the document, its tiers and its gaps |
+| `POST /stations/{id}/calibrations/{package_sha256}/{calibration_seq}/publish` | Sign and publish it |
+| `POST /stations/{id}/calibrations/{package_sha256}/{calibration_seq}/withdraw` | Take it away from clients |
 | `GET /catalog`, `GET /audit` | Signature status; the filterable audit log |
 
 ## Storage
 
 `migrations/*.sql` is the PostgreSQL schema: stations, Helmert alignments,
-emergency overrides, publications and their directories, the audit log, and the
-last overlay stamp `(generated_at, overlay_seq)` per station, so a restarted
-gateway continues the overlay sequence even onto an empty snapshot store. The
-last live stamp per railway and the last release timestamp are kept for the same
-reason. The crate ships two
-repositories behind the `Repository` trait, an in-memory one and an embedded
-SQLite one, so it runs with no infrastructure. A unit test keeps the SQLite
-schema and the PostgreSQL migrations column-for-column in step. The migrations
-have not been run against a PostgreSQL server here, and there is no
-PostgreSQL-backed `Repository` yet.
+emergency overrides, publications and their directories, calibrations, the audit
+log, and the last overlay stamp `(generated_at, overlay_seq)` per station, so a
+restarted gateway continues the overlay sequence even onto an empty snapshot
+store. The last live stamp per railway and the last release timestamp are kept
+for the same reason. The crate ships two repositories behind the `Repository`
+trait, an in-memory one and an embedded SQLite one, so it runs with no
+infrastructure. A unit test keeps the SQLite schema and the PostgreSQL
+migrations column-for-column in step. The migrations `0001` to `0010` apply in
+order on PostgreSQL 17, which was checked by hand and is not part of the tests.
+There is no PostgreSQL-backed `Repository` yet.
 
 ## Tests
 
@@ -285,6 +326,7 @@ cargo test -p nav-gateway
 | `public_surface` | Twelve `GET` routes and their cache headers, no upload endpoints, admin auth, CORS |
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `release_consistency` | Failed writes, failed audit entries, interruptions and clock steps never leave the files, publications and audit log apart |
+| `calibration` | Upload, review, signature and `car_advice`; every load-time check, `calibration_seq`, new packages, withdrawal, interrupted releases |
 | `transit` | ODPT rows → network and live documents: calendars, midnight, train numbers, entitlements |
 | `transit_live` | Poll rate and back-off, `live_seq`, two gateways, station lists, refused documents, slow feeds, signatures, half-written and read-only stores, lost records, switching a feed, its tier or its operator |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

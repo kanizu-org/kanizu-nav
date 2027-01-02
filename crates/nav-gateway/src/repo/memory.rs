@@ -6,9 +6,12 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use super::{check_gate, check_newest, seal, NewAlignment, RepoResult, Repository};
+use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult, Repository};
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::model::{
+    AuditEntry, AuditFilter, CalibrationId, CalibrationStatus, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment,
+    SavedCalibration, Station,
+};
 use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 
@@ -22,6 +25,8 @@ struct State {
     publications: BTreeMap<String, Vec<Publication>>,
     directories: BTreeMap<String, String>,
     last_release_ms: Option<UnixMillis>,
+    /// In the order they were uploaded.
+    calibrations: Vec<SavedCalibration>,
     overlay_stamps: BTreeMap<String, OverlayStamp>,
     live_stamps: BTreeMap<String, LiveStamp>,
     rail_owner: Option<RailOwner>,
@@ -132,7 +137,10 @@ impl Repository for MemoryRepository {
     }
 
     async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
-        Ok(self.with(|s| s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms)).max()))
+        Ok(self.with(|s| {
+            let stations = s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms));
+            stations.chain(s.calibrations.iter().filter_map(|c| c.withdrawn_at_ms.or(c.published_at_ms))).max()
+        }))
     }
 
     async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
@@ -158,6 +166,64 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| {
             let live = s.publications.get_mut(station_id)?.last_mut().filter(|p| p.withdrawn_at_ms.is_none())?;
             live.withdrawn_at_ms = Some(at_ms);
+            let withdrawn = live.clone();
+            s.append_audit(entry);
+            Some(withdrawn)
+        }))
+    }
+
+    async fn insert_calibration(&self, calibration: &SavedCalibration, entry: NewAudit) -> RepoResult<()> {
+        self.with(|s| {
+            if s.calibrations.iter().any(|c| c.id.same_package(&calibration.id) && c.id.calibration_seq >= calibration.id.calibration_seq) {
+                return Err(RepoError::calibration_not_newest(&calibration.id));
+            }
+            s.calibrations.push(calibration.clone());
+            s.append_audit(entry);
+            Ok(())
+        })
+    }
+
+    async fn calibration(&self, id: &CalibrationId) -> RepoResult<Option<SavedCalibration>> {
+        Ok(self.with(|s| s.calibrations.iter().find(|c| &c.id == id).cloned()))
+    }
+
+    async fn calibrations(&self, station_id: &str) -> RepoResult<Vec<SavedCalibration>> {
+        Ok(self.with(|s| {
+            let mut found: Vec<_> = s.calibrations.iter().filter(|c| c.id.station_id == station_id).cloned().collect();
+            found.sort_by_key(|c| std::cmp::Reverse((c.uploaded_at_ms, c.id.calibration_seq)));
+            found
+        }))
+    }
+
+    async fn released_calibrations(&self) -> RepoResult<Vec<SavedCalibration>> {
+        Ok(self.with(|s| {
+            let released = |c: &&SavedCalibration| matches!(c.status, CalibrationStatus::Published | CalibrationStatus::Withdrawn);
+            let mut found: Vec<_> = s.calibrations.iter().filter(released).cloned().collect();
+            found.sort_by(|a, b| (&a.id.station_id, &a.id.package_sha256).cmp(&(&b.id.station_id, &b.id.package_sha256)));
+            found
+        }))
+    }
+
+    async fn publish_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>> {
+        self.with(|s| {
+            let Some(index) = s.calibrations.iter().position(|c| &c.id == id) else { return Ok(None) };
+            if s.calibrations[index].status == CalibrationStatus::Superseded {
+                return Err(RepoError::calibration_not_newest(id));
+            }
+            for earlier in s.calibrations.iter_mut().filter(|c| c.id.same_package(id) && c.id.calibration_seq < id.calibration_seq) {
+                earlier.status = CalibrationStatus::Superseded;
+            }
+            let published = s.calibrations[index].clone().published(at_ms, by);
+            s.calibrations[index] = published.clone();
+            s.append_audit(entry);
+            Ok(Some(published))
+        })
+    }
+
+    async fn withdraw_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>> {
+        Ok(self.with(|s| {
+            let live = s.calibrations.iter_mut().find(|c| &c.id == id && c.status == CalibrationStatus::Published)?;
+            *live = live.clone().withdrawn(at_ms, by);
             let withdrawn = live.clone();
             s.append_audit(entry);
             Some(withdrawn)

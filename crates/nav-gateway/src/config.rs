@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use knz_transit::DataMode;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -154,6 +155,8 @@ pub struct PipelineConfig {
     pub max_override_ttl: Duration,
     /// Railway lines and non-indoor stations of the world index.
     pub world: WorldConfig,
+    /// Whether a calibration may rest on synthetic evidence. Only a demo gateway's may.
+    pub data_mode: DataMode,
 }
 
 impl Default for PipelineConfig {
@@ -165,6 +168,7 @@ impl Default for PipelineConfig {
             default_override_ttl: Duration::from_secs(4 * 3_600),
             max_override_ttl: Duration::from_secs(7 * 86_400),
             world: WorldConfig::default(),
+            data_mode: DataMode::Production,
         }
     }
 }

@@ -136,7 +136,7 @@ async fn there_is_no_location_route_or_telemetry_endpoint() {
     assert!(!h.admin("GET", "/audit", None).await.text().contains("45.0001"));
 }
 
-const ADMIN_ROUTES: [(&str, &str); 16] = [
+const ADMIN_ROUTES: [(&str, &str); 21] = [
     ("GET", "/session"),
     ("GET", "/catalog"),
     ("GET", "/audit"),
@@ -150,6 +150,11 @@ const ADMIN_ROUTES: [(&str, &str); 16] = [
     ("GET", "/stations/sakuramachi-central/overrides"),
     ("POST", "/stations/sakuramachi-central/overrides"),
     ("DELETE", "/stations/sakuramachi-central/overrides/ovr-000000000000"),
+    ("GET", "/stations/sakuramachi-central/calibrations"),
+    ("POST", "/stations/sakuramachi-central/calibrations"),
+    ("GET", "/stations/sakuramachi-central/calibrations/00/1"),
+    ("POST", "/stations/sakuramachi-central/calibrations/00/1/publish"),
+    ("POST", "/stations/sakuramachi-central/calibrations/00/1/withdraw"),
     ("POST", "/stations/sakuramachi-central/publish"),
     ("POST", "/stations/sakuramachi-central/withdraw"),
     ("PUT", "/demo/upstream"),

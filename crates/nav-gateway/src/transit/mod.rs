@@ -1,5 +1,7 @@
 //! Operator feeds, their pure per-railway compilation, and the [`runner`] that publishes the result.
+//! Apart from them, the check of an uploaded platform [`calibration`].
 
+pub mod calibration;
 pub mod compile;
 pub mod ledger;
 pub mod odpt;

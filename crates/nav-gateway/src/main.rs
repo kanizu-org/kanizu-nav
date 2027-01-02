@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use knz_transit::DataMode;
 use nav_gateway::artifacts::world_index::WorldConfig;
 use nav_gateway::clock::SystemClock;
 use nav_gateway::config::{PipelineConfig, RepoConfig, Secret, ServerConfig, TransitConfig};
@@ -76,7 +77,8 @@ async fn run() -> Result<(), Failure> {
             .map_err(|e| format!("NAV_GATEWAY_WORLD_CONFIG ({}): {e}", path.display()))?,
         None => WorldConfig::default(),
     };
-    let gateway = Arc::new(Gateway::new(repo, store, signer, Arc::new(SystemClock), PipelineConfig { world, ..PipelineConfig::default() }));
+    let data_mode = if config.demo { DataMode::Demo } else { DataMode::Production };
+    let gateway = Arc::new(Gateway::new(repo, store, signer, Arc::new(SystemClock), PipelineConfig { world, data_mode, ..PipelineConfig::default() }));
     if let Some(upstream) = config.default_upstream.take() {
         gateway.set_default_upstream(Arc::new(V0200Provider::new(upstream)));
     }

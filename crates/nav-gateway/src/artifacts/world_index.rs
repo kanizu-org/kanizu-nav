@@ -126,7 +126,7 @@ pub struct WorldStation {
     pub exits: Vec<WorldExit>,
     pub facilities: Vec<WorldFacility>,
     pub indoor: bool,
-    /// Always false: no calibration is published yet, and advice without one would be a guess.
+    /// Whether the package has a published calibration that can name a car. Advice without one would be a guess.
     pub car_advice: bool,
 }
 
@@ -259,7 +259,12 @@ fn footprint(package: &StationPackage, bounds: [f64; 4], max_vertices: usize) ->
 /// The entry of a station whose package is published, and what an operator
 /// should know about it. Refused when it cannot be cut to
 /// [`MAX_INDOOR_BYTES`].
-pub fn indoor_station(station: &Station, package: &StationPackage, config: &WorldConfig) -> Result<(WorldStation, Vec<String>), WorldIndexError> {
+pub fn indoor_station(
+    station: &Station,
+    package: &StationPackage,
+    car_advice: bool,
+    config: &WorldConfig,
+) -> Result<(WorldStation, Vec<String>), WorldIndexError> {
     let world = &package.world;
     let anchor = package.frame.anchor();
     let bounds = station.package.as_ref().map_or([anchor.lon, anchor.lat, anchor.lon, anchor.lat], |reference| reference.bounds);
@@ -293,7 +298,7 @@ pub fn indoor_station(station: &Station, package: &StationPackage, config: &Worl
         exits: world.exits.clone(),
         facilities: facilities.iter().map(|ranked| ranked.facility.clone()).collect(),
         indoor: true,
-        car_advice: false,
+        car_advice,
     };
 
     // Over the limit: shops and the like go first, then outline detail, and

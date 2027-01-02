@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header;
 use axum::middleware::{self, Next};
@@ -22,7 +22,7 @@ use subtle::ConstantTimeEq;
 use super::{ApiError, AppState};
 use crate::config::Secret;
 use crate::gateway::{GatewayError, NewOverride};
-use crate::model::{AuditFilter, ControlPoint, L10n};
+use crate::model::{AuditFilter, CalibrationId, ControlPoint, L10n};
 
 /// Largest `.knznav` archive the upload route accepts (a mega-hub is ~15 MiB).
 const MAX_PACKAGE_BYTES: usize = 256 << 20;
@@ -82,6 +82,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/stations/{station_id}/alignment/test", post(test_alignment))
         .route("/stations/{station_id}/overrides", get(overrides).post(create_override))
         .route("/stations/{station_id}/overrides/{override_id}", delete(clear_override))
+        .route("/stations/{station_id}/calibrations", get(calibrations).post(upload_calibration))
+        .route("/stations/{station_id}/calibrations/{package_sha256}/{calibration_seq}", get(calibration))
+        .route("/stations/{station_id}/calibrations/{package_sha256}/{calibration_seq}/publish", post(publish_calibration))
+        .route("/stations/{station_id}/calibrations/{package_sha256}/{calibration_seq}/withdraw", post(withdraw_calibration))
         .route("/stations/{station_id}/publish", post(publish))
         .route("/stations/{station_id}/withdraw", post(withdraw));
     #[cfg(feature = "demo")]
@@ -206,6 +210,42 @@ async fn publish(State(state): State<AppState>, Extension(Actor(actor)): Extensi
 
 async fn withdraw(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
     Ok(Json(json!(to_completion(async move { state.gateway.withdraw(&station_id, &actor).await }).await?)))
+}
+
+async fn calibrations(State(state): State<AppState>, Path(station_id): Path<String>) -> Api<Value> {
+    Ok(Json(json!({ "calibrations": state.gateway.calibrations(&station_id).await? })))
+}
+
+/// Takes the document as it is, not through `Json`: its check reports what is wrong with it.
+async fn upload_calibration(
+    State(state): State<AppState>,
+    Extension(Actor(actor)): Extension<Actor>,
+    Path(station_id): Path<String>,
+    body: Bytes,
+) -> Api<Value> {
+    Ok(Json(json!(to_completion(async move { state.gateway.upload_calibration(&station_id, &body, &actor).await }).await?)))
+}
+
+async fn calibration(State(state): State<AppState>, id: Result<Path<CalibrationId>, PathRejection>) -> Api<Value> {
+    Ok(Json(json!(state.gateway.calibration_review(&id?.0).await?)))
+}
+
+async fn publish_calibration(
+    State(state): State<AppState>,
+    Extension(Actor(actor)): Extension<Actor>,
+    id: Result<Path<CalibrationId>, PathRejection>,
+) -> Api<Value> {
+    let id = id?.0;
+    Ok(Json(json!(to_completion(async move { state.gateway.publish_calibration(&id, &actor).await }).await?)))
+}
+
+async fn withdraw_calibration(
+    State(state): State<AppState>,
+    Extension(Actor(actor)): Extension<Actor>,
+    id: Result<Path<CalibrationId>, PathRejection>,
+) -> Api<Value> {
+    let id = id?.0;
+    Ok(Json(json!(to_completion(async move { state.gateway.withdraw_calibration(&id, &actor).await }).await?)))
 }
 
 #[cfg(feature = "demo")]

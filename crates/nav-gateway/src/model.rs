@@ -314,6 +314,82 @@ pub struct Publication {
     pub withdrawn_at_ms: Option<UnixMillis>,
 }
 
+/// Which calibration: a survey can correct one for the same package, under a higher seq.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationId {
+    pub station_id: String,
+    /// The archive it belongs to, not its own hash.
+    pub package_sha256: String,
+    pub calibration_seq: u64,
+}
+
+impl CalibrationId {
+    pub fn same_package(&self, other: &Self) -> bool {
+        self.station_id == other.station_id && self.package_sha256 == other.package_sha256
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationStatus {
+    /// Uploaded and checked, waiting for review.
+    Staged,
+    /// The one clients get for its package.
+    Published,
+    /// Published last, and then taken back. It can be published again.
+    Withdrawn,
+    /// A later seq was published, so this one never can be again.
+    Superseded,
+}
+
+impl CalibrationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Published => "published",
+            Self::Withdrawn => "withdrawn",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// An uploaded `transit-calibration.v1` and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedCalibration {
+    #[serde(flatten)]
+    pub id: CalibrationId,
+    pub status: CalibrationStatus,
+    /// Canonical JSON. Long, so the admin API shows it only when asked for it.
+    #[serde(skip)]
+    pub document: String,
+    pub uploaded_at_ms: UnixMillis,
+    pub uploaded_by: String,
+    /// The release that last made it public, and the one that took it back.
+    pub published_at_ms: Option<UnixMillis>,
+    pub published_by: Option<String>,
+    pub withdrawn_at_ms: Option<UnixMillis>,
+    pub withdrawn_by: Option<String>,
+}
+
+impl SavedCalibration {
+    /// The same calibration once `by` has published it.
+    pub fn published(self, at_ms: UnixMillis, by: &str) -> Self {
+        Self {
+            status: CalibrationStatus::Published,
+            published_at_ms: Some(at_ms),
+            published_by: Some(by.to_owned()),
+            withdrawn_at_ms: None,
+            withdrawn_by: None,
+            ..self
+        }
+    }
+
+    /// The same calibration once `by` has withdrawn it.
+    pub fn withdrawn(self, at_ms: UnixMillis, by: &str) -> Self {
+        Self { status: CalibrationStatus::Withdrawn, withdrawn_at_ms: Some(at_ms), withdrawn_by: Some(by.to_owned()), ..self }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

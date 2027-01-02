@@ -16,7 +16,9 @@ pub use memory::MemoryRepository;
 pub use sqlite::SqliteRepository;
 
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::model::{
+    AuditEntry, AuditFilter, CalibrationId, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, SavedCalibration, Station,
+};
 use crate::signing::canonical_json;
 use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
@@ -31,8 +33,18 @@ pub enum RepoError {
     AlignmentFailsGate { station_id: String, rms_m: f64 },
     #[error("a publication of {station_id} at {published_at_ms} is not newer than its last one")]
     PublicationNotNewest { station_id: String, published_at_ms: UnixMillis },
+    /// An upload has to follow every calibration of its package on record, and a
+    /// publish every one that was published.
+    #[error("calibration {calibration_seq} of {station_id} is not newer than the last one for its package")]
+    CalibrationNotNewest { station_id: String, calibration_seq: u64 },
     #[error("storage backend failed: {0}")]
     Backend(String),
+}
+
+impl RepoError {
+    fn calibration_not_newest(id: &CalibrationId) -> Self {
+        Self::CalibrationNotNewest { station_id: id.station_id.clone(), calibration_seq: id.calibration_seq }
+    }
 }
 
 pub type RepoResult<T> = Result<T, RepoError>;
@@ -77,7 +89,8 @@ pub trait Repository: Send + Sync {
     /// publication on record, whatever the clock does. Never handed out twice.
     async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis>;
 
-    /// When the last publication or withdrawal on record was released.
+    /// When the last publication or withdrawal on record was released, of a
+    /// station or of a calibration.
     async fn last_release(&self) -> RepoResult<Option<UnixMillis>>;
 
     /// Stores the publication, which becomes the live one, the `directory.json`
@@ -92,6 +105,23 @@ pub trait Repository: Send + Sync {
     /// neither — and returns the publication. `None`, and no entry, when the
     /// station has none. An older publication does not come back to life.
     async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>>;
+
+    /// Stores a staged calibration and its audit entry: both or neither. Refuses
+    /// one whose seq is not above every other of the same package.
+    async fn insert_calibration(&self, calibration: &SavedCalibration, entry: NewAudit) -> RepoResult<()>;
+    async fn calibration(&self, id: &CalibrationId) -> RepoResult<Option<SavedCalibration>>;
+    /// Every calibration of the station, for whichever package, newest upload first.
+    async fn calibrations(&self, station_id: &str) -> RepoResult<Vec<SavedCalibration>>;
+    /// What clients should have: per package, the calibration published last,
+    /// which is either still published or withdrawn.
+    async fn released_calibrations(&self) -> RepoResult<Vec<SavedCalibration>>;
+    /// Makes a calibration its package's published one, supersedes every one
+    /// with a lower seq, and stores the audit entry: all or nothing. Refuses a
+    /// superseded one. `None`, and no entry, when there is no such calibration.
+    async fn publish_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>>;
+    /// Stamps a published calibration withdrawn and stores the audit entry.
+    /// `None`, and no entry, when it is not published.
+    async fn withdraw_calibration(&self, id: &CalibrationId, at_ms: UnixMillis, by: &str, entry: NewAudit) -> RepoResult<Option<SavedCalibration>>;
 
     /// Records the stamp of the overlay just published. Never moves a stored
     /// stamp backwards: each field keeps the larger of the stored and new value.
@@ -181,7 +211,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
-    use crate::model::{ControlPoint, L10n, OutageStatus, OverrideKind, SnapAuditRow, SnapOutcome};
+    use crate::model::{CalibrationStatus, ControlPoint, L10n, OutageStatus, OverrideKind, SnapAuditRow, SnapOutcome};
     use crate::transit::{ledger::RailFeed, HostTier};
     use crate::upstream::UpstreamData;
 
@@ -351,6 +381,59 @@ mod tests {
         let actions: Vec<&str> = so_far.iter().map(|entry| entry.action.as_str()).collect();
         assert_eq!(actions, ["publish.succeeded", "publish.withdrawn", "publish.succeeded", "publish.succeeded"], "one entry per change, none for a refusal");
 
+        // Calibrations: per package, seqs only go up, and one at a time is published.
+        let id = |package: &str, calibration_seq| CalibrationId { station_id: "aoba-north".into(), package_sha256: package.repeat(64), calibration_seq };
+        let staged = |id: &CalibrationId| SavedCalibration {
+            id: id.clone(),
+            status: CalibrationStatus::Staged,
+            document: format!("{{\"seq\":{}}}", id.calibration_seq),
+            uploaded_at_ms: 81_000 + id.calibration_seq as i64,
+            uploaded_by: "mika".into(),
+            published_at_ms: None,
+            published_by: None,
+            withdrawn_at_ms: None,
+            withdrawn_by: None,
+        };
+        let entry = || audit("calibration.test", Some("aoba-north"));
+        let not_newest = |outcome: RepoResult<()>| matches!(outcome, Err(RepoError::CalibrationNotNewest { .. }));
+        let (first, second, third, other) = (id("a", 1), id("a", 2), id("a", 4), id("b", 1));
+        for id in [&second, &third, &other] {
+            repo.insert_calibration(&staged(id), entry()).await.unwrap();
+        }
+        for low in [&first, &second, &id("a", 3), &third] {
+            assert!(not_newest(repo.insert_calibration(&staged(low), entry()).await), "{low:?}");
+        }
+        assert_eq!(repo.calibration(&second).await.unwrap(), Some(staged(&second)));
+        assert_eq!(repo.calibration(&first).await.unwrap(), None);
+        assert_eq!(repo.calibrations("aoba-north").await.unwrap(), [staged(&third), staged(&second), staged(&other)]);
+        assert!(repo.calibrations("sakuramachi-central").await.unwrap().is_empty());
+        assert!(repo.released_calibrations().await.unwrap().is_empty());
+        assert!(repo.publish_calibration(&first, 85_000, "ken", entry()).await.unwrap().is_none(), "unknown");
+        assert!(repo.withdraw_calibration(&second, 85_000, "ken", entry()).await.unwrap().is_none(), "not published");
+
+        let live = staged(&second).published(85_000, "ken");
+        assert_eq!(repo.publish_calibration(&second, 85_000, "ken", entry()).await.unwrap(), Some(live.clone()));
+        assert_eq!(repo.last_release().await.unwrap(), Some(85_000));
+        assert_eq!(repo.released_calibrations().await.unwrap(), std::slice::from_ref(&live));
+        let taken_back = live.withdrawn(86_000, "mika");
+        assert_eq!(repo.withdraw_calibration(&second, 86_000, "mika", entry()).await.unwrap(), Some(taken_back.clone()));
+        assert!(repo.withdraw_calibration(&second, 87_000, "mika", entry()).await.unwrap().is_none(), "already withdrawn");
+        assert_eq!(repo.last_release().await.unwrap(), Some(86_000));
+        assert_eq!(repo.released_calibrations().await.unwrap(), std::slice::from_ref(&taken_back));
+        // Nothing later was published, so it may come back.
+        assert_eq!(repo.publish_calibration(&second, 87_000, "ken", entry()).await.unwrap(), Some(taken_back.published(87_000, "ken")));
+        repo.publish_calibration(&third, 88_000, "ken", entry()).await.unwrap().unwrap();
+        assert_eq!(repo.calibration(&second).await.unwrap().unwrap().status, CalibrationStatus::Superseded);
+        // Not even once the later one is withdrawn.
+        repo.withdraw_calibration(&third, 89_000, "ken", entry()).await.unwrap().unwrap();
+        assert!(not_newest(repo.publish_calibration(&second, 90_000, "ken", entry()).await.map(|_| ())));
+        assert_eq!(repo.calibration(&other).await.unwrap(), Some(staged(&other)), "another package's are left alone");
+        repo.publish_calibration(&other, 91_000, "ken", entry()).await.unwrap().unwrap();
+        let released: Vec<_> = repo.released_calibrations().await.unwrap().into_iter().map(|c| (c.id, c.status)).collect();
+        assert_eq!(released, [(third, CalibrationStatus::Withdrawn), (other, CalibrationStatus::Published)]);
+        let so_far = repo.audit(&AuditFilter::default()).await.unwrap();
+        assert_eq!(so_far.iter().filter(|e| e.action == "calibration.test").count(), 9, "one entry per change, none for a refusal");
+
         // Overlay stamps: per station, and never moved backwards.
         assert!(repo.overlay_stamp("aoba-north").await.unwrap().is_none());
         repo.put_overlay_stamp("aoba-north", OverlayStamp { generated_at_ms: 70_000, seq: 7 }).await.unwrap();
@@ -396,17 +479,17 @@ mod tests {
         let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
         let third = repo.append_audit(audit("override.cleared", Some("sakuramachi-central"))).await.unwrap();
-        assert_eq!((first.seq, second.seq, third.seq), (5, 6, 7));
+        assert_eq!((first.seq, second.seq, third.seq), (14, 15, 16));
         assert_eq!((&first.prev_hash, &second.prev_hash, &third.prev_hash), (&so_far[0].hash, &first.hash, &second.hash));
-        assert_eq!(so_far[3].prev_hash, GENESIS_HASH);
+        assert_eq!(so_far.last().unwrap().prev_hash, GENESIS_HASH);
         let all = repo.audit(&AuditFilter::default()).await.unwrap();
         assert_eq!(all[..3], [third.clone(), second.clone(), first.clone()]);
         assert_eq!(first_broken_link(&all), None);
         let by = |filter: AuditFilter| async move { repo.audit(&filter).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>() };
-        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [7, 6]);
-        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, [6, 5, 4, 3, 2, 1]);
-        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [7]);
-        assert_eq!(by(AuditFilter { before_seq: Some(7), limit: Some(1), ..AuditFilter::default() }).await, [6]);
+        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [16, 15]);
+        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, (1..=15).rev().collect::<Vec<_>>());
+        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [16]);
+        assert_eq!(by(AuditFilter { before_seq: Some(16), limit: Some(1), ..AuditFilter::default() }).await, [15]);
         assert_eq!(by(AuditFilter { actor: Some("nobody".into()), ..AuditFilter::default() }).await, [] as [u64; 0]);
     }
 
@@ -538,7 +621,7 @@ mod tests {
     fn sqlite_schema_mirrors_the_postgres_migrations() {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
         let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
@@ -552,6 +635,7 @@ mod tests {
                 "published_directories",
                 "release_stamp",
                 "stations",
+                "transit_calibrations",
                 "transit_ledgers",
                 "transit_owner",
                 "transit_stamps",
