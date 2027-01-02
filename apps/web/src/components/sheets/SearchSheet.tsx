@@ -8,11 +8,13 @@ import { useWorld } from '../../state/world.ts';
 import type { WorldHit } from '../../wasm/world.ts';
 import { formatMetres } from '../../domain/format.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
 import { useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
 import { Button } from '../ui/Button.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
+import { categorySheet } from '../lazy.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
 export function SearchHeader() {
@@ -227,7 +229,7 @@ function SearchContents() {
         </button>
       )}
       {!pick && (
-        <ul className="sn-catlist" data-sheet-ignore>
+        <ul className="sn-catlist" data-sheet-ignore {...prefetchOnIntent(categorySheet)}>
           {station.categories.length > 0
             ? station.categories.map((c) => (
                 <li key={c.id}>

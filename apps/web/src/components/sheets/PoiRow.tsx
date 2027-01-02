@@ -9,9 +9,11 @@ import { PoiTile } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL } from '../../i18n/strings.ts';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
 import { floorShort, useHasPosition, useWalkOf } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
+import { detailSheet, routeSheet } from '../lazy.tsx';
 import { AmenityStrip, LockerStrip } from './Facility.tsx';
 import { useStoreHeroSrc } from './useStoreHero.ts';
 
@@ -97,7 +99,7 @@ export function PoiRow({
   const storeBadge = store ? (locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge) : null;
 
   const row = (
-    <button type="button" className="sn-row" onClick={() => onSelect(poi)}>
+    <button type="button" className="sn-row" onClick={() => onSelect(poi)} {...prefetchOnIntent(detailSheet)}>
       {heroSrc ? <StoreThumb key={heroSrc} poi={poi} src={heroSrc} /> : <PoiBadge poi={poi} />}
       <span className="sn-row__main">
         <span className="sn-row__title sn-clamp-2">{alias ? alias : highlight(official, range)}</span>
@@ -138,6 +140,7 @@ export function PoiRow({
         disabled={unreachable}
         aria-label={`${t('routeAction')}: ${alias ?? official}`}
         onClick={() => onRoute(poi)}
+        {...prefetchOnIntent(routeSheet)}
       >
         <CornerUpRight size={15} strokeWidth={2.6} aria-hidden />
         <span>{t('routeAction')}</span>

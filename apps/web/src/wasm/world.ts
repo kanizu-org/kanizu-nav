@@ -42,10 +42,11 @@ export interface WorldState {
   following_train?: boolean;
   mount_generation?: number;
 }
+interface WorldTile { x: number; y: number; read(): Uint8Array }
 export interface WorldAssets {
   index: string;
   base?: Uint8Array;
-  tiles: { x: number; y: number; read(): Uint8Array }[];
+  tiles: WorldTile[] | (() => Promise<WorldTile[]>);
   stations?: Map<string, CatalogStation>;
   load(id: string, options?: DownloadOptions): Promise<Blob>;
   calibration?(id: string): string;
@@ -62,26 +63,35 @@ export function isStationLink(params: URLSearchParams) {
   return ['bundle', 'poi', 'anchor', 'code', 'node', 'unit'].some(key => params.get(key)?.trim());
 }
 
-/** Only the tiny synthetic world is embedded. No discovery, tile or package
- * request at boot; decode the binary assets only as the Rust scene needs them. */
+// Called, not evaluated here: plain Node imports this module too, and has no `import.meta.glob`.
+const bundledStations = () => import.meta.glob<string>('../../public/wasm/world/*.knznav', { query: '?url&inline', import: 'default' });
+const bundledTiles = () => import('./worldTiles.ts');
+/** Fetch the bundled stations and buildings ahead of need; after this the world works offline. */
+export const prefetchBundledWorld = () => Promise.all([bundledTiles(), ...Object.values(bundledStations()).map(load => load())]);
+
+/** The tiny synthetic world. Its directory is embedded, so boot needs no discovery, tile or package
+ * request. Stations and buildings are chunks of this build, fetched when idle or when the Rust scene needs them. */
 export function bundledWorld(demo = false): WorldAssets {
-  const files = import.meta.glob<string>('../../public/wasm/world/{world-*.json,*.transit-calibration.v1.json,*.knznav,tiles/15/*/*.glb}', {
+  const files = import.meta.glob<string>('../../public/wasm/world/{world-*.json,*.transit-calibration.v1.json}', {
     eager: true, query: '?url&inline', import: 'default',
   });
-  const decode = (path: string) => {
-    const data = files[path];
+  const bytes = (data: string | undefined, path: string) => {
     if (!data?.startsWith('data:')) throw new Error(`Missing bundled world asset: ${path}`);
     return Uint8Array.from(atob(data.slice(data.indexOf(',') + 1)), c => c.charCodeAt(0));
   };
+  const decode = (path: string) => bytes(files[path], path);
   const root = '../../public/wasm/world/';
   return {
     index: new TextDecoder().decode(decode(`${root}world-index.v1.json`)),
     base: decode(`${root}world-base.v1.json`),
-    tiles: Object.keys(files).filter(path => path.endsWith('.glb')).map(path => {
+    tiles: async () => Object.entries((await bundledTiles()).WORLD_TILES).map(([path, data]) => {
       const [x, y] = path.slice(0, -4).split('/').slice(-2).map(Number);
-      return { x, y, read: () => decode(path) };
+      return { x, y, read: () => bytes(data, path) };
     }),
-    async load(id) { return new Blob([decode(`${root}${id}.knznav`)]); },
+    async load(id) {
+      const path = `${root}${id}.knznav`;
+      return new Blob([bytes(await bundledStations()[path]?.(), path)]);
+    },
     calibration: demo ? (id) => new TextDecoder().decode(decode(`${root}${id}.transit-calibration.v1.json`)) : undefined,
   };
 }
@@ -102,6 +112,9 @@ export class WorldMap {
   private walking: string | null = null;
   private localGoal: Parameters<KnzWebRuntime['flyTo']>[0] | null = null;
   private previous = '';
+  private tiles: WorldTile[] | null = null;
+  private tilesWanted = false;
+  private disposed = false;
   state: WorldState;
   flat = false;
   transit?: Transit;
@@ -131,6 +144,7 @@ export class WorldMap {
     this.assets = assets;
     this.host = host;
     this.runtime = runtime;
+    if (Array.isArray(assets.tiles)) this.tiles = assets.tiles;
     const index = JSON.parse(assets.index);
     this.lineIds = index.lines.map((l: { line_id: string }) => l.line_id);
     this.stations = new Map(index.stations.map((s: { station_id: string }) => [s.station_id, s]));
@@ -249,11 +263,31 @@ export class WorldMap {
   }
 
   dispose() {
+    this.disposed = true;
     if (this.assets.stations) connectionInfo()?.removeEventListener?.('change', this.connectionChanged);
     this.transit?.dispose();
     this.work?.abort();
     this.map.onGpuLost(null);
     this.map.free();
+  }
+
+  /** Buildings are scenery: a failed download leaves the map usable, and the next state change asks again. */
+  private async fetchTiles() {
+    const { tiles } = this.assets;
+    if (this.tilesWanted || typeof tiles !== 'function') return;
+    this.tilesWanted = true;
+    try {
+      this.tiles = await tiles();
+    } catch (error) {
+      console.warn('[knz-web] bundled buildings unavailable:', error);
+      return;
+    } finally {
+      this.tilesWanted = false;
+    }
+    if (this.disposed) return;
+    this.previous = '';
+    this.sync();
+    this.runtime.wake();
   }
 
   /** Called after Rust advances the camera, including frames where it unmounts. */
@@ -277,7 +311,8 @@ export class WorldMap {
     // All bundled tiles fit in the engine's cache. Rust evicts them when
     // returning to the world and decides which ones are actually drawn.
     if (!this.flat && next.level !== 0 && !next.tile_count) {
-      for (const tile of this.assets.tiles) this.map.worldTile(tile.x, tile.y, tile.read());
+      if (this.tiles) for (const tile of this.tiles) this.map.worldTile(tile.x, tile.y, tile.read());
+      else void this.fetchTiles();
     }
     const request = next.request;
     if (this.transit?.active) {

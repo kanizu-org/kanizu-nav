@@ -1,6 +1,6 @@
 import { Toggle } from '@base-ui/react/toggle';
 import { ToggleGroup } from '@base-ui/react/toggle-group';
-import { motion } from 'motion/react';
+import { motion, MotionConfig } from 'motion/react';
 import { useId, type ReactNode } from 'react';
 
 const SEG_SPRING = { type: 'spring' as const, stiffness: 520, damping: 36, mass: 0.7 };
@@ -43,7 +43,11 @@ export function Segmented<V extends string>({
         const active = it.value === value;
         return (
           <Toggle key={it.value} value={it.value} className="sn-seg__item" data-tone={it.tone} data-none={it.none} aria-label={it.ariaLabel}>
-            {active && <motion.span layoutId={pillId} className="sn-seg__thumb" transition={SEG_SPRING} aria-hidden="true" />}
+            {active && (
+              <MotionConfig reducedMotion="user">
+                <motion.span layoutId={pillId} className="sn-seg__thumb" transition={SEG_SPRING} aria-hidden="true" />
+              </MotionConfig>
+            )}
             <span className="sn-seg__label">{it.label}</span>
             {it.detail != null && <span className="sn-seg__value sn-sign">{it.detail}</span>}
           </Toggle>

@@ -25,6 +25,7 @@ import { formatMetres } from '../../domain/format.ts';
 import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
 import { formatStr, pickL10n, useT } from '../../i18n/index.ts';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
 import { DEV_TOOLS } from '../../state/devTools.ts';
 import { getCueAnnouncement, getRustNavState, subscribeCueAnnouncement, subscribeRustNavState } from '../../state/nav.ts';
@@ -33,8 +34,8 @@ import type { RustNavGlyph, RustTransitionState } from '../../wasm/types.ts';
 import { useStoreHeroSrc } from '../sheets/useStoreHero.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Pill } from '../ui/Pill.tsx';
-import { DemoWalkPanel } from './DemoWalkPanel.tsx';
-import { OpsPanel, StationSwitcher, useElevatorStatus } from './OpsPanel.tsx';
+import { DevPanels, menuDrawer } from '../lazy.tsx';
+import { StationSwitcher, useElevatorStatus } from './StationStatus.tsx';
 
 export function useStationLabel() {
   const { locale, lang } = useT();
@@ -143,14 +144,7 @@ function CornerChrome() {
                 )}
               </>
             )}
-            {DEV_TOOLS && (
-              <>
-                <OpsPanel />
-                <div className="sn-popover-sep" aria-hidden="true" />
-                <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
-                <DemoWalkPanel onAction={() => setOpsOpen(false)} />
-              </>
-            )}
+            {DEV_TOOLS && <DevPanels onAction={() => setOpsOpen(false)} />}
           </div>
         )}
       </div>
@@ -160,7 +154,7 @@ function CornerChrome() {
         <button type="button" className="sn-lang sn-hit" lang={locale === 'ja' ? 'en' : 'ja'} aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
           {locale === 'ja' ? 'EN' : '日本語'}
         </button>
-        <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)}>
+        <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)} {...prefetchOnIntent(menuDrawer)}>
           <Menu size={20} strokeWidth={2.3} aria-hidden />
         </IconButton>
       </div>

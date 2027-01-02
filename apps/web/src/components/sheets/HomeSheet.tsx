@@ -6,6 +6,7 @@ import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, formatStr, pickL10n, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
 import { floorShort, useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
 import { derivePositionStatus } from '../../state/positionState.ts';
 import { useApp } from '../../state/store.ts';
@@ -13,6 +14,7 @@ import { knzRuntime } from '../../wasm/runtime.ts';
 import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag, Pill } from '../ui/Pill.tsx';
+import { categorySheet, detailSheet } from '../lazy.tsx';
 import { PoiRow } from './PoiRow.tsx';
 import { WorldResults } from './SearchSheet.tsx';
 import { useStationPair, useWorld } from '../../state/world.ts';
@@ -106,7 +108,7 @@ function StationHeader() {
   return (
     <div className="pb-1.5">
       {/* .sn-chips carries 4 px above and below so a 36 px chip keeps a 44 px target; the margins net that out */}
-      <div className="sn-chips -mt-1" role="group" aria-label={t('categories')} data-sheet-ignore>
+      <div className="sn-chips -mt-1" role="group" aria-label={t('categories')} data-sheet-ignore {...prefetchOnIntent(categorySheet)}>
         <Chip
           icon={
             <Star
@@ -224,7 +226,7 @@ function StationBody() {
       <div className="sn-home-banner-slot" data-slot="home-banner" aria-hidden="true" />
 
       {platforms.length > 0 && (
-        <div className="sn-chips sn-linecards mt-1" role="group" aria-label={t('platforms')} data-sheet-ignore>
+        <div className="sn-chips sn-linecards mt-1" role="group" aria-label={t('platforms')} data-sheet-ignore {...prefetchOnIntent(detailSheet)}>
           {platforms.map((p) => {
             const line = station.lines.find((l) => l.id === p.lineId);
             const { direction } = platformParts(p, locale);
@@ -256,7 +258,7 @@ function StationBody() {
       {station.categories.length > 0 && (
         <section className="mt-5">
           <h2 className="sn-sec__title px-4">{t('categories')}</h2>
-          <ul className="sn-catlist" data-sheet-ignore>
+          <ul className="sn-catlist" data-sheet-ignore {...prefetchOnIntent(categorySheet)}>
             {station.categories.map((c) => (
               <li key={c.id}>
                 <button type="button" className="sn-catlist__item" onClick={() => openCategory(c.id)}>

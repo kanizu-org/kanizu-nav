@@ -1,28 +1,22 @@
-import { MotionConfig } from 'motion/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { LoadingOverlay } from './components/chrome/LoadingOverlay.tsx';
 import { MapErrorOverlay } from './components/chrome/MapErrorOverlay.tsx';
-import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
-import { OnboardingModals } from './components/chrome/OnboardingModals.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
 import { Sidebar } from './components/layout/Sidebar.tsx';
-import { CutawayPipOverlay } from './components/map/CutawayPipOverlay.tsx';
-import { FloorRail } from './components/map/FloorRail.tsx';
-import { MapCluster, MapControls } from './components/map/MapControls.tsx';
+import {
+  AppDialogs, CategoryBody, CategoryHeader, CutawayPipOverlay, DetailBody, DetailHeader, DoorPin, FloorRail, IDLE_CHUNKS,
+  JourneyPlanSheet, MapCluster, MapControls, MenuDrawer, NavBody, NavHeader, OnboardingModals, RouteBody, RouteHeader, onboarding,
+} from './components/lazy.tsx';
 import { MarkersLayer } from './components/map/MarkersLayer.tsx';
 import { StationCanvas } from './components/map/StationCanvas.tsx';
-import { CategoryBody, CategoryHeader } from './components/sheets/CategorySheet.tsx';
-import { DetailBody, DetailHeader, useSelectedStoreProfile } from './components/sheets/DetailSheet.tsx';
 import { HomeBody, HomeHeader } from './components/sheets/HomeSheet.tsx';
-import { NavBody, NavHeader } from './components/sheets/NavSheet.tsx';
-import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
 import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
+import { useSelectedStoreProfile } from './components/sheets/useSelectedStore.ts';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
 import { Button } from './components/ui/Button.tsx';
-import { FixLocationDialog, SnAlertDialog, SnChoiceDialog, SnConfirmDialog } from './components/ui/Dialog.tsx';
 import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
 import { DEV_TOOLS } from './state/devTools.ts';
@@ -31,11 +25,11 @@ import { useT } from './i18n/index.ts';
 import { STR } from './i18n/strings.ts';
 import { useStationPair, useWorld } from './state/world.ts';
 import { useJourney } from './state/journey.ts';
-import { JourneyPlanSheet, DoorPin } from './components/sheets/JourneyPlanSheet.tsx';
 import { emptyStation } from './wasm/stationAdapter.ts';
-import { bundledWorld, isStationLink, type StationHit, type WorldHost } from './wasm/world.ts';
+import { bundledWorld, isStationLink, prefetchBundledWorld, type StationHit, type WorldHost } from './wasm/world.ts';
 import { CatalogClient } from './knznav/catalog.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
+import { whenIdle } from './lib/lazyPart.tsx';
 import { useWakeLock } from './lib/useWakeLock.ts';
 import { knzRuntime } from './wasm/runtime.ts';
 import { useActiveRoute, useNavRouteLost } from './state/derived.ts';
@@ -147,6 +141,9 @@ const worldStart = typeof location !== 'undefined' && !isStationLink(new URLSear
 const catalogUrl = import.meta.env?.VITE_CATALOG_URL?.trim();
 const startAssets = worldStart && (!catalogUrl || demoRequested) ? bundledWorld(transitDemo) : null;
 
+// A first visit paints the terms: fetch them alongside the first render, not after it.
+if (!useApp.getState().termsAccepted) void onboarding.preload().catch(() => undefined);
+
 async function startWorld() {
   useWorld.setState({ flat: false });
   try {
@@ -157,6 +154,8 @@ async function startWorld() {
     console.error('[knz-web] world start failed:', error);
     useWorld.setState({ flat: true });
   }
+  // The map is up, or will not come: stations and buildings no longer compete with the renderer for the network.
+  if (startAssets) whenIdle([prefetchBundledWorld]);
 }
 
 function StationDirectory() {
@@ -232,25 +231,10 @@ export function App() {
   const sceneVersion = useApp((s) => s.sceneVersion);
   const endpointsOpen = useApp((s) => s.endpointsOpen);
   const stylePreset = useApp((s) => s.stylePreset);
-  const noPositionDialogOpen = useApp((s) => s.noPositionDialogOpen);
-  const zoneDialogOpen = useApp((s) => s.zoneDialogOpen);
-  const clearPositionConfirmOpen = useApp((s) => s.clearPositionConfirmOpen);
-  const alertDialog = useApp((s) => s.alertDialog);
-  const {
-    closeNoPositionDialog,
-    closeZoneDialog,
-    openFixModal,
-    confirmFixZone,
-    showToast,
-    closeClearPositionConfirm,
-    clearPosition,
-    dismissAlert,
-  } = useApp.getState();
   const selectedStore = useSelectedStoreProfile();
   // Only a hero photo floats the grab pill over the sheet; any other store keeps the plain sticky header.
   const isStoreDetail = mode === 'detail' && storeSections(selectedStore).hero;
   const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
-  const rideRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.style = stylePreset;
@@ -266,6 +250,8 @@ export function App() {
   useEffect(() => {
     if (navRouteLost) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
   }, [navRouteLost]);
+
+  useEffect(() => whenIdle(IDLE_CHUNKS.map((c) => c.preload)), []);
 
   // Only a direct station link needs the legacy bundle discovery path.
   useEffect(() => {
@@ -387,14 +373,11 @@ export function App() {
     const lifted = lift.current.target || lift.current.visible;
     setSheetLifted((prev) => (prev === lifted ? prev : lifted));
   }, []);
-  const onMove = useCallback((visible: number, m: SheetMetrics) => {
-    const up = visible > m.peek + SHEET_LIFT_SLOP;
-    if (up !== lift.current.visible) {
-      lift.current.visible = up;
-      syncLifted();
-    }
-    const el = rideRef.current;
-    if (!el) return;
+  const ride = useRef<{ el: HTMLDivElement | null; at: [visible: number, m: SheetMetrics] | null }>({ el: null, at: null });
+  const placeRide = useCallback(() => {
+    const { el, at } = ride.current;
+    if (!el || !at) return;
+    const [visible, m] = at;
     const fullOpen = m.half >= m.full - 1;
     const over = fullOpen
       ? Math.min(1, Math.max(0, (visible - (m.full - 64)) / 64))
@@ -402,7 +385,21 @@ export function App() {
     el.style.transform = `translate3d(0, ${-Math.min(visible, m.half + 64).toFixed(1)}px, 0)`;
     el.style.opacity = (1 - over).toFixed(3);
     el.style.visibility = over >= 1 ? 'hidden' : 'visible';
-  }, [syncLifted]);
+  }, []);
+  // The controls can arrive after the sheet has come to rest: put them where it already is.
+  const rideRef = useCallback((el: HTMLDivElement | null) => {
+    ride.current.el = el;
+    placeRide();
+  }, [placeRide]);
+  const onMove = useCallback((visible: number, m: SheetMetrics) => {
+    const up = visible > m.peek + SHEET_LIFT_SLOP;
+    if (up !== lift.current.visible) {
+      lift.current.visible = up;
+      syncLifted();
+    }
+    ride.current.at = [visible, m];
+    placeRide();
+  }, [placeRide, syncLifted]);
 
   // The camera keeps its subject clear of whatever covers the map. On desktop that is the
   // sidebar: collapsing it glides the left padding to zero, so the station re-centres.
@@ -438,131 +435,67 @@ export function App() {
 
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
-        <StationCanvas />
-        <WorldLabels />
-        {simulated && <span data-testid="simulated" className="pointer-events-none absolute top-16 right-3 z-20 rounded-full bg-amber-200 text-black font-semibold px-3 py-1 text-xs">{t('worldDemo')}</span>}
-        <MarkersLayer bitmapLabels={!transitDemo} journey={journey} />
-        {journey && <DoorPin />}
-        {wide && <CutawayPipOverlay wide sidebarCollapsed={collapsed} />}
-        {wide ? (
-          <>
-            <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
-            {(!overview || walking) && <MapCluster />}
-          </>
-        ) : (
-          <>
-            {!overview && <FloorRail />}
-            {(!overview || walking) && <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />}
-            <BottomSheet
-              key={sceneVersion > 0 ? 'ready' : 'init'}
-              detent={detent}
-              onDetentChange={setDetent}
-              topInset={topPad}
-              overlayGrab={isStoreDetail}
-              contentKey={contentKey}
-              label={t('sheetLabel')}
-              handleLabel={t('sheetHandle')}
-              detentLabels={{ peek: t('detentPeek'), half: t('detentHalf'), full: t('detentFull') }}
-              header={
-                isStoreDetail ? null : (
-                  <div>
-                    {browseMode && <SheetSearchBar />}
-                    <div key={mode}>{sheet.header}</div>
-                  </div>
-                )
-              }
-              onMove={onMove}
-              onTarget={onTarget}
-              onSettle={onSettle}
-            >
-              <div key={mode} className="sn-swap">
-                {isStoreDetail && sheet.header}
-                {sheet.body}
-              </div>
-            </BottomSheet>
-            <TopBar />
-          </>
-        )}
-        <MenuDrawer />
-        <OnboardingModals />
-        <FixLocationDialog />
-        <SnChoiceDialog
-          open={noPositionDialogOpen}
-          title={t('noPosition')}
-          body={t('noPositionBody')}
-          testId="no-position-dialog"
-          onCancel={closeNoPositionDialog}
-          choices={[
-            {
-              id: 'no-position-pick',
-              label: t('pickWhereIAm'),
-              variant: 'primary',
-              onSelect: () => {
-                closeNoPositionDialog();
-                openFixModal();
-              },
-            },
-          ]}
-        />
-        <SnChoiceDialog
-          open={zoneDialogOpen}
-          title={t('zoneAmbiguousPrompt')}
-          body={t('zoneAmbiguousBody')}
-          testId="zone-disambiguation-dialog"
-          onCancel={closeZoneDialog}
-          choices={[
-            {
-              id: 'zone-choice-inside',
-              label: t('paidZone'),
-              variant: 'primary',
-              onSelect: () => {
-                confirmFixZone(true);
-                showToast(t('zoneConfirmedToast'));
-              },
-            },
-            {
-              id: 'zone-choice-outside',
-              label: t('freeZone'),
-              variant: 'tinted',
-              onSelect: () => {
-                confirmFixZone(false);
-                showToast(t('zoneConfirmedToast'));
-              },
-            },
-          ]}
-        />
-        <SnConfirmDialog
-          open={clearPositionConfirmOpen}
-          title={t('clearPosition')}
-          body={t('clearPositionConfirm')}
-          confirmLabel={t('clearPosition')}
-          destructive
-          testId="clear-position-confirm"
-          onCancel={closeClearPositionConfirm}
-          onConfirm={clearPosition}
-        />
-        <SnAlertDialog
-          open={alertDialog !== null}
-          title={alertDialog?.title ?? ''}
-          body={alertDialog?.body}
-          testId="app-alert-dialog"
-          onClose={dismissAlert}
-        />
-        <ToastPill />
-        <LoadingOverlay />
-        <MapErrorOverlay />
-        {isDevBuild() && <DropOverlay />}
-        <Toaster
-          position="top-center"
-          offset={{ top: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}
-          mobileOffset={{ top: 'calc(env(safe-area-inset-top, 0px) + 66px)' }}
-          visibleToasts={2}
-          duration={2600}
-          toastOptions={{ classNames: { toast: 'sn-toast', actionButton: 'sn-toast__action' } }}
-        />
-      </div>
-    </MotionConfig>
+    <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
+      <StationCanvas />
+      <WorldLabels />
+      {simulated && <span data-testid="simulated" className="pointer-events-none absolute top-16 right-3 z-20 rounded-full bg-amber-200 text-black font-semibold px-3 py-1 text-xs">{t('worldDemo')}</span>}
+      <MarkersLayer bitmapLabels={!transitDemo} journey={journey} />
+      {journey && <DoorPin />}
+      {wide && <CutawayPipOverlay wide sidebarCollapsed={collapsed} />}
+      {wide ? (
+        <>
+          <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
+          {(!overview || walking) && <MapCluster />}
+        </>
+      ) : (
+        <>
+          {!overview && <FloorRail />}
+          {(!overview || walking) && <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />}
+          <BottomSheet
+            key={sceneVersion > 0 ? 'ready' : 'init'}
+            detent={detent}
+            onDetentChange={setDetent}
+            topInset={topPad}
+            overlayGrab={isStoreDetail}
+            contentKey={contentKey}
+            label={t('sheetLabel')}
+            handleLabel={t('sheetHandle')}
+            detentLabels={{ peek: t('detentPeek'), half: t('detentHalf'), full: t('detentFull') }}
+            header={
+              isStoreDetail ? null : (
+                <div>
+                  {browseMode && <SheetSearchBar />}
+                  <div key={mode}>{sheet.header}</div>
+                </div>
+              )
+            }
+            onMove={onMove}
+            onTarget={onTarget}
+            onSettle={onSettle}
+          >
+            <div key={mode} className="sn-swap">
+              {isStoreDetail && sheet.header}
+              {sheet.body}
+            </div>
+          </BottomSheet>
+          <TopBar />
+        </>
+      )}
+      <MenuDrawer />
+      <OnboardingModals />
+      <AppDialogs />
+      <ToastPill />
+      <LoadingOverlay />
+      <MapErrorOverlay />
+      {isDevBuild() && <DropOverlay />}
+      <Toaster
+        position="top-center"
+        offset={{ top: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}
+        mobileOffset={{ top: 'calc(env(safe-area-inset-top, 0px) + 66px)' }}
+        visibleToasts={2}
+        duration={2600}
+        toastOptions={{ classNames: { toast: 'sn-toast', actionButton: 'sn-toast__action' } }}
+      />
+    </div>
   );
 }

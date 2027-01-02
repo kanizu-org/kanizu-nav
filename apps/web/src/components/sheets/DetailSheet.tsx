@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { isDevBuild } from '../../data/aboutContent.ts';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
 import { BADGE_LABEL, dialablePhone, PLACE_CONTENT_COPY, storeSections } from '../../data/placeContent.ts';
-import { formatStoreTag, isStepFreeTag, matchStoreProfile, safeHttpsUrl, type StoreProfile } from '../../data/storePages.ts';
+import { formatStoreTag, isStepFreeTag, safeHttpsUrl, type StoreProfile } from '../../data/storePages.ts';
 import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
 import { baysLabel, lockerDetail, LOCKER_BAYS_TITLE, LOCKER_SIZE_LABEL, totalBaysLabel, type LockerBaysBlock } from '../../domain/lockerBays.ts';
 import type { Lang, LockerInfo, Poi } from '../../domain/types.ts';
@@ -12,6 +12,7 @@ import { Picto } from '../../icons/index.tsx';
 import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL, type StrKey } from '../../i18n/strings.ts';
 import { DEV_TOOLS } from '../../state/devTools.ts';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
 import { floorShort, mapPinName, useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
 import { MAX_SPOT_NAME_LEN, MY_SPOTS_LIMIT_MESSAGE, sanitizeSpotName } from '../../state/mySpots.ts';
 import { useApp } from '../../state/store.ts';
@@ -19,23 +20,11 @@ import { Button } from '../ui/Button.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { Switch } from '../ui/Switch.tsx';
+import { routeSheet } from '../lazy.tsx';
 import { AmenityRow, DemoBadge, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
 import { PoiBadge } from './PoiRow.tsx';
+import { useMatchedStore, useSelected } from './useSelectedStore.ts';
 import { useStoreHeroSrc } from './useStoreHero.ts';
-
-function useSelected(): Poi | undefined {
-  return useApp((s) => (s.selectedPoiId ? s.station.pois.find((p) => p.id === s.selectedPoiId) : undefined));
-}
-
-function useMatchedStore(poi: Poi | undefined): StoreProfile | undefined {
-  const storeProfiles = useApp((s) => s.storeProfiles);
-  return useMemo(() => (poi ? matchStoreProfile(poi, storeProfiles) : undefined), [poi, storeProfiles]);
-}
-
-export function useSelectedStoreProfile(): StoreProfile | undefined {
-  const poi = useSelected();
-  return useMatchedStore(poi);
-}
 
 /** A locker bank's state as one toned phrase in the facts line: "空きあり 36" / "残りわずか 3" / "満車". */
 const LOCKER_STATUS: Record<LockerBankStatus, { label: StrKey; tone: 'ok' | 'warn' | 'danger' | 'muted' }> = {
@@ -230,6 +219,7 @@ export function DetailHeader() {
         <div className="grid gap-2 mt-3.5">
           <div className="flex items-center gap-2">
             <Button
+              {...prefetchOnIntent(routeSheet)}
               className="flex-1"
               onClick={() => {
                 useApp.setState({ toMapPin: { ...selectedMapPoint, name: title } });
@@ -410,6 +400,7 @@ export function DetailHeader() {
           <div className="grid gap-2 mt-3.5">
             <div className="flex items-center gap-2">
               <Button
+                {...prefetchOnIntent(routeSheet)}
                 className="flex-1"
                 onClick={() => {
                   setProfile('fastest');
@@ -561,6 +552,7 @@ export function DetailHeader() {
       <div className="grid gap-2 mt-3.5">
         <div className="flex items-center gap-2">
           <Button
+            {...prefetchOnIntent(routeSheet)}
             className="flex-1"
             onClick={() => {
               if (isLocker) setProfile('fastest');

@@ -4,9 +4,10 @@ import { useT } from '../../i18n/index.ts';
 import { DEV_TOOLS } from '../../state/devTools.ts';
 import { useApp } from '../../state/store.ts';
 import { useJourney } from '../../state/journey.ts';
-import { DemoWalkPanel } from '../chrome/DemoWalkPanel.tsx';
-import { OpsPanel, StationSwitcher, useElevatorStatus } from '../chrome/OpsPanel.tsx';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
+import { StationSwitcher, useElevatorStatus } from '../chrome/StationStatus.tsx';
 import { Endpoints, EvStatus, MapPickBanner, NavBanner, useStationLabel } from '../chrome/TopBar.tsx';
+import { DevPanels, menuDrawer } from '../lazy.tsx';
 import { SheetSearchBar } from '../sheets/SheetSearchBar.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
 
@@ -84,7 +85,7 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
           <button type="button" className="sn-lang sn-hit" lang={locale === 'ja' ? 'en' : 'ja'} aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
             {locale === 'ja' ? 'EN' : '日本語'}
           </button>
-          <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)}>
+          <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)} {...prefetchOnIntent(menuDrawer)}>
             <Menu size={20} strokeWidth={2.3} aria-hidden />
           </IconButton>
         </header>
@@ -103,14 +104,7 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
                 )}
               </>
             )}
-            {DEV_TOOLS && (
-              <>
-                <OpsPanel />
-                <div className="sn-popover-sep" aria-hidden="true" />
-                <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
-                <DemoWalkPanel onAction={() => setOpsOpen(false)} />
-              </>
-            )}
+            {DEV_TOOLS && <DevPanels onAction={() => setOpsOpen(false)} />}
           </div>
         )}
 

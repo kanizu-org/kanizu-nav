@@ -44,7 +44,8 @@ Set `VITE_CATALOG_URL` to the gateway's `/cdn/catalog.json` URL and
 `VITE_CATALOG_PUBLIC_KEYS` to comma-separated **public** Ed25519 keys (64 hex
 characters each) at build time. Obtain the pins separately from the CDN. Serve
 through HTTPS or localhost with WebCrypto Ed25519 support. With no URL the
-bundled world still starts offline; the explicit transit demo stays bundled.
+bundled world still starts with no catalog; its stations and buildings are chunks
+of the build, fetched when idle. The explicit transit demo stays bundled.
 
 The client pairs the catalog with `world/index.json` from the same generation.
 A network failure can use the last verified pair from IndexedDB, not an unsigned
@@ -117,6 +118,7 @@ src/
     picto/       The app's own pictogram set (24 × 24 grid, one fill, no strokes)
     index.tsx    Which pictogram a place or a route step gets, and how it is boxed
   components/
+    lazy.tsx     Everything the first paint does not show: split into chunks, prefetched on hover, focus and idle
     ui/          Primitives: Button, IconButton, Chip, Pill, Segmented, Switch, Slider, Drawer, BottomSheet
     map/         Canvas host, DOM markers, floor rail, map controls, cutaway inset
     chrome/      Phone top bar, route endpoints, maneuver banner, ops panel, menu, onboarding, overlays

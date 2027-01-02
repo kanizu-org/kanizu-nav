@@ -6,6 +6,7 @@ import type { RouteProfile } from '../../domain/types.ts';
 import { Picto, StepIcon } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
 import { PROFILE_LABEL, PROFILE_SHORT } from '../../i18n/strings.ts';
+import { prefetchOnIntent } from '../../lib/lazyPart.tsx';
 import { encodeQr, qrToSvgPath } from '../../lib/qr.ts';
 import { floorOf, floorShort, useActiveRoute, useRouteNeeds, useRouteSet, type ActiveRoute } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -14,6 +15,7 @@ import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
 import { Segmented } from '../ui/Segmented.tsx';
+import { navSheet } from '../lazy.tsx';
 import { RerouteNotice } from './RerouteNotice.tsx';
 import { StepList } from './StepList.tsx';
 
@@ -121,7 +123,7 @@ export function RouteHeader() {
               <span className="sn-sub sn-sign">{formatMetres(active.route.path.lengthM)}</span>
             </div>
             {/* one brand colour for the primary action, whatever the profile */}
-            <Button onClick={startNav} className="min-w-[112px]">
+            <Button onClick={startNav} className="min-w-[112px]" {...prefetchOnIntent(navSheet)}>
               {t('start')}
             </Button>
           </div>
