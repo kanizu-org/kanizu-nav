@@ -89,6 +89,7 @@ async fn run() -> Result<(), Failure> {
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticks.tick().await;
+        refresher.finish_release().await;
         loop {
             ticks.tick().await;
             refresher.refresh_all().await;

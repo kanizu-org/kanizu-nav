@@ -39,7 +39,7 @@ use crate::model::{
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
 use crate::signing::{verify_catalog, CatalogSigner, PublicKeyInfo};
-use crate::store::{Artifact, ArtifactKey, SnapshotStore, StoreError};
+use crate::store::{ArtifactKey, SnapshotStore, StoreError};
 use crate::upstream::{HealthStatus, UpstreamError, UpstreamHealth, UpstreamProvider, UpstreamSnapshot};
 use crate::{helmert, sha256_hex};
 
@@ -330,11 +330,10 @@ impl Gateway {
             return Err(GatewayError::Package(format!("the package is for station `{}`, not `{station_id}`", package.station_id())));
         }
         let now_ms = self.clock.now_ms();
-        let manifest = package.pkg.manifest();
         let existing = self.repo.station(station_id).await?;
         let mut station = existing.clone().unwrap_or_else(|| Station {
             id: station_id.to_owned(),
-            name: L10n::new(manifest.name.ja(), manifest.name.en()),
+            name: package.name(),
             floor_map: Default::default(),
             fare_zone_map: Default::default(),
             package: None,
@@ -652,6 +651,7 @@ impl Gateway {
                 tracing::error!(station_id = %station.id, code = error.code(), "overlay refresh failed");
             }
         }
+        self.finish_release().await;
     }
 
     // ------------------------------------------------------------- publish
@@ -681,9 +681,9 @@ impl Gateway {
 
     /// Every station with a live publication, except `station_id`, each as it
     /// was published.
-    async fn published_besides(&self, station_id: &str) -> Result<Vec<(Station, Publication)>> {
+    async fn published_besides(&self, station_id: Option<&str>) -> Result<Vec<(Station, Publication)>> {
         let mut published = Vec::new();
-        for station in self.repo.stations().await?.into_iter().filter(|station| station.id != station_id) {
+        for station in self.repo.stations().await?.into_iter().filter(|station| Some(station.id.as_str()) != station_id) {
             if let Some(publication) = self.repo.publication(&station.id).await? {
                 published.push((self.as_published(station, &publication).await?, publication));
             }
@@ -694,14 +694,24 @@ impl Gateway {
     /// `station` with the name and package of `publication`, which are not its
     /// current ones when an upload has not been published yet.
     async fn as_published(&self, mut station: Station, publication: &Publication) -> Result<Station> {
-        if let Some(listing) = publication.listing.clone() {
-            station.name = listing.name;
-            station.package = Some(listing.package);
-        } else if station.package.as_ref().is_none_or(|package| package.sha256 != publication.package_sha256) {
-            let package = self.open_package(&station.id, &publication.package_sha256).await?;
-            station.package = Some(package.package_ref(publication.published_at_ms));
-        }
+        let listing = match publication.listing.clone() {
+            Some(listing) => listing,
+            None => {
+                let package = self.open_package(&station.id, &publication.package_sha256).await?;
+                Listing { name: package.name(), package: package.package_ref(publication.published_at_ms) }
+            }
+        };
+        station.name = listing.name;
+        station.package = Some(listing.package);
         Ok(station)
+    }
+
+    /// `generated_at` of the catalog clients read now.
+    async fn catalog_time(&self) -> Result<Option<UnixMillis>> {
+        let stored = self.store.get(&ArtifactKey::Catalog).await?;
+        Ok(stored
+            .and_then(|stored| verify_catalog(&stored.bytes, &self.signer.trusted_keys()).ok())
+            .and_then(|catalog| catalog["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339)))
     }
 
     /// The timestamp of the next release. Clients refuse a catalog or a world
@@ -709,10 +719,7 @@ impl Gateway {
     /// before it, even when the clock steps back. The stored catalog counts
     /// too, for a repository that started empty.
     async fn release_time(&self) -> Result<UnixMillis> {
-        let stored = self.store.get(&ArtifactKey::Catalog).await?;
-        let last_ms = stored
-            .and_then(|stored| verify_catalog(&stored.bytes, &self.signer.trusted_keys()).ok())
-            .and_then(|catalog| catalog["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339));
+        let last_ms = self.catalog_time().await?;
         let now_ms = self.clock.now_ms();
         Ok(self.repo.reserve_release_time(last_ms.map_or(now_ms, |last_ms| now_ms.max(last_ms + 1))).await?)
     }
@@ -741,41 +748,58 @@ impl Gateway {
         Ok(vec![(ArtifactKey::WorldIndex, world_index.into()), (ArtifactKey::Catalog, catalog.into())])
     }
 
-    /// Writes `files` in order, then runs `record`, which puts the change in
-    /// the repository. When any of it fails, the files are put back as they
-    /// were: what clients read and what the repository says stay the same.
-    /// Callers hold `publish_lock`.
+    /// Stages `files`, runs `record`, which puts the change in the repository,
+    /// and only then lets clients see the files, in order. Nobody can read a
+    /// release that is not on record, and when staging or `record` fails
+    /// nothing has changed. Once it is on record it stands: should a file fail
+    /// to go out after that, [`finish_release`](Self::finish_release) follows
+    /// up. Callers hold `publish_lock`.
     async fn commit<T>(&self, files: Vec<(ArtifactKey, Bytes)>, record: impl Future<Output = Result<T>> + Send) -> Result<T> {
-        let mut previous = Vec::new();
-        for (key, _) in &files {
-            previous.push((key.clone(), self.store.get(key).await?));
+        let mut staged = Vec::new();
+        for (key, bytes) in files {
+            staged.push(self.store.stage(&key, bytes).await?);
         }
-        let outcome = async {
-            for (key, bytes) in files {
-                self.store.put(&key, bytes).await?;
-            }
-            record.await
+        let recorded = record.await?;
+        for file in staged {
+            file.promote().await?;
         }
-        .await;
-        if outcome.is_err() {
-            for (key, artifact) in previous.into_iter().rev() {
-                if let Err(error) = self.restore(&key, artifact).await {
-                    tracing::error!(path = key.path(), %error, "a failed release could not be undone; publish or withdraw again to repair it");
-                }
-            }
-        }
-        outcome
+        Ok(recorded)
     }
 
-    async fn restore(&self, key: &ArtifactKey, artifact: Option<Artifact>) -> Result<()> {
-        // A write that failed has usually changed nothing.
-        if self.store.get(key).await? != artifact {
-            match artifact {
-                Some(artifact) => drop(self.store.put(key, artifact.bytes).await?),
-                None => self.store.remove(key).await?,
+    /// Releases the catalog and the world index again when the repository holds
+    /// a later change than they do: the process stopped, or the store failed,
+    /// after the change was recorded. Runs at startup and on every
+    /// [`refresh_all`](Self::refresh_all).
+    pub async fn finish_release(&self) {
+        let _guard = self.publish_lock.lock().await;
+        match self.finish_release_locked().await {
+            Ok(false) => {}
+            Ok(true) => tracing::warn!("finished a release that had been interrupted"),
+            Err(error) => tracing::error!(%error, "an interrupted release could not be finished"),
+        }
+    }
+
+    async fn finish_release_locked(&self) -> Result<bool> {
+        // A repository that started empty knows of no release, and leaves alone
+        // what an earlier one published.
+        if self.repo.last_release().await? <= self.catalog_time().await? {
+            return Ok(false);
+        }
+        let published = self.published_besides(None).await?;
+        for (station, publication) in &published {
+            // Nor is a catalog of packages that the store has lost any use.
+            self.package(station).await?;
+            let directory = match ArtifactKey::directory(&station.id) {
+                Some(key) => self.store.get(&key).await?,
+                None => None,
+            };
+            if directory.is_none_or(|directory| sha256_hex(&directory.bytes) != publication.directory_sha256) {
+                tracing::error!(station_id = %station.id, "directory.json is not the one last published; publish the station again");
             }
         }
-        Ok(())
+        let files = self.build_release(self.release_time().await?, &published).await?;
+        self.commit(files, async { Ok(()) }).await?;
+        Ok(true)
     }
 
     async fn publish_locked(&self, station_id: &str, actor: &str) -> Result<Publication> {
@@ -802,7 +826,7 @@ impl Gateway {
             config: &self.config,
         });
         let directory_bytes = serde_json::to_vec(&built.doc).expect("directory serialises");
-        let mut published = self.published_besides(station_id).await?;
+        let mut published = self.published_besides(Some(station_id)).await?;
         let at_ms = self.release_time().await?;
         let publication = Publication {
             station_id: station_id.to_owned(),
@@ -822,7 +846,7 @@ impl Gateway {
             withdrawn_at_ms: None,
         };
         published.push((station, publication.clone()));
-        // The catalog is written last: it never points at artifacts that are not there.
+        // The catalog goes out last: it never points at artifacts that are not there.
         let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
         let mut files = vec![(directory_key, Bytes::from(directory_bytes))];
         files.extend(self.build_release(at_ms, &published).await?);
@@ -853,7 +877,7 @@ impl Gateway {
             let _guard = self.publish_lock.lock().await;
             let not_published = || GatewayError::NotPublished(station_id.to_owned());
             let live = self.repo.publication(station_id).await?.ok_or_else(not_published)?;
-            let published = self.published_besides(station_id).await?;
+            let published = self.published_besides(Some(station_id)).await?;
             let at_ms = self.release_time().await?;
             let entry = self.audit_entry(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": live.package_sha256 }));
             self.commit(self.build_release(at_ms, &published).await?, async {

@@ -4,8 +4,9 @@
 mod common;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use common::{find, Harness, Options, Reply, AOBA_NORTH, SAKURAMACHI_CENTRAL, TOKEN};
+use common::{find, Harness, Options, Reply, TempDb, AOBA_NORTH, SAKURAMACHI_CENTRAL, TOKEN};
 use knz_core::package::{LoadedPackage, OpenOptions};
 use knz_core::routing::graph::NodeKind;
 use knz_core::testkit::{demo_station, DemoOptions, Fixture, Geo, GraphAuthor, Rng, LEVEL_1F};
@@ -13,7 +14,7 @@ use knz_core::time::parse_rfc3339;
 use knz_core::world::{WorldIndex, WorldStation};
 use nav_gateway::artifacts::world_index::{self, compressed_len, VerifyWorldError, WorldConfig};
 use nav_gateway::config::PipelineConfig;
-use nav_gateway::model::NewAudit;
+use nav_gateway::repo::SqliteRepository;
 use nav_gateway::sha256_hex;
 use nav_gateway::signing::{canonical_json, verify_catalog, verify_in, SigningDomain, VerifyError};
 use nav_gateway::store::ArtifactKey;
@@ -331,21 +332,30 @@ async fn an_upload_reaches_clients_only_when_its_own_station_is_published() {
     assert_eq!(h.admin("POST", "/stations/aoba-north/withdraw", None).await.status, 200);
     assert_eq!(listings(&h, SAKURAMACHI_CENTRAL).await, published, "after another station's withdrawal");
 
-    // A publication recorded before listings were: its package is still known by hash.
-    let mut legacy = h.repo.publication(SAKURAMACHI_CENTRAL).await.unwrap().unwrap();
-    assert!(legacy.listing.take().is_some());
-    legacy.published_at_ms += 1;
-    let entry = NewAudit { at_ms: 0, actor: "test".into(), action: "publish.succeeded".into(), station_id: None, detail: Value::Null };
-    h.repo.record_publication(&legacy, entry).await.unwrap();
-    assert_eq!(publish(&h, AOBA_NORTH).await.status, 200);
-    let [listed, entry] = listings(&h, SAKURAMACHI_CENTRAL).await;
-    assert_eq!(listed["package"], published[0]["package"]);
-    assert_eq!((&entry["exits"], &entry["facilities"]), (&published[1]["exits"], &published[1]["facilities"]));
-
     assert_eq!(publish(&h, SAKURAMACHI_CENTRAL).await.status, 200);
     let [listed, entry] = listings(&h, SAKURAMACHI_CENTRAL).await;
     assert_eq!((&listed["package"]["sha256"], &listed["name"]["en"]), (&json!(sha256), &json!("New")));
     assert_eq!((&entry["exits"][0]["name"]["en"], &entry["name"]["en"]), (&json!("New Exit"), &json!("New")));
+}
+
+/// Publications recorded before listings were say only which package they had.
+#[tokio::test]
+async fn a_publication_without_a_listing_keeps_the_name_in_its_package() {
+    let db = TempDb::new("legacy");
+    let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).unwrap()), ..Options::default() }).await;
+    let sql = rusqlite::Connection::open(&db.0).unwrap();
+    assert_eq!(sql.execute("UPDATE publications SET report = json_remove(report, '$.listing')", []).unwrap(), 2);
+    let published = listings(&h, SAKURAMACHI_CENTRAL).await;
+    let same = h.station(SAKURAMACHI_CENTRAL).package.clone();
+    let name = LoadedPackage::from_slice(&same, &OpenOptions::default()).unwrap().manifest().name.clone();
+    for (draft, operation) in [(fixture(|_| Vec::new()).build(), "withdraw"), (same, "publish")] {
+        upload(&h, &format!("{SAKURAMACHI_CENTRAL}/package?name_ja=下書き&name_en=Draft"), draft).await;
+        assert_eq!(h.admin("POST", &format!("/stations/{AOBA_NORTH}/{operation}"), None).await.status, 200);
+        let [listed, entry] = listings(&h, SAKURAMACHI_CENTRAL).await;
+        assert_eq!((listed["name"]["ja"].as_str(), listed["name"]["en"].as_str()), (Some(name.ja()), Some(name.en())));
+        assert_eq!(listed["package"], published[0]["package"]);
+        assert_eq!(entry, published[1], "{operation}");
+    }
 }
 
 #[tokio::test]

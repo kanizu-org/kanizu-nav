@@ -16,7 +16,7 @@ use nav_gateway::gateway::Gateway;
 use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository};
 use nav_gateway::signing::{CatalogSigner, TrustedKeys};
-use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, SnapshotStore, StoreError};
+use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, SnapshotStore, Staged, StoreError};
 use nav_gateway::upstream::mock::{self, MockControl};
 use nav_gateway::upstream::v0200::V0200Provider;
 use serde_json::Value;
@@ -37,29 +37,71 @@ pub const SECOND_TOKEN: &str = "test-token-for-ken-00002";
 #[derive(Default)]
 pub struct FaultyStore {
     inner: MemoryStore,
-    /// Writes to the artifact at this path fail.
-    pub broken: Mutex<Option<String>>,
-    /// How long every write takes.
+    /// The artifact at this path cannot be staged.
+    pub unwritable: Mutex<Option<String>>,
+    /// The artifact at this path can be staged, and then not promoted.
+    pub stuck: Mutex<Option<String>>,
+    /// How long every promotion takes.
     pub delay: Mutex<Duration>,
+}
+
+impl FaultyStore {
+    fn check(fault: &Mutex<Option<String>>, key: &ArtifactKey) -> Result<(), StoreError> {
+        if fault.lock().unwrap().as_ref() == Some(&key.path()) {
+            return Err(StoreError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into()));
+        }
+        Ok(())
+    }
+}
+
+struct FaultyStaged<'a> {
+    store: &'a FaultyStore,
+    key: ArtifactKey,
+    inner: Box<dyn Staged + 'a>,
+}
+
+#[async_trait::async_trait]
+impl Staged for FaultyStaged<'_> {
+    async fn promote(self: Box<Self>) -> Result<String, StoreError> {
+        let delay = *self.store.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        FaultyStore::check(&self.store.stuck, &self.key)?;
+        self.inner.promote().await
+    }
 }
 
 #[async_trait::async_trait]
 impl SnapshotStore for FaultyStore {
-    async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
-        let delay = *self.delay.lock().unwrap();
-        tokio::time::sleep(delay).await;
-        if self.broken.lock().unwrap().as_ref() == Some(&key.path()) {
-            return Err(StoreError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into()));
-        }
-        self.inner.put(key, bytes).await
+    async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError> {
+        Self::check(&self.unwritable, key)?;
+        Ok(Box::new(FaultyStaged { store: self, key: key.clone(), inner: self.inner.stage(key, bytes).await? }))
     }
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
         self.inner.get(key).await
     }
+}
 
-    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
-        self.inner.remove(key).await
+/// A SQLite file that is gone when the test is.
+pub struct TempDb(pub std::path::PathBuf);
+
+impl TempDb {
+    pub fn new(name: &str) -> Self {
+        let db = Self(std::env::temp_dir().join(format!("nav-gateway-{name}-{}.db", std::process::id())));
+        db.delete();
+        db
+    }
+
+    fn delete(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+        }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        self.delete();
     }
 }
 

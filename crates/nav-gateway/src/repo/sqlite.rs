@@ -347,6 +347,10 @@ impl Repository for SqliteRepository {
         })
     }
 
+    async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
+        self.with(|c| Ok(c.query_row("SELECT MAX(COALESCE(json_extract(report, '$.withdrawn_at_ms'), published_at)) FROM publications", [], |row| row.get(0))?))
+    }
+
     async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()> {
         self.with(|c| {
             let tx = c.transaction()?;

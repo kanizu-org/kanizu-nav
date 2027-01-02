@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{FaultyStore, Harness, Options, AOBA_NORTH, OPERATOR, SAKURAMACHI_CENTRAL};
+use common::{FaultyStore, Harness, Options, TempDb, AOBA_NORTH, OPERATOR, SAKURAMACHI_CENTRAL};
 use nav_gateway::artifacts::world_index::{self, VerifyWorldError};
 use nav_gateway::clock::Clock;
 use nav_gateway::demo;
@@ -46,28 +46,6 @@ async fn change(h: &Harness, operation: &str) -> u16 {
     h.admin("POST", &format!("/stations/{AOBA_NORTH}/{operation}"), None).await.status
 }
 
-struct TempDb(std::path::PathBuf);
-
-impl TempDb {
-    fn new(name: &str) -> Self {
-        let db = Self(std::env::temp_dir().join(format!("nav-gateway-{name}-{}.db", std::process::id())));
-        db.delete();
-        db
-    }
-
-    fn delete(&self) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
-        }
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        self.delete();
-    }
-}
-
 #[tokio::test]
 async fn a_failed_store_write_changes_nothing() {
     let store = Arc::new(FaultyStore::default());
@@ -81,9 +59,9 @@ async fn a_failed_store_write_changes_nothing() {
     ] {
         h.clock.advance_ms(60_000);
         let before = everything(&h).await;
-        *store.broken.lock().unwrap() = Some(broken.to_owned());
+        *store.unwritable.lock().unwrap() = Some(broken.to_owned());
         assert_eq!(change(&h, operation).await, 500, "{operation}, {broken}");
-        *store.broken.lock().unwrap() = None;
+        *store.unwritable.lock().unwrap() = None;
         assert_eq!(everything(&h).await, before, "{operation}, {broken}");
         assert_eq!(released(&h).await.0, [AOBA_NORTH, SAKURAMACHI_CENTRAL]);
     }
@@ -98,7 +76,7 @@ async fn a_failed_store_write_changes_nothing() {
 async fn a_failed_first_publish_leaves_no_files() {
     let store = Arc::new(FaultyStore::default());
     let h = Harness::start_with(Options { store: store.clone(), roll_out: false, ..Options::default() }).await;
-    *store.broken.lock().unwrap() = Some("catalog.json".to_owned());
+    *store.unwritable.lock().unwrap() = Some("catalog.json".to_owned());
     assert!(demo::roll_out(&h.gateway, h.station(AOBA_NORTH), OPERATOR).await.is_err());
     for path in [CATALOG, INDEX, "/cdn/stations/aoba-north/directory.json"] {
         assert_eq!(h.get(path).await.status, 404, "{path}");
@@ -128,6 +106,84 @@ async fn a_change_that_cannot_be_audited_does_not_happen() {
     assert!(h.admin("GET", "/audit", None).await.json()["chain_intact"].as_bool().unwrap());
 }
 
+/// Reads the released files as fast as it can while `operation` runs.
+async fn watch(h: &Harness, operation: &str) -> (u16, Vec<(&'static str, Vec<u8>, bool)>) {
+    let mut seen = Vec::new();
+    let running = change(h, operation);
+    tokio::pin!(running);
+    loop {
+        for path in ["/cdn/stations/aoba-north/directory.json", INDEX, CATALOG] {
+            let read = async {
+                let body = h.get(path).await.body;
+                // Read after the file: what it says must be on record by now.
+                (path, body, h.repo.publication(AOBA_NORTH).await.unwrap().is_some())
+            };
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                observation = &mut read => seen.push(observation),
+                status = &mut running => return (status, seen),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn nobody_reads_a_release_before_it_is_on_record() {
+    let db = TempDb::new("unrecorded");
+    let store = Arc::new(FaultyStore::default());
+    let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).unwrap()), store: store.clone(), ..Options::default() }).await;
+    *store.delay.lock().unwrap() = Duration::from_millis(50);
+    let sql = rusqlite::Connection::open(&db.0).unwrap();
+    for (operation, live_after) in [("withdraw", false), ("publish", true)] {
+        h.clock.advance_ms(60_000);
+        let before = [h.get("/cdn/stations/aoba-north/directory.json").await.body, h.get(INDEX).await.body, h.get(CATALOG).await.body];
+        sql.execute_batch("CREATE TRIGGER broken BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        let (status, seen) = watch(&h, operation).await;
+        sql.execute_batch("DROP TRIGGER broken").unwrap();
+        assert_eq!(status, 500, "{operation}");
+        assert!(seen.iter().all(|(_, body, _)| before.contains(body)), "{operation}: a release that never happened was served");
+
+        let (status, seen) = watch(&h, operation).await;
+        assert_eq!(status, 200, "{operation}");
+        let new: Vec<_> = seen.iter().filter(|(_, body, _)| !before.contains(body)).collect();
+        assert!(!new.is_empty(), "{operation}: the release was watched going out");
+        assert!(new.iter().all(|(_, _, live)| *live == live_after), "{operation}: served before it was on record");
+    }
+}
+
+#[tokio::test]
+async fn a_release_interrupted_after_it_was_recorded_is_finished_later() {
+    for stuck in ["world/index.json", "catalog.json"] {
+        for operation in ["withdraw", "publish"] {
+            let store = Arc::new(FaultyStore::default());
+            let h = Harness::start_with(Options { store: store.clone(), ..Options::default() }).await;
+            let (_, before) = released(&h).await;
+            *store.stuck.lock().unwrap() = Some(stuck.to_owned());
+            assert_eq!(change(&h, operation).await, 500, "the files are not out yet");
+            h.gateway.finish_release().await;
+            *store.stuck.lock().unwrap() = None;
+            h.gateway.refresh_all().await;
+            let (listed, now) = released(&h).await;
+            assert_eq!(listed.contains(&AOBA_NORTH.to_owned()), operation == "publish", "{operation}, {stuck}");
+            assert!(now > before);
+            // Finished once, and then left alone.
+            h.clock.advance_ms(60_000);
+            h.gateway.refresh_all().await;
+            assert_eq!(released(&h).await.1, now);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_that_lost_its_repository_leaves_the_published_files_alone() {
+    let h = Harness::start().await;
+    let before = [h.get(INDEX).await.body, h.get(CATALOG).await.body];
+    let fresh = Harness::start_with(Options { store: h.store.clone(), roll_out: false, ..Options::default() }).await;
+    fresh.gateway.refresh_all().await;
+    assert_eq!([fresh.get(INDEX).await.body, fresh.get(CATALOG).await.body], before);
+}
+
 #[tokio::test]
 async fn every_release_is_newer_than_the_last_whatever_the_clock_does() {
     let h = Harness::start().await;
@@ -150,9 +206,9 @@ async fn a_failed_release_does_not_lend_its_timestamp_to_the_next() {
     let store = Arc::new(FaultyStore::default());
     let h = Harness::start_with(Options { store: store.clone(), ..Options::default() }).await;
     let (_, before) = released(&h).await;
-    *store.broken.lock().unwrap() = Some("catalog.json".to_owned());
+    *store.unwritable.lock().unwrap() = Some("catalog.json".to_owned());
     assert_eq!(change(&h, "withdraw").await, 500);
-    *store.broken.lock().unwrap() = None;
+    *store.unwritable.lock().unwrap() = None;
     assert_eq!(change(&h, "publish").await, 200);
     assert_eq!(released(&h).await.1, before + 2);
 }
@@ -180,10 +236,12 @@ async fn a_station_published_again_is_live_even_if_the_clock_went_back() {
 async fn hanging_up_does_not_stop_a_change_half_way() {
     let store = Arc::new(FaultyStore::default());
     let h = Harness::start_with(Options { store: store.clone(), ..Options::default() }).await;
+    let before = h.get(CATALOG).await.body;
     *store.delay.lock().unwrap() = Duration::from_millis(200);
     assert!(tokio::time::timeout(Duration::from_millis(300), change(&h, "withdraw")).await.is_err(), "hung up between the two files");
+    // The catalog goes out last.
     for _ in 0..100 {
-        if h.repo.publication(AOBA_NORTH).await.unwrap().is_none() {
+        if h.get(CATALOG).await.body != before {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -137,15 +137,25 @@ fn check(key: &ArtifactKey, bytes: &[u8]) -> Result<(), StoreError> {
 
 #[async_trait]
 pub trait SnapshotStore: Send + Sync {
-    /// Publishes `bytes` under `key`, replacing any earlier object in one
-    /// step: a concurrent reader sees the old object or the new one, never a
-    /// mixture. Returns the new entity tag.
-    async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError>;
+    /// Does everything that can go wrong in writing `bytes` under `key`, short
+    /// of letting a reader see them. Dropping the result discards them.
+    async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError>;
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError>;
 
-    /// Takes `key` off the CDN. Removing what is not there is not an error.
-    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError>;
+    /// Publishes `bytes` under `key` at once. Returns the new entity tag.
+    async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
+        self.stage(key, bytes).await?.promote().await
+    }
+}
+
+/// An artifact that is written but not yet published.
+#[async_trait]
+pub trait Staged: Send {
+    /// Publishes it, replacing any earlier object in one step: a concurrent
+    /// reader sees the old object or the new one, never a mixture. Returns the
+    /// new entity tag.
+    async fn promote(self: Box<Self>) -> Result<String, StoreError>;
 }
 
 /// Keeps artifacts in process memory. For tests and throwaway demos.
@@ -160,22 +170,31 @@ impl MemoryStore {
     }
 }
 
+struct StagedInMemory<'a> {
+    store: &'a MemoryStore,
+    key: ArtifactKey,
+    artifact: Artifact,
+}
+
+#[async_trait]
+impl Staged for StagedInMemory<'_> {
+    async fn promote(self: Box<Self>) -> Result<String, StoreError> {
+        let etag = self.artifact.etag.clone();
+        self.store.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(self.key, self.artifact);
+        Ok(etag)
+    }
+}
+
 #[async_trait]
 impl SnapshotStore for MemoryStore {
-    async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
+    async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError> {
         check(key, &bytes)?;
         let etag = etag_of(key, &bytes);
-        self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key.clone(), Artifact { bytes, etag: etag.clone() });
-        Ok(etag)
+        Ok(Box::new(StagedInMemory { store: self, key: key.clone(), artifact: Artifact { bytes, etag } }))
     }
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key).cloned())
-    }
-
-    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
-        self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(key);
-        Ok(())
     }
 }
 
@@ -193,35 +212,53 @@ impl LocalFsStore {
     }
 }
 
+struct StagedFile {
+    /// Beside `path`, so the rename never crosses a filesystem. `None` once
+    /// there is nothing left to rename.
+    temp: Option<PathBuf>,
+    path: PathBuf,
+    etag: String,
+}
+
+#[async_trait]
+impl Staged for StagedFile {
+    async fn promote(mut self: Box<Self>) -> Result<String, StoreError> {
+        if let Some(temp) = &self.temp {
+            tokio::fs::rename(temp, &self.path).await?;
+            self.temp = None;
+        }
+        Ok(std::mem::take(&mut self.etag))
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
 #[async_trait]
 impl SnapshotStore for LocalFsStore {
-    /// Write-to-temporary, flush to disk, rename. The rename is atomic on
-    /// POSIX filesystems, so a crash mid-write leaves the previous artifact
-    /// intact and a reader never opens a half-written file.
-    async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
+    /// Write-to-temporary, flush to disk, and on promotion rename. The rename
+    /// is atomic on POSIX filesystems, so a crash mid-write leaves the previous
+    /// artifact intact and a reader never opens a half-written file.
+    async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError> {
         check(key, &bytes)?;
-        let etag = etag_of(key, &bytes);
-        let path = self.root.join(key.path());
+        let mut staged = Box::new(StagedFile { temp: None, path: self.root.join(key.path()), etag: etag_of(key, &bytes) });
         // Same name means same bytes: an existing object is already complete.
-        if key.content_sha256().is_some() && tokio::fs::try_exists(&path).await? {
-            return Ok(etag);
+        if key.content_sha256().is_some() && tokio::fs::try_exists(&staged.path).await? {
+            return Ok(staged);
         }
-        let parent = path.parent().expect("artifact paths have a parent");
+        let parent = staged.path.parent().expect("artifact paths have a parent");
         tokio::fs::create_dir_all(parent).await?;
-        // The temporary sits beside its target so the rename never crosses a filesystem.
         let temp = parent.join(format!(".tmp-{}-{}", std::process::id(), self.temp_counter.fetch_add(1, Ordering::Relaxed)));
-        let written = async {
-            let mut file = tokio::fs::File::create(&temp).await?;
-            tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await?;
-            file.sync_all().await?;
-            tokio::fs::rename(&temp, &path).await
-        }
-        .await;
-        if let Err(error) = written {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(error.into());
-        }
-        Ok(etag)
+        staged.temp = Some(temp.clone());
+        let mut file = tokio::fs::File::create(&temp).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await?;
+        file.sync_all().await?;
+        Ok(staged)
     }
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
@@ -229,13 +266,6 @@ impl SnapshotStore for LocalFsStore {
             Ok(bytes) => Ok(Some(Artifact { etag: etag_of(key, &bytes), bytes: bytes.into() })),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
-        }
-    }
-
-    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
-        match tokio::fs::remove_file(self.root.join(key.path())).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
         }
     }
 }
@@ -282,9 +312,13 @@ mod tests {
         assert_ne!(first, second);
         let read = store.get(&ArtifactKey::Catalog).await.unwrap().unwrap();
         assert_eq!((read.bytes.as_ref(), read.etag), (&b"{\"v\":2}"[..], second));
-        store.remove(&ArtifactKey::Catalog).await.unwrap();
-        assert!(store.get(&ArtifactKey::Catalog).await.unwrap().is_none());
-        store.remove(&ArtifactKey::Catalog).await.expect("removing nothing is fine");
+        // Staged bytes are nobody's business until they are promoted.
+        drop(store.stage(&ArtifactKey::Catalog, Bytes::from_static(b"{\"v\":3}")).await.unwrap());
+        let staged = store.stage(&ArtifactKey::Catalog, Bytes::from_static(b"{\"v\":4}")).await.unwrap();
+        assert_eq!(store.get(&ArtifactKey::Catalog).await.unwrap().unwrap().bytes.as_ref(), b"{\"v\":2}");
+        let etag = staged.promote().await.unwrap();
+        let read = store.get(&ArtifactKey::Catalog).await.unwrap().unwrap();
+        assert_eq!((read.bytes.as_ref(), read.etag), (&b"{\"v\":4}"[..], etag));
 
         let package = b"not really a zip";
         for content_addressed in [ArtifactKey::package, ArtifactKey::world_base, ArtifactKey::world_tile] {
@@ -314,7 +348,7 @@ mod tests {
         exercise(&store).await;
         store.put(&ArtifactKey::overlay("aoba-north").unwrap(), Bytes::from_static(b"{}")).await.unwrap();
         assert!(root.join("stations/aoba-north/overlay.json").is_file());
-        // No temporary survives a completed write.
+        // No temporary survives a completed or a discarded write.
         let mut pending = vec![root.clone()];
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {

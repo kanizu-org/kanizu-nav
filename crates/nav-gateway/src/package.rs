@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::artifacts::world_index::{WorldExit, WorldFacility, WorldName};
 use crate::clock::UnixMillis;
 use crate::geo::EnuFrame;
-use crate::model::{PackageRef, Station};
+use crate::model::{L10n, PackageRef, Station};
 use crate::sha256_hex;
 use crate::snap::SnapTarget;
 
@@ -112,6 +112,12 @@ impl StationPackage {
 
     pub fn station_id(&self) -> &str {
         &self.pkg.manifest().station_id
+    }
+
+    /// The station's name as the package has it.
+    pub fn name(&self) -> L10n {
+        let name = &self.pkg.manifest().name;
+        L10n::new(name.ja(), name.en())
     }
 
     pub fn package_ref(&self, ingested_at_ms: UnixMillis) -> PackageRef {

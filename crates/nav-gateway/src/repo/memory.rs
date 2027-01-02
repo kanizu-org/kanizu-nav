@@ -126,6 +126,10 @@ impl Repository for MemoryRepository {
         }))
     }
 
+    async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
+        Ok(self.with(|s| s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms)).max()))
+    }
+
     async fn record_publication(&self, publication: &Publication, entry: NewAudit) -> RepoResult<()> {
         self.with(|s| {
             let all = s.publications.entry(publication.station_id.clone()).or_default();

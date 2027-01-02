@@ -296,7 +296,8 @@ pub struct Publication {
     pub snap_audit: Vec<SnapAuditRow>,
     pub warnings: Vec<String>,
     /// What the catalog and the world index say about the station until the
-    /// next publish. Absent in rows written before it was recorded.
+    /// next publish. Absent in rows written before it was recorded, for which
+    /// the package itself has to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<Listing>,
     /// When an operator took the station off the catalog again.
