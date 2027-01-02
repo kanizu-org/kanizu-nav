@@ -5,11 +5,13 @@ use async_trait::async_trait;
 use knz_transit::ids::{RailwayId, ServiceDate};
 use knz_transit::live::{Notice, UpstreamStatus};
 use knz_transit::network::{NetworkStation, Source};
+use serde::Deserialize;
 
 use super::odpt::{Timetable, Train};
 use crate::upstream::UpstreamError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HostTier {
     Public,
     Registered,
@@ -26,7 +28,8 @@ impl From<HostTier> for knz_transit::network::HostTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Dataset {
     Railway,
     Station,
@@ -40,7 +43,8 @@ impl Dataset {
     pub const ALL: [Self; 6] = [Self::Railway, Self::Station, Self::TrainTimetable, Self::Gtfs, Self::Train, Self::TrainInformation];
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeedEntitlement {
     pub id: String,
     pub tier: HostTier,

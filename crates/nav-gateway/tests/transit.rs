@@ -154,6 +154,8 @@ fn local_and_express_have_bilingual_display_names() {
         ("Local", "各停", "Local"),
         ("Express", "急行", "Express"),
         ("AirportLimitedExpress", "エアポート快特", "Airport Limited Express"),
+        ("AirportRapidLimitedExpress", "エアポート快特", "Airport Rapid Limited Express"),
+        ("RapidLimitedExpress", "快特", "Rapid Limited Express"),
         ("UnlistedService", "不明", "Unknown"),
     ];
     let trips = cases

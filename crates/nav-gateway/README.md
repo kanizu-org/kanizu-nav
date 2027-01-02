@@ -11,6 +11,10 @@ it, and publishes static, cacheable artifacts that the apps read from a CDN:
 | Directory | `/cdn/stations/{id}/directory.json` | `public, max-age=300, stale-while-revalidate=600, stale-if-error=86400` |
 | Overlay | `/cdn/stations/{id}/overlay.json` | `public, max-age=15, must-revalidate` |
 | Signed world index | `/cdn/world/index.json` | `public, max-age=300, must-revalidate` |
+| Rail index | `/cdn/transit/index.json` | `public, max-age=300` |
+| Signed timetables | `/cdn/transit/network/{railway}/{date}.json` | `public, max-age=3600` |
+| Live trains | `/cdn/transit/live/{railway}.json` | `public, max-age=10, must-revalidate` |
+| Signed platform calibration | `/cdn/transit/calibration/<package sha256>.json` | `public, max-age=300, must-revalidate` |
 | World base map, building tiles | `/cdn/world/base/<sha256>`, `/cdn/world/tiles/<sha256>` | `public, max-age=31536000, immutable` |
 
 Every artifact carries a strong `ETag` (its SHA-256) and answers
@@ -48,6 +52,8 @@ signing key:
 | `NAV_GATEWAY_V0200_BASE_URL`, `NAV_GATEWAY_V0200_API_USER_ID` | Default upstream |
 | `NAV_GATEWAY_STATIONS` and `…__<STATION>` variants | Per-station upstreams (`aoba-north` → `…__AOBA_NORTH`) |
 | `NAV_GATEWAY_WORLD_CONFIG` | JSON file with the world map's railway lines and non-indoor stations; see [The world index](#the-world-index) |
+| `NAV_GATEWAY_TRANSIT_CONFIG` | JSON file with the rail feed and its entitlements; unset publishes no trains. See [Trains](#trains) |
+| `NAV_GATEWAY_ODPT_KEY` | Consumer key of a registered or challenge feed. A public feed has none, and the file may not hold one |
 
 ## How a station is published
 
@@ -111,6 +117,44 @@ startup and takes effect at the next publish or withdrawal:
 `dot` shows the station, without an indoor map, for as long as it has no
 publication; its entry may take 300 bytes. `terrain_elev_m` is compared with the
 package's ground floor, and a difference over 2 m is a publish warning.
+
+## Trains
+
+`NAV_GATEWAY_TRANSIT_CONFIG` names one operator on one ODPT host, with a
+redistribution review for each of the six datasets the gateway reads:
+
+```json
+{ "entitlements": [{ "id": "toei-train", "tier": "public", "operator": "odpt.Operator:Toei", "dataset": "train",
+                     "licence": "CC-BY-4.0", "attribution_id": "toei", "may_redistribute_normalized": true, "checked_on": "2027-01-01" }],
+  "gtfs_path": "/var/lib/nav-gateway/toei-gtfs.zip", "calendar_ids": { "0": "odpt.Calendar:Weekday" }, "rollover_s": 10800 }
+```
+
+The datasets are `railway`, `station`, `train_timetable`, `gtfs`, `train` and
+`train_information` (the example lists one). If one is missing or may not be
+redistributed, the feed is off: the gateway starts without trains and removes
+the rail files of an earlier run. Station files and calibrations stay. An
+unreadable file, or a key that does not fit the tier, stops the start.
+
+Two jobs run on their own timers, apart from the overlay refresh:
+
+- **Timetables**, at startup and when a service day ends. One
+  [`transit-network.v1`](../../schemas/transit-network.v1.schema.json) per
+  railway for yesterday, today and tomorrow, signed in the domain
+  `"stanavi.transit.v1\n"`. A failed run is repeated after 1 minute, and up to
+  an hour later each time.
+- **Live trains**, every 20 s ± 10 %. One request covers all railways, and
+  clients never cause one. After a failed poll the wait doubles, up to 5 minutes.
+
+`transit/index.json` is `{ "schema": "transit-index.v1", "railways": [{ "slug",
+"railway", "service_dates", "attribution_id" }] }`. `slug` is the name in the
+paths (`odpt.Railway:Toei.Asakusa` → `toei-asakusa`). `service_dates` leaves out
+service days that are over.
+
+A [`transit-live.v1`](../../schemas/transit-live.v1.schema.json) document is not
+signed. When it cannot be renewed it keeps its trains and their `observed_at`:
+with `upstream: "down"` after a failed poll, and `"degraded"` when more than half
+of the railway's trains were unusable. `live_seq` and `generated_at_unix_ms`
+always rise, also across restarts.
 
 ## What the gateway guarantees
 
@@ -186,7 +230,8 @@ package's ground floor, and a difference over 2 m is a publish warning.
 emergency overrides, publications and their directories, the audit log, and the
 last overlay stamp `(generated_at, overlay_seq)` per station, so a restarted
 gateway continues the overlay sequence even onto an empty snapshot store. The
-last release timestamp is kept for the same reason. The crate ships two
+last live stamp per railway and the last release timestamp are kept for the same
+reason. The crate ships two
 repositories behind the `Repository` trait, an in-memory one and an embedded
 SQLite one, so it runs with no infrastructure. A unit test keeps the SQLite
 schema and the PostgreSQL migrations column-for-column in step. The migrations
@@ -206,8 +251,10 @@ cargo test -p nav-gateway
 | `publish_pipeline` | Signed catalog, tamper rejection, cache headers, directory normalisation |
 | `overlay_roundtrip` | Published `overlay.json` → `knz_core::NavSession` → `StepFreeBlockedByOutage` |
 | `failover` | 503, timeout and unreachable upstream: last-known-good keeps serving |
-| `secret_leak` | `apiUserId` and the upstream URL appear nowhere |
-| `public_surface` | Eight `GET` routes, no upload endpoints, admin auth, CORS |
+| `secret_leak` | `apiUserId`, the upstream URL and the ODPT key appear nowhere |
+| `public_surface` | Twelve `GET` routes and their cache headers, no upload endpoints, admin auth, CORS |
 | `world_index` | World index against its schema, `knz-core` and the packages; signing domain, withdrawal, rollback, size limits |
 | `release_consistency` | Failed writes, failed audit entries, interruptions and clock steps never leave the files, publications and audit log apart |
+| `transit` | ODPT rows → network and live documents: calendars, midnight, train numbers, entitlements |
+| `transit_live` | Poll rate and back-off, `live_seq`, refused documents, slow feeds, signatures, switching a feed off |
 | `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

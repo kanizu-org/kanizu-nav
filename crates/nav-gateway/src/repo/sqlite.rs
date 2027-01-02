@@ -18,7 +18,7 @@ use serde_json::Value;
 use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, LiveStamp, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
 use crate::upstream::UpstreamSnapshot;
 
 const SCHEMA: &str = include_str!("sqlite_schema.sql");
@@ -421,6 +421,23 @@ impl Repository for SqliteRepository {
                 Ok(OverlayStamp { generated_at_ms: row.get(0)?, seq: row.get::<_, i64>(1)?.max(0) as u64 })
             })
             .optional()?)
+        })
+    }
+
+    async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp> {
+        let least = LiveStamp::next(published, now_ms);
+        let seq = i64::try_from(least.seq).map_err(|_| RepoError::Backend(format!("live_seq {} out of range", least.seq)))?;
+        self.with(|c| {
+            // One statement: two gateways on one database cannot take the same number.
+            Ok(c.query_row(
+                "INSERT INTO transit_stamps (railway, last_live_seq, last_generated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (railway) DO UPDATE SET
+                     last_live_seq     = MAX(last_live_seq + 1, excluded.last_live_seq),
+                     last_generated_at = MAX(last_generated_at + 1, excluded.last_generated_at)
+                 RETURNING last_generated_at, last_live_seq",
+                params![railway, seq, least.generated_at_ms],
+                |row| Ok(LiveStamp { generated_at_ms: row.get(0)?, seq: row.get::<_, i64>(1)?.max(0) as u64 }),
+            )?)
         })
     }
 

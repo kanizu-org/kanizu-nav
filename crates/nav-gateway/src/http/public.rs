@@ -15,7 +15,7 @@ use super::{ApiError, AppState};
 use crate::store::ArtifactKey;
 
 /// `(method, path)` of everything reachable without a token.
-pub const ROUTES: [&str; 8] = [
+pub const ROUTES: [&str; 12] = [
     "/healthz",
     "/cdn/catalog.json",
     "/cdn/stations/{station_id}/directory.json",
@@ -24,6 +24,10 @@ pub const ROUTES: [&str; 8] = [
     "/cdn/world/index.json",
     "/cdn/world/base/{sha256}",
     "/cdn/world/tiles/{sha256}",
+    "/cdn/transit/index.json",
+    "/cdn/transit/calibration/{file}",
+    "/cdn/transit/network/{railway}/{file}",
+    "/cdn/transit/live/{file}",
 ];
 
 pub fn router() -> Router<AppState> {
@@ -36,6 +40,10 @@ pub fn router() -> Router<AppState> {
         .route(ROUTES[5], get(world_index))
         .route(ROUTES[6], get(world_base))
         .route(ROUTES[7], get(world_tile))
+        .route(ROUTES[8], get(transit_index))
+        .route(ROUTES[9], get(transit_calibration))
+        .route(ROUTES[10], get(transit_network))
+        .route(ROUTES[11], get(transit_live))
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
@@ -100,4 +108,20 @@ async fn world_base(State(state): State<AppState>, Path(sha256): Path<String>, h
 
 async fn world_tile(State(state): State<AppState>, Path(sha256): Path<String>, headers: HeaderMap) -> Response {
     serve(&state, ArtifactKey::world_tile(&sha256), &headers).await
+}
+
+async fn transit_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve(&state, Some(ArtifactKey::TransitIndex), &headers).await
+}
+
+async fn transit_calibration(State(state): State<AppState>, Path(file): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, file.strip_suffix(".json").and_then(ArtifactKey::transit_calibration), &headers).await
+}
+
+async fn transit_network(State(state): State<AppState>, Path((railway, file)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    serve(&state, file.strip_suffix(".json").and_then(|date| ArtifactKey::transit_network(&railway, date)), &headers).await
+}
+
+async fn transit_live(State(state): State<AppState>, Path(file): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, file.strip_suffix(".json").and_then(ArtifactKey::transit_live), &headers).await
 }

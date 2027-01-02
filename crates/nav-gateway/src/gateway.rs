@@ -200,8 +200,9 @@ pub struct Gateway {
     /// Opened packages by archive SHA-256. A package is megabytes and fully
     /// verified on load; it is opened once.
     packages: Mutex<HashMap<String, Arc<StationPackage>>>,
-    /// Serialises every write to the snapshot store, so two publishes can
-    /// never interleave their artifacts.
+    /// Serialises every write of station artifacts to the snapshot store, so two
+    /// publishes can never interleave. Rail files have a lock of their own in
+    /// [`TransitRunner`](crate::transit::TransitRunner): trains never hold up a lift outage.
     publish_lock: tokio::sync::Mutex<()>,
     /// Last `(generated_at, overlay_seq)` published per station. Seeded from
     /// the later of the repository's stamp and the stored `overlay.json`, so
@@ -237,6 +238,18 @@ impl Gateway {
 
     pub fn store(&self) -> &Arc<dyn SnapshotStore> {
         &self.store
+    }
+
+    pub(crate) fn repo(&self) -> &Arc<dyn Repository> {
+        &self.repo
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub(crate) fn signer(&self) -> &CatalogSigner {
+        &self.signer
     }
 
     pub fn public_key(&self) -> PublicKeyInfo {

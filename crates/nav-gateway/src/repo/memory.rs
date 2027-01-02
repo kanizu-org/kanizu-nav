@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use super::{check_gate, check_newest, seal, NewAlignment, RepoResult, Repository};
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::upstream::UpstreamSnapshot;
 
 #[derive(Debug, Default)]
@@ -22,6 +22,7 @@ struct State {
     directories: BTreeMap<String, String>,
     last_release_ms: Option<UnixMillis>,
     overlay_stamps: BTreeMap<String, OverlayStamp>,
+    live_stamps: BTreeMap<String, LiveStamp>,
     audit: Vec<AuditEntry>,
 }
 
@@ -170,6 +171,14 @@ impl Repository for MemoryRepository {
 
     async fn overlay_stamp(&self, station_id: &str) -> RepoResult<Option<OverlayStamp>> {
         Ok(self.with(|s| s.overlay_stamps.get(station_id).copied()))
+    }
+
+    async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp> {
+        Ok(self.with(|s| {
+            let next = LiveStamp::next(LiveStamp::latest(s.live_stamps.get(railway).copied(), published), now_ms);
+            s.live_stamps.insert(railway.to_owned(), next);
+            next
+        }))
     }
 
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {

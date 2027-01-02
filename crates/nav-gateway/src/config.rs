@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -169,19 +170,40 @@ impl Default for PipelineConfig {
 }
 
 /// One operator on one host. There are deliberately no pre-approved feeds.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransitConfig {
     pub entitlements: Vec<FeedEntitlement>,
+    /// Comes from the environment; a file that holds one is refused.
+    #[serde(skip)]
     pub api_key: Option<Secret>,
     /// Local directory or GTFS zip; not a URL and never sent the ODPT key.
     pub gtfs_path: PathBuf,
     /// GTFS service_id → ODPT calendar id, for feeds that don't use the ODPT names.
+    #[serde(default)]
     pub calendar_ids: BTreeMap<String, String>,
     /// Seconds after JST midnight at which the preceding service day ends.
     pub rollover_s: u32,
 }
 
 impl TransitConfig {
+    /// Reads the file named by `NAV_GATEWAY_TRANSIT_CONFIG`.
+    pub fn parse(bytes: &[u8], api_key: Option<Secret>) -> Result<Self, ConfigError> {
+        // serde's message can quote a value, and someone may have pasted a key into the file.
+        let config: Self = serde_json::from_slice(bytes).map_err(|error| {
+            tracing::error!(line = error.line(), column = error.column(), "the transit config does not parse at this position");
+            ConfigError::Invalid("NAV_GATEWAY_TRANSIT_CONFIG", "not a transit config")
+        })?;
+        Ok(Self { api_key, ..config })
+    }
+
+    /// Whether every dataset is listed and may be redistributed. Otherwise the
+    /// feed is switched off, which is a state and not a mistake.
+    pub fn switched_on(&self) -> bool {
+        Dataset::ALL.iter().all(|dataset| self.entitlements.iter().any(|e| &e.dataset == dataset))
+            && self.entitlements.iter().all(|e| e.may_redistribute_normalized)
+    }
+
     pub(crate) fn validate(&self, server: &ServerConfig) -> Result<(), ConfigError> {
         let denied = ConfigError::Invalid("transit feed", "each dataset needs a matching redistribution review");
         let first = self.entitlements.first().ok_or(denied.clone())?;
@@ -228,6 +250,10 @@ pub struct ServerConfig {
     pub refresh_interval: Duration,
     /// JSON file read into [`PipelineConfig::world`].
     pub world_config: Option<PathBuf>,
+    /// JSON file read into [`TransitConfig`]. `None`: no trains.
+    pub transit_config: Option<PathBuf>,
+    /// [`TransitConfig::api_key`].
+    pub odpt_key: Option<Secret>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -266,6 +292,8 @@ impl ServerConfig {
     /// | `…_BASE_URL__<STATION>`, `…_API_USER_ID__<STATION>` | Upstream of one station (`aoba-north` → `AOBA_NORTH`) |
     /// | `NAV_GATEWAY_STATIONS` | Station ids to read per-station upstream variables for |
     /// | `NAV_GATEWAY_WORLD_CONFIG` | JSON file of [`WorldConfig`]: railway lines and non-indoor stations |
+    /// | `NAV_GATEWAY_TRANSIT_CONFIG` | JSON file of [`TransitConfig`]: the rail feed and its entitlements; unset publishes no trains |
+    /// | `NAV_GATEWAY_ODPT_KEY` | Consumer key of a registered or challenge feed; a public one has none |
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let get = |key: &str| lookup(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let demo = get("NAV_GATEWAY_DEMO").is_some_and(|v| v != "0" && v != "false");
@@ -361,6 +389,8 @@ impl ServerConfig {
             station_upstreams,
             refresh_interval: Duration::from_secs(60),
             world_config: get("NAV_GATEWAY_WORLD_CONFIG").map(PathBuf::from),
+            transit_config: get("NAV_GATEWAY_TRANSIT_CONFIG").map(PathBuf::from),
+            odpt_key: get("NAV_GATEWAY_ODPT_KEY").map(Secret::new),
         })
     }
 }

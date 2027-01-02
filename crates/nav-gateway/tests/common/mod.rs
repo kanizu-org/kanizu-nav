@@ -2,6 +2,8 @@
 //! provider, and a mock upstream speaking the wire format. Synthetic data only.
 #![allow(dead_code, unused_imports)]
 
+pub mod rail;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -79,6 +81,14 @@ impl SnapshotStore for FaultyStore {
 
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
         self.inner.get(key).await
+    }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        self.inner.remove(key).await
+    }
+
+    async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
+        self.inner.rail_feed_keys().await
     }
 }
 

@@ -112,3 +112,9 @@ CREATE TABLE IF NOT EXISTS published_directories (
     station_id TEXT PRIMARY KEY REFERENCES stations (id) ON DELETE CASCADE,
     body       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS transit_stamps (
+    railway           TEXT    PRIMARY KEY,
+    last_live_seq     INTEGER NOT NULL CHECK (last_live_seq >= 1),
+    last_generated_at INTEGER NOT NULL
+);

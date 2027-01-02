@@ -37,7 +37,8 @@ pub fn router(state: AppState, cors_origins: &[String]) -> Router {
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::HEAD])
         .allow_headers([header::IF_NONE_MATCH])
-        .expose_headers([header::ETAG, header::CACHE_CONTROL]);
+        // `Date` and `Age` are how a client measures its clock against the gateway's.
+        .expose_headers([header::ETAG, header::CACHE_CONTROL, header::DATE, header::AGE]);
 
     Router::new()
         .merge(public::router().layer(public_cors))

@@ -12,6 +12,8 @@
 //! | `world/index.json` (Ed25519-signed) | short TTL | [`artifacts::world_index`] + [`signing`] |
 //! | `stations/<id>/directory.json` | short TTL | [`artifacts::directory`] |
 //! | `stations/<id>/overlay.json` | very short TTL | [`artifacts::overlay`] |
+//! | `transit/index.json`, `transit/network/<railway>/<date>.json` (Ed25519-signed) | short TTL | [`transit::runner`] + [`signing`] |
+//! | `transit/live/<railway>.json` | very short TTL | [`transit::runner`] |
 //!
 //! | Module | Role |
 //! |---|---|
@@ -21,6 +23,7 @@
 //! | [`store`] | [`store::SnapshotStore`]: where published artifacts live, and their cache policy |
 //! | [`repo`] | [`repo::Repository`]: stations, alignments, overrides, hash-chained audit log |
 //! | [`gateway`] | The publish pipeline and last-known-good failover |
+//! | [`transit`] | The rail feed: source, entitlements, compilation, and its own two timers |
 //! | [`http`] | Public read-only CDN routes and the bearer-protected admin API |
 //! | [`logging`] | The process log, with the HTTP client's connection logging capped |
 //!

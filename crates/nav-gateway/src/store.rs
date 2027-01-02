@@ -1,8 +1,9 @@
 //! Where published artifacts live, and how a CDN may cache each of them.
 //!
 //! [`ArtifactKey`] is the whole object namespace. A key can only be built
-//! from a validated station id or SHA-256, so no request can name a path
-//! outside it, and each key knows its own `Cache-Control`.
+//! from a validated station id, railway slug, service date or SHA-256, so no
+//! request can name a path outside it, and each key knows its own
+//! `Cache-Control`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,8 +12,9 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use knz_transit::ids::ServiceDate;
 
-use crate::model::{is_sha256_hex, is_valid_station_id};
+use crate::model::{is_sha256_hex, is_valid_railway_slug, is_valid_station_id};
 use crate::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,6 +28,15 @@ pub enum ArtifactKey {
     WorldBase(String),
     /// One GLB tile of city buildings.
     WorldTile(String),
+    /// Which railways have trains, and for which service dates.
+    TransitIndex,
+    /// `transit-calibration.v1`, named by the package it belongs to. That is
+    /// not its own hash: a survey can correct it for the same package.
+    TransitCalibration(String),
+    /// `transit-network.v1` of one railway, by slug, and service date.
+    TransitNetwork(String, ServiceDate),
+    /// `transit-live.v1` of one railway, by slug.
+    TransitLive(String),
 }
 
 impl ArtifactKey {
@@ -50,12 +61,33 @@ impl ArtifactKey {
         is_sha256_hex(sha256).then(|| Self::WorldTile(sha256.to_owned()))
     }
 
+    pub fn transit_calibration(package_sha256: &str) -> Option<Self> {
+        is_sha256_hex(package_sha256).then(|| Self::TransitCalibration(package_sha256.to_owned()))
+    }
+
+    /// `slug` is the railway's short name, never its ODPT identifier; `date` is `YYYY-MM-DD`.
+    pub fn transit_network(slug: &str, date: &str) -> Option<Self> {
+        let date = ServiceDate::try_from(date.to_owned()).ok()?;
+        is_valid_railway_slug(slug).then(|| Self::TransitNetwork(slug.to_owned(), date))
+    }
+
+    pub fn transit_live(slug: &str) -> Option<Self> {
+        is_valid_railway_slug(slug).then(|| Self::TransitLive(slug.to_owned()))
+    }
+
+    /// Made from the operator's rail feed, and gone when the feed is switched
+    /// off. A calibration is not: it comes with the station's package.
+    pub fn is_rail_feed(&self) -> bool {
+        matches!(self, Self::TransitIndex | Self::TransitNetwork(..) | Self::TransitLive(_))
+    }
+
     /// The SHA-256 a content-addressed artifact is named by. Its bytes can
     /// never change.
     fn content_sha256(&self) -> Option<&str> {
         match self {
             Self::Package(sha256) | Self::WorldBase(sha256) | Self::WorldTile(sha256) => Some(sha256),
             Self::Catalog | Self::Directory(_) | Self::Overlay(_) | Self::WorldIndex => None,
+            Self::TransitIndex | Self::TransitCalibration(_) | Self::TransitNetwork(..) | Self::TransitLive(_) => None,
         }
     }
 
@@ -69,6 +101,10 @@ impl ArtifactKey {
             Self::WorldIndex => "world/index.json".to_owned(),
             Self::WorldBase(sha256) => format!("world/base/{sha256}"),
             Self::WorldTile(sha256) => format!("world/tiles/{sha256}"),
+            Self::TransitIndex => "transit/index.json".to_owned(),
+            Self::TransitCalibration(package_sha256) => format!("transit/calibration/{package_sha256}.json"),
+            Self::TransitNetwork(slug, date) => format!("transit/network/{slug}/{date}.json"),
+            Self::TransitLive(slug) => format!("transit/live/{slug}.json"),
         }
     }
 
@@ -92,14 +128,20 @@ impl ArtifactKey {
     ///   never served stale on error: the client must notice a dead origin,
     ///   raise its stale badge and stop trusting step-free routes.
     /// - The world index is short-lived and always revalidated, so a
-    ///   withdrawn station leaves the map within minutes.
+    ///   withdrawn station leaves the map within minutes. A calibration too,
+    ///   so a corrected one arrives as fast.
+    /// - Live trains are cached for seconds and, like outages, never served
+    ///   stale on error: an old sighting must not pass for a new one.
     pub fn cache_control(&self) -> &'static str {
         match self {
             Self::Package(_) | Self::WorldBase(_) | Self::WorldTile(_) => "public, max-age=31536000, immutable",
             Self::Catalog => "public, max-age=60, stale-while-revalidate=300, stale-if-error=86400",
             Self::Directory(_) => "public, max-age=300, stale-while-revalidate=600, stale-if-error=86400",
             Self::Overlay(_) => "public, max-age=15, must-revalidate",
-            Self::WorldIndex => "public, max-age=300, must-revalidate",
+            Self::WorldIndex | Self::TransitCalibration(_) => "public, max-age=300, must-revalidate",
+            Self::TransitIndex => "public, max-age=300",
+            Self::TransitNetwork(..) => "public, max-age=3600",
+            Self::TransitLive(_) => "public, max-age=10, must-revalidate",
         }
     }
 }
@@ -147,6 +189,12 @@ pub trait SnapshotStore: Send + Sync {
     async fn put(&self, key: &ArtifactKey, bytes: Bytes) -> Result<String, StoreError> {
         self.stage(key, bytes).await?.promote().await
     }
+
+    /// Unpublishes `key`. Removing what is not there is not an error.
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError>;
+
+    /// Every published artifact that [`is_rail_feed`](ArtifactKey::is_rail_feed).
+    async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError>;
 }
 
 /// An artifact that is written but not yet published.
@@ -196,6 +244,15 @@ impl SnapshotStore for MemoryStore {
     async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
         Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key).cloned())
     }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(key);
+        Ok(())
+    }
+
+    async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
+        Ok(self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().filter(|key| key.is_rail_feed()).cloned().collect())
+    }
 }
 
 /// Writes artifacts under a directory laid out exactly like the CDN, so the
@@ -209,6 +266,20 @@ pub struct LocalFsStore {
 impl LocalFsStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into(), temp_counter: AtomicU64::new(0) }
+    }
+
+    /// Names in a directory of the store; none when it does not exist.
+    async fn names(&self, dir: &str) -> Result<Vec<String>, StoreError> {
+        let mut names = Vec::new();
+        let mut entries = match tokio::fs::read_dir(self.root.join(dir)).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            names.extend(entry.file_name().into_string());
+        }
+        Ok(names)
     }
 }
 
@@ -268,10 +339,32 @@ impl SnapshotStore for LocalFsStore {
             Err(error) => Err(error.into()),
         }
     }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        match tokio::fs::remove_file(self.root.join(key.path())).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
+        let mut keys = Vec::new();
+        if tokio::fs::try_exists(self.root.join(ArtifactKey::TransitIndex.path())).await? {
+            keys.push(ArtifactKey::TransitIndex);
+        }
+        keys.extend(self.names("transit/live").await?.iter().filter_map(|name| ArtifactKey::transit_live(name.strip_suffix(".json")?)));
+        for slug in self.names("transit/network").await?.iter().filter(|slug| is_valid_railway_slug(slug)) {
+            let dates = self.names(&format!("transit/network/{slug}")).await?;
+            keys.extend(dates.iter().filter_map(|name| ArtifactKey::transit_network(slug, name.strip_suffix(".json")?)));
+        }
+        Ok(keys)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -283,12 +376,21 @@ mod tests {
         assert_eq!(ArtifactKey::WorldIndex.path(), "world/index.json");
         assert_eq!(ArtifactKey::world_base(&sha).unwrap().path(), format!("world/base/{sha}"));
         assert_eq!(ArtifactKey::world_tile(&sha).unwrap().path(), format!("world/tiles/{sha}"));
-        for bad in ["../secrets", "a/b", "", "A"] {
+        assert_eq!(ArtifactKey::TransitIndex.path(), "transit/index.json");
+        assert_eq!(ArtifactKey::transit_calibration(&sha).unwrap().path(), format!("transit/calibration/{sha}.json"));
+        assert_eq!(ArtifactKey::transit_network("toei-paper", "2030-01-02").unwrap().path(), "transit/network/toei-paper/2030-01-02.json");
+        assert_eq!(ArtifactKey::transit_live("toei-paper").unwrap().path(), "transit/live/toei-paper.json");
+        for bad in ["../secrets", "a/b", "", "A", "-a", "a_b", "a.b", "odpt.Railway:Toei.Paper", "é", &"a".repeat(64)] {
             assert!(ArtifactKey::directory(bad).is_none() && ArtifactKey::overlay(bad).is_none(), "{bad}");
+            assert!(ArtifactKey::transit_live(bad).is_none() && ArtifactKey::transit_network(bad, "2030-01-02").is_none(), "{bad}");
+        }
+        for bad in ["", "2030-02-30", "2030-1-2", "20300102", "2030-01-02/..", "../../01-02", "2030-01-０2"] {
+            assert!(ArtifactKey::transit_network("toei-paper", bad).is_none(), "{bad}");
         }
         for bad in ["abc", &"g".repeat(64), &"A".repeat(64), &format!("{}/..", "a".repeat(61))] {
             assert!(ArtifactKey::package(bad).is_none(), "{bad}");
             assert!(ArtifactKey::world_base(bad).is_none() && ArtifactKey::world_tile(bad).is_none(), "{bad}");
+            assert!(ArtifactKey::transit_calibration(bad).is_none(), "{bad}");
         }
     }
 
@@ -324,6 +426,28 @@ mod tests {
         for content_addressed in [ArtifactKey::package, ArtifactKey::world_base, ArtifactKey::world_tile] {
             exercise_content_addressed(store, content_addressed(&sha256_hex(package)).unwrap(), package).await;
         }
+
+        // A calibration is named by its package: other bytes may replace it, and its tag is its own.
+        let calibration = ArtifactKey::transit_calibration(&sha256_hex(package)).unwrap();
+        for body in [&b"{\"seq\":1}"[..], b"{\"seq\":2}"] {
+            assert_eq!(store.put(&calibration, Bytes::from_static(body)).await.unwrap(), format!("\"{}\"", sha256_hex(body)));
+        }
+
+        // The files of a rail feed can be listed and removed. Nothing else is listed.
+        assert!(store.rail_feed_keys().await.unwrap().is_empty());
+        let network = |date| ArtifactKey::transit_network("toei-paper", date).unwrap();
+        let feed = [ArtifactKey::TransitIndex, ArtifactKey::transit_live("toei-ink").unwrap(), network("2030-01-01"), network("2030-01-02")];
+        for key in &feed {
+            store.put(key, Bytes::from_static(b"{}")).await.unwrap();
+        }
+        assert_eq!(store.rail_feed_keys().await.unwrap().into_iter().collect::<HashSet<_>>(), feed.iter().cloned().collect());
+        for key in &feed {
+            store.remove(key).await.unwrap();
+            store.remove(key).await.unwrap();
+            assert!(store.get(key).await.unwrap().is_none());
+        }
+        assert!(store.rail_feed_keys().await.unwrap().is_empty());
+        assert!(store.get(&calibration).await.unwrap().is_some() && store.get(&ArtifactKey::Catalog).await.unwrap().is_some());
     }
 
     async fn exercise_content_addressed(store: &dyn SnapshotStore, key: ArtifactKey, package: &'static [u8]) {

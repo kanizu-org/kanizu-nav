@@ -16,7 +16,7 @@ pub use memory::MemoryRepository;
 pub use sqlite::SqliteRepository;
 
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::signing::canonical_json;
 use crate::upstream::UpstreamSnapshot;
 use crate::{helmert, sha256_hex};
@@ -96,6 +96,11 @@ pub trait Repository: Send + Sync {
     /// stamp backwards: each field keeps the larger of the stored and new value.
     async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()>;
     async fn overlay_stamp(&self, station_id: &str) -> RepoResult<Option<OverlayStamp>>;
+
+    /// The stamp for a railway's next live document: after every one handed out
+    /// before and after `published`, the one in the snapshot store, whatever the
+    /// clock does. It is on record once this returns, and never handed out twice.
+    async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp>;
 
     /// Appends to the audit log, assigning `seq` and chaining the hash.
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry>;
@@ -342,6 +347,16 @@ mod tests {
         assert_eq!(repo.overlay_stamp("aoba-north").await.unwrap(), Some(OverlayStamp { generated_at_ms: 70_005, seq: 8 }));
         assert!(repo.overlay_stamp("sakuramachi-central").await.unwrap().is_none());
 
+        // Live stamps: each later than the last and than what is published, per railway.
+        let (line, other) = ("odpt.Railway:Toei.Paper", "odpt.Railway:Toei.Ink");
+        let stamp = |generated_at_ms, seq| LiveStamp { generated_at_ms, seq };
+        assert_eq!(repo.advance_live_stamp(line, None, 70_000).await.unwrap(), stamp(70_000, 1));
+        assert_eq!(repo.advance_live_stamp(line, None, 90_000).await.unwrap(), stamp(90_000, 2));
+        assert_eq!(repo.advance_live_stamp(line, None, 80_000).await.unwrap(), stamp(90_001, 3), "the clock stepped back");
+        assert_eq!(repo.advance_live_stamp(line, Some(stamp(95_000, 9)), 80_000).await.unwrap(), stamp(95_001, 10), "the store is ahead");
+        assert_eq!(repo.advance_live_stamp(line, Some(stamp(1_000, 2)), 99_000).await.unwrap(), stamp(99_000, 11), "the store is behind");
+        assert_eq!(repo.advance_live_stamp(other, Some(stamp(95_000, 41)), 80_000).await.unwrap(), stamp(95_001, 42));
+
         // Audit log: sequential, chained, filterable, newest first.
         let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
@@ -378,8 +393,11 @@ mod tests {
             let repo = SqliteRepository::open(&path).unwrap();
             repo.upsert_station(&station("aoba-north")).await.unwrap();
             repo.append_audit(audit("station.created", Some("aoba-north"))).await.unwrap();
+            repo.advance_live_stamp("odpt.Railway:Toei.Paper", None, 5_000).await.unwrap();
         }
         let repo = SqliteRepository::open(&path).unwrap();
+        let stamp = repo.advance_live_stamp("odpt.Railway:Toei.Paper", None, 4_000).await.unwrap();
+        assert_eq!(stamp, LiveStamp { generated_at_ms: 5_001, seq: 2 });
         assert_eq!(repo.station("aoba-north").await.unwrap().unwrap(), station("aoba-north"));
         let next = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         assert_eq!(next.seq, 2, "the chain continues from what is on disk");
@@ -485,7 +503,7 @@ mod tests {
     fn sqlite_schema_mirrors_the_postgres_migrations() {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
         let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
         let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
@@ -499,6 +517,7 @@ mod tests {
                 "published_directories",
                 "release_stamp",
                 "stations",
+                "transit_stamps",
                 "upstream_snapshots"
             ]
         );

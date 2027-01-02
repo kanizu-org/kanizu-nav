@@ -30,6 +30,11 @@ pub fn is_valid_station_id(id: &str) -> bool {
     (1..=63).contains(&bytes.len()) && bytes[0].is_ascii_alphanumeric() && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// The short name of a railway in public paths, made by the gateway: never an ODPT identifier.
+pub fn is_valid_railway_slug(slug: &str) -> bool {
+    is_valid_station_id(slug)
+}
+
 pub fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -61,6 +66,10 @@ impl OverlayStamp {
         }
     }
 }
+
+/// The `(generated_at, live_seq)` of one railway's `transit-live.v1`, under the
+/// same rule: neither ever goes backwards.
+pub type LiveStamp = OverlayStamp;
 
 /// The immutable `.knznav` package a station currently rolls out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

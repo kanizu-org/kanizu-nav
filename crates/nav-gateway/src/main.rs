@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use nav_gateway::artifacts::world_index::WorldConfig;
 use nav_gateway::clock::SystemClock;
-use nav_gateway::config::{PipelineConfig, RepoConfig, Secret, ServerConfig};
+use nav_gateway::config::{PipelineConfig, RepoConfig, Secret, ServerConfig, TransitConfig};
 use nav_gateway::gateway::Gateway;
 use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository, SqliteRepository};
 use nav_gateway::signing::CatalogSigner;
 use nav_gateway::store::{LocalFsStore, MemoryStore, SnapshotStore};
+use nav_gateway::transit::{withdraw_rail_feed, OdptSource, TransitRunner};
 use nav_gateway::upstream::v0200::V0200Provider;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -29,6 +30,20 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The rail feed's jobs, if a feed is configured and switched on.
+fn rail_feed(config: &mut ServerConfig, gateway: &Arc<Gateway>) -> Result<Option<Arc<TransitRunner>>, Failure> {
+    let Some(path) = &config.transit_config else { return Ok(None) };
+    let bytes = std::fs::read(path).map_err(|e| format!("NAV_GATEWAY_TRANSIT_CONFIG ({}): {e}", path.display()))?;
+    let feed = TransitConfig::parse(&bytes, config.odpt_key.take())?;
+    if !feed.switched_on() {
+        tracing::warn!("the rail feed is switched off: not every dataset may be redistributed");
+        return Ok(None);
+    }
+    let (tier, attribution_id) = (feed.entitlements[0].tier, feed.entitlements[0].attribution_id.clone());
+    let source = OdptSource::new(config, feed, Arc::new(SystemClock))?;
+    Ok(Some(Arc::new(TransitRunner::new(gateway.clone(), Arc::new(source), tier, attribution_id))))
 }
 
 async fn run() -> Result<(), Failure> {
@@ -66,6 +81,8 @@ async fn run() -> Result<(), Failure> {
         gateway.set_upstream(&station_id, Arc::new(V0200Provider::new(upstream)));
     }
 
+    let rail = rail_feed(&mut config, &gateway)?;
+
     #[cfg(feature = "demo")]
     let demo_upstream = if config.demo { Some(start_demo(&gateway, &mut config).await?) } else { None };
     #[cfg(not(feature = "demo"))]
@@ -95,6 +112,16 @@ async fn run() -> Result<(), Failure> {
             refresher.refresh_all().await;
         }
     });
+
+    match rail {
+        Some(rail) => rail.start().await,
+        // Indoor guidance does not depend on it, so the gateway starts all the same.
+        None => {
+            if let Err(error) = withdraw_rail_feed(gateway.store().as_ref()).await {
+                tracing::error!(%error, "files of a rail feed that is switched off could not be removed");
+            }
+        }
+    }
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(address = %listener.local_addr()?, demo = config.demo, "nav-gateway listening");
