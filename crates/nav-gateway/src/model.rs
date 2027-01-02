@@ -384,6 +384,25 @@ impl SavedCalibration {
         Some((self.id.calibration_seq, at_ms?))
     }
 
+    /// Whether `self`, which the repository has as released last for a package,
+    /// has to give way to what the snapshot store has. The repository is ahead
+    /// only when a release was interrupted right after it was recorded. The two
+    /// can come from gateways whose clocks differ, so between two states of one
+    /// seq time decides only when nothing else does.
+    pub fn is_behind(&self, stored: &Self, stored_place: (u64, UnixMillis)) -> bool {
+        let Some(place) = self.released() else { return true };
+        if place.0 != stored_place.0 {
+            return place.0 < stored_place.0;
+        }
+        // Clients hold the stored document under this seq.
+        if self.document != stored.document {
+            return true;
+        }
+        // Taken back is taken back, until somebody publishes it after that.
+        let was_taken_back = self.status == CalibrationStatus::Published && stored.status == CalibrationStatus::Withdrawn;
+        was_taken_back || place < stored_place
+    }
+
     /// The same calibration once `by` has published it.
     pub fn published(self, at_ms: UnixMillis, by: &str) -> Self {
         Self {

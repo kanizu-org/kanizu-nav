@@ -218,9 +218,14 @@ calibration may be published again until a later one has been.
 released last for a package, also when it is withdrawn. It is never served. A
 database that is behind it, because it started empty or came from a backup,
 catches up before the next release, upload or refresh, and the audit log says
-`calibration.restored`. So neither loses a seq that clients have seen. If the
-record cannot be read, the gateway goes by the signed public file and writes the
-record again. Without such a file there is no telling which seqs are spent, as
+`calibration.restored`. So neither loses a seq that clients have seen. A seq that
+the store has as withdrawn stays withdrawn, whatever a database says and whatever
+the clocks of two gateways say, until somebody publishes it again. For the same
+reason, such a publish has to be repeated if it is interrupted before it gets
+to the record.
+
+If the record cannot be read, the gateway goes by the signed public file and
+writes the record again. Without such a file there is no telling which seqs are spent, as
 after a withdrawal: the files of that package are then left as they are, and its
 uploads, publishes and withdrawals fail with 500 until somebody restores the
 record, or deletes it to start over. Other packages are not held up.
@@ -278,20 +283,30 @@ route answers 404 at once, and the first refresh removes the file and clears
   every station last published, never from an upload still waiting for its
   publish, and is newer than all before it even when the clock steps back.
 - **The newest signed release in the store counts.** The database only adds the
-  changes it recorded after that release. So a database from a backup, an empty
-  one or another gateway's cannot bring back an older package or drop a station.
-  `private/release.json` is a copy of the signed catalog that goes out first and
-  is never served; from it a gateway with an empty database can finish a release
-  that was interrupted. Startup and every refresh also repair a catalog or world
-  index that is missing or belongs to another release, with any number of
-  published stations. Only releases signed with the gateway's own key count.
+  changes to a station that are newer than what the release says about that
+  station. So a database from a backup, an empty one or another gateway's cannot
+  bring back an older package or drop a station, and a change that was recorded
+  and then interrupted is finished even if another gateway made a release in
+  between. `private/release.json` is the signed catalog together with when each
+  station was last taken off it. It goes out first and is never served; from it
+  a gateway with an empty database can finish a release that was interrupted.
+  Startup and every refresh also repair a catalog or world index that is missing
+  or belongs to another release, with any number of published stations, and put
+  a station back on the map once its lost archive is there again. Only releases
+  signed with the gateway's own key count.
 - **A publish never undoes a newer one.** If the station was published,
   withdrawn, uploaded or aligned again while the upstream was being fetched, the
   publish is refused with 409 `publish_overtaken` and no file changes. So is
   a publish of a package from before the current release when the database does
   not know that release, as after a backup. Upload the package again if it is
-  meant. Until the station is published again, the admin API of such a database
-  shows its own older publication; the catalog is right.
+  meant. A withdrawal is refused in the same way if the catalog has another
+  publication than the database: publish the station from there first. Until
+  then, the admin API of such a database shows its own older publication; the
+  catalog is right.
+- **Only a package that clients can download is published.** The archive is read
+  and hashed once more after the upstream fetch. If it is gone the publish is
+  refused with 422 `unknown_package`, if it is damaged with `package_refused`,
+  and the last release stands. Uploading the package again replaces the file.
 - **The overlay is `knz-core`'s own format.** `overlay.json` is the document
   `knz_core::routing::overlay` parses: outages by `asset_id`, escalator
   direction flips, crowd multipliers, train-operation banners, `generated_at`

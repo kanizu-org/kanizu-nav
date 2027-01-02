@@ -4,6 +4,8 @@
 //! reproducible (see [`crate::signing`]): coordinates are integer `e7`
 //! degrees — about a centimetre, far finer than a bounding box needs.
 
+use std::collections::BTreeMap;
+
 use knz_core::time::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,25 @@ pub struct Catalog {
     /// older one, so a replayed catalog cannot roll a station back.
     pub generated_at: String,
     pub stations: Vec<CatalogStation>,
+}
+
+/// The stations that were taken off the catalog. The catalog cannot say so
+/// itself, and a repository that still has such a station as published must
+/// know whether that is a later publication, or one that was taken back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawals {
+    /// A station that left the catalog up to this release may not be in `stations`.
+    pub complete_after_ms: UnixMillis,
+    /// By id, the release that last took it off.
+    pub stations: BTreeMap<String, UnixMillis>,
+}
+
+/// The catalog as the gateway keeps it for itself, in `private/release.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseRecord {
+    #[serde(flatten)]
+    pub catalog: Catalog,
+    pub withdrawals: Withdrawals,
 }
 
 fn e7(degrees: f64) -> i64 {

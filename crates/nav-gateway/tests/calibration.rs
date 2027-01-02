@@ -1136,3 +1136,265 @@ async fn a_half_released_or_missing_catalog_or_index_is_repaired() {
         }
     }
 }
+
+/// Two gateways on one store, each with a repository of its own. The first has
+/// published every station last, so it knows what is in the catalog.
+async fn two_gateways(store: &Arc<FaultyStore>) -> (Harness, Harness) {
+    let options = || Options { store: store.clone(), signer: signer(), upstream_timeout: Duration::from_secs(1), ..Options::default() };
+    let other = Harness::start_with(options()).await;
+    (Harness::start_with(options()).await, other)
+}
+
+fn stick(store: &FaultyStore, path: Option<&str>) {
+    *store.stuck.lock().unwrap() = path.map(str::to_owned);
+}
+
+async fn on_map(h: &Harness) -> Vec<String> {
+    let index = world_index::verify(&h.get(INDEX).await.body, &h.trusted, None).unwrap();
+    index.stations.into_iter().map(|station| station.station_id).collect()
+}
+
+#[tokio::test]
+async fn a_withdrawal_outlasts_a_publish_that_another_gateway_did_not_finish() {
+    for ahead_ms in [0, 60_000, -60_000] {
+        for (stuck, published_before) in [
+            ("private/release.json", false),
+            ("transit/calibration", false),
+            ("world/index.json", false),
+            ("catalog.json", false),
+            // The other gateway never hears that it was published again.
+            ("private/calibration", true),
+        ] {
+            let case = format!("{stuck}, {ahead_ms} ms ahead");
+            let store = Arc::new(FaultyStore::default());
+            let (a, b) = two_gateways(&store).await;
+            a.clock.advance_ms(ahead_ms);
+            let sha256 = package_sha(&a);
+            ok(upload(&a, &calibration(&sha256, 1)).await);
+            if published_before {
+                ok(change(&a, &sha256, 1, "publish").await);
+            }
+            let path = if stuck.ends_with("calibration") { format!("{stuck}/{sha256}.json") } else { stuck.to_owned() };
+            stick(&store, Some(&path));
+            assert_eq!(change(&a, &sha256, 1, "publish").await.status, 500, "{case}");
+            stick(&store, None);
+
+            ok(change(&b, &sha256, 1, "withdraw").await);
+            let withdrawn = public_files(&b).await;
+            for h in [&a, &b] {
+                recover(h).await;
+                assert!(public_files(h).await == withdrawn, "{case}: nothing to add to the withdrawal");
+                assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(h, SAKURAMACHI_CENTRAL).await), (404, false), "{case}");
+                assert_eq!(statuses(h).await, [(1, "withdrawn".to_owned())], "{case}");
+            }
+            // Published after that, it is there again, for both.
+            ok(change(&a, &sha256, 1, "publish").await);
+            for h in [&b, &a] {
+                recover(h).await;
+                assert_eq!((h.get(&cdn(&sha256)).await.status, car_advice(h, SAKURAMACHI_CENTRAL).await), (200, true), "{case}");
+                assert_eq!(statuses(h).await, [(1, "published".to_owned())], "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_calibration_published_after_a_withdrawal_stays_whatever_the_clocks_say() {
+    for ahead_ms in [0, 60_000] {
+        let store = Arc::new(FaultyStore::default());
+        let (a, b) = two_gateways(&store).await;
+        a.clock.advance_ms(ahead_ms);
+        let sha256 = package_sha(&a);
+        upload_and_publish(&a, &calibration(&sha256, 1)).await;
+        recover(&b).await;
+        a.clock.advance_ms(ahead_ms);
+        stick(&store, Some("private/release.json"));
+        assert_eq!(change(&a, &sha256, 1, "withdraw").await.status, 500);
+        stick(&store, None);
+        ok(change(&b, &sha256, 1, "publish").await);
+        recover(&a).await;
+        assert_eq!((a.get(&cdn(&sha256)).await.status, car_advice(&a, SAKURAMACHI_CENTRAL).await), (200, true), "{ahead_ms} ms ahead");
+        assert_eq!(statuses(&a).await, [(1, "published".to_owned())]);
+    }
+}
+
+#[tokio::test]
+async fn two_gateways_do_not_give_phones_two_documents_under_one_seq() {
+    for ahead_ms in [0, 60_000] {
+        let store = Arc::new(FaultyStore::default());
+        let (a, b) = two_gateways(&store).await;
+        a.clock.advance_ms(ahead_ms);
+        let sha256 = package_sha(&a);
+        ok(upload(&a, &calibration(&sha256, 1)).await);
+        stick(&store, Some(&format!("private/calibration/{sha256}.json")));
+        assert_eq!(change(&a, &sha256, 1, "publish").await.status, 500);
+        stick(&store, None);
+
+        upload_and_publish(&b, &with(calibration(&sha256, 1), &[("/faces/0/formations/0/nose_s_mm", json!(79_000))])).await;
+        let released = public_files(&b).await;
+        recover(&a).await;
+        assert!(public_files(&a).await == released, "{ahead_ms} ms ahead: phones have that one");
+        let review = ok(a.admin("GET", &format!("{}/{sha256}/1", calibrations(SAKURAMACHI_CENTRAL)), None).await);
+        assert_eq!(review["document"]["faces"][0]["formations"][0]["nose_s_mm"], 79_000);
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_calibration_withdrawal_is_finished_after_other_releases() {
+    let store = Arc::new(FaultyStore::default());
+    let (a, b) = two_gateways(&store).await;
+    let sha256 = package_sha(&a);
+    upload_and_publish(&a, &calibration(&sha256, 1)).await;
+    stick(&store, Some(&format!("private/calibration/{sha256}.json")));
+    // Its clock is behind the one that published.
+    a.clock.advance_ms(-60_000);
+    assert_eq!(change(&a, &sha256, 1, "withdraw").await.status, 500);
+    stick(&store, None);
+    b.clock.advance_ms(60_000);
+    ok(b.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+    assert!(car_advice(&b, SAKURAMACHI_CENTRAL).await, "the other gateway cannot know");
+    recover(&a).await;
+    assert_eq!((a.get(&cdn(&sha256)).await.status, car_advice(&a, SAKURAMACHI_CENTRAL).await), (404, false));
+}
+
+#[tokio::test]
+async fn a_recorded_station_change_is_finished_after_an_unrelated_release() {
+    for stuck in ["private/release.json", "catalog.json"] {
+        for operation in ["withdraw", "publish"] {
+            for meanwhile in ["nothing", "unrelated", "withdrawn", "published"] {
+                let case = format!("{operation}, {stuck}, {meanwhile}");
+                let store = Arc::new(FaultyStore::default());
+                let (a, b) = two_gateways(&store).await;
+                let (old_sha, new_sha) = (package_sha(&a), sha256_hex(&new_export()));
+                upload_and_publish(&a, &calibration(&old_sha, 1)).await;
+                if operation == "publish" {
+                    let path = format!("/api/admin/stations/{SAKURAMACHI_CENTRAL}/package");
+                    let bearer = format!("Bearer {TOKEN}");
+                    ok(a.request("PUT", &path, &[("authorization", &bearer)], Some(("application/octet-stream", new_export()))).await);
+                }
+                stick(&store, Some(stuck));
+                assert_eq!(a.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/{operation}"), None).await.status, 500, "{case}");
+                stick(&store, None);
+
+                b.clock.advance_ms(60_000);
+                let aoba = (AOBA_NORTH.to_owned(), sha256_hex(&a.station(AOBA_NORTH).package));
+                let sakuramachi = |sha256: &str| (SAKURAMACHI_CENTRAL.to_owned(), sha256.to_owned());
+                let mut expected = if operation == "withdraw" { vec![aoba.clone()] } else { vec![aoba.clone(), sakuramachi(&new_sha)] };
+                match meanwhile {
+                    "nothing" => {}
+                    "unrelated" => drop(ok(b.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await)),
+                    "published" => {
+                        publish_station(&b, b.station(SAKURAMACHI_CENTRAL).package.clone()).await;
+                        expected = vec![aoba.clone(), sakuramachi(&old_sha)];
+                    }
+                    // Of what the other gateway has on record itself.
+                    _ => {
+                        publish_station(&b, b.station(SAKURAMACHI_CENTRAL).package.clone()).await;
+                        ok(b.admin("POST", &format!("/stations/{SAKURAMACHI_CENTRAL}/withdraw"), None).await);
+                        expected = vec![aoba.clone()];
+                    }
+                }
+                for h in [&a, &b] {
+                    recover(h).await;
+                    assert_eq!(listed(h).await, expected, "{case}");
+                    assert_eq!(on_map(h).await, expected.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_backup_cannot_withdraw_what_it_does_not_know() {
+    for package in [None, Some(new_export())] {
+        let name = format!("withdraw-backup-{}", package.is_some());
+        let (disk, backup) = (Disk::new(&name), TempDb::new(&format!("{name}-copy")));
+        let h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+        rusqlite::Connection::open(&disk.db.0).unwrap().execute("VACUUM INTO ?1", [backup.0.to_str().unwrap()]).unwrap();
+        h.clock.advance_ms(60_000);
+        publish_station(&h, package.unwrap_or_else(|| h.station(SAKURAMACHI_CENTRAL).package.clone())).await;
+        let released = public_files(&h).await;
+        drop(h);
+
+        let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&backup.0).unwrap()), ..disk.options() }).await;
+        let withdraw = format!("/stations/{SAKURAMACHI_CENTRAL}/withdraw");
+        for _ in 0..2 {
+            assert_eq!(refused(&h.admin("POST", &withdraw, None).await), (409, "publish_overtaken".into()), "{name}");
+            recover(&h).await;
+        }
+        assert!(public_files(&h).await == released, "{name}");
+        assert!(h.audit("?action=publish.withdrawn").await.is_empty(), "{name}");
+        // Once the station is published from here, it is known what goes.
+        publish_station(&h, new_export()).await;
+        let report = ok(h.admin("POST", &withdraw, None).await);
+        assert_eq!(report["publication"]["package_sha256"], sha256_hex(&new_export()).as_str(), "{name}");
+        assert_eq!((listed(&h).await.len(), on_map(&h).await), (1, vec![AOBA_NORTH.to_owned()]), "{name}");
+    }
+}
+
+/// Replaces the archive behind the gateway's back, or takes it away.
+fn damage_archive(disk: &Disk, sha256: &str, bytes: Option<&[u8]>) {
+    let path = disk.data.join(ArtifactKey::package(sha256).unwrap().path());
+    match bytes {
+        Some(bytes) => std::fs::write(path, bytes).unwrap(),
+        None => std::fs::remove_file(path).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_package_that_is_lost_during_the_fetch_is_not_published() {
+    let disk = Disk::new("lost-archive");
+    let h = Harness::start_with(Options { roll_out: true, upstream_timeout: Duration::from_secs(1), ..disk.options() }).await;
+    let (sha256, archive) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
+    upload_and_publish(&h, &calibration(&sha256, 1)).await;
+    let publish = format!("/stations/{SAKURAMACHI_CENTRAL}/publish");
+    for (bytes, code) in [(None, "unknown_package"), (Some(b"PK".to_vec()), "package_refused"), (Some(new_export()), "package_refused")] {
+        let (released, stations) = (public_files(&h).await, listed(&h).await);
+        h.mock.set_fault(Fault::Hang);
+        let lose = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            damage_archive(&disk, &sha256, bytes.as_deref());
+        };
+        let (reply, ()) = tokio::join!(h.admin("POST", &publish, None), lose);
+        h.mock.set_fault(Fault::None);
+        assert_eq!(refused(&reply), (422, code.into()));
+        assert_eq!(h.audit("?action=publish.refused").await[0]["detail"]["code"], code);
+        recover(&h).await;
+        assert!(public_files(&h).await == released, "{code}: the release before it stands");
+        // Uploaded again, it is whole again.
+        publish_station(&h, archive.clone()).await;
+        assert_eq!(h.get(&format!("/cdn/packages/{sha256}.knznav")).await.body, archive);
+        assert_eq!((listed(&h).await, car_advice(&h, SAKURAMACHI_CENTRAL).await), (stations, true));
+    }
+}
+
+#[tokio::test]
+async fn a_station_is_back_on_the_map_once_its_archive_is() {
+    for bytes in [None, Some(b"PK".to_vec()), Some(new_export())] {
+        for restarted in [false, true] {
+            // While a gateway has the package in memory, it notices only that the file is gone.
+            if bytes.is_some() && !restarted {
+                continue;
+            }
+            let disk = Disk::new(&format!("archive-back-{}-{restarted}", bytes.as_ref().map_or(0, Vec::len)));
+            let mut h = Harness::start_with(Options { roll_out: true, ..disk.options() }).await;
+            let (sha256, archive) = (package_sha(&h), h.station(SAKURAMACHI_CENTRAL).package.clone());
+            upload_and_publish(&h, &calibration(&sha256, 1)).await;
+            let stations = listed(&h).await;
+            damage_archive(&disk, &sha256, bytes.as_deref());
+            if restarted {
+                h = Harness::start_with(disk.options()).await;
+            }
+            // A release that cannot open the package.
+            ok(h.admin("POST", &format!("/stations/{AOBA_NORTH}/publish"), None).await);
+            assert_eq!((listed(&h).await, on_map(&h).await), (stations.clone(), vec![AOBA_NORTH.to_owned()]));
+            recover(&h).await;
+            assert_eq!(on_map(&h).await, [AOBA_NORTH], "still gone");
+
+            damage_archive(&disk, &sha256, Some(&archive));
+            recover(&h).await;
+            assert_eq!((listed(&h).await, on_map(&h).await.len()), (stations, 2));
+            assert!(car_advice(&h, SAKURAMACHI_CENTRAL).await);
+        }
+    }
+}

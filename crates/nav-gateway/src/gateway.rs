@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::alignment::{self, Aligner, AlignmentError, AlignmentReport};
-use crate::artifacts::catalog::{Catalog, CatalogStation};
+use crate::artifacts::catalog::{Catalog, CatalogStation, ReleaseRecord, Withdrawals};
 use crate::artifacts::overlay::Banners;
 use crate::artifacts::world_index::WorldIndexError;
 use crate::artifacts::{catalog, directory, overlay, world_index};
@@ -69,7 +69,7 @@ pub enum GatewayError {
     #[error("station `{0}` is not published")]
     NotPublished(String),
     /// What the publish was prepared from is no longer the latest.
-    #[error("station `{0}` was changed or published elsewhere in the meantime; check its package and publish again")]
+    #[error("station `{0}` was changed or published elsewhere in the meantime; check its package and try again")]
     Overtaken(String),
     #[error("the gateway has no package {0}")]
     UnknownPackage(String),
@@ -131,10 +131,21 @@ type ReleaseFile = (ArtifactKey, Option<Bytes>);
 /// The actor of what the gateway does to its records by itself.
 const SELF: &str = "nav-gateway";
 
+/// The last release in the store that this gateway's key signed.
+struct StoredRelease {
+    at_ms: UnixMillis,
+    catalog: Catalog,
+    withdrawals: Withdrawals,
+}
+
 /// The published stations: as in the last release, which the store holds
 /// signed, and as the repository changed them after it. A repository that
 /// started empty, came from a backup or belongs to another gateway says
 /// nothing newer about a station, so it cannot take clients back.
+///
+/// Newer is decided per station. That the release itself is newer than a change
+/// does not mean that it has the change: another gateway may have made it,
+/// without knowing of one that was interrupted.
 #[derive(Default)]
 struct ReleasedStations {
     /// When the release in the store was made. `None` when it has none of ours.
@@ -143,9 +154,16 @@ struct ReleasedStations {
     ahead: bool,
     /// By id, what the catalog says.
     entries: BTreeMap<String, CatalogStation>,
+    withdrawals: Withdrawals,
 }
 
 impl ReleasedStations {
+    fn withdraw(&mut self, station_id: &str, at_ms: UnixMillis) {
+        self.entries.remove(station_id);
+        let last_ms = self.withdrawals.stations.entry(station_id.to_owned()).or_insert(at_ms);
+        *last_ms = at_ms.max(*last_ms);
+    }
+
     fn package_sha256(&self, station_id: &str) -> Option<&str> {
         self.entries.get(station_id).map(|entry| entry.package.sha256.as_str())
     }
@@ -163,6 +181,12 @@ struct ReleasedCalibrations {
 }
 
 impl ReleasedCalibrations {
+    /// When the package's last calibration was published or taken back. The
+    /// next one comes after it, also if that was by a clock that is ahead.
+    fn released_ms(&self, package_sha256: &str) -> Option<UnixMillis> {
+        self.by_package.get(package_sha256)?.as_ref()?.released().map(|(_, at_ms)| at_ms)
+    }
+
     fn check_readable(&self, package_sha256: &str) -> Result<()> {
         if self.unreadable.contains(package_sha256) {
             return Err(StoreError::Record(format!("of package {package_sha256}")).into());
@@ -456,21 +480,31 @@ impl Gateway {
     /// The station's package, opened and indexed.
     async fn package(&self, station: &Station) -> Result<Arc<StationPackage>> {
         let reference = station.package.as_ref().ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
-        self.open_package(&station.id, &reference.sha256).await
+        self.open_package(&reference.sha256).await
     }
 
-    async fn open_package(&self, station_id: &str, sha256: &str) -> Result<Arc<StationPackage>> {
-        let no_package = || GatewayError::NoPackage(station_id.to_owned());
-        let key = ArtifactKey::package(sha256).ok_or_else(no_package)?;
+    async fn open_package(&self, sha256: &str) -> Result<Arc<StationPackage>> {
+        let unknown = || GatewayError::UnknownPackage(sha256.to_owned());
+        let key = ArtifactKey::package(sha256).ok_or_else(unknown)?;
         let cached = lock(&self.packages).get(sha256).cloned();
         if let Some(package) = cached {
             // Clients download the archive, so one that only this process still has is lost.
-            return if self.store.exists(&key).await? { Ok(package) } else { Err(no_package()) };
+            return if self.store.exists(&key).await? { Ok(package) } else { Err(unknown()) };
         }
-        let artifact = self.store.get(&key).await?.ok_or_else(no_package)?;
-        let package = Arc::new(StationPackage::load(Arc::from(artifact.bytes.as_ref())).map_err(|e| GatewayError::Package(e.to_string()))?);
+        let bytes = self.stored_archive(sha256).await?;
+        let package = Arc::new(StationPackage::load(Arc::from(bytes.as_ref())).map_err(|e| GatewayError::Package(e.to_string()))?);
         lock(&self.packages).insert(sha256.to_owned(), package.clone());
         Ok(package)
+    }
+
+    /// The archive as clients would download it, whatever this process has of it.
+    async fn stored_archive(&self, sha256: &str) -> Result<Bytes> {
+        let unknown = || GatewayError::UnknownPackage(sha256.to_owned());
+        let archive = self.store.get(&ArtifactKey::package(sha256).ok_or_else(unknown)?).await?.ok_or_else(unknown)?;
+        if sha256_hex(&archive.bytes) != sha256 {
+            return Err(GatewayError::Package(format!("the archive in the store is not package {sha256}")));
+        }
+        Ok(archive.bytes)
     }
 
     // ------------------------------------------------------------ stations
@@ -506,7 +540,12 @@ impl Gateway {
         station.updated_at_ms = now_ms;
 
         let _guard = self.publish_lock.lock().await;
-        self.store.put(&ArtifactKey::Package(package.sha256.clone()), bytes).await?;
+        let key = ArtifactKey::Package(package.sha256.clone());
+        if matches!(self.stored_archive(&package.sha256).await, Err(GatewayError::Package(_))) {
+            // Damaged. The store would keep it: to it, the same name means the same bytes.
+            self.store.remove(&key).await?;
+        }
+        self.store.put(&key, bytes).await?;
         self.repo.upsert_station(&station).await?;
         let sha256 = package.sha256.clone();
         lock(&self.packages).insert(sha256.clone(), Arc::new(package));
@@ -582,7 +621,7 @@ impl Gateway {
         let station = self.require_station(station_id).await?;
         let (levels, assets) = match self.package(&station).await {
             Ok(package) => (package.levels(), package.assets()),
-            Err(GatewayError::NoPackage(_)) => (Vec::new(), Vec::new()),
+            Err(GatewayError::NoPackage(_) | GatewayError::UnknownPackage(_)) => (Vec::new(), Vec::new()),
             Err(error) => return Err(error),
         };
         Ok(StationDetail { rollout: self.rollout(station).await?, levels, assets })
@@ -816,16 +855,9 @@ impl Gateway {
     // -------------------------------------------------------- calibrations
 
     /// The package a calibration names, whichever one the station has now.
-    async fn calibrated_package(&self, id: &CalibrationId) -> Result<Arc<StationPackage>> {
-        self.open_package(&id.station_id, &id.package_sha256).await.map_err(|error| match error {
-            GatewayError::NoPackage(_) => GatewayError::UnknownPackage(id.package_sha256.clone()),
-            error => error,
-        })
-    }
-
     async fn check_again(&self, saved: &SavedCalibration) -> Result<CheckedCalibration> {
         let doc = calibration::admit(calibration::parse(saved.document.as_bytes())?, self.config.data_mode)?;
-        Ok(calibration::check(doc, &*self.calibrated_package(&saved.id).await?, self.config.data_mode)?)
+        Ok(calibration::check(doc, &*self.open_package(&saved.id.package_sha256).await?, self.config.data_mode)?)
     }
 
     /// The calibration released last for a package, as far as the store shows:
@@ -866,7 +898,7 @@ impl Gateway {
             withdrawn_at_ms: None,
             withdrawn_by: None,
         };
-        Ok(Some((place, public.published(self.stored_release().await?.map_or_else(|| self.clock.now_ms(), |(at_ms, _)| at_ms), SELF))))
+        Ok(Some((place, public.published(self.stored_release().await?.map_or_else(|| self.clock.now_ms(), |release| release.at_ms), SELF))))
     }
 
     /// The later of `known`, which the repository has of a package, and what the
@@ -875,7 +907,7 @@ impl Gateway {
     /// the repository does not have the station. Callers hold both release locks.
     async fn catch_up(&self, package_sha256: &str, known: Option<SavedCalibration>) -> Result<Option<SavedCalibration>> {
         let Some((place, stored)) = self.stored_calibration(package_sha256).await? else { return Ok(known) };
-        if known.as_ref().and_then(SavedCalibration::released) >= Some(place) {
+        if known.as_ref().is_some_and(|known| !known.is_behind(&stored, place)) {
             return Ok(known);
         }
         let station_id = &stored.id.station_id;
@@ -997,7 +1029,7 @@ impl Gateway {
         }
         let id =
             CalibrationId { station_id: station_id.to_owned(), package_sha256: doc.package_sha256.as_str().to_owned(), calibration_seq: doc.calibration_seq };
-        let CheckedCalibration { document, summary } = calibration::check(doc, &*self.calibrated_package(&id).await?, self.config.data_mode)?;
+        let CheckedCalibration { document, summary } = calibration::check(doc, &*self.open_package(&id.package_sha256).await?, self.config.data_mode)?;
         let _guard = self.publish_lock.lock().await;
         let _releases = self.store.lock_releases().await?;
         // The repository then refuses a seq that is not above every one released.
@@ -1080,7 +1112,7 @@ impl Gateway {
         }
         // Checked again rather than trusting the row, like an alignment.
         let tier = self.check_again(&staged).await?.summary.tier;
-        let at_ms = self.release_time().await?;
+        let at_ms = self.release_time(known.released_ms(&id.package_sha256)).await?;
         let (files, car_advice) = self.calibration_release(at_ms, known, staged.published(at_ms, actor)).await?;
         let detail = json!({ "package_sha256": id.package_sha256, "calibration_seq": id.calibration_seq, "tier": tier, "car_advice": car_advice });
         let entry = self.audit_entry(actor, "calibration.published", Some(&id.station_id), detail);
@@ -1101,7 +1133,7 @@ impl Gateway {
             if live.status != CalibrationStatus::Published {
                 return Err(GatewayError::CalibrationNotPublished);
             }
-            let at_ms = self.release_time().await?;
+            let at_ms = self.release_time(known.released_ms(&id.package_sha256)).await?;
             let (files, car_advice) = self.calibration_release(at_ms, known, live.withdrawn(at_ms, actor)).await?;
             let detail = json!({ "package_sha256": id.package_sha256, "calibration_seq": id.calibration_seq });
             let entry = self.audit_entry(actor, "calibration.withdrawn", Some(&id.station_id), detail);
@@ -1123,7 +1155,7 @@ impl Gateway {
         if let Some(entry) = stations.entries.get(&station_id).filter(|_| publishing) {
             // The release leaves out a station whose entry does not fit. Advice
             // is not worth that; taking it back is.
-            match self.open_package(&station_id, &entry.package.sha256).await {
+            match self.open_package(&entry.package.sha256).await {
                 Ok(package) => drop(world_index::indoor_station(&station_id, &entry.name, &package, car_advice, &self.config.world)?),
                 Err(error @ GatewayError::Store(_)) => return Err(error),
                 // The release leaves this station out too, and reports it.
@@ -1160,39 +1192,62 @@ impl Gateway {
         }
     }
 
-    /// The last release in the store that this gateway's key signed: the public
-    /// catalog, or the private copy of a later one that did not get that far.
-    async fn stored_release(&self) -> Result<Option<(UnixMillis, Catalog)>> {
-        let mut newest: Option<(UnixMillis, Catalog)> = None;
-        for key in [ArtifactKey::Catalog, ArtifactKey::ReleaseRecord] {
-            let Some(stored) = self.store.get(&key).await? else { continue };
-            let signed = verify_catalog(&stored.bytes, &self.signer.trusted_keys()).ok().and_then(|document| serde_json::from_value::<Catalog>(document).ok());
-            let Some((at_ms, catalog)) = signed.and_then(|catalog| Some((knz_core::time::parse_rfc3339(&catalog.generated_at)?, catalog))) else { continue };
-            if newest.as_ref().is_none_or(|(newest_ms, _)| at_ms > *newest_ms) {
-                newest = Some((at_ms, catalog));
+    async fn signed_release(&self, key: &ArtifactKey) -> Result<Option<(UnixMillis, Value)>> {
+        let Some(stored) = self.store.get(key).await? else { return Ok(None) };
+        let document = verify_catalog(&stored.bytes, &self.signer.trusted_keys()).ok();
+        Ok(document.and_then(|document| Some((knz_core::time::parse_rfc3339(document["generated_at"].as_str()?)?, document))))
+    }
+
+    /// The last release: the public catalog, or the private record of a later
+    /// one that did not get that far.
+    async fn stored_release(&self) -> Result<Option<StoredRelease>> {
+        let record = self.signed_release(&ArtifactKey::ReleaseRecord).await?;
+        let recorded = record.and_then(|(at_ms, document)| Some((at_ms, serde_json::from_value::<ReleaseRecord>(document).ok()?)));
+        let public = self.signed_release(&ArtifactKey::Catalog).await?;
+        let public = public.and_then(|(at_ms, document)| Some((at_ms, serde_json::from_value::<Catalog>(document).ok()?)));
+        Ok(match (recorded, public) {
+            (Some((at_ms, record)), public) if public.as_ref().is_none_or(|(public_ms, _)| at_ms >= *public_ms) => {
+                Some(StoredRelease { at_ms, catalog: record.catalog, withdrawals: record.withdrawals })
             }
-        }
-        Ok(newest)
+            // Without its record, nobody knows what this release took off the catalog.
+            (recorded, Some((at_ms, catalog))) => {
+                let stations = recorded.map(|(_, record)| record.withdrawals.stations).unwrap_or_default();
+                Some(StoredRelease { at_ms, catalog, withdrawals: Withdrawals { complete_after_ms: at_ms, stations } })
+            }
+            (_, None) => None,
+        })
     }
 
     async fn released_stations(&self) -> Result<ReleasedStations> {
         let mut released = ReleasedStations::default();
-        if let Some((at_ms, catalog)) = self.stored_release().await? {
+        if let Some(StoredRelease { at_ms, catalog, withdrawals }) = self.stored_release().await? {
             released.stored_ms = Some(at_ms);
             released.entries = catalog.stations.into_iter().map(|entry| (entry.station_id.clone(), entry)).collect();
+            released.withdrawals = withdrawals;
         }
         for station in self.repo.stations().await? {
             let Some(last) = self.repo.last_publication(&station.id).await? else { continue };
-            // Every release is later than all before it, so one up to then is in there or was replaced.
-            if Some(last.withdrawn_at_ms.unwrap_or(last.published_at_ms)) <= released.stored_ms {
+            let station_id = station.id.clone();
+            let listed = released.entries.get(&station_id);
+            if let Some(withdrawn_ms) = last.withdrawn_at_ms {
+                // A later publication than the one that was withdrawn stays.
+                if listed.is_none_or(|entry| entry.published_at_ms() <= Some(last.published_at_ms)) {
+                    released.ahead |= listed.is_some() || released.stored_ms.is_none();
+                    released.withdraw(&station_id, withdrawn_ms);
+                }
+                continue;
+            }
+            let replaced_ms = match listed {
+                Some(entry) => entry.published_at_ms(),
+                None if released.stored_ms.is_none() => None,
+                None => released.withdrawals.stations.get(&station_id).copied().max(Some(released.withdrawals.complete_after_ms)),
+            };
+            if Some(last.published_at_ms) <= replaced_ms {
                 continue;
             }
             released.ahead = true;
-            let station_id = station.id.clone();
-            let entry = if last.withdrawn_at_ms.is_none() { catalog::entry(&self.as_published(station, &last).await?, last.published_at_ms) } else { None };
-            match entry {
-                Some(entry) => drop(released.entries.insert(station_id, entry)),
-                None => drop(released.entries.remove(&station_id)),
+            if let Some(entry) = catalog::entry(&self.as_published(station, &last).await?, last.published_at_ms) {
+                released.entries.insert(station_id, entry);
             }
         }
         Ok(released)
@@ -1204,7 +1259,7 @@ impl Gateway {
         let listing = match publication.listing.clone() {
             Some(listing) => listing,
             None => {
-                let package = self.open_package(&station.id, &publication.package_sha256).await?;
+                let package = self.open_package(&publication.package_sha256).await?;
                 Listing { name: package.name(), package: package.package_ref(publication.published_at_ms) }
             }
         };
@@ -1224,10 +1279,11 @@ impl Gateway {
     /// index older than the one they have, so each is later than every one
     /// before it, even when the clock steps back. What is in the store counts
     /// too, for a repository that started empty: every document, since an
-    /// interrupted release leaves some newer than others.
-    async fn release_time(&self) -> Result<UnixMillis> {
+    /// interrupted release leaves some newer than others. Also later than
+    /// `after_ms`, if given.
+    async fn release_time(&self, after_ms: Option<UnixMillis>) -> Result<UnixMillis> {
         let index_ms = self.signed_time(&ArtifactKey::WorldIndex, SigningDomain::World, "catalog_generated_at").await?;
-        let last_ms = self.stored_release().await?.map(|(at_ms, _)| at_ms).max(index_ms);
+        let last_ms = self.stored_release().await?.map(|release| release.at_ms).max(index_ms).max(after_ms);
         let now_ms = self.clock.now_ms();
         Ok(self.repo.reserve_release_time(last_ms.map_or(now_ms, |last_ms| now_ms.max(last_ms + 1))).await?)
     }
@@ -1262,7 +1318,7 @@ impl Gateway {
     async fn build_release(&self, at_ms: UnixMillis, stations: ReleasedStations, plan: CalibrationPlan) -> Result<Vec<ReleaseFile>> {
         let mut indoor = Vec::new();
         for (station_id, released) in &stations.entries {
-            let entry = match self.open_package(station_id, &released.package.sha256).await {
+            let entry = match self.open_package(&released.package.sha256).await {
                 Ok(package) => {
                     let car_advice = plan.car_advice(&package.sha256).unwrap_or(false);
                     world_index::indoor_station(station_id, &released.name, &package, car_advice, &self.config.world).map_err(GatewayError::from)
@@ -1280,14 +1336,13 @@ impl Gateway {
         }
         let catalog = catalog::build(at_ms, stations.entries.into_values().collect());
         let world_index = world_index::sign(&world_index::build(catalog.generated_at.clone(), indoor, &self.config.world), &self.signer)?;
-        let catalog = self.signer.sign(&serde_json::to_value(catalog).expect("catalog serialises")).map_err(|e| GatewayError::Invalid(e.to_string()))?;
-        let catalog = Bytes::from(catalog);
+        let sign = |document: serde_json::Result<Value>| {
+            self.signer.sign(&document.expect("catalog serialises")).map(Bytes::from).map_err(|e| GatewayError::Invalid(e.to_string()))
+        };
+        let public = sign(serde_json::to_value(&catalog))?;
+        let record = sign(serde_json::to_value(ReleaseRecord { catalog, withdrawals: stations.withdrawals }))?;
         let mut files = plan.files;
-        files.extend([
-            (ArtifactKey::ReleaseRecord, Some(catalog.clone())),
-            (ArtifactKey::WorldIndex, Some(world_index.into())),
-            (ArtifactKey::Catalog, Some(catalog)),
-        ]);
+        files.extend([(ArtifactKey::ReleaseRecord, Some(record)), (ArtifactKey::WorldIndex, Some(world_index.into())), (ArtifactKey::Catalog, Some(public))]);
         Ok(files)
     }
 
@@ -1342,20 +1397,21 @@ impl Gateway {
             return Ok(changed);
         }
         if stations.stored_ms.is_none() {
-            for (station_id, entry) in &stations.entries {
+            for entry in stations.entries.values() {
                 // The store may have lost everything, and a catalog of packages
                 // that are gone is no use to anyone.
-                self.open_package(station_id, &entry.package.sha256).await?;
+                self.open_package(&entry.package.sha256).await?;
             }
         }
         let mut files = self.missing_directories(&stations).await?;
-        files.extend(self.build_release(self.release_time().await?, stations, plan).await?);
+        files.extend(self.build_release(self.release_time(None).await?, stations, plan).await?);
         self.commit(files, async { Ok(()) }).await?;
         Ok(true)
     }
 
     /// Whether the catalog and the world index are missing, belong to different
-    /// releases, or are not those of the last change. With nothing on record
+    /// releases, or are not those of the last change, or the index lacks a
+    /// station that could be on it. With nothing on record
     /// and no release signed with this key, whatever is there is left alone.
     async fn release_is_due(&self, stations: &ReleasedStations, plan: &CalibrationPlan) -> Result<bool> {
         if stations.ahead || stations.stored_ms.is_none() {
@@ -1370,7 +1426,24 @@ impl Gateway {
             let car_advice = stations.package_sha256(&station.station_id).and_then(|sha256| plan.car_advice(sha256));
             car_advice.is_some_and(|car_advice| car_advice != station.car_advice)
         };
-        Ok(knz_core::time::parse_rfc3339(&index.catalog_generated_at) != stations.stored_ms || index.stations.iter().any(outdated))
+        if knz_core::time::parse_rfc3339(&index.catalog_generated_at) != stations.stored_ms || index.stations.iter().any(outdated) {
+            return Ok(true);
+        }
+        // A station is left out while its archive is gone or damaged.
+        let on_map: HashSet<&str> = index.stations.iter().map(|station| station.station_id.as_str()).collect();
+        for (station_id, entry) in stations.entries.iter().filter(|(station_id, _)| !on_map.contains(station_id.as_str())) {
+            match self.open_package(&entry.package.sha256).await {
+                Ok(package) => {
+                    let car_advice = plan.car_advice(&package.sha256).unwrap_or(false);
+                    if world_index::indoor_station(station_id, &entry.name, &package, car_advice, &self.config.world).is_ok() {
+                        return Ok(true);
+                    }
+                }
+                Err(error @ GatewayError::Store(_)) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Refuses a package that the station had before the publication clients
@@ -1414,7 +1487,7 @@ impl Gateway {
         {
             return Err(GatewayError::Overtaken(station_id.to_owned()));
         }
-        let at_ms = self.release_time().await?;
+        let at_ms = self.release_time(None).await?;
         let entry = catalog::entry(&station, at_ms).ok_or_else(|| GatewayError::NoPackage(station_id.to_owned()))?;
         stations.entries.insert(station_id.to_owned(), entry);
         let plan = self.plan_calibrations(&self.released_calibrations().await?, &stations).await?;
@@ -1452,6 +1525,8 @@ impl Gateway {
         let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
         files.push((directory_key, Some(directory.clone().into())));
         files.extend(self.build_release(at_ms, stations, plan).await?);
+        // The archive may have gone since the package was opened.
+        self.stored_archive(&package.sha256).await?;
 
         let snapped = publication.snap_audit.iter().filter(|row| row.outcome == SnapOutcome::Snapped).count();
         let detail = json!({
@@ -1481,8 +1556,12 @@ impl Gateway {
             let not_published = || GatewayError::NotPublished(station_id.to_owned());
             let live = self.repo.publication(station_id).await?.ok_or_else(not_published)?;
             let mut stations = self.released_stations().await?;
-            stations.entries.remove(station_id);
-            let at_ms = self.release_time().await?;
+            // The operator means the one on record here, and that one is gone.
+            if stations.entries.get(station_id).is_some_and(|entry| entry.published_at_ms() != Some(live.published_at_ms)) {
+                return Err(GatewayError::Overtaken(station_id.to_owned()));
+            }
+            let at_ms = self.release_time(None).await?;
+            stations.withdraw(station_id, at_ms);
             let entry = self.audit_entry(actor, "publish.withdrawn", Some(station_id), json!({ "package_sha256": live.package_sha256 }));
             let mut files = self.missing_directories(&stations).await?;
             let plan = self.plan_calibrations(&self.released_calibrations().await?, &stations).await?;
