@@ -102,3 +102,30 @@ CREATE TABLE IF NOT EXISTS overlay_stamps (
     last_generated_at INTEGER NOT NULL,
     last_overlay_seq  INTEGER NOT NULL CHECK (last_overlay_seq >= 1)
 );
+
+CREATE TABLE IF NOT EXISTS release_stamp (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    last_generated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS published_directories (
+    station_id TEXT PRIMARY KEY REFERENCES stations (id) ON DELETE CASCADE,
+    body       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transit_stamps (
+    railway           TEXT    PRIMARY KEY,
+    last_live_seq     INTEGER NOT NULL CHECK (last_live_seq >= 1),
+    last_generated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transit_owner (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    feed  TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transit_ledgers (
+    railway TEXT PRIMARY KEY,
+    ledger  TEXT NOT NULL
+);

@@ -10,10 +10,13 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use common::rail::{self, Rail};
 use common::{Harness, Options, AOBA_NORTH, SAKURAMACHI_CENTRAL, SENTINEL_API_USER_ID, SENTINEL_BASE_PATH, TOKEN};
-use nav_gateway::config::{Secret, V0200Config};
+use nav_gateway::config::{Secret, ServerConfig, V0200Config};
 use nav_gateway::model::AuditFilter;
 use nav_gateway::repo::SqliteRepository;
+use nav_gateway::signing::CatalogSigner;
+use nav_gateway::transit::{HostTier, TransitRunner};
 use nav_gateway::upstream::mock::Fault;
 use nav_gateway::upstream::{UpstreamError, UpstreamProvider};
 use serde_json::json;
@@ -21,6 +24,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// A second caller id, one the mock upstream rejects (and echoes back).
 const REJECTED_API_USER_ID: &str = "SENTINEL-REJECTED-c41f07ab93";
+
+const ODPT_KEY: &str = "SENTINEL-ODPT-KEY-9be2d4f016";
 
 static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -58,7 +63,7 @@ fn assert_clean(place: &str, haystack: &[u8], needles: &[String]) {
 
 /// Every route a caller can reach, exercised once.
 async fn drive(h: &Harness, station_ids: &[&str]) {
-    for path in ["/healthz", "/cdn/catalog.json", "/no-such-route", "/api/admin/stations"] {
+    for path in ["/healthz", "/cdn/catalog.json", "/cdn/world/index.json", "/no-such-route", "/api/admin/stations"] {
         h.get(path).await;
     }
     for path in ["/session", "/catalog", "/audit", "/audit?action=publish", "/stations", "/demo/upstream", "/no-such-route"] {
@@ -217,6 +222,81 @@ async fn the_caller_id_and_base_url_never_leave_runtime_configuration() {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
     }
+}
+
+/// A Challenge deployment's own store, database and key, in `dir`.
+fn challenge_server(dir: &std::path::Path) -> ServerConfig {
+    let seed = "55".repeat(32);
+    std::fs::write(dir.join(".nav-gateway-challenge-key-id"), CatalogSigner::from_seed_hex(&seed).unwrap().public_key().key_id).unwrap();
+    ServerConfig::from_lookup(|name| {
+        Some(match name {
+            "NAV_GATEWAY_DEMO" => "1".to_owned(),
+            "NAV_GATEWAY_TRANSIT_TIER" | "NAV_GATEWAY_TRANSIT_AUDIENCE" => "challenge".to_owned(),
+            "NAV_GATEWAY_CHALLENGE_DB" => "memory".to_owned(),
+            "NAV_GATEWAY_CHALLENGE_DATA_DIR" => dir.display().to_string(),
+            "NAV_GATEWAY_CHALLENGE_SIGNING_KEY" => seed.clone(),
+            "NAV_GATEWAY_PRODUCTION_KEY_ID" => "0123456789abcdef".to_owned(),
+            "NAV_GATEWAY_ODPT_KEY" => ODPT_KEY.to_owned(),
+            _ => return None,
+        })
+    })
+    .unwrap()
+}
+
+/// The ODPT consumer key of a keyed feed, when all goes well and when the
+/// operator echoes it back, is in nothing the rail jobs publish, log or store.
+#[tokio::test]
+async fn the_odpt_key_never_leaves_runtime_configuration() {
+    capture_logs();
+    let dir = std::env::temp_dir().join(format!("nav-gateway-odpt-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let needles = [ODPT_KEY.to_owned(), "consumerKey".to_owned(), "api.odpt.org".to_owned(), "api-challenge.odpt.org".to_owned()];
+    for (tier, server) in [(HostTier::Registered, rail::demo_server()), (HostTier::Challenge, challenge_server(&dir))] {
+        let db = common::TempDb::new(&format!("odpt-key-{tier:?}"));
+        let h = Harness::start_with(Options { repo: Arc::new(SqliteRepository::open(&db.0).expect("sqlite")), ..Options::default() }).await;
+        let feed = rail::config(tier, Some(ODPT_KEY));
+        tracing::trace!(?feed, ?server, "configuration");
+        let entitlement = feed.entitlements[0].clone();
+        let source = Rail::new(&server, feed, h.clock.clone());
+        let runner = TransitRunner::new(h.gateway.clone(), source.clone(), &entitlement);
+        runner.restore().await.unwrap();
+        runner.refresh_static().await.unwrap();
+        runner.poll_live().await;
+        // The operator quotes the key in a row, and then only fails.
+        let echo = source.train(rail::PAPER, ODPT_KEY);
+        assert_eq!(source.set_trains(vec![echo]), Err(UpstreamError::Decode("ODPT")));
+        runner.poll_live().await;
+        for error in [UpstreamError::Unavailable(429), UpstreamError::Rejected(403), UpstreamError::Timeout] {
+            source.fail_live(error.clone());
+            source.fail_static(error);
+            runner.poll_live().await;
+            let error = runner.refresh_static().await.unwrap_err();
+            tracing::error!(%error, ?error, "timetables failed");
+        }
+
+        let files = h.store.rail_feed_keys().await.unwrap();
+        assert_eq!(files.len(), 9, "two railways, three days, and the index");
+        for key in &files {
+            assert_eq!(h.get(&format!("/cdn/{}", key.path())).await.status, 200, "{}", key.path());
+        }
+        assert_eq!(h.get(rail::PAPER_LIVE).await.json()["trains"].as_array().unwrap().len(), 1, "the last good sighting");
+        h.get("/cdn/transit/live/no-such-line.json").await;
+        let ledger = h.store.get(&nav_gateway::store::ArtifactKey::TransitRecord("toei-paper".into())).await.unwrap().expect("a ledger");
+        assert_clean("a railway's ledger", &ledger.bytes, &needles);
+        drive(&h, &[SAKURAMACHI_CENTRAL]).await;
+        for (request, raw) in h.transcript.lock().unwrap().iter() {
+            assert_clean(&format!("the response to `{request}`"), raw, &needles);
+        }
+        assert_clean("the audit log", &serde_json::to_vec(&h.repo.audit(&AuditFilter::default()).await.unwrap()).unwrap(), &needles);
+        for suffix in ["", "-wal"] {
+            assert_clean("the SQLite database file", &std::fs::read(format!("{}{suffix}", db.0.display())).unwrap_or_default(), &needles);
+        }
+    }
+    let logs = LOGS.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&logs);
+    assert!(text.contains("live trains could not be fetched") && text.contains("timetables failed") && text.contains("configuration"));
+    assert_clean("the process log", &logs, &needles);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The types that hold the secrets cannot print them.

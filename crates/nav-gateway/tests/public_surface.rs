@@ -1,38 +1,84 @@
-//! ADR-04 / ADR-05: the public surface is five read-only routes. Routing is
+//! ADR-04 / ADR-05: the public surface is twelve read-only routes. Routing is
 //! computed on the device, so there is nothing for a client to upload — and
 //! no endpoint that would accept a position if one tried.
 
 mod common;
 
+use common::rail::{runner, Rail};
 use common::{Harness, TOKEN};
 use nav_gateway::http::public;
+use nav_gateway::sha256_hex;
+use nav_gateway::store::ArtifactKey;
 use serde_json::json;
+
+/// Stands in for a base map and a tile; the gateway serves both as opaque bytes.
+const WORLD_FILE: &[u8] = b"synthetic world file";
 
 const MUTATING: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
 
-async fn public_paths(h: &Harness) -> Vec<String> {
+/// One path per route, in the order of [`public::ROUTES`], with what each may be cached for.
+async fn public_paths(h: &Harness) -> Vec<(String, &'static str)> {
     let catalog = h.get("/cdn/catalog.json").await.json();
     let package = catalog["catalog"]["stations"][0]["package"]["url"].as_str().unwrap().to_owned();
+    let sha256 = sha256_hex(WORLD_FILE);
+    for key in [ArtifactKey::world_base(&sha256), ArtifactKey::world_tile(&sha256)] {
+        h.store.put(&key.unwrap(), WORLD_FILE.into()).await.unwrap();
+    }
+    let rail = runner(&h.gateway, &Rail::public(h.clock.clone()));
+    rail.refresh_static().await.unwrap();
+    rail.poll_live().await;
+    let index = h.get("/cdn/transit/index.json").await.json();
+    let (slug, date) = (index["railways"][0]["slug"].as_str().unwrap(), index["railways"][0]["service_dates"][0].as_str().unwrap());
+    h.store.put(&ArtifactKey::transit_calibration(&sha256).unwrap(), "{}".into()).await.unwrap();
+    const IMMUTABLE: &str = "public, max-age=31536000, immutable";
     vec![
-        "/healthz".to_owned(),
-        "/cdn/catalog.json".to_owned(),
-        "/cdn/stations/sakuramachi-central/directory.json".to_owned(),
-        "/cdn/stations/sakuramachi-central/overlay.json".to_owned(),
-        format!("/cdn/{package}"),
+        ("/healthz".to_owned(), "no-store"),
+        ("/cdn/catalog.json".to_owned(), "public, max-age=60, stale-while-revalidate=300, stale-if-error=86400"),
+        ("/cdn/stations/sakuramachi-central/directory.json".to_owned(), "public, max-age=300, stale-while-revalidate=600, stale-if-error=86400"),
+        ("/cdn/stations/sakuramachi-central/overlay.json".to_owned(), "public, max-age=15, must-revalidate"),
+        (format!("/cdn/{package}"), IMMUTABLE),
+        ("/cdn/world/index.json".to_owned(), "public, max-age=300, must-revalidate"),
+        (format!("/cdn/world/base/{sha256}"), IMMUTABLE),
+        (format!("/cdn/world/tiles/{sha256}"), IMMUTABLE),
+        ("/cdn/transit/index.json".to_owned(), "public, max-age=300"),
+        (format!("/cdn/transit/calibration/{sha256}.json"), "public, max-age=300, must-revalidate"),
+        (format!("/cdn/transit/network/{slug}/{date}.json"), "public, max-age=3600"),
+        (format!("/cdn/transit/live/{slug}.json"), "public, max-age=10, must-revalidate"),
     ]
 }
 
 #[tokio::test]
-async fn the_public_surface_is_five_read_only_routes() {
+async fn the_public_surface_is_twelve_read_only_routes() {
     assert_eq!(
         public::ROUTES,
-        ["/healthz", "/cdn/catalog.json", "/cdn/stations/{station_id}/directory.json", "/cdn/stations/{station_id}/overlay.json", "/cdn/packages/{file}"]
+        [
+            "/healthz",
+            "/cdn/catalog.json",
+            "/cdn/stations/{station_id}/directory.json",
+            "/cdn/stations/{station_id}/overlay.json",
+            "/cdn/packages/{file}",
+            "/cdn/world/index.json",
+            "/cdn/world/base/{sha256}",
+            "/cdn/world/tiles/{sha256}",
+            "/cdn/transit/index.json",
+            "/cdn/transit/calibration/{file}",
+            "/cdn/transit/network/{railway}/{file}",
+            "/cdn/transit/live/{file}",
+        ]
     );
     let h = Harness::start().await;
     let position = json!({ "lat": 45.0001, "lon": 10.0002, "level_id": "level-1f", "accuracy_m": 4.0, "device_id": "d-1" });
-    for path in public_paths(&h).await {
+    let paths = public_paths(&h).await;
+    assert_eq!(paths.len(), public::ROUTES.len());
+    for (path, cache_control) in paths {
         let read = h.get(&path).await;
-        assert_eq!(read.status, 200, "{path}");
+        assert_eq!((read.status, read.header("cache-control")), (200, cache_control), "{path}");
+        assert!(!path.contains("/live/") || !read.header("cache-control").contains("stale"), "an old sighting must not outlive a dead origin");
+        if path.starts_with("/cdn/") {
+            assert_eq!(read.header("etag"), format!("\"{}\"", sha256_hex(&read.body)), "{path}");
+            let again = h.request("GET", &path, &[("if-none-match", read.header("etag"))], None).await;
+            assert_eq!((again.status, again.body.len(), again.header("cache-control")), (304, 0, cache_control), "{path}");
+        }
         for method in MUTATING {
             let reply = h.request(method, &path, &[], Some(("application/json", serde_json::to_vec(&position).unwrap()))).await;
             assert_eq!(reply.status, 405, "{method} {path} must not be accepted");
@@ -67,6 +113,10 @@ async fn there_is_no_location_route_or_telemetry_endpoint() {
         "/cdn/stations/sakuramachi-central/location",
         "/cdn/stations/sakuramachi-central/positions.json",
         "/cdn/stations/sakuramachi-central/route",
+        "/cdn/world/search",
+        "/cdn/world/location",
+        "/cdn/transit/search",
+        "/cdn/transit/journey",
         "/Route/getRouteByPoint",
         "/api/admin/location",
         "/api/admin/stations/sakuramachi-central/location",
@@ -86,7 +136,7 @@ async fn there_is_no_location_route_or_telemetry_endpoint() {
     assert!(!h.admin("GET", "/audit", None).await.text().contains("45.0001"));
 }
 
-const ADMIN_ROUTES: [(&str, &str); 15] = [
+const ADMIN_ROUTES: [(&str, &str); 16] = [
     ("GET", "/session"),
     ("GET", "/catalog"),
     ("GET", "/audit"),
@@ -101,6 +151,7 @@ const ADMIN_ROUTES: [(&str, &str); 15] = [
     ("POST", "/stations/sakuramachi-central/overrides"),
     ("DELETE", "/stations/sakuramachi-central/overrides/ovr-000000000000"),
     ("POST", "/stations/sakuramachi-central/publish"),
+    ("POST", "/stations/sakuramachi-central/withdraw"),
     ("PUT", "/demo/upstream"),
 ];
 
@@ -143,6 +194,9 @@ async fn browsers_may_read_the_cdn_from_anywhere_and_the_admin_api_only_from_the
     let h = &Harness::start().await;
     let public = h.request("GET", "/cdn/catalog.json", &[("origin", "https://anywhere.example.invalid")], None).await;
     assert_eq!(public.header("access-control-allow-origin"), "*");
+    // A page needs both to tell how far its own clock is off.
+    let exposed = public.header("access-control-expose-headers").to_lowercase();
+    assert!(exposed.contains("date") && exposed.contains("age") && !public.header("date").is_empty(), "{exposed}");
 
     let preflight = |origin: &'static str| async move {
         let headers = [("origin", origin), ("access-control-request-method", "GET"), ("access-control-request-headers", "authorization")];
@@ -158,6 +212,7 @@ async fn browsers_may_read_the_cdn_from_anywhere_and_the_admin_api_only_from_the
 #[tokio::test]
 async fn artifact_paths_cannot_name_anything_but_an_artifact() {
     let h = Harness::start().await;
+    public_paths(&h).await;
     let sha = "0".repeat(64);
     for path in [
         "/cdn/stations/..%2F..%2Fcatalog.json/overlay.json".to_owned(),
@@ -171,6 +226,31 @@ async fn artifact_paths_cannot_name_anything_but_an_artifact() {
         format!("/cdn/packages/{sha}.zip"),
         format!("/cdn/packages/{}.knznav", sha.replace('0', "G")),
         "/cdn/catalog.json.bak".to_owned(),
+        "/cdn/world".to_owned(),
+        "/cdn/world/index.json.bak".to_owned(),
+        "/cdn/transit".to_owned(),
+        "/cdn/transit/live".to_owned(),
+        "/cdn/transit/live/toei-paper".to_owned(),
+        "/cdn/transit/live/TOEI-PAPER.json".to_owned(),
+        "/cdn/transit/live/toei_paper.json".to_owned(),
+        "/cdn/transit/live/odpt.Railway:Toei.Paper.json".to_owned(),
+        "/cdn/transit/live/..%2Findex.json".to_owned(),
+        "/cdn/transit/live/toei-paper%00.json".to_owned(),
+        "/cdn/transit/live/.json".to_owned(),
+        "/cdn/transit/network/toei-paper".to_owned(),
+        "/cdn/transit/network/toei-paper/1999-01-01.json".to_owned(),
+        "/cdn/transit/network/toei-paper/2030-02-30.json".to_owned(),
+        "/cdn/transit/network/toei-paper/..%2F..%2Findex.json".to_owned(),
+        "/cdn/transit/network/..%2Flive/toei-paper.json".to_owned(),
+        "/cdn/transit/network/odpt.Railway:Toei.Paper/2030-01-01.json".to_owned(),
+        format!("/cdn/transit/calibration/{sha}.json"),
+        format!("/cdn/transit/calibration/{sha}"),
+        format!("/cdn/transit/calibration/{}.json", sha256_hex(WORLD_FILE).to_uppercase()),
+        "/cdn/transit/calibration/abc.json".to_owned(),
+        // The gateway's own record of a railway, which is in the same store.
+        "/cdn/private/transit/toei-paper.json".to_owned(),
+        "/cdn/private/transit-owner.json".to_owned(),
+        "/cdn/transit/live/..%2F..%2Fprivate%2Ftransit%2Ftoei-paper.json".to_owned(),
         "/cdn/".to_owned(),
     ] {
         let reply = h.get(&path).await;

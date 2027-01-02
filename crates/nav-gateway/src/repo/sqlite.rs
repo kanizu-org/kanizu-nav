@@ -10,15 +10,16 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{check_gate, seal, NewAlignment, RepoError, RepoResult, Repository};
+use super::{check_gate, check_newest, seal, NewAlignment, RepoError, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, LiveStamp, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
+use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 
 const SCHEMA: &str = include_str!("sqlite_schema.sql");
@@ -74,6 +75,34 @@ impl SqliteRepository {
     pub(crate) fn execute_raw(&self, sql: &str) -> Result<(), String> {
         self.with(|c| Ok(c.execute_batch(sql)?)).map_err(|error| error.to_string())
     }
+}
+
+fn live_publication(c: &Connection, station_id: &str) -> RepoResult<Option<Publication>> {
+    let newest: Option<Publication> = c
+        .query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
+        .optional()?;
+    Ok(newest.filter(|publication| publication.withdrawn_at_ms.is_none()))
+}
+
+fn rail_owner(c: &Connection) -> RepoResult<Option<RailOwner>> {
+    let owner = |row: &Row<'_>| Ok(RailOwner { epoch: row.get::<_, i64>(0)?.max(0) as u64, feed: json_column(row, 1)? });
+    Ok(c.query_row("SELECT epoch, feed FROM transit_owner", [], owner).optional()?)
+}
+
+fn rail_ledger(c: &Connection, railway: &str) -> RepoResult<Option<RailLedger>> {
+    Ok(c.query_row("SELECT ledger FROM transit_ledgers WHERE railway = ?1", [railway], |row| json_column(row, 0)).optional()?)
+}
+
+/// Appends to the audit log. Reading the tail and inserting in one
+/// transaction keeps the chain linear.
+fn append_audit(tx: &Transaction<'_>, entry: NewAudit) -> RepoResult<AuditEntry> {
+    let last = tx.query_row(&format!("SELECT {AUDIT_COLUMNS} FROM audit_log ORDER BY seq DESC LIMIT 1"), [], audit_of).optional()?;
+    let sealed = seal(last.as_ref(), entry);
+    tx.execute(
+        &format!("INSERT INTO audit_log ({AUDIT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        params![sealed.seq as i64, sealed.at_ms, sealed.actor, sealed.action, sealed.station_id, sealed.detail.to_string(), sealed.prev_hash, sealed.hash],
+    )?;
+    Ok(sealed)
 }
 
 fn station_of(row: &Row<'_>) -> rusqlite::Result<Station> {
@@ -313,11 +342,31 @@ impl Repository for SqliteRepository {
         })
     }
 
-    async fn record_publication(&self, publication: &Publication) -> RepoResult<()> {
+    async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis> {
         self.with(|c| {
-            c.execute(
-                // Two publishes of one station in the same millisecond are one history row: the later wins.
-                "INSERT OR REPLACE INTO publications (station_id, published_at, actor, package_sha256, alignment_version, alignment_rms_m, directory_sha256, report) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            let tx = c.transaction()?;
+            let last_ms: Option<UnixMillis> = tx.query_row(
+                "SELECT MAX(at) FROM (SELECT last_generated_at AS at FROM release_stamp UNION ALL SELECT published_at FROM publications)",
+                [],
+                |row| row.get(0),
+            )?;
+            let next_ms = last_ms.map_or(at_least_ms, |last_ms| at_least_ms.max(last_ms + 1));
+            tx.execute("INSERT INTO release_stamp (id, last_generated_at) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET last_generated_at = ?1", [next_ms])?;
+            tx.commit()?;
+            Ok(next_ms)
+        })
+    }
+
+    async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
+        self.with(|c| Ok(c.query_row("SELECT MAX(COALESCE(json_extract(report, '$.withdrawn_at_ms'), published_at)) FROM publications", [], |row| row.get(0))?))
+    }
+
+    async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            check_newest(publication, tx.query_row("SELECT MAX(published_at) FROM publications WHERE station_id = ?1", [&publication.station_id], |row| row.get(0))?)?;
+            tx.execute(
+                "INSERT INTO publications (station_id, published_at, actor, package_sha256, alignment_version, alignment_rms_m, directory_sha256, report) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     publication.station_id,
                     publication.published_at_ms,
@@ -329,14 +378,36 @@ impl Repository for SqliteRepository {
                     to_json(publication)?
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO published_directories (station_id, body) VALUES (?1, ?2) ON CONFLICT (station_id) DO UPDATE SET body = ?2",
+                params![publication.station_id, directory],
+            )?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
             Ok(())
         })
     }
 
+    async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>> {
+        self.with(|c| Ok(c.query_row("SELECT body FROM published_directories WHERE station_id = ?1", [station_id], |row| row.get(0)).optional()?))
+    }
+
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
+        self.with(|c| live_publication(c, station_id))
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
         self.with(|c| {
-            Ok(c.query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
-                .optional()?)
+            let tx = c.transaction()?;
+            let Some(mut live) = live_publication(&tx, station_id)? else { return Ok(None) };
+            live.withdrawn_at_ms = Some(at_ms);
+            tx.execute(
+                "UPDATE publications SET report = ?3 WHERE station_id = ?1 AND published_at = ?2",
+                params![station_id, live.published_at_ms, to_json(&live)?],
+            )?;
+            append_audit(&tx, entry)?;
+            tx.commit()?;
+            Ok(Some(live))
         })
     }
 
@@ -363,25 +434,67 @@ impl Repository for SqliteRepository {
         })
     }
 
+    async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp> {
+        let least = LiveStamp::next(published, now_ms);
+        let seq = i64::try_from(least.seq).map_err(|_| RepoError::Backend(format!("live_seq {} out of range", least.seq)))?;
+        self.with(|c| {
+            // One statement: two gateways on one database cannot take the same number.
+            Ok(c.query_row(
+                "INSERT INTO transit_stamps (railway, last_live_seq, last_generated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (railway) DO UPDATE SET
+                     last_live_seq     = MAX(last_live_seq + 1, excluded.last_live_seq),
+                     last_generated_at = MAX(last_generated_at + 1, excluded.last_generated_at)
+                 RETURNING last_generated_at, last_live_seq",
+                params![railway, seq, least.generated_at_ms],
+                |row| Ok(LiveStamp { generated_at_ms: row.get(0)?, seq: row.get::<_, i64>(1)?.max(0) as u64 }),
+            )?)
+        })
+    }
+
+    async fn rail_owner(&self) -> RepoResult<Option<RailOwner>> {
+        self.with(|c| rail_owner(c))
+    }
+
+    async fn replace_rail_owner(&self, last: Option<&RailOwner>, next: &RailOwner) -> RepoResult<bool> {
+        let epoch = i64::try_from(next.epoch).map_err(|_| RepoError::Backend(format!("epoch {} out of range", next.epoch)))?;
+        self.with(|c| {
+            // Immediate: no other gateway may write between the read and the write.
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if rail_owner(&tx)?.as_ref() != last {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO transit_owner (id, epoch, feed) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET epoch = ?1, feed = ?2",
+                params![epoch, to_json(&next.feed)?],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    async fn rail_ledger(&self, railway: &str) -> RepoResult<Option<RailLedger>> {
+        self.with(|c| rail_ledger(c, railway))
+    }
+
+    async fn replace_rail_ledger(&self, railway: &str, last: Option<&RailLedger>, next: &RailLedger) -> RepoResult<bool> {
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if rail_ledger(&tx, railway)?.as_ref() != last {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO transit_ledgers (railway, ledger) VALUES (?1, ?2) ON CONFLICT (railway) DO UPDATE SET ledger = ?2",
+                params![railway, to_json(next)?],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {
         self.with(|c| {
-            // Read-the-tail and insert in one transaction keeps the chain linear.
             let tx = c.transaction()?;
-            let last = tx.query_row(&format!("SELECT {AUDIT_COLUMNS} FROM audit_log ORDER BY seq DESC LIMIT 1"), [], audit_of).optional()?;
-            let sealed = seal(last.as_ref(), entry);
-            tx.execute(
-                &format!("INSERT INTO audit_log ({AUDIT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-                params![
-                    sealed.seq as i64,
-                    sealed.at_ms,
-                    sealed.actor,
-                    sealed.action,
-                    sealed.station_id,
-                    sealed.detail.to_string(),
-                    sealed.prev_hash,
-                    sealed.hash
-                ],
-            )?;
+            let sealed = append_audit(&tx, entry)?;
             tx.commit()?;
             Ok(sealed)
         })

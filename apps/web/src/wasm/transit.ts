@@ -4,6 +4,7 @@ import { useStationPair } from '../state/world.ts';
 import { useJourney, type JourneyState, type Message, type Profile, type Side, type Snapshot, type Train } from '../state/journey.ts';
 import type { RustGuidedRoute, RustPositionResponse } from './types.ts';
 import type { WorldMap } from './world.ts';
+import { TransitFeed, type Face } from './transitFeed.ts';
 
 export interface Command {
   id: number;
@@ -18,10 +19,10 @@ type Action = 'journey.start' | 'journey.event' | 'journey.restore';
 export async function drive(
   engine: Pick<KnzTransit, 'call'>,
   method: Action,
-  input: unknown,
+  input: object,
   run: (command: Command) => Promise<unknown>,
 ) {
-  const queue: Command[] = JSON.parse(engine.call(method, JSON.stringify(input)));
+  const queue: Command[] = JSON.parse(timedCall(engine, method, input));
   for (const c of queue) {
     let answer;
     try {
@@ -31,7 +32,7 @@ export async function drive(
       const match = /^(\w+): (.*)$/.exec(message);
       answer = { error: { code: match?.[1] ?? 'host_error', message: match?.[2] ?? message } };
     }
-    queue.push(...JSON.parse(engine.call('journey.reply', JSON.stringify({ id: c.id, revision: c.revision, ...answer }))));
+    queue.push(...JSON.parse(timedCall(engine, 'journey.reply', { id: c.id, revision: c.revision, ...answer })));
   }
 }
 
@@ -39,7 +40,8 @@ interface End {
   id: string;
   pkg: KnzPackage;
   session: KnzSession;
-  face: { station: string; railway: string; rail_directions: string[]; level_id: string };
+  face: Face;
+  faces: Face[];
 }
 interface Save {
   ids: [string, string];
@@ -62,6 +64,10 @@ const sides: Side[] = ['a', 'b'];
 const entrance = { node_id: 100 }; // §12 synthetic west entrances
 const update = useJourney.setState;
 
+export function timedCall(engine: Pick<KnzTransit, 'call'>, method: Action | 'transit.offers' | 'transit.frame' | 'journey.state' | 'journey.reply', input: object = {}) {
+  return engine.call(method, JSON.stringify({ ...input, ...clock.time() }));
+}
+
 /** The synthetic provider and scrubber are inputs to the same engine loop as
  * live data. Neither the clock nor an observed train can confirm boarding. */
 export class Transit {
@@ -71,6 +77,10 @@ export class Transit {
   private readonly wake: () => void;
   private readonly start: number;
   private readonly timer: ReturnType<typeof setInterval>;
+  private feed?: TransitFeed;
+  private pollTimer?: ReturnType<typeof setInterval>;
+  private initialPoll?: Promise<void>;
+  private railway?: string;
   private readonly ends: Partial<Record<Side, End>> = {};
   private ids?: [string, string];
   private walk?: Walk;
@@ -93,10 +103,20 @@ export class Transit {
     this.engine = engine;
     this.world = world;
     this.wake = wake;
+    if (world.assets.transitGateway) {
+      this.start = this.lastTick = clock.now();
+      this.connect();
+      this.timer = setInterval(() => {
+        if (this.working) return;
+        if (this.active && this.railway) void this.event('tick');
+        else this.frame(this.reduced, true);
+      }, 1000);
+      return;
+    }
     this.start = JSON.parse(engine.call('transit.load', '{"demo":true}')).clock_start_unix_ms;
     clock.demo(this.start);
     this.lastTick = this.start;
-    update({ simulated: true });
+    update({ enabled: true, simulated: true });
     this.timer = setInterval(() => {
       if (!this.automatic || this.working) return;
       const delta = Math.floor(performance.now() - this.sample);
@@ -105,16 +125,50 @@ export class Transit {
     this.wake();
   }
 
+  private connect() {
+    const feed = this.feed = new TransitFeed(this.world.assets.transitGateway!, this.engine);
+    const poll = async () => {
+      try {
+        await feed.poll();
+        if (!this.dead && this.feed === feed) this.frame(this.reduced, true);
+      } catch (error) {
+        if (!this.dead && this.feed === feed) console.warn('[transit] gateway unavailable:', error);
+      }
+    };
+    this.initialPoll = poll();
+    this.pollTimer = setInterval(poll, 10_000);
+    update({ enabled: true, simulated: false });
+  }
+
+  /** Load the package-bound calibration without blocking an ordinary map mount. */
+  async stationOpened(id: string, pkg: KnzPackage) {
+    const station = this.world.assets.stations?.get(id);
+    if (!this.feed || !station?.indoor || this.active) return;
+    this.engine.openPackage(pkg, station.sha256);
+    await this.feed.calibration(station);
+  }
+
   private async open(side: Side, id: string) {
-    const doc = this.world.assets.calibration!(id);
-    const calibration = JSON.parse(doc);
-    const bytes = new Uint8Array(await (await this.world.assets.load(id)).arrayBuffer());
+    const assets = this.world.assets;
+    const bytes = new Uint8Array(await (await assets.load(id, { cachedOnly: !!this.feed })).arrayBuffer());
     if (this.dead) throw new Error('closed');
     const pkg = new this.glue.KnzPackage(bytes, 'full');
     try {
-      this.engine.openPackage(pkg, calibration.package_sha256);
-      this.engine.call('transit.load', doc);
-      this.ends[side] = { id, pkg, session: new this.glue.KnzSession(pkg), face: calibration.faces[0] };
+      let faces: Face[];
+      if (this.feed) {
+        const station = assets.stations?.get(id);
+        if (!station?.indoor) throw new Error('Station unavailable');
+        this.engine.openPackage(pkg, station.sha256);
+        faces = await this.feed.calibration(station);
+        if (this.dead) throw new Error('closed');
+      } else {
+        const doc = assets.calibration!(id);
+        const calibration = JSON.parse(doc);
+        this.engine.openPackage(pkg, calibration.package_sha256);
+        this.engine.call('transit.load', doc);
+        faces = calibration.faces;
+      }
+      this.ends[side] = { id, pkg, session: new this.glue.KnzSession(pkg), faces, face: faces[0] };
     } catch (e) {
       pkg.free();
       throw e;
@@ -135,6 +189,8 @@ export class Transit {
   }
 
   private overlay(side: Side) {
+    // A transit poll never manufactures a fresh facility observation.
+    if (this.feed) return {};
     const now = clock.now();
     const outages = (side === 'a' ? [] : this.outages).map((asset_id) => ({ asset_id, status: 'out_of_service' }));
     const { fence } = this.session(side, 'overlay.apply', {
@@ -250,7 +306,7 @@ export class Transit {
   }
 
   private async send(method: Action, input: object) {
-    await drive(this.engine, method, { ...input, ...clock.time() }, (c) => this.run(c));
+    await drive(this.engine, method, input, (c) => this.run(c));
   }
 
   private async work(action: () => Promise<void>) {
@@ -260,7 +316,7 @@ export class Transit {
       await action();
       if (this.dead) return;
       if (this.active) {
-        const state: JourneyState = JSON.parse(this.engine.call('journey.state', JSON.stringify(clock.time())));
+        const state: JourneyState = JSON.parse(timedCall(this.engine, 'journey.state'));
         update({ state });
       }
       this.frame(this.reduced, true);
@@ -285,11 +341,20 @@ export class Transit {
         this.world.enterJourney();
         await this.open('a', from);
         await this.open('b', to);
-        if (!saved) await this.mount('a');
+        if (!saved && !this.feed) await this.mount('a');
       }
       const a = this.ends.a!,
         b = this.ends.b!;
       const stations = { a: { station_id: a.id, ...this.overlay('a') }, b: { station_id: b.id, ...this.overlay('b') } };
+      let direction = a.face?.rail_directions[0];
+      if (this.feed) {
+        await this.initialPoll;
+        if (this.dead) return;
+        const link = this.feed.connection(a.faces, b.faces);
+        a.face = link.a;
+        b.face = link.b;
+        direction = link.direction;
+      }
       if (saved) {
         await this.send('journey.restore', { snapshot: saved.snapshot, ...stations });
       } else {
@@ -297,14 +362,21 @@ export class Transit {
           profile,
           assistance_lead_ms: 0,
           railway: a.face.railway,
-          direction: a.face.rail_directions[0],
+          direction,
           a: a.face.station,
           b: b.face.station,
-          goal: entrance,
+          goal: this.feed ? this.indexedExit(to) : entrance,
         };
-        await this.send('journey.start', { plan, from: entrance, ...stations });
+        await this.send('journey.start', { plan, from: this.feed ? this.indexedExit(from) : entrance, ...stations });
       }
+      this.railway = a.face.railway;
     });
+  }
+
+  private indexedExit(id: string) {
+    const exit = this.world.info(id)?.exits[0];
+    if (!exit) throw new Error('Station has no indexed entrance');
+    return { node_id: exit.node_id };
   }
 
   event(kind: string, data: object = {}) {
@@ -312,6 +384,7 @@ export class Transit {
   }
 
   outage(assets: string[]) {
+    if (this.feed) return;
     return this.work(async () => {
       this.outages = assets;
       await this.send('journey.event', { kind: 'overlay', side: 'b', ...this.overlay('b') });
@@ -326,6 +399,7 @@ export class Transit {
   /** Synthetic walking samples follow the session's guided distance and duration.
    * Each second is delivered, including when the demo is sped up. */
   advance(ms: number) {
+    if (this.feed) return;
     return this.work(async () => {
       const until = clock.now() + ms;
       while (this.lastTick + 1000 <= until) {
@@ -366,7 +440,7 @@ export class Transit {
     const { station_id, level } = this.world.state;
     // Sample the same virtual clock between one-second journey events. Never
     // run ahead of a pending walk or overlay update, even after a hidden tab.
-    if (this.automatic && this.moving && !this.working && !poll) {
+    if (!this.feed && this.automatic && this.moving && !this.working && !poll) {
       const delta = Math.min(this.lastTick + 999 - clock.now(), Math.floor(performance.now() - this.sample));
       if (delta > 0) {
         clock.advance(delta);
@@ -375,16 +449,16 @@ export class Transit {
     }
     if (!poll && !this.moving && this.displayed && this.lastFrame === `${station_id}:${level}`) return;
     this.lastFrame = `${station_id}:${level}`;
-    const time = clock.time();
-    const raw = this.engine.call(
-      'transit.frame',
-      JSON.stringify({ ...time, station_id: station_id ?? undefined, reduced_motion: reduced }),
-    );
+    const raw = timedCall(this.engine, 'transit.frame', { station_id: station_id ?? undefined, reduced_motion: reduced });
     const frame: Frame = JSON.parse(raw);
     this.displayed = frame;
     this.moving = this.automatic && (station_id ? !!frame.station?.animating : level === 1 && frame.world.animating);
     if (this.world.map.setRailFrame(raw)) this.wake();
-    if (poll) update({ trains: frame.world.trains });
+    if (poll) update({
+      trains: frame.world.trains,
+      needsStationClockCheck: clock.needsStationClockCheck,
+      attributionId: this.railway && this.feed?.attribution(this.railway),
+    });
   }
 
   save(): Save | undefined {
@@ -393,6 +467,8 @@ export class Transit {
   }
 
   restore(saved: Save) {
+    // Remote mode previews a timetable, not a simulated walking session.
+    if (this.feed) return this.plan(...saved.ids, saved.snapshot.plan.profile);
     clock.demo(saved.now);
     // Rendering can be between whole seconds when the device is lost. Keep
     // the original tick grid so the 60-second overlay refresh still runs.
@@ -410,22 +486,33 @@ export class Transit {
     this.ids = this.walk = this.indoorSide = undefined;
     this.outages = [];
     // Drop retained packages, the old service highlight and pending commands.
+    this.railway = undefined;
+    this.feed?.dispose();
+    clearInterval(this.pollTimer);
     this.engine.free();
-    this.engine = this.glue.KnzTransit!.newDemo!();
-    this.engine.call('transit.load', '{"demo":true}');
-    clock.demo(this.start);
+    if (this.feed) {
+      this.engine = new this.glue.KnzTransit!();
+      this.connect();
+    } else {
+      this.engine = this.glue.KnzTransit!.newDemo!();
+      this.engine.call('transit.load', '{"demo":true}');
+      clock.demo(this.start);
+    }
     this.lastTick = this.start;
     this.sample = performance.now();
     this.displayed = undefined;
     this.paused = this.active = false;
-    update({ ...useJourney.getInitialState(), simulated: true, notice: undefined, instruction: undefined });
+    update({ ...useJourney.getInitialState(), enabled: true, simulated: !this.feed, notice: undefined, instruction: undefined, attributionId: undefined });
     useStationPair.setState({ from: null, to: null });
     this.world.sync();
   }
 
   dispose() {
     this.dead = true;
-    clock.live();
+    this.feed?.dispose();
+    clearInterval(this.pollTimer);
+    if (!this.feed) clock.live();
+    update({ enabled: false, simulated: false });
     clearInterval(this.timer);
     for (const side of sides) this.release(side);
     this.engine.free();

@@ -2,11 +2,14 @@
 //! provider, and a mock upstream speaking the wire format. Synthetic data only.
 #![allow(dead_code, unused_imports)]
 
+pub mod rail;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use bytes::Bytes;
 use knz_core::testkit::NOW_MS;
 use nav_gateway::clock::ManualClock;
 use nav_gateway::config::{PipelineConfig, Secret, V0200Config};
@@ -15,7 +18,7 @@ use nav_gateway::gateway::Gateway;
 use nav_gateway::http::{self, AdminAuth, AppState};
 use nav_gateway::repo::{MemoryRepository, Repository};
 use nav_gateway::signing::{CatalogSigner, TrustedKeys};
-use nav_gateway::store::MemoryStore;
+use nav_gateway::store::{Artifact, ArtifactKey, MemoryStore, RailLock, SnapshotStore, Staged, StoreError};
 use nav_gateway::upstream::mock::{self, MockControl};
 use nav_gateway::upstream::v0200::V0200Provider;
 use serde_json::Value;
@@ -32,16 +35,147 @@ pub const TOKEN: &str = "test-token-for-mika-0001";
 pub const SECOND_OPERATOR: &str = "ken";
 pub const SECOND_TOKEN: &str = "test-token-for-ken-00002";
 
+/// A store whose writes can be made to fail or to take their time.
+pub struct FaultyStore {
+    inner: Arc<dyn SnapshotStore>,
+    /// Nothing can be written, removed or locked.
+    pub read_only: Mutex<bool>,
+    /// The same for what is published of a rail feed, but not for `private/`.
+    pub rail_read_only: Mutex<bool>,
+    /// The artifact at this path cannot be staged.
+    pub unwritable: Mutex<Option<String>>,
+    /// The artifact at this path can be staged, and then not promoted.
+    pub stuck: Mutex<Option<String>>,
+    /// How long every promotion takes.
+    pub delay: Mutex<Duration>,
+}
+
+impl Default for FaultyStore {
+    fn default() -> Self {
+        Self::over(Arc::new(MemoryStore::new()))
+    }
+}
+
+impl FaultyStore {
+    pub fn over(inner: Arc<dyn SnapshotStore>) -> Self {
+        Self {
+            inner,
+            read_only: Mutex::default(),
+            rail_read_only: Mutex::default(),
+            unwritable: Mutex::default(),
+            stuck: Mutex::default(),
+            delay: Mutex::default(),
+        }
+    }
+
+    fn writable(&self) -> Result<(), StoreError> {
+        if *self.read_only.lock().unwrap() {
+            return Err(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        Ok(())
+    }
+
+    fn writable_at(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        if key.is_rail_feed() && *self.rail_read_only.lock().unwrap() {
+            return Err(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        self.writable()
+    }
+
+    fn check(fault: &Mutex<Option<String>>, key: &ArtifactKey) -> Result<(), StoreError> {
+        if fault.lock().unwrap().as_ref() == Some(&key.path()) {
+            return Err(StoreError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into()));
+        }
+        Ok(())
+    }
+}
+
+struct FaultyStaged<'a> {
+    store: &'a FaultyStore,
+    key: ArtifactKey,
+    inner: Box<dyn Staged + 'a>,
+}
+
+#[async_trait::async_trait]
+impl Staged for FaultyStaged<'_> {
+    async fn promote(self: Box<Self>) -> Result<String, StoreError> {
+        let delay = *self.store.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        FaultyStore::check(&self.store.stuck, &self.key)?;
+        self.inner.promote().await
+    }
+}
+
+#[async_trait::async_trait]
+impl SnapshotStore for FaultyStore {
+    async fn stage<'a>(&'a self, key: &ArtifactKey, bytes: Bytes) -> Result<Box<dyn Staged + 'a>, StoreError> {
+        self.writable_at(key)?;
+        Self::check(&self.unwritable, key)?;
+        Ok(Box::new(FaultyStaged { store: self, key: key.clone(), inner: self.inner.stage(key, bytes).await? }))
+    }
+
+    async fn get(&self, key: &ArtifactKey) -> Result<Option<Artifact>, StoreError> {
+        self.inner.get(key).await
+    }
+
+    async fn remove(&self, key: &ArtifactKey) -> Result<(), StoreError> {
+        self.writable_at(key)?;
+        self.inner.remove(key).await
+    }
+
+    async fn rail_feed_keys(&self) -> Result<Vec<ArtifactKey>, StoreError> {
+        self.inner.rail_feed_keys().await
+    }
+
+    async fn lock_rail_feed(&self) -> Result<RailLock, StoreError> {
+        self.writable()?;
+        self.inner.lock_rail_feed().await
+    }
+}
+
+/// A SQLite file that is gone when the test is.
+pub struct TempDb(pub std::path::PathBuf);
+
+impl TempDb {
+    pub fn new(name: &str) -> Self {
+        let db = Self(std::env::temp_dir().join(format!("nav-gateway-{name}-{}.db", std::process::id())));
+        db.delete();
+        db
+    }
+
+    fn delete(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+        }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
+
 pub struct Options {
     pub upstream_timeout: Duration,
     pub repo: Arc<dyn Repository>,
+    pub store: Arc<dyn SnapshotStore>,
+    pub signer: CatalogSigner,
     /// Roll both demo stations out before returning.
     pub roll_out: bool,
+    pub config: PipelineConfig,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { upstream_timeout: Duration::from_millis(400), repo: Arc::new(MemoryRepository::new()), roll_out: true }
+        Self {
+            upstream_timeout: Duration::from_millis(400),
+            repo: Arc::new(MemoryRepository::new()),
+            store: Arc::new(MemoryStore::new()),
+            signer: CatalogSigner::ephemeral(),
+            roll_out: true,
+            config: PipelineConfig::default(),
+        }
     }
 }
 
@@ -75,7 +209,7 @@ pub struct Harness {
     pub clock: Arc<ManualClock>,
     pub mock: Arc<MockControl>,
     pub mock_address: SocketAddr,
-    pub store: Arc<MemoryStore>,
+    pub store: Arc<dyn SnapshotStore>,
     pub repo: Arc<dyn Repository>,
     pub stations: Vec<DemoStation>,
     pub trusted: TrustedKeys,
@@ -96,10 +230,10 @@ impl Harness {
         let mock_address = serve(Router::new().nest(&format!("/{SENTINEL_BASE_PATH}"), mock::router(mock.clone()))).await;
 
         let clock = Arc::new(ManualClock::new(NOW_MS));
-        let store = Arc::new(MemoryStore::new());
-        let signer = CatalogSigner::ephemeral();
+        let store = options.store;
+        let signer = options.signer;
         let trusted = signer.trusted_keys();
-        let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), PipelineConfig::default()));
+        let gateway = Arc::new(Gateway::new(options.repo.clone(), store.clone(), signer, clock.clone(), options.config));
         let harness_stations: Vec<&DemoStation> = stations.iter().collect();
         for station in &harness_stations {
             gateway.set_upstream(station.id, Arc::new(provider(mock_address, station.id, SENTINEL_API_USER_ID, options.upstream_timeout)));

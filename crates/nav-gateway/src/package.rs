@@ -2,20 +2,25 @@
 //!
 //! The package is the canonical side of everything: the frame coordinates
 //! are aligned into, the floors a record can belong to, the points it may
-//! snap to, and the asset ids an override may name.
+//! snap to, the asset ids an override may name, and what the world map
+//! shows of the station before it is opened.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use knz_core::package::levels::LevelIdx;
+use knz_core::package::poi::Poi;
 use knz_core::package::{LoadedPackage, OpenOptions};
 use knz_core::routing::graph::{ConnectorKind, NodeKind, UNPAID_ZONE};
+use knz_core::search::category::PoiCategory;
 use knz_core::PackageError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::artifacts::world_index::{WorldExit, WorldFacility, WorldName};
 use crate::clock::UnixMillis;
 use crate::geo::EnuFrame;
-use crate::model::{PackageRef, Station};
+use crate::model::{L10n, PackageRef, Station};
 use crate::sha256_hex;
 use crate::snap::SnapTarget;
 
@@ -59,12 +64,38 @@ pub struct FloorMatch {
     pub source: FloorMatchSource,
 }
 
+/// What the world map shows of a station, before any size limit applies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldMetadata {
+    /// Exterior rings of the venue outline, `[lon, lat]` degrees, as
+    /// authored. Empty when the package has no usable outline.
+    pub outline: Vec<Vec<[f64; 2]>>,
+    /// `[bottom, top]` of the underground and the above-ground volume,
+    /// millimetres in the package frame.
+    pub volumes_mm: Vec<[i32; 2]>,
+    /// Ground floor height above the package's vertical datum.
+    pub ground_elev_m: f64,
+    pub exits: Vec<WorldExit>,
+    /// Most important first.
+    pub facilities: Vec<RankedFacility>,
+    /// Why part of the package could not be used.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedFacility {
+    pub facility: WorldFacility,
+    /// A lift, toilet, information desk or ticket office: the last to be cut.
+    pub essential: bool,
+}
+
 pub struct StationPackage {
     pub pkg: Arc<LoadedPackage>,
     /// SHA-256 of the archive bytes.
     pub sha256: String,
     pub frame: EnuFrame,
     pub targets: Vec<SnapTarget>,
+    pub world: WorldMetadata,
 }
 
 impl StationPackage {
@@ -75,11 +106,18 @@ impl StationPackage {
         let pkg = Arc::new(LoadedPackage::from_bytes(bytes, &OpenOptions::default())?);
         let frame = EnuFrame::new(pkg.manifest().anchor);
         let targets = snap_targets(&pkg);
-        Ok(Self { pkg, sha256, frame, targets })
+        let world = world_metadata(&pkg);
+        Ok(Self { pkg, sha256, frame, targets, world })
     }
 
     pub fn station_id(&self) -> &str {
         &self.pkg.manifest().station_id
+    }
+
+    /// The station's name as the package has it.
+    pub fn name(&self) -> L10n {
+        let name = &self.pkg.manifest().name;
+        L10n::new(name.ja(), name.en())
     }
 
     pub fn package_ref(&self, ingested_at_ms: UnixMillis) -> PackageRef {
@@ -239,6 +277,176 @@ fn snap_targets(pkg: &LoadedPackage) -> Vec<SnapTarget> {
     }
     targets.extend(units.into_values());
     targets
+}
+
+/// Storey height assumed where the package has no floor above to measure to.
+const DEFAULT_STOREY_M: f64 = 4.0;
+
+fn world_metadata(pkg: &LoadedPackage) -> WorldMetadata {
+    let mut warnings = Vec::new();
+    let outline = venue_outline(pkg).unwrap_or_else(|error| {
+        warnings.push(format!("the venue outline is not readable ({error}); the world map shows the station's bounds"));
+        Vec::new()
+    });
+    let (volumes_mm, ground_m) = volumes(pkg);
+    WorldMetadata {
+        outline,
+        volumes_mm,
+        ground_elev_m: ground_m + pkg.manifest().anchor.elev_m,
+        exits: world_exits(pkg),
+        facilities: world_facilities(pkg),
+        warnings,
+    }
+}
+
+/// The exterior rings of `venue.geojson`. Empty without the file.
+fn venue_outline(pkg: &LoadedPackage) -> Result<Vec<Vec<[f64; 2]>>, String> {
+    #[derive(Deserialize)]
+    struct Collection {
+        features: Vec<Feature>,
+    }
+    #[derive(Deserialize)]
+    struct Feature {
+        geometry: Option<Geometry>,
+    }
+    // A position may carry an elevation after longitude and latitude.
+    type Polygon = Vec<Vec<Vec<f64>>>;
+    #[derive(Deserialize)]
+    #[serde(tag = "type", content = "coordinates")]
+    enum Geometry {
+        Polygon(Polygon),
+        MultiPolygon(Vec<Polygon>),
+    }
+
+    let dir = pkg.manifest().entries.imdf_manifest.as_deref().and_then(|path| path.rsplit_once('/')).map_or("imdf", |(dir, _)| dir);
+    let path = format!("{dir}/venue.geojson");
+    if pkg.archive().get(&path).is_none() {
+        return Ok(Vec::new());
+    }
+    let bytes = pkg.read_text_entry(&path).map_err(|e| e.to_string())?;
+    let venue: Collection = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    venue
+        .features
+        .into_iter()
+        .filter_map(|feature| feature.geometry)
+        .flat_map(|geometry| match geometry {
+            Geometry::Polygon(polygon) => vec![polygon],
+            Geometry::MultiPolygon(polygons) => polygons,
+        })
+        // The first ring is the exterior; the rest are holes.
+        .filter_map(|polygon| polygon.into_iter().next())
+        .map(|ring| {
+            ring.into_iter()
+                .map(|position| match position[..] {
+                    [lon, lat, ..] if (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat) => Ok([lon, lat]),
+                    _ => Err("a position is not a longitude and latitude".to_owned()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The station's underground and above-ground volumes, and its ground floor
+/// height, both in the package frame. Ground is the floor of ordinal 0, or
+/// the anchor's own height when the package has no such floor.
+fn volumes(pkg: &LoadedPackage) -> (Vec<[i32; 2]>, f64) {
+    let anchor_m = pkg.manifest().anchor.elev_m;
+    let floors: Vec<(i32, f64)> = pkg.levels().all().iter().filter(|level| level.in_manifest).map(|level| (level.ordinal, level.z_m - anchor_m)).collect();
+    let ground = floors.iter().filter(|(ordinal, _)| *ordinal == 0).map(|(_, z)| *z).min_by(f64::total_cmp).unwrap_or(0.0);
+    let mut heights: Vec<f64> = floors.iter().map(|(_, z)| *z).collect();
+    heights.sort_by(f64::total_cmp);
+
+    let mm = |metres: f64| (metres * 1_000.0).round() as i32;
+    let mut volumes = Vec::new();
+    if let Some(&lowest) = heights.first().filter(|z| mm(**z) < mm(ground)) {
+        volumes.push([mm(lowest), mm(ground)]);
+    }
+    if let Some(&highest) = heights.last().filter(|z| mm(**z) >= mm(ground)) {
+        // The top floor is as tall as the storey under it, where that is a plausible height.
+        let storey = heights.iter().rev().map(|z| highest - z).find(|gap| (2.5..=10.0).contains(gap)).unwrap_or(DEFAULT_STOREY_M);
+        volumes.push([mm(ground), mm(highest + storey)]);
+    }
+    (volumes, ground)
+}
+
+fn world_name(name: &knz_core::package::l10n::CompactL10n, category: PoiCategory) -> WorldName {
+    WorldName::new(name.ja(), name.en()).unwrap_or_else(|| label(category))
+}
+
+fn label(category: PoiCategory) -> WorldName {
+    let (ja, en) = category.label();
+    WorldName { ja: ja.to_owned(), en: Some(en.to_owned()) }
+}
+
+/// Every POI that is an exit. A package that names none still has its
+/// graph's entrance nodes, under the generic label.
+fn world_exits(pkg: &LoadedPackage) -> Vec<WorldExit> {
+    let graph = pkg.graph();
+    let mut seen = HashSet::new();
+    let mut exits: Vec<WorldExit> = pkg
+        .pois()
+        .all()
+        .iter()
+        .filter(|poi| !poi.hidden && poi.category == PoiCategory::Exit)
+        .map(|poi| WorldExit { node_id: graph.node_id(poi.node), name: world_name(&poi.name, PoiCategory::Exit) })
+        .filter(|exit| seen.insert((exit.node_id, exit.name.ja.clone())))
+        .collect();
+    if exits.is_empty() {
+        exits = (0..graph.node_count() as u32)
+            .filter(|&node| graph.node_kind(node) == NodeKind::Entrance)
+            .map(|node| WorldExit { node_id: graph.node_id(node), name: label(PoiCategory::Exit) })
+            .collect();
+    }
+    exits
+}
+
+/// Every POI that is not an exit, most important first. The four essential
+/// categories take turns, so that a station with a hundred lifts does not
+/// push its toilets off a shortened list.
+fn world_facilities(pkg: &LoadedPackage) -> Vec<RankedFacility> {
+    const ESSENTIAL: [PoiCategory; 4] = [PoiCategory::Elevator, PoiCategory::Restroom, PoiCategory::Information, PoiCategory::Ticketing];
+    // What a traveller looks for next. Anything not listed comes last.
+    const USEFUL: [PoiCategory; 10] = [
+        PoiCategory::NursingRoom,
+        PoiCategory::FirstAid,
+        PoiCategory::Aed,
+        PoiCategory::Locker,
+        PoiCategory::Atm,
+        PoiCategory::WaitingRoom,
+        PoiCategory::Gate,
+        PoiCategory::Platform,
+        PoiCategory::Bus,
+        PoiCategory::Taxi,
+    ];
+    let mut pois: Vec<&Poi> = pkg.pois().all().iter().filter(|poi| !poi.hidden && poi.category != PoiCategory::Exit).collect();
+    pois.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+    let mut turns = [0usize; ESSENTIAL.len()];
+    let mut ranked: Vec<_> = pois
+        .into_iter()
+        .map(|poi| {
+            let rank = match ESSENTIAL.iter().position(|category| *category == poi.category) {
+                Some(kind) => {
+                    turns[kind] += 1;
+                    (Reverse(true), turns[kind], kind)
+                }
+                None => (Reverse(false), USEFUL.iter().position(|category| *category == poi.category).unwrap_or(USEFUL.len()), 0),
+            };
+            (rank, poi)
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked
+        .into_iter()
+        .map(|((Reverse(essential), ..), poi)| RankedFacility {
+            facility: WorldFacility {
+                poi_id: poi.id.clone(),
+                category: poi.category_raw.clone(),
+                level_id: pkg.levels().get(poi.level).level_id.clone(),
+                name: world_name(&poi.name, poi.category),
+            },
+            essential,
+        })
+        .collect()
 }
 
 #[cfg(test)]

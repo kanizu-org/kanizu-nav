@@ -16,8 +16,9 @@ pub use memory::MemoryRepository;
 pub use sqlite::SqliteRepository;
 
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::signing::canonical_json;
+use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 use crate::{helmert, sha256_hex};
 
@@ -28,6 +29,8 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 pub enum RepoError {
     #[error("alignment for {station_id} has RMS {rms_m:.3} m; the gate is {gate} m", gate = helmert::RMS_GATE_M)]
     AlignmentFailsGate { station_id: String, rms_m: f64 },
+    #[error("a publication of {station_id} at {published_at_ms} is not newer than its last one")]
+    PublicationNotNewest { station_id: String, published_at_ms: UnixMillis },
     #[error("storage backend failed: {0}")]
     Backend(String),
 }
@@ -69,14 +72,46 @@ pub trait Repository: Send + Sync {
     async fn put_upstream_snapshot(&self, station_id: &str, snapshot: &UpstreamSnapshot) -> RepoResult<()>;
     async fn upstream_snapshot(&self, station_id: &str) -> RepoResult<Option<UpstreamSnapshot>>;
 
-    async fn record_publication(&self, publication: &Publication) -> RepoResult<()>;
-    /// The most recent publication.
+    /// A timestamp for the next release of the catalog and the world index: at
+    /// least `at_least_ms`, and after every one handed out before and every
+    /// publication on record, whatever the clock does. Never handed out twice.
+    async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis>;
+
+    /// When the last publication or withdrawal on record was released.
+    async fn last_release(&self) -> RepoResult<Option<UnixMillis>>;
+
+    /// Stores the publication, which becomes the live one, the `directory.json`
+    /// it goes with and its audit entry: all or nothing. Refuses one that is
+    /// not newer than the station's last.
+    async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()>;
+    /// The `directory.json` of the station's last publication, byte for byte.
+    async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>>;
+    /// The live publication: the most recent one, unless it was withdrawn.
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
+    /// Stamps the live publication withdrawn, stores the audit entry — both or
+    /// neither — and returns the publication. `None`, and no entry, when the
+    /// station has none. An older publication does not come back to life.
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>>;
 
     /// Records the stamp of the overlay just published. Never moves a stored
     /// stamp backwards: each field keeps the larger of the stored and new value.
     async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()>;
     async fn overlay_stamp(&self, station_id: &str) -> RepoResult<Option<OverlayStamp>>;
+
+    /// The stamp for a railway's next live document: after every one handed out
+    /// before and after `published`, the one in the snapshot store, whatever the
+    /// clock does. It is on record once this returns, and never handed out twice.
+    async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp>;
+
+    /// Which feed may publish trains.
+    async fn rail_owner(&self) -> RepoResult<Option<RailOwner>>;
+    /// Stores `next` if `last` is still the owner on record. `false` when
+    /// another gateway was faster; then nothing changed.
+    async fn replace_rail_owner(&self, last: Option<&RailOwner>, next: &RailOwner) -> RepoResult<bool>;
+    async fn rail_ledger(&self, railway: &str) -> RepoResult<Option<RailLedger>>;
+    /// Stores `next` if `last` is still what is on record. `false` when another
+    /// gateway was faster; then nothing changed.
+    async fn replace_rail_ledger(&self, railway: &str, last: Option<&RailLedger>, next: &RailLedger) -> RepoResult<bool>;
 
     /// Appends to the audit log, assigning `seq` and chaining the hash.
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry>;
@@ -126,6 +161,13 @@ pub fn first_broken_link(entries: &[AuditEntry]) -> Option<u64> {
     None
 }
 
+fn check_newest(publication: &Publication, last_ms: Option<UnixMillis>) -> RepoResult<()> {
+    if last_ms.is_some_and(|last_ms| publication.published_at_ms <= last_ms) {
+        return Err(RepoError::PublicationNotNewest { station_id: publication.station_id.clone(), published_at_ms: publication.published_at_ms });
+    }
+    Ok(())
+}
+
 fn check_gate(alignment: &NewAlignment) -> RepoResult<()> {
     // `!(x < gate)` also catches NaN.
     if !(alignment.rms_m >= 0.0 && alignment.rms_m < helmert::RMS_GATE_M) {
@@ -140,6 +182,7 @@ mod tests {
 
     use super::*;
     use crate::model::{ControlPoint, L10n, OutageStatus, OverrideKind, SnapAuditRow, SnapOutcome};
+    use crate::transit::{ledger::RailFeed, HostTier};
     use crate::upstream::UpstreamData;
 
     fn station(id: &str) -> Station {
@@ -269,12 +312,44 @@ mod tests {
                 distance_m: Some(0.75),
             }],
             warnings: vec![],
+            listing: None,
+            withdrawn_at_ms: None,
         };
-        repo.record_publication(&publication).await.unwrap();
+        // Release times only ever go up, and start after what is on record.
+        assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 45_000);
+        let published = || audit("publish.succeeded", Some("aoba-north"));
+        let withdrawal = || audit("publish.withdrawn", Some("aoba-north"));
+        assert_eq!(repo.last_release().await.unwrap(), None, "a reservation is not a release");
+        repo.record_publication(&publication, "{ \"v\": 1 }", published()).await.unwrap();
+        assert_eq!(repo.last_release().await.unwrap(), Some(50_000));
+        assert_eq!(repo.reserve_release_time(45_000).await.unwrap(), 50_001, "after the publication");
+        assert_eq!(repo.reserve_release_time(1_000).await.unwrap(), 50_002, "after the last reservation");
         publication.published_at_ms = 60_000;
         publication.upstream_stale = true;
-        repo.record_publication(&publication).await.unwrap();
+        assert!(repo.published_directory("sakuramachi-central").await.unwrap().is_none());
+        assert_eq!(repo.published_directory("aoba-north").await.unwrap().as_deref(), Some("{ \"v\": 1 }"));
+        repo.record_publication(&publication, "{ \"v\": 2 }", published()).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
+        assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 2);
+
+        let withdrawn = repo.withdraw_publication("aoba-north", 70_000, withdrawal()).await.unwrap().unwrap();
+        assert_eq!(repo.last_release().await.unwrap(), Some(70_000));
+        assert_eq!(withdrawn, Publication { withdrawn_at_ms: Some(70_000), ..publication.clone() });
+        assert!(repo.publication("aoba-north").await.unwrap().is_none(), "the older publication stays superseded");
+        assert!(repo.withdraw_publication("aoba-north", 71_000, withdrawal()).await.unwrap().is_none());
+        assert!(repo.withdraw_publication("no-such-station", 71_000, withdrawal()).await.unwrap().is_none());
+        // One that could not become the live publication is refused, not lost.
+        for published_at_ms in [55_000, 60_000] {
+            let late = Publication { published_at_ms, ..publication.clone() };
+            assert!(matches!(repo.record_publication(&late, "{}", published()).await, Err(RepoError::PublicationNotNewest { .. })), "{published_at_ms}");
+        }
+        assert_eq!(repo.published_directory("aoba-north").await.unwrap().as_deref(), Some("{ \"v\": 2 }"), "a refused one leaves no directory either");
+        publication.published_at_ms = 80_000;
+        repo.record_publication(&publication, "{ \"v\": 3 }", published()).await.unwrap();
+        assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
+        let so_far = repo.audit(&AuditFilter::default()).await.unwrap();
+        let actions: Vec<&str> = so_far.iter().map(|entry| entry.action.as_str()).collect();
+        assert_eq!(actions, ["publish.succeeded", "publish.withdrawn", "publish.succeeded", "publish.succeeded"], "one entry per change, none for a refusal");
 
         // Overlay stamps: per station, and never moved backwards.
         assert!(repo.overlay_stamp("aoba-north").await.unwrap().is_none());
@@ -284,20 +359,54 @@ mod tests {
         assert_eq!(repo.overlay_stamp("aoba-north").await.unwrap(), Some(OverlayStamp { generated_at_ms: 70_005, seq: 8 }));
         assert!(repo.overlay_stamp("sakuramachi-central").await.unwrap().is_none());
 
+        // Live stamps: each later than the last and than what is published, per railway.
+        let (line, other) = ("odpt.Railway:Toei.Paper", "odpt.Railway:Toei.Ink");
+        let stamp = |generated_at_ms, seq| LiveStamp { generated_at_ms, seq };
+        assert_eq!(repo.advance_live_stamp(line, None, 70_000).await.unwrap(), stamp(70_000, 1));
+        assert_eq!(repo.advance_live_stamp(line, None, 90_000).await.unwrap(), stamp(90_000, 2));
+        assert_eq!(repo.advance_live_stamp(line, None, 80_000).await.unwrap(), stamp(90_001, 3), "the clock stepped back");
+        assert_eq!(repo.advance_live_stamp(line, Some(stamp(95_000, 9)), 80_000).await.unwrap(), stamp(95_001, 10), "the store is ahead");
+        assert_eq!(repo.advance_live_stamp(line, Some(stamp(1_000, 2)), 99_000).await.unwrap(), stamp(99_000, 11), "the store is behind");
+        assert_eq!(repo.advance_live_stamp(other, Some(stamp(95_000, 41)), 80_000).await.unwrap(), stamp(95_001, 42));
+
+        // The rail feed's owner, and its ledger per railway.
+        let feed = |operator: &str| RailFeed { operator: operator.into(), tier: HostTier::Public, attribution_id: "paper".into() };
+        assert!(repo.rail_owner().await.unwrap().is_none() && repo.rail_ledger(line).await.unwrap().is_none());
+        let owner = |epoch, operator: &str| RailOwner { epoch, feed: Some(feed(operator)) };
+        for (last, next, replaced) in [
+            (Some(owner(1, "a")), owner(2, "b"), false),
+            (None, owner(1, "a"), true),
+            (None, owner(2, "b"), false),
+            (Some(owner(1, "b")), owner(2, "b"), false),
+            (Some(owner(1, "a")), owner(2, "b"), true),
+        ] {
+            let before = repo.rail_owner().await.unwrap();
+            assert_eq!(repo.replace_rail_owner(last.as_ref(), &next).await.unwrap(), replaced);
+            assert_eq!(repo.rail_owner().await.unwrap(), if replaced { Some(next) } else { before });
+        }
+        let ledger = |epoch| RailLedger::next(None, &feed("a"), epoch, &[], 5, 0);
+        assert!(!repo.replace_rail_ledger(line, Some(&ledger(1)), &ledger(2)).await.unwrap(), "there is none to replace");
+        assert!(repo.replace_rail_ledger(line, None, &ledger(1)).await.unwrap());
+        assert!(!repo.replace_rail_ledger(line, None, &ledger(2)).await.unwrap(), "another gateway was faster");
+        assert!(repo.replace_rail_ledger(line, Some(&ledger(1)), &ledger(2)).await.unwrap());
+        assert_eq!(repo.rail_ledger(line).await.unwrap(), Some(ledger(2)));
+        assert!(repo.rail_ledger(other).await.unwrap().is_none());
+
         // Audit log: sequential, chained, filterable, newest first.
         let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
         let third = repo.append_audit(audit("override.cleared", Some("sakuramachi-central"))).await.unwrap();
-        assert_eq!((first.seq, second.seq, third.seq), (1, 2, 3));
-        assert_eq!((first.prev_hash.as_str(), &second.prev_hash, &third.prev_hash), (GENESIS_HASH, &first.hash, &second.hash));
+        assert_eq!((first.seq, second.seq, third.seq), (5, 6, 7));
+        assert_eq!((&first.prev_hash, &second.prev_hash, &third.prev_hash), (&so_far[0].hash, &first.hash, &second.hash));
+        assert_eq!(so_far[3].prev_hash, GENESIS_HASH);
         let all = repo.audit(&AuditFilter::default()).await.unwrap();
-        assert_eq!(all, [third.clone(), second.clone(), first.clone()]);
+        assert_eq!(all[..3], [third.clone(), second.clone(), first.clone()]);
         assert_eq!(first_broken_link(&all), None);
         let by = |filter: AuditFilter| async move { repo.audit(&filter).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>() };
-        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [3, 2]);
-        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, [2, 1]);
-        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [3]);
-        assert_eq!(by(AuditFilter { before_seq: Some(3), limit: Some(1), ..AuditFilter::default() }).await, [2]);
+        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [7, 6]);
+        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, [6, 5, 4, 3, 2, 1]);
+        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [7]);
+        assert_eq!(by(AuditFilter { before_seq: Some(7), limit: Some(1), ..AuditFilter::default() }).await, [6]);
         assert_eq!(by(AuditFilter { actor: Some("nobody".into()), ..AuditFilter::default() }).await, [] as [u64; 0]);
     }
 
@@ -319,8 +428,11 @@ mod tests {
             let repo = SqliteRepository::open(&path).unwrap();
             repo.upsert_station(&station("aoba-north")).await.unwrap();
             repo.append_audit(audit("station.created", Some("aoba-north"))).await.unwrap();
+            repo.advance_live_stamp("odpt.Railway:Toei.Paper", None, 5_000).await.unwrap();
         }
         let repo = SqliteRepository::open(&path).unwrap();
+        let stamp = repo.advance_live_stamp("odpt.Railway:Toei.Paper", None, 4_000).await.unwrap();
+        assert_eq!(stamp, LiveStamp { generated_at_ms: 5_001, seq: 2 });
         assert_eq!(repo.station("aoba-north").await.unwrap().unwrap(), station("aoba-north"));
         let next = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         assert_eq!(next.seq, 2, "the chain continues from what is on disk");
@@ -426,12 +538,25 @@ mod tests {
     fn sqlite_schema_mirrors_the_postgres_migrations() {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 9);
         let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
         let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
             postgres.keys().collect::<Vec<_>>(),
-            ["audit_log", "emergency_overrides", "helmert_alignments", "overlay_stamps", "publications", "stations", "upstream_snapshots"]
+            [
+                "audit_log",
+                "emergency_overrides",
+                "helmert_alignments",
+                "overlay_stamps",
+                "publications",
+                "published_directories",
+                "release_stamp",
+                "stations",
+                "transit_ledgers",
+                "transit_owner",
+                "transit_stamps",
+                "upstream_snapshots"
+            ]
         );
         assert_eq!(postgres, sqlite);
         // Both dialects make the audit log append-only in the schema itself.

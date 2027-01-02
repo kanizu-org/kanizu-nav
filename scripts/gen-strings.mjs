@@ -611,7 +611,14 @@ function main() {
   let licencesSourceBuf;
   try {
     licencesSourceBuf = fs.readFileSync(LICENCES_SOURCE_PATH);
-    JSON.parse(licencesSourceBuf.toString('utf8'));
+    const { entries } = JSON.parse(licencesSourceBuf.toString('utf8'));
+    for (const { name, noticeKey, notice } of entries) {
+      if (!noticeKey) continue;
+      const entry = data.strings[noticeKey];
+      if (!entry || entry.en !== notice || ![...VALID_TARGETS].every(t => entry.targets.includes(t))) {
+        throw new Error(`${name}: expected shared five-language notice ${noticeKey} and matching English fallback`);
+      }
+    }
   } catch (err) {
     console.error(`Failed to parse ${LICENCES_SOURCE_PATH}: ${err.message}`);
     process.exit(1);

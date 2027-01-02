@@ -6,9 +6,10 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use super::{check_gate, seal, NewAlignment, RepoResult, Repository};
+use super::{check_gate, check_newest, seal, NewAlignment, RepoResult, Repository};
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, LiveStamp, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
+use crate::transit::ledger::{RailLedger, RailOwner};
 use crate::upstream::UpstreamSnapshot;
 
 #[derive(Debug, Default)]
@@ -17,9 +18,23 @@ struct State {
     alignments: BTreeMap<String, Vec<SavedAlignment>>,
     overrides: Vec<EmergencyOverride>,
     snapshots: BTreeMap<String, UpstreamSnapshot>,
+    /// Oldest first, per station.
     publications: BTreeMap<String, Vec<Publication>>,
+    directories: BTreeMap<String, String>,
+    last_release_ms: Option<UnixMillis>,
     overlay_stamps: BTreeMap<String, OverlayStamp>,
+    live_stamps: BTreeMap<String, LiveStamp>,
+    rail_owner: Option<RailOwner>,
+    rail_ledgers: BTreeMap<String, RailLedger>,
     audit: Vec<AuditEntry>,
+}
+
+impl State {
+    fn append_audit(&mut self, entry: NewAudit) -> AuditEntry {
+        let sealed = seal(self.audit.last(), entry);
+        self.audit.push(sealed.clone());
+        sealed
+    }
 }
 
 #[derive(Debug, Default)]
@@ -106,13 +121,47 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| s.snapshots.get(station_id).cloned()))
     }
 
-    async fn record_publication(&self, publication: &Publication) -> RepoResult<()> {
-        self.with(|s| s.publications.entry(publication.station_id.clone()).or_default().push(publication.clone()));
-        Ok(())
+    async fn reserve_release_time(&self, at_least_ms: UnixMillis) -> RepoResult<UnixMillis> {
+        Ok(self.with(|s| {
+            let published = s.publications.values().flatten().map(|p| p.published_at_ms);
+            let last_ms = published.chain(s.last_release_ms).max();
+            let next_ms = last_ms.map_or(at_least_ms, |last_ms| at_least_ms.max(last_ms + 1));
+            s.last_release_ms = Some(next_ms);
+            next_ms
+        }))
+    }
+
+    async fn last_release(&self) -> RepoResult<Option<UnixMillis>> {
+        Ok(self.with(|s| s.publications.values().flatten().map(|p| p.withdrawn_at_ms.unwrap_or(p.published_at_ms)).max()))
+    }
+
+    async fn record_publication(&self, publication: &Publication, directory: &str, entry: NewAudit) -> RepoResult<()> {
+        self.with(|s| {
+            let all = s.publications.entry(publication.station_id.clone()).or_default();
+            check_newest(publication, all.last().map(|p| p.published_at_ms))?;
+            all.push(publication.clone());
+            s.directories.insert(publication.station_id.clone(), directory.to_owned());
+            s.append_audit(entry);
+            Ok(())
+        })
+    }
+
+    async fn published_directory(&self, station_id: &str) -> RepoResult<Option<String>> {
+        Ok(self.with(|s| s.directories.get(station_id).cloned()))
     }
 
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
-        Ok(self.with(|s| s.publications.get(station_id).and_then(|all| all.iter().max_by_key(|p| p.published_at_ms).cloned())))
+        Ok(self.with(|s| s.publications.get(station_id)?.last().filter(|p| p.withdrawn_at_ms.is_none()).cloned()))
+    }
+
+    async fn withdraw_publication(&self, station_id: &str, at_ms: UnixMillis, entry: NewAudit) -> RepoResult<Option<Publication>> {
+        Ok(self.with(|s| {
+            let live = s.publications.get_mut(station_id)?.last_mut().filter(|p| p.withdrawn_at_ms.is_none())?;
+            live.withdrawn_at_ms = Some(at_ms);
+            let withdrawn = live.clone();
+            s.append_audit(entry);
+            Some(withdrawn)
+        }))
     }
 
     async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()> {
@@ -127,12 +176,44 @@ impl Repository for MemoryRepository {
         Ok(self.with(|s| s.overlay_stamps.get(station_id).copied()))
     }
 
-    async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {
+    async fn advance_live_stamp(&self, railway: &str, published: Option<LiveStamp>, now_ms: UnixMillis) -> RepoResult<LiveStamp> {
         Ok(self.with(|s| {
-            let sealed = seal(s.audit.last(), entry);
-            s.audit.push(sealed.clone());
-            sealed
+            let next = LiveStamp::next(LiveStamp::latest(s.live_stamps.get(railway).copied(), published), now_ms);
+            s.live_stamps.insert(railway.to_owned(), next);
+            next
         }))
+    }
+
+    async fn rail_owner(&self) -> RepoResult<Option<RailOwner>> {
+        Ok(self.with(|s| s.rail_owner.clone()))
+    }
+
+    async fn replace_rail_owner(&self, last: Option<&RailOwner>, next: &RailOwner) -> RepoResult<bool> {
+        Ok(self.with(|s| {
+            let current = s.rail_owner.as_ref() == last;
+            if current {
+                s.rail_owner = Some(next.clone());
+            }
+            current
+        }))
+    }
+
+    async fn rail_ledger(&self, railway: &str) -> RepoResult<Option<RailLedger>> {
+        Ok(self.with(|s| s.rail_ledgers.get(railway).cloned()))
+    }
+
+    async fn replace_rail_ledger(&self, railway: &str, last: Option<&RailLedger>, next: &RailLedger) -> RepoResult<bool> {
+        Ok(self.with(|s| {
+            let current = s.rail_ledgers.get(railway) == last;
+            if current {
+                s.rail_ledgers.insert(railway.to_owned(), next.clone());
+            }
+            current
+        }))
+    }
+
+    async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {
+        Ok(self.with(|s| s.append_audit(entry)))
     }
 
     async fn audit(&self, filter: &AuditFilter) -> RepoResult<Vec<AuditEntry>> {

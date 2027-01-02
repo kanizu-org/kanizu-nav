@@ -4,6 +4,7 @@
 //! operator the token belongs to — never a name the request supplies.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -20,7 +21,7 @@ use subtle::ConstantTimeEq;
 
 use super::{ApiError, AppState};
 use crate::config::Secret;
-use crate::gateway::NewOverride;
+use crate::gateway::{GatewayError, NewOverride};
 use crate::model::{AuditFilter, ControlPoint, L10n};
 
 /// Largest `.knznav` archive the upload route accepts (a mega-hub is ~15 MiB).
@@ -81,7 +82,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/stations/{station_id}/alignment/test", post(test_alignment))
         .route("/stations/{station_id}/overrides", get(overrides).post(create_override))
         .route("/stations/{station_id}/overrides/{override_id}", delete(clear_override))
-        .route("/stations/{station_id}/publish", post(publish));
+        .route("/stations/{station_id}/publish", post(publish))
+        .route("/stations/{station_id}/withdraw", post(withdraw));
     #[cfg(feature = "demo")]
     let router = router.route("/demo/upstream", get(demo_upstream).put(set_demo_upstream));
     router.fallback(|| async { ApiError::not_found("no such admin route") }).layer(middleware::from_fn_with_state(state, require_operator))
@@ -189,8 +191,21 @@ async fn clear_override(
     Ok(Json(json!(state.gateway.clear_override(&station_id, &override_id, &actor).await?)))
 }
 
+/// Runs `change` to its end even if the operator hangs up, which would
+/// otherwise stop it between two writes.
+async fn to_completion<T: Send + 'static>(change: impl Future<Output = Result<T, GatewayError>> + Send + 'static) -> Result<T, ApiError> {
+    match tokio::spawn(change).await {
+        Ok(outcome) => Ok(outcome?),
+        Err(panicked) => std::panic::resume_unwind(panicked.into_panic()),
+    }
+}
+
 async fn publish(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
-    Ok(Json(json!(state.gateway.publish(&station_id, &actor).await?)))
+    Ok(Json(json!(to_completion(async move { state.gateway.publish(&station_id, &actor).await }).await?)))
+}
+
+async fn withdraw(State(state): State<AppState>, Extension(Actor(actor)): Extension<Actor>, Path(station_id): Path<String>) -> Api<Value> {
+    Ok(Json(json!(to_completion(async move { state.gateway.withdraw(&station_id, &actor).await }).await?)))
 }
 
 #[cfg(feature = "demo")]

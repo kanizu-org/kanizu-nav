@@ -30,6 +30,11 @@ pub fn is_valid_station_id(id: &str) -> bool {
     (1..=63).contains(&bytes.len()) && bytes[0].is_ascii_alphanumeric() && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// The short name of a railway in public paths, made by the gateway: never an ODPT identifier.
+pub fn is_valid_railway_slug(slug: &str) -> bool {
+    is_valid_station_id(slug)
+}
+
 pub fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -61,6 +66,10 @@ impl OverlayStamp {
         }
     }
 }
+
+/// The `(generated_at, live_seq)` of one railway's `transit-live.v1`, under the
+/// same rule: neither ever goes backwards.
+pub type LiveStamp = OverlayStamp;
 
 /// The immutable `.knznav` package a station currently rolls out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -269,6 +278,14 @@ pub enum SnapOutcome {
     Unplaced,
 }
 
+/// The name and package a station was published with. A later upload
+/// replaces the station's own, but reaches no client until it is published.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Listing {
+    pub name: L10n,
+    pub package: PackageRef,
+}
+
 /// What the last successful publish of a station produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Publication {
@@ -287,6 +304,14 @@ pub struct Publication {
     pub upstream_stale: bool,
     pub snap_audit: Vec<SnapAuditRow>,
     pub warnings: Vec<String>,
+    /// What the catalog and the world index say about the station until the
+    /// next publish. Absent in rows written before it was recorded, for which
+    /// the package itself has to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<Listing>,
+    /// When an operator took the station off the catalog again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_at_ms: Option<UnixMillis>,
 }
 
 #[cfg(test)]

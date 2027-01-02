@@ -2,15 +2,18 @@
 //!
 //! Clients never talk to the legacy `v0200` station-guide API. This service
 //! ingests it server-side, aligns its coordinates into the canonical
-//! `.knznav` frame, and publishes four static artifacts a CDN can serve
-//! through any upstream outage:
+//! `.knznav` frame, and publishes static artifacts a CDN can serve through
+//! any upstream outage:
 //!
 //! | Artifact | Cache | Built by |
 //! |---|---|---|
 //! | `packages/<sha256>.knznav` | immutable | [`gateway::Gateway::ingest_package`] |
 //! | `catalog.json` (Ed25519-signed) | short TTL | [`artifacts::catalog`] + [`signing`] |
+//! | `world/index.json` (Ed25519-signed) | short TTL | [`artifacts::world_index`] + [`signing`] |
 //! | `stations/<id>/directory.json` | short TTL | [`artifacts::directory`] |
 //! | `stations/<id>/overlay.json` | very short TTL | [`artifacts::overlay`] |
+//! | `transit/index.json`, `transit/network/<railway>/<date>.json` (Ed25519-signed) | short TTL | [`transit::runner`] + [`signing`] |
+//! | `transit/live/<railway>.json` | very short TTL | [`transit::runner`] |
 //!
 //! | Module | Role |
 //! |---|---|
@@ -20,6 +23,7 @@
 //! | [`store`] | [`store::SnapshotStore`]: where published artifacts live, and their cache policy |
 //! | [`repo`] | [`repo::Repository`]: stations, alignments, overrides, hash-chained audit log |
 //! | [`gateway`] | The publish pipeline and last-known-good failover |
+//! | [`transit`] | The rail feed: source, entitlements, compilation, and its own two timers |
 //! | [`http`] | Public read-only CDN routes and the bearer-protected admin API |
 //! | [`logging`] | The process log, with the HTTP client's connection logging capped |
 //!
@@ -44,6 +48,7 @@ pub mod repo;
 pub mod signing;
 pub mod snap;
 pub mod store;
+pub mod transit;
 pub mod upstream;
 
 /// Lowercase hex of `bytes`.

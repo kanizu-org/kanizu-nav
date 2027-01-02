@@ -132,6 +132,14 @@ export function getUnreviewedKeysForLang(lang: Lang, isDev: boolean = isDevBuild
     .sort();
 }
 
-export function getLicenceEntries(): readonly LicenceEntry[] {
-  return licencesData.entries;
+/** Stage 1 serves one non-synthetic provider: Toei via ODPT. */
+export function trainCredit(lang: Lang, simulated: boolean, attributionId?: string) {
+  if (simulated) return STR.journeyCredit[lang];
+  return attributionId && attributionId !== 'synthetic' ? STR.toeiCredit[lang] : undefined;
+}
+
+export function getLicenceEntries(lang: Lang = 'en'): readonly LicenceEntry[] {
+  return licencesData.entries.map(entry => entry.noticeKey
+    ? { ...entry, notice: STR[entry.noticeKey as keyof typeof STR][lang] }
+    : entry);
 }
