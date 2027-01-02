@@ -1,5 +1,6 @@
 @import 'tailwindcss';
 @import './tokens.css';
+@import './fonts.css';
 
 /* Tokens → Tailwind utilities (bg-paper, text-ink-2, rounded-lg …). `inline` keeps the var() live. */
 @theme inline {

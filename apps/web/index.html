@@ -16,6 +16,29 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <!--
+      The core fonts of both presets. Only the active preset's may load, so none is a preload until the script
+      says so. It reads the preset the way store.ts does. Apple devices set Evolved text in the system face.
+    -->
+    <link rel="x-font" data-font="evolved-text" as="font" type="font/woff2" crossorigin href="/src/assets/fonts/m-plus-2.core.woff2" />
+    <link rel="x-font" data-font="evolved" as="font" type="font/woff2" crossorigin href="/src/assets/fonts/barlow-600.core.woff2" />
+    <link rel="x-font" data-font="evolved" as="font" type="font/woff2" crossorigin href="/src/assets/fonts/barlow-700.core.woff2" />
+    <link rel="x-font" data-font="reference" as="font" type="font/woff2" crossorigin href="/src/assets/fonts/noto-sans-jp.core.woff2" />
+    <link rel="x-font" data-font="reference" as="font" type="font/woff2" crossorigin href="/src/assets/fonts/roboto.core.woff2" />
+    <script>
+      (() => {
+        let preset = new URLSearchParams(location.search).get('style');
+        if (preset !== 'reference' && preset !== 'evolved') {
+          try {
+            preset = JSON.parse(localStorage.getItem('stanavi:stylePreset'));
+          } catch {}
+        }
+        const wanted = preset === 'reference' ? ['reference'] : CSS.supports('font', '-apple-system-body') ? ['evolved'] : ['evolved', 'evolved-text'];
+        for (const link of document.querySelectorAll('link[data-font]')) {
+          if (wanted.includes(link.dataset.font)) link.rel = 'preload';
+        }
+      })();
+    </script>
     <title>Sta.Navi ステナビ</title>
   </head>
   <body>

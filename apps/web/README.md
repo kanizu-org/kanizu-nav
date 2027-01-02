@@ -29,6 +29,7 @@ Rust sources have changed.
 | `npm run dev` | Vite dev server with HMR |
 | `npm run build:wasm` | Builds the two wasm map modules and the synthetic station into `public/wasm/` |
 | `npm run build` | `tsc --noEmit`, then a production build into `dist/` |
+| `npm run build:fonts` | Cuts the web fonts again. Run it when `npm run test:fonts` says a new string needs a character (needs `uv`) |
 | `npm run typecheck` | `tsc --noEmit` only |
 | `npm test` | Strings, state, cue, sheet and adapter checks; with stamped WASM assets also runs real transit integration tests (Node ≥ 22.6) |
 | `npm run test:routing` | Checks the compiled wasm modules on the synthetic station: search, routing and its safety contract, the map |
@@ -127,7 +128,9 @@ src/
   styles/
     tokens.css   Design tokens as CSS custom properties
     app.css      Component styles, all in terms of tokens
-    fonts.ts     Self-hosted faces (M PLUS 2, Barlow; Noto Sans JP, Roboto), loaded as their own stylesheet
+    fonts.css    Generated: the preloaded core faces (M PLUS 2, Barlow; Noto Sans JP, Roboto)
+    fonts-ext.css  Generated: the faces for every other character, loaded after the first render
+  assets/fonts/  Generated .woff2 files and their licences
 ```
 
 The app draws nothing in 3D itself. `KnzMap` renders to the canvas through WebGPU,
