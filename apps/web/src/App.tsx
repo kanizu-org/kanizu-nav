@@ -21,6 +21,7 @@ import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
 import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
+import { Button } from './components/ui/Button.tsx';
 import { FixLocationDialog, SnAlertDialog, SnChoiceDialog, SnConfirmDialog } from './components/ui/Dialog.tsx';
 import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
@@ -146,15 +147,26 @@ const catalogUrl = import.meta.env?.VITE_CATALOG_URL?.trim();
 const startAssets = worldStart && (!catalogUrl || transitDemo) ? bundledWorld(transitDemo) : null;
 
 async function startWorld() {
-  const pins = (import.meta.env?.VITE_CATALOG_PUBLIC_KEYS ?? '').split(',').filter(Boolean);
-  const assets = startAssets ?? await new CatalogClient(catalogUrl, pins).refresh();
-  await knzRuntime.startWorld(assets, worldHost);
+  useWorld.setState({ flat: false });
+  try {
+    const pins = (import.meta.env?.VITE_CATALOG_PUBLIC_KEYS ?? '').split(',').filter(Boolean);
+    const assets = startAssets ?? await new CatalogClient(catalogUrl, pins).refresh();
+    await knzRuntime.startWorld(assets, worldHost);
+  } catch (error) {
+    console.error('[knz-web] world start failed:', error);
+    useWorld.setState({ flat: true });
+  }
 }
 
 function StationDirectory() {
   const { t } = useT();
   const flat = useWorld(s => s.flat);
-  if (!startAssets) return <p role="status" className="px-4">{t(flat ? 'loadFailed' : 'loading')}</p>;
+  if (!startAssets) return flat ? (
+    <div role="alert" className="flex items-center gap-2 px-4" data-sheet-ignore>
+      {t('loadFailed')}
+      <Button size="sm" onClick={startWorld}>{t('worldRetry')}</Button>
+    </div>
+  ) : <p role="status" className="px-4">{t('loading')}</p>;
   const stations: StationHit[] = JSON.parse(startAssets.index).stations;
   return (
     <section className="px-4">
@@ -263,10 +275,7 @@ export function App() {
     if (worldStart) {
       worldHost.station(null);
       applyStartupDeepLinks(params);
-      void startWorld().catch(error => {
-        console.error('[knz-web] world start failed:', error);
-        useWorld.setState({ flat: true });
-      });
+      void startWorld();
       return;
     }
 
@@ -422,7 +431,8 @@ export function App() {
 
   const browseMode = !journey && (mode === 'home' || mode === 'search');
   const sheet = journey ? { header: null, body: <JourneyPlanSheet /> }
-    : starting && browseMode ? { header: null, body: <StationDirectory /> } : SHEETS[mode];
+    : starting && browseMode ? (startAssets ? { header: null, body: <StationDirectory /> } : { header: <StationDirectory />, body: null })
+    : SHEETS[mode];
 
 
   return (

@@ -66,7 +66,19 @@ function world(catalog_generated_at: string, ids = ['beta', 'alpha', 'dot']) {
   return signed('world_index', { schema: 'world-index.v1', catalog_generated_at, lines: [], stations });
 }
 
-test('refresh joins by id, withdraws missing publications and refuses mixed, tampered or rolled-back releases', async t => {
+test('first startup reports a mixed edge response without caching it, then succeeds on retry', async t => {
+  const client = new CatalogClient(url, pins);
+  const directory = catalog(later);
+  let index = world(earlier);
+  t.mock.method(globalThis, 'fetch', async (input: string) => new Response(input === url ? directory : index));
+  await assert.rejects(client.refresh(), /generations differ/);
+  assert.equal(await client.cache.release(url), undefined);
+  index = world(later);
+  assert.equal((await client.refresh()).stations.get('alpha')?.indoor, true);
+  assert.equal((await client.cache.release(url))?.generatedMs, Date.parse(later));
+});
+
+test('refresh joins by id, withdraws missing publications and keeps the newest verified release across stale edges', async t => {
   let directory = catalog(earlier);
   let index = world(earlier);
   let offline = false;
@@ -88,7 +100,8 @@ test('refresh joins by id, withdraws missing publications and refuses mixed, tam
   assert.equal((await saved.load('alpha')).size, 4);
   offline = false;
   directory = catalog(later, ['beta']);
-  await assert.rejects(client.refresh(), /generations differ/);
+  assert.equal((await client.refresh()).index, first.index);
+  assert.equal((await client.cache.release(url))?.generatedMs, Date.parse(earlier));
   index = world(later, ['alpha']);
   const next = await client.refresh();
   assert.deepEqual(next.withdrawn, new Set(['alpha', 'beta']));
@@ -98,14 +111,33 @@ test('refresh joins by id, withdraws missing publications and refuses mixed, tam
   await assert.rejects(first.load('alpha'), /unavailable/);
   await assert.rejects(next.load('alpha'), /unavailable/);
   await assert.rejects(next.load('beta'), /unavailable/);
-  index = world(earlier);
-  await assert.rejects(client.refresh(), /generations differ/);
+  const newest = structuredClone(await client.cache.release(url));
+  assert.ok(newest);
+  assert.equal(newest.generatedMs, Date.parse(later));
+  // Simulate a new tab: only the persistent release, no in-process generation yet.
+  const returning = new CatalogClient(url, pins);
+  await returning.cache.accept(url, newest);
   directory = catalog(earlier);
-  await assert.rejects(client.refresh(), /rollback/);
-  directory = directory.replace('p/a.knznav', 'p/b.knznav');
-  await assert.rejects(client.refresh(), /Bad signature/);
+  index = world(earlier);
+  assert.equal((await returning.refresh()).index, next.index);
+  assert.deepEqual(await returning.cache.release(url), newest);
+  for ([directory, index] of [
+    [catalog(later), world(earlier)],
+    [catalog(earlier), world(earlier)],
+    [catalog(later).replace('p/a.knznav', 'p/b.knznav'), world(later)],
+    [catalog(later), '{'],
+  ]) {
+    const fallback = await client.refresh();
+    assert.equal(fallback.index, next.index);
+    await assert.rejects(fallback.load('alpha'), /unavailable/);
+    assert.deepEqual(await client.cache.release(url), newest);
+  }
   offline = true;
   assert.equal((await client.refresh()).stations.get('alpha')?.indoor, false);
+  await assert.rejects(client.refresh(AbortSignal.abort()), { name: 'AbortError' });
+  // A stored pair is not trusted just because the client once accepted it.
+  t.mock.method(client.cache, 'release', async () => ({ ...newest, world: newest.world.replace('alpha', 'gamma') }));
+  await assert.rejects(client.refresh(), /Bad signature/);
 });
 
 test('exact stream progress, cache hit and station + digest isolation', async t => {

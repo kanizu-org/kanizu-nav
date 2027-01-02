@@ -1,5 +1,5 @@
 import type { WorldAssets } from '../wasm/world.ts';
-import { CatalogCache, type DownloadOptions, type StationPackage } from './cache.ts';
+import { CatalogCache, type DownloadOptions, type Release, type StationPackage } from './cache.ts';
 import { verifyEnvelope } from './signing.ts';
 
 export type CatalogStation = (StationPackage & { indoor: true; cached: boolean }) | { stationId: string; indoor: false };
@@ -43,17 +43,21 @@ export class CatalogClient {
   }
 
   async refresh(signal?: AbortSignal): Promise<CatalogWorld> {
-    let catalog: string, world: string;
     try {
-      [catalog, world] = await Promise.all([
+      const [catalog, world] = await Promise.all([
         fetchText(this.url, signal), fetchText(new URL('world/index.json', this.url).href, signal),
       ]);
+      return await this.open(catalog, world, signal);
     } catch (error) {
+      // Independent CDN lifetimes can expose a mixed or superseded release even when both GETs succeed.
       signal?.throwIfAborted();
       const saved = await this.cache.release(this.url);
       if (!saved) throw error;
-      ({ catalog, world } = saved);
+      return this.open(saved.catalog, saved.world, signal, saved);
     }
+  }
+
+  private async open(catalog: string, world: string, signal?: AbortSignal, saved?: Release): Promise<CatalogWorld> {
     const [directory, index] = await Promise.all([
       verifyEnvelope('catalog', catalog, this.pins), verifyEnvelope('world_index', world, this.pins),
     ]);
@@ -94,7 +98,10 @@ export class CatalogClient {
       if (station.indoor) station.cached = await this.cache.hasPackage(station);
     }));
     signal?.throwIfAborted();
-    const previous = await this.cache.accept(this.url, { generatedMs, catalog, world, indoorIds });
+    // The fallback must match the cached high-water mark and never write back to storage.
+    if (saved && saved.generatedMs !== generatedMs) throw new Error('Cached generation mismatch');
+    if (this.generation !== undefined && generatedMs < this.generation) throw new Error('Catalog or world index rollback');
+    const previous = saved ? saved.indoorIds : await this.cache.accept(this.url, { generatedMs, catalog, world, indoorIds });
     this.generation = generatedMs;
     return {
       index: JSON.stringify(index), tiles: [], stations,
